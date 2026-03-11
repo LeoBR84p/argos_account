@@ -80,47 +80,47 @@ def main() -> None:
         for (emp, no_conta_1d), grp in grupos:
             grp_n = len(grp)
 
-        # Tipo teste 1: primeiro dígito
-        first_digit_counts = grp["first_digit"].value_counts(dropna=True)
-        for digito in range(1, 10):
-            freq_real = float(first_digit_counts.get(digito, 0)) / grp_n
-            freq_esperada = expected_first.get(digito, 0.0)
-            results.append({
-                "emp": emp,
-                "no_conta_1d": no_conta_1d,
-                "tipo_teste": 1,
-                "digito": digito,
-                "freq_real": freq_real,
-                "freq_esperada": freq_esperada,
-            })
+            # Tipo teste 1: primeiro dígito
+            first_digit_counts = grp["first_digit"].value_counts(dropna=True)
+            for digito in range(1, 10):
+                freq_real = float(first_digit_counts.get(digito, 0)) / grp_n
+                freq_esperada = expected_first.get(digito, 0.0)
+                results.append({
+                    "emp": emp,
+                    "no_conta_1d": no_conta_1d,
+                    "tipo_teste": 1,
+                    "digito": digito,
+                    "freq_real": freq_real,
+                    "freq_esperada": freq_esperada,
+                })
 
-        # Tipo teste 2: segundo dígito
-        second_digit_counts = grp["second_digit"].value_counts(dropna=True)
-        for digito in range(0, 10):
-            freq_real = float(second_digit_counts.get(digito, 0)) / grp_n
-            freq_esperada = expected_second.get(digito, 0.0)
-            results.append({
-                "emp": emp,
-                "no_conta_1d": no_conta_1d,
-                "tipo_teste": 2,
-                "digito": digito,
-                "freq_real": freq_real,
-                "freq_esperada": freq_esperada,
-            })
+            # Tipo teste 2: segundo dígito
+            second_digit_counts = grp["second_digit"].value_counts(dropna=True)
+            for digito in range(0, 10):
+                freq_real = float(second_digit_counts.get(digito, 0)) / grp_n
+                freq_esperada = expected_second.get(digito, 0.0)
+                results.append({
+                    "emp": emp,
+                    "no_conta_1d": no_conta_1d,
+                    "tipo_teste": 2,
+                    "digito": digito,
+                    "freq_real": freq_real,
+                    "freq_esperada": freq_esperada,
+                })
 
-        # Tipo teste 12: primeiro e segundo dígitos juntos
-        first_two_digit_counts = grp["first_two_digits"].value_counts(dropna=True)
-        for digito in range(10, 100):
-            freq_real = float(first_two_digit_counts.get(digito, 0)) / grp_n
-            freq_esperada = expected_first_two.get(digito, 0.0)
-            results.append({
-                "emp": emp,
-                "no_conta_1d": no_conta_1d,
-                "tipo_teste": 12,
-                "digito": digito,
-                "freq_real": freq_real,
-                "freq_esperada": freq_esperada,
-            })
+            # Tipo teste 12: primeiro e segundo dígitos juntos
+            first_two_digit_counts = grp["first_two_digits"].value_counts(dropna=True)
+            for digito in range(10, 100):
+                freq_real = float(first_two_digit_counts.get(digito, 0)) / grp_n
+                freq_esperada = expected_first_two.get(digito, 0.0)
+                results.append({
+                    "emp": emp,
+                    "no_conta_1d": no_conta_1d,
+                    "tipo_teste": 12,
+                    "digito": digito,
+                    "freq_real": freq_real,
+                    "freq_esperada": freq_esperada,
+                })
 
         step_end = datetime.now()
         log_execution_event(
@@ -137,83 +137,83 @@ def main() -> None:
         print(f"Construindo DataFrame com {len(results):,} registros...")
         result_df = pd.DataFrame(results)
     
-    # Calcular qui-quadrado e MAD para cada tipo de teste e grupo
-    print("Segunda passagem: Calculando chi-quadrado e MAD...")
+        # Calcular qui-quadrado e MAD para cada tipo de teste e grupo
+        print("Segunda passagem: Calculando chi-quadrado e MAD...")
         benford_results = {}
         step_start = datetime.now()
         for (emp, no_conta_1d), grp in train_df.groupby(["emp", "no_conta_1d"], dropna=False, observed=False):
-        grp_n = len(grp)
-        group_key = f"{emp}_{no_conta_1d}"
-        benford_results[group_key] = {}
+            grp_n = len(grp)
+            group_key = f"{emp}_{no_conta_1d}"
+            benford_results[group_key] = {}
         
-        # Tipo teste 1: primeiro dígito
-        first_digit_counts = grp["first_digit"].value_counts(dropna=True)
-        freq_real_1 = np.array([float(first_digit_counts.get(d, 0)) / grp_n for d in range(1, 10)])
-        freq_esperada_1 = np.array([expected_first.get(d, 0.0) for d in range(1, 10)])
+            # Tipo teste 1: primeiro dígito
+            first_digit_counts = grp["first_digit"].value_counts(dropna=True)
+            freq_real_1 = np.array([float(first_digit_counts.get(d, 0)) / grp_n for d in range(1, 10)])
+            freq_esperada_1 = np.array([expected_first.get(d, 0.0) for d in range(1, 10)])
         
-        chi2_calc_1 = np.sum(((freq_real_1 - freq_esperada_1) ** 2) / freq_esperada_1) * grp_n
-        df_1 = 9 - 1  # 9 dígitos - 1 restrição
-        chi2_crit_001_1 = chi2.ppf(0.99, df_1)  # significância 1%
-        chi2_crit_005_1 = chi2.ppf(0.95, df_1)  # significância 5%
-        mad_1 = np.mean(np.abs(freq_real_1 - freq_esperada_1))
+            chi2_calc_1 = np.sum(((freq_real_1 - freq_esperada_1) ** 2) / freq_esperada_1) * grp_n
+            df_1 = 9 - 1  # 9 dígitos - 1 restrição
+            chi2_crit_001_1 = chi2.ppf(0.99, df_1)  # significância 1%
+            chi2_crit_005_1 = chi2.ppf(0.95, df_1)  # significância 5%
+            mad_1 = np.mean(np.abs(freq_real_1 - freq_esperada_1))
         
-        mad_result_1 = _evaluate_mad(float(mad_1), 1)
+            mad_result_1 = _evaluate_mad(float(mad_1), 1)
         
-        benford_results[group_key][1] = {
-            "tipo_teste": 1,
-            "df": int(df_1),
-            "calc_x2": float(chi2_calc_1),
-            "x2_0.01": float(chi2_crit_001_1),
-            "x2_0.05": float(chi2_crit_005_1),
-            "mad": float(mad_1),
-            "mad_result": mad_result_1
-        }
+            benford_results[group_key][1] = {
+                "tipo_teste": 1,
+                "df": int(df_1),
+                "calc_x2": float(chi2_calc_1),
+                "x2_0.01": float(chi2_crit_001_1),
+                "x2_0.05": float(chi2_crit_005_1),
+                "mad": float(mad_1),
+                "mad_result": mad_result_1
+            }
         
-        # Tipo teste 2: segundo dígito
-        second_digit_counts = grp["second_digit"].value_counts(dropna=True)
-        freq_real_2 = np.array([float(second_digit_counts.get(d, 0)) / grp_n for d in range(0, 10)])
-        freq_esperada_2 = np.array([expected_second.get(d, 0.0) for d in range(0, 10)])
+            # Tipo teste 2: segundo dígito
+            second_digit_counts = grp["second_digit"].value_counts(dropna=True)
+            freq_real_2 = np.array([float(second_digit_counts.get(d, 0)) / grp_n for d in range(0, 10)])
+            freq_esperada_2 = np.array([expected_second.get(d, 0.0) for d in range(0, 10)])
         
-        chi2_calc_2 = np.sum(((freq_real_2 - freq_esperada_2) ** 2) / freq_esperada_2) * grp_n
-        df_2 = 10 - 1  # 10 dígitos - 1 restrição
-        chi2_crit_001_2 = chi2.ppf(0.99, df_2)
-        chi2_crit_005_2 = chi2.ppf(0.95, df_2)
-        mad_2 = np.mean(np.abs(freq_real_2 - freq_esperada_2))
+            chi2_calc_2 = np.sum(((freq_real_2 - freq_esperada_2) ** 2) / freq_esperada_2) * grp_n
+            df_2 = 10 - 1  # 10 dígitos - 1 restrição
+            chi2_crit_001_2 = chi2.ppf(0.99, df_2)
+            chi2_crit_005_2 = chi2.ppf(0.95, df_2)
+            mad_2 = np.mean(np.abs(freq_real_2 - freq_esperada_2))
         
-        mad_result_2 = _evaluate_mad(float(mad_2), 2)
+            mad_result_2 = _evaluate_mad(float(mad_2), 2)
         
-        benford_results[group_key][2] = {
-            "tipo_teste": 2,
-            "df": int(df_2),
-            "calc_x2": float(chi2_calc_2),
-            "x2_0.01": float(chi2_crit_001_2),
-            "x2_0.05": float(chi2_crit_005_2),
-            "mad": float(mad_2),
-            "mad_result": mad_result_2
-        }
+            benford_results[group_key][2] = {
+                "tipo_teste": 2,
+                "df": int(df_2),
+                "calc_x2": float(chi2_calc_2),
+                "x2_0.01": float(chi2_crit_001_2),
+                "x2_0.05": float(chi2_crit_005_2),
+                "mad": float(mad_2),
+                "mad_result": mad_result_2
+            }
         
-        # Tipo teste 12: primeiro e segundo dígitos juntos
-        first_two_digit_counts = grp["first_two_digits"].value_counts(dropna=True)
-        freq_real_12 = np.array([float(first_two_digit_counts.get(d, 0)) / grp_n for d in range(10, 100)])
-        freq_esperada_12 = np.array([expected_first_two.get(d, 0.0) for d in range(10, 100)])
+            # Tipo teste 12: primeiro e segundo dígitos juntos
+            first_two_digit_counts = grp["first_two_digits"].value_counts(dropna=True)
+            freq_real_12 = np.array([float(first_two_digit_counts.get(d, 0)) / grp_n for d in range(10, 100)])
+            freq_esperada_12 = np.array([expected_first_two.get(d, 0.0) for d in range(10, 100)])
         
-        chi2_calc_12 = np.sum(((freq_real_12 - freq_esperada_12) ** 2) / freq_esperada_12) * grp_n
-        df_12 = 90 - 1  # 90 combinações - 1 restrição
-        chi2_crit_001_12 = chi2.ppf(0.99, df_12)
-        chi2_crit_005_12 = chi2.ppf(0.95, df_12)
-        mad_12 = np.mean(np.abs(freq_real_12 - freq_esperada_12))
+            chi2_calc_12 = np.sum(((freq_real_12 - freq_esperada_12) ** 2) / freq_esperada_12) * grp_n
+            df_12 = 90 - 1  # 90 combinações - 1 restrição
+            chi2_crit_001_12 = chi2.ppf(0.99, df_12)
+            chi2_crit_005_12 = chi2.ppf(0.95, df_12)
+            mad_12 = np.mean(np.abs(freq_real_12 - freq_esperada_12))
         
-        mad_result_12 = _evaluate_mad(float(mad_12), 12)
+            mad_result_12 = _evaluate_mad(float(mad_12), 12)
         
-        benford_results[group_key][12] = {
-            "tipo_teste": 12,
-            "df": int(df_12),
-            "calc_x2": float(chi2_calc_12),
-            "x2_0.01": float(chi2_crit_001_12),
-            "x2_0.05": float(chi2_crit_005_12),
-            "mad": float(mad_12),
-            "mad_result": mad_result_12
-        }
+            benford_results[group_key][12] = {
+                "tipo_teste": 12,
+                "df": int(df_12),
+                "calc_x2": float(chi2_calc_12),
+                "x2_0.01": float(chi2_crit_001_12),
+                "x2_0.05": float(chi2_crit_005_12),
+                "mad": float(mad_12),
+                "mad_result": mad_result_12
+            }
     
         step_end = datetime.now()
         log_execution_event(
@@ -233,7 +233,7 @@ def main() -> None:
 
         step_start = datetime.now()
         # Salvar CSV
-        print("  → CSV")
+        print("CSV")
         csv_path = BENFORD_OUTPUT_CSV_PATH
         result_df.to_csv(
             csv_path,
@@ -241,14 +241,14 @@ def main() -> None:
             encoding="utf-8",
             index=False,
         )
-        print(f"  ✓ CSV: {csv_path}")
+        print(f"CSV: {csv_path}")
 
         # Salvar Parquet
-        print("  ↳ Parquet")
+        print("Parquet")
         parquet_path = BENFORD_OUTPUT_PARQUET_PATH
         table = pa.Table.from_pandas(result_df, preserve_index=False)
         pq.write_table(table, parquet_path, compression="brotli", compression_level=11)
-        print(f"  ✓ Parquet: {parquet_path}")
+        print(f"Parquet: {parquet_path}")
         step_end = datetime.now()
         log_execution_event(
             logger,
@@ -262,11 +262,11 @@ def main() -> None:
 
         step_start = datetime.now()
         # Salvar JSON com resultados do teste
-        print("  ↳ JSON")
+        print("JSON")
         json_path = BENFORD_RESULT_JSON_PATH
         with open(json_path, "w", encoding="utf-8") as f:
             json.dump(benford_results, f, indent=2, ensure_ascii=False)
-        print(f"  ✓ JSON: {json_path}")
+        print(f"JSON: {json_path}")
         step_end = datetime.now()
         log_execution_event(
             logger,
@@ -278,7 +278,7 @@ def main() -> None:
         )
         pbar.update(1)
 
-    print(f"\n✅ Conclusão: {len(result_df):,} registros processados")
+    print(f"\nConclusão: {len(result_df):,} registros processados")
 
 
 def _benford_first_digit_expected() -> dict[int, float]:
