@@ -1,4 +1,5 @@
 import json
+from datetime import datetime
 from pathlib import Path
 
 import numpy as np
@@ -12,121 +13,111 @@ from config import (
     END_SCORE,
     END_TRAIN,
     IQR_MULTIPLIER,
-    RARE_CODE,
     START_SCORE,
     START_TRAIN,
     TEST_TO_TRAIN_RATIO,
 )
-from paths import INPUT_DIR, MODELS_DIR, PROCESSED_DIR
-
-_EMBEDDING_CACHE: dict[str, dict] = {}
+from helpers import get_general_logger, log_execution_event
+from paths import DICT_IQR_PATH, PANEL_SCORE_PATH, PANEL_TEST_PATH, PANEL_TRAIN_PATH, PROCESSED_DIR, RAW_LEDGER_PATH, RULER_PATH
 
 TRAIN_COLS = [
     "id", "emp", "data_lancto", "no_doc", "no_conta_5d",
     "mont_mi_w", "mont_mi_wz", "tipo_doc", "tipo_doc_hot", "conta_contr_5d", "area_depto",
-    "sin_data", "cos_data", "dias_ultimo", "e_primeiro", "var_media_3m",
-    "no_conta_5d_e", "area_depto_e",
+    "sin_data", "cos_data", "dias_ultimo", "e_primeiro", "log1p_var_median_3m",
 ]
 
 SCORE_COLS = [
     "id", "emp", "data_lancto", "no_doc", "no_conta_5d",
     "mont_mi", "mont_mi_z", "tipo_doc", "tipo_doc_hot",
     "conta_contr_5d", "area_depto",
-    "sin_data", "cos_data", "dias_ultimo", "e_primeiro", "var_media_3m",
-    "no_conta_5d_e", "area_depto_e",
+    "sin_data", "cos_data", "dias_ultimo", "e_primeiro", "log1p_var_median_3m",
 ]
-
-RULER_PATH = MODELS_DIR / "ruler.json"
-DICT_ACCOUNT_PATH = MODELS_DIR / "dict_account.json"
-DICT_UNIT_PATH = MODELS_DIR / "dict_unit.json"
-DICT_IQR_PATH = MODELS_DIR / "dict_iqr.json"
-
 
 def main() -> None:
     """Executa pipeline completo de features (train/test e score)."""
-    source_path = INPUT_DIR / "lanc_contabeis_sap.parquet"
+    logger = get_general_logger(__file__)
+    total_steps = 5
+    source_path = RAW_LEDGER_PATH
     print(f"Lendo base de entrada: {source_path}")
-    with tqdm(total=5, desc="Pipeline features", unit="etapa") as pbar:
+    with tqdm(total=total_steps, desc="Pipeline features", unit="etapa") as pbar:
+        step_start = datetime.now()
         df = load_data(source_path)
+        step_end = datetime.now()
+        log_execution_event(
+            logger,
+            executed_file=__file__,
+            process_step=f"1/{total_steps} - carregar base",
+            start_time=step_start,
+            end_time=step_end,
+            result=f"registros_lidos={len(df)}",
+        )
         pbar.set_postfix_str(f"base={len(df):,} linhas")
         pbar.update(1)
 
+        step_start = datetime.now()
         dias_lookup = _build_days_since_last_lookup(df)
+        step_end = datetime.now()
+        log_execution_event(
+            logger,
+            executed_file=__file__,
+            process_step=f"2/{total_steps} - construir lookup dias_ultimo",
+            start_time=step_start,
+            end_time=step_end,
+            result=f"registros_lookup={len(dias_lookup)}",
+        )
         pbar.set_postfix_str("lookup dias_ultimo")
         pbar.update(1)
 
-        var_3m_lookup = _build_var_media_3m_lookup(df)
-        pbar.set_postfix_str("lookup var_media_3m")
+        step_start = datetime.now()
+        var_3m_lookup = _build_log1p_var_median_3m_lookup(df)
+        step_end = datetime.now()
+        log_execution_event(
+            logger,
+            executed_file=__file__,
+            process_step=f"3/{total_steps} - construir lookup log1p_var_median_3m",
+            start_time=step_start,
+            end_time=step_end,
+            result=f"registros_lookup={len(var_3m_lookup)}",
+        )
+        pbar.set_postfix_str("lookup log1p_var_median_3m")
         pbar.update(1)
 
+        step_start = datetime.now()
         train_path = build_train(df, dias_lookup, var_3m_lookup)
+        step_end = datetime.now()
+        train_count = int(pd.read_parquet(PANEL_TRAIN_PATH).shape[0]) if PANEL_TRAIN_PATH.exists() else 0
+        test_count = int(pd.read_parquet(PANEL_TEST_PATH).shape[0]) if PANEL_TEST_PATH.exists() else 0
+        log_execution_event(
+            logger,
+            executed_file=__file__,
+            process_step=f"4/{total_steps} - gerar train e test",
+            start_time=step_start,
+            end_time=step_end,
+            result=f"train_parquet={train_count}; test_parquet={test_count}",
+        )
         pbar.update(1)
 
+        step_start = datetime.now()
         score_path = build_score(df, dias_lookup, var_3m_lookup)
+        step_end = datetime.now()
+        score_count = int(pd.read_parquet(PANEL_SCORE_PATH).shape[0]) if PANEL_SCORE_PATH.exists() else 0
+        log_execution_event(
+            logger,
+            executed_file=__file__,
+            process_step=f"5/{total_steps} - gerar score",
+            start_time=step_start,
+            end_time=step_end,
+            result=f"score_parquet={score_count}",
+        )
         pbar.update(1)
 
     print("Pipeline de features concluído.")
     print(f"Train/Test gerado a partir de: {train_path}")
     print(f"Score gerado em: {score_path}")
 
-
-def _load_embedding_dict(dict_path: Path) -> dict:
-    """Carrega dicionário de embeddings em JSON."""
-    if not dict_path.exists():
-        raise FileNotFoundError(f"Dicionário não encontrado: {dict_path}")
-    cache_key = str(dict_path)
-    cached = _EMBEDDING_CACHE.get(cache_key)
-    if cached is not None:
-        return cached
-
-    with open(dict_path, "r", encoding="utf-8") as f:
-        payload = json.load(f)
-
-    _EMBEDDING_CACHE[cache_key] = payload
-    return payload
-
-
-def _add_embedding_vectors(
-    df: pd.DataFrame,
-    dict_path: Path,
-    input_col: str,
-    output_col: str,
-    use_rare_code: bool = False,
-) -> pd.DataFrame:
-    """Acrescenta coluna de embeddings (vetores) ao dataframe.
-    
-    Versão otimizada com pd.Series.map() vetorizado (sem tqdm overhead interno).
-    Se use_rare_code=False, levanta KeyError se valor não encontrado.
-    Se use_rare_code=True, usa RARE_CODE para valores não encontrados.
-    """
-    emb_dict = _load_embedding_dict(dict_path)
-    token_to_code = emb_dict["token_to_code"]
-    code_to_vector = emb_dict["code_to_vector"]
-
-    tokens = df[input_col].astype(object)
-    tokens = tokens.where(df[input_col].notna(), "__NULL__").astype(str)
-    codes = tokens.map(token_to_code)
-
-    if use_rare_code:
-        codes = codes.fillna(RARE_CODE)
-    else:
-        missing_mask = codes.isna()
-        if missing_mask.any():
-            missing_value = tokens[missing_mask].iloc[0]
-            raise KeyError(
-                f"Valor '{missing_value}' não encontrado em {dict_path} (use_rare_code=False)"
-            )
-
-    rare_vector = code_to_vector.get(RARE_CODE)
-    vectors = codes.map(code_to_vector)
-    vectors = vectors.where(vectors.notna(), other=rare_vector)
-    df[output_col] = vectors
-    return df
-
-
 # ler os dados de input em parquet
 def load_data(path: Path) -> pd.DataFrame:
-    path = INPUT_DIR / "lanc_contabeis_sap.parquet"
+    path = RAW_LEDGER_PATH
     table = pq.read_table(path)
     return table.to_pandas()
 
@@ -245,8 +236,8 @@ def _build_days_since_last_lookup(df: pd.DataFrame) -> pd.DataFrame:
     return ref[["id", "dias_ultimo", "e_primeiro"]]
 
 
-def _build_var_media_3m_lookup(df: pd.DataFrame) -> pd.DataFrame:
-    """Calcula variação percentual de mont_mi contra média móvel de 3 meses por grupo."""
+def _build_log1p_var_median_3m_lookup(df: pd.DataFrame) -> pd.DataFrame:
+    """Calcula log1p(valor/mediana_92d) por (area_depto, no_conta_5d) no dataset completo."""
     ref = df[["id", "area_depto", "no_conta_5d", "data_lancto", "no_doc", "mont_mi"]].copy()
     ref = _fill_area_depto(ref)
     ref["data_lancto"] = pd.to_datetime(ref["data_lancto"])
@@ -255,27 +246,28 @@ def _build_var_media_3m_lookup(df: pd.DataFrame) -> pd.DataFrame:
     def _calc_group_variation(grp: pd.DataFrame) -> pd.DataFrame:
         g = grp.sort_values(["data_lancto", "no_doc"]).copy()
         g["mont_mi"] = pd.to_numeric(g["mont_mi"], errors="coerce")
-        rolling_mean = (
+        rolling_median = (
             g.set_index("data_lancto")["mont_mi"]
             .rolling(window="92D", min_periods=1)
-            .mean()
+            .median()
         )
-        # Alinha por posicao para evitar mismatch de indice entre g e rolling_mean.
-        rolling_values = rolling_mean.to_numpy(dtype=np.float64, copy=False)
+        # Alinha por posicao para evitar mismatch de indice entre g e rolling_median.
+        rolling_values = rolling_median.to_numpy(dtype=np.float64, copy=False)
         mont_values = g["mont_mi"].to_numpy(dtype=np.float64, copy=False)
         denom = np.where(rolling_values == 0.0, np.nan, rolling_values)
-        g["var_media_3m"] = ((mont_values - rolling_values) / denom) * 100.0
-        return g[["id", "var_media_3m"]]
+        ratio = mont_values / denom
+        g["log1p_var_median_3m"] = np.sign(ratio) * np.log1p(np.abs(ratio))
+        return g[["id", "log1p_var_median_3m"]]
 
     grouped = ref.groupby(["area_depto", "no_conta_5d"], dropna=False, sort=False, observed=False)
     parts: list[pd.DataFrame] = []
-    for _, grp in tqdm(grouped, total=grouped.ngroups, desc="Calculando var_media_3m", unit="grupo"):
+    for _, grp in grouped:
         parts.append(_calc_group_variation(grp))
 
     if parts:
         var_lookup = pd.concat(parts, axis=0, ignore_index=True)
     else:
-        var_lookup = pd.DataFrame(columns=["id", "var_media_3m"])
+        var_lookup = pd.DataFrame(columns=["id", "log1p_var_median_3m"])
 
     return var_lookup
 
@@ -358,7 +350,7 @@ def _add_winsorized_column(
     winsorized = pd.Series(index=df.index, dtype="float64")
 
     digitos = sorted(first_digit.dropna().unique())
-    for digito in tqdm(digitos, desc=f"Winsorizando {column}", unit="grupo"):
+    for digito in digitos:
         mask = first_digit == digito
         subset_df: pd.DataFrame = df[mask]
         grupo: pd.Series = subset_df[column].dropna()
@@ -406,7 +398,7 @@ def build_train(df: pd.DataFrame, dias_lookup: pd.DataFrame, var_3m_lookup: pd.D
     test_parts: list[pd.DataFrame] = []
 
     grouped = train_df.groupby("no_conta_1d", sort=True)
-    for no_conta_1d, grp in tqdm(grouped, total=grouped.ngroups, desc="Split train/test", unit="grupo"):
+    for no_conta_1d, grp in grouped:
         grp = grp.copy()
         grp_n = len(grp)
         grp_test_size = int(grp_n * ratio)
@@ -441,90 +433,31 @@ def build_train(df: pd.DataFrame, dias_lookup: pd.DataFrame, var_3m_lookup: pd.D
     _save_standardization_ruler(RULER_PATH, mean_train, std_train)
     print(f"Régua salva em {RULER_PATH}: mean={mean_train:.6f}, std={std_train:.6f}")
 
-    with tqdm(total=10, desc="Pos-regua train/test", unit="etapa") as pbar:
-        train_split_df["mont_mi_wz"] = (train_split_df["mont_mi_w"] - mean_train) / std_train
-        test_split_df["mont_mi_wz"] = (test_split_df["mont_mi_w"] - mean_train) / std_train
-        pbar.set_postfix_str("padronizacao z-score")
-        pbar.update(1)
+    train_split_df["mont_mi_wz"] = (train_split_df["mont_mi_w"] - mean_train) / std_train
+    test_split_df["mont_mi_wz"] = (test_split_df["mont_mi_w"] - mean_train) / std_train
 
-        train_split_df = _add_cyclical_date(train_split_df)
-        pbar.set_postfix_str("sin/cos train")
-        pbar.update(1)
+    train_split_df = _add_cyclical_date(train_split_df)
+    train_split_df = _fill_area_depto(train_split_df)
+    train_split_df = _add_tipo_doc_hot(train_split_df)
 
-        train_split_df = _fill_area_depto(train_split_df)
-        train_split_df = _add_tipo_doc_hot(train_split_df)
-        pbar.set_postfix_str("fill area + tipo_doc_hot train")
-        pbar.update(1)
+    test_split_df = _add_cyclical_date(test_split_df)
+    test_split_df = _fill_area_depto(test_split_df)
+    test_split_df = _add_tipo_doc_hot(test_split_df)
 
-        test_split_df = _add_cyclical_date(test_split_df)
-        pbar.set_postfix_str("sin/cos test")
-        pbar.update(1)
+    cols = [c for c in TRAIN_COLS if c in train_split_df.columns]
+    subset = train_split_df[cols]
+    test_subset = test_split_df[cols]
 
-        test_split_df = _fill_area_depto(test_split_df)
-        test_split_df = _add_tipo_doc_hot(test_split_df)
-        pbar.set_postfix_str("fill area + tipo_doc_hot test")
-        pbar.update(1)
+    PROCESSED_DIR.mkdir(parents=True, exist_ok=True)
+    out_path = PANEL_TRAIN_PATH
+    table = pa.Table.from_pandas(subset, preserve_index=False)
+    pq.write_table(table, out_path, compression="brotli", compression_level=11)
+    print(f"painel_train.parquet: {len(subset):,} registros  →  {out_path}")
 
-        train_split_df = _add_embedding_vectors(
-            train_split_df,
-            DICT_ACCOUNT_PATH,
-            "no_conta_5d",
-            "no_conta_5d_e",
-            use_rare_code=False,
-        )
-        pbar.set_postfix_str("embeddings no_conta_5d train")
-        pbar.update(1)
-
-        test_split_df = _add_embedding_vectors(
-            test_split_df,
-            DICT_ACCOUNT_PATH,
-            "no_conta_5d",
-            "no_conta_5d_e",
-            use_rare_code=False,
-        )
-        pbar.set_postfix_str("embeddings no_conta_5d test")
-        pbar.update(1)
-
-        train_split_df = _add_embedding_vectors(
-            train_split_df,
-            DICT_UNIT_PATH,
-            "area_depto",
-            "area_depto_e",
-            use_rare_code=False,
-        )
-        pbar.set_postfix_str("embeddings area_depto train")
-        pbar.update(1)
-
-        test_split_df = _add_embedding_vectors(
-            test_split_df,
-            DICT_UNIT_PATH,
-            "area_depto",
-            "area_depto_e",
-            use_rare_code=False,
-        )
-        pbar.set_postfix_str("embeddings area_depto test")
-        pbar.update(1)
-
-        cols = [c for c in TRAIN_COLS if c in train_split_df.columns]
-        subset = train_split_df[cols]
-        test_subset = test_split_df[cols]
-        pbar.set_postfix_str("selecao colunas")
-        pbar.update(1)
-
-        PROCESSED_DIR.mkdir(parents=True, exist_ok=True)
-        out_path = PROCESSED_DIR / "painel_train.parquet"
-        table = pa.Table.from_pandas(subset, preserve_index=False)
-        pq.write_table(table, out_path, compression="brotli", compression_level=11)
-        print(f"painel_train.parquet: {len(subset):,} registros  →  {out_path}")
-        pbar.set_postfix_str("gravou painel_train")
-        pbar.update(1)
-
-        test_out_path = PROCESSED_DIR / "painel_test.parquet"
-        test_table = pa.Table.from_pandas(test_subset, preserve_index=False)
-        pq.write_table(test_table, test_out_path, compression="brotli", compression_level=11)
-        print(f"painel_test.parquet: {len(test_subset):,} registros  →  {test_out_path}")
-        pbar.set_postfix_str("gravou painel_test")
-        pbar.update(1)
+    test_out_path = PANEL_TEST_PATH
+    test_table = pa.Table.from_pandas(test_subset, preserve_index=False)
+    pq.write_table(test_table, test_out_path, compression="brotli", compression_level=11)
+    print(f"painel_test.parquet: {len(test_subset):,} registros  →  {test_out_path}")
 
     return out_path
 
@@ -536,62 +469,28 @@ def build_score(df: pd.DataFrame, dias_lookup: pd.DataFrame, var_3m_lookup: pd.D
         & (df["data_lancto"] <= pd.Timestamp(END_SCORE))
     )
     score_df = df.loc[mask].reset_index(drop=True)
-    with tqdm(total=8, desc="Pipeline score", unit="etapa") as pbar:
-        score_df = score_df.merge(dias_lookup, on="id", how="left")
-        pbar.set_postfix_str("merge dias_ultimo")
-        pbar.update(1)
+    score_df = score_df.merge(dias_lookup, on="id", how="left")
+    score_df = score_df.merge(var_3m_lookup, on="id", how="left")
 
-        score_df = score_df.merge(var_3m_lookup, on="id", how="left")
-        pbar.set_postfix_str("merge var_media_3m")
-        pbar.update(1)
+    mean_train, std_train = _load_standardization_ruler(RULER_PATH)
+    if not np.isfinite(std_train) or std_train == 0.0:
+        raise ValueError(f"Desvio padrão inválido na régua: {std_train}")
 
-        mean_train, std_train = _load_standardization_ruler(RULER_PATH)
-        if not np.isfinite(std_train) or std_train == 0.0:
-            raise ValueError(f"Desvio padrão inválido na régua: {std_train}")
+    # Score usa mont_mi bruto (sem winsorização), padronizando com a régua do treino.
+    score_df["mont_mi_z"] = (score_df["mont_mi"] - mean_train) / std_train
 
-        # Score usa mont_mi bruto (sem winsorização), padronizando com a régua do treino.
-        score_df["mont_mi_z"] = (score_df["mont_mi"] - mean_train) / std_train
-        pbar.set_postfix_str("padronizacao mont_mi_z")
-        pbar.update(1)
+    score_df = _add_cyclical_date(score_df)
+    score_df = _fill_area_depto(score_df)
+    score_df = _add_tipo_doc_hot(score_df)
 
-        score_df = _add_cyclical_date(score_df)
-        score_df = _fill_area_depto(score_df)
-        score_df = _add_tipo_doc_hot(score_df)
-        pbar.set_postfix_str("sin/cos + fill area + tipo_doc_hot")
-        pbar.update(1)
+    cols = [c for c in SCORE_COLS if c in score_df.columns]
+    subset = score_df[cols]
 
-        score_df = _add_embedding_vectors(
-            score_df,
-            DICT_ACCOUNT_PATH,
-            "no_conta_5d",
-            "no_conta_5d_e",
-            use_rare_code=True,
-        )
-        pbar.set_postfix_str("embeddings no_conta_5d score")
-        pbar.update(1)
-
-        score_df = _add_embedding_vectors(
-            score_df,
-            DICT_UNIT_PATH,
-            "area_depto",
-            "area_depto_e",
-            use_rare_code=True,
-        )
-        pbar.set_postfix_str("embeddings area_depto score")
-        pbar.update(1)
-
-        cols = [c for c in SCORE_COLS if c in score_df.columns]
-        subset = score_df[cols]
-        pbar.set_postfix_str("selecao colunas")
-        pbar.update(1)
-
-        PROCESSED_DIR.mkdir(parents=True, exist_ok=True)
-        out_path = PROCESSED_DIR / "painel_score.parquet"
-        table = pa.Table.from_pandas(subset, preserve_index=False)
-        pq.write_table(table, out_path, compression="brotli", compression_level=11)
-        print(f"painel_score.parquet: {len(subset):,} registros  →  {out_path}")
-        pbar.set_postfix_str("gravou painel_score")
-        pbar.update(1)
+    PROCESSED_DIR.mkdir(parents=True, exist_ok=True)
+    out_path = PANEL_SCORE_PATH
+    table = pa.Table.from_pandas(subset, preserve_index=False)
+    pq.write_table(table, out_path, compression="brotli", compression_level=11)
+    print(f"painel_score.parquet: {len(subset):,} registros  →  {out_path}")
 
     return out_path
 

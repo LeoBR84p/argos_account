@@ -1,4 +1,5 @@
 import json
+from datetime import datetime
 from pathlib import Path
 
 import numpy as np
@@ -9,55 +10,75 @@ from scipy.stats import chi2
 from tqdm import tqdm
 
 from config import BENFORD_CRITERIA, END_SCORE, START_TRAIN
-from paths import INPUT_DIR, MODELS_DIR, OUTPUT_DIR
+from helpers import get_general_logger, log_execution_event
+from paths import (
+    BENFORD_OUTPUT_CSV_PATH,
+    BENFORD_OUTPUT_PARQUET_PATH,
+    BENFORD_RESULT_JSON_PATH,
+    MODELS_DIR,
+    OUTPUT_DIR,
+    RAW_LEDGER_PATH,
+)
 
 
 def main() -> None:
     """Calcula Lei de Benford para mont_mi por emp e no_conta_1d no período START_TRAIN a END_SCORE."""
-    parquet_path = INPUT_DIR / "lanc_contabeis_sap.parquet"
+    logger = get_general_logger(__file__)
+    total_steps = 6
+    parquet_path = RAW_LEDGER_PATH
     if not parquet_path.exists():
         raise FileNotFoundError(f"Arquivo não encontrado: {parquet_path}")
 
-    df = pd.read_parquet(parquet_path, engine="pyarrow")
-    df["data_lancto"] = pd.to_datetime(df["data_lancto"], errors="coerce")
+    with tqdm(total=total_steps, desc="Pipeline Benford", unit="etapa") as pbar:
+        step_start = datetime.now()
+        df = pd.read_parquet(parquet_path, engine="pyarrow")
+        df["data_lancto"] = pd.to_datetime(df["data_lancto"], errors="coerce")
+        start_dt = pd.to_datetime(START_TRAIN)
+        end_dt = pd.to_datetime(END_SCORE)
+        mask = (df["data_lancto"] >= start_dt) & (df["data_lancto"] <= end_dt)
+        train_df = df.loc[mask].copy()
+        step_end = datetime.now()
+        log_execution_event(
+            logger,
+            executed_file=__file__,
+            process_step=f"1/{total_steps} - carregar e filtrar base",
+            start_time=step_start,
+            end_time=step_end,
+            result=f"registros={len(train_df)}",
+        )
+        pbar.update(1)
 
-    # Filtrar por período de treino + score
-    start_dt = pd.to_datetime(START_TRAIN)
-    end_dt = pd.to_datetime(END_SCORE)
-    mask = (df["data_lancto"] >= start_dt) & (df["data_lancto"] <= end_dt)
-    train_df = df.loc[mask].copy()
+        print(f"Período: {START_TRAIN} a {END_SCORE}")
+        print(f"Registros carregados: {len(train_df):,}")
 
-    print(f"Período: {START_TRAIN} a {END_SCORE}")
-    print(f"Registros carregados: {len(train_df):,}")
+        step_start = datetime.now()
+        train_df["no_conta_1d"] = train_df["no_conta"].astype(str).str[0]
+        train_df["mont_mi"] = pd.to_numeric(train_df["mont_mi"], errors="coerce")
+        train_df = train_df.dropna(subset=["mont_mi"])
+        train_df["first_digit"] = train_df["mont_mi"].apply(_get_first_digit)
+        train_df["second_digit"] = train_df["mont_mi"].apply(_get_second_digit)
+        train_df["first_two_digits"] = train_df["mont_mi"].apply(_get_first_two_digits)
+        step_end = datetime.now()
+        log_execution_event(
+            logger,
+            executed_file=__file__,
+            process_step=f"2/{total_steps} - preparar dados e extrair digitos",
+            start_time=step_start,
+            end_time=step_end,
+            result=f"registros_validos={len(train_df)}",
+        )
+        pbar.update(1)
 
-    # Preparar dados
-    print("Preparando dados...")
-    train_df["no_conta_1d"] = train_df["no_conta"].astype(str).str[0]
-    train_df["mont_mi"] = pd.to_numeric(train_df["mont_mi"], errors="coerce")
-    train_df = train_df.dropna(subset=["mont_mi"])
-    print(f"Dados após limpeza: {len(train_df):,} registros")
+        expected_first = _benford_first_digit_expected()
+        expected_second = _benford_second_digit_expected()
+        expected_first_two = _benford_first_second_digits_expected()
+        grupos = train_df.groupby(["emp", "no_conta_1d"], dropna=False, observed=False)
 
-    # Extrair dígitos com progresso
-    print("Extraindo dígitos...")
-    train_df["first_digit"] = train_df["mont_mi"].apply(_get_first_digit)
-    train_df["second_digit"] = train_df["mont_mi"].apply(_get_second_digit)
-    train_df["first_two_digits"] = train_df["mont_mi"].apply(_get_first_two_digits)
-
-    # Carregar frequências esperadas
-    expected_first = _benford_first_digit_expected()
-    expected_second = _benford_second_digit_expected()
-    expected_first_two = _benford_first_second_digits_expected()
-
-    # Agrupar por emp e no_conta_1d
-    grupos = train_df.groupby(["emp", "no_conta_1d"], dropna=False, observed=False)
-    total_grupos = len(grupos)
-
-    results = []
-    print("Primeira passagem: Calculando frequências por tipo de teste...")
-    for (emp, no_conta_1d), grp in tqdm(
-        grupos, total=total_grupos, desc="Frequências Benford", unit="grupo"
-    ):
-        grp_n = len(grp)
+        results = []
+        step_start = datetime.now()
+        print("Primeira passagem: Calculando frequências por tipo de teste...")
+        for (emp, no_conta_1d), grp in grupos:
+            grp_n = len(grp)
 
         # Tipo teste 1: primeiro dígito
         first_digit_counts = grp["first_digit"].value_counts(dropna=True)
@@ -101,19 +122,26 @@ def main() -> None:
                 "freq_esperada": freq_esperada,
             })
 
-    # Construir dataframe resultado
-    print(f"Construindo DataFrame com {len(results):,} registros...")
-    result_df = pd.DataFrame(results)
+        step_end = datetime.now()
+        log_execution_event(
+            logger,
+            executed_file=__file__,
+            process_step=f"3/{total_steps} - calcular frequencias",
+            start_time=step_start,
+            end_time=step_end,
+            result=f"linhas_resultado={len(results)}",
+        )
+        pbar.update(1)
+
+        # Construir dataframe resultado
+        print(f"Construindo DataFrame com {len(results):,} registros...")
+        result_df = pd.DataFrame(results)
     
     # Calcular qui-quadrado e MAD para cada tipo de teste e grupo
     print("Segunda passagem: Calculando chi-quadrado e MAD...")
-    benford_results = {}
-    
-    for (emp, no_conta_1d), grp in tqdm(
-        train_df.groupby(["emp", "no_conta_1d"], dropna=False, observed=False),
-        desc="Calculando Chi-Square e MAD",
-        unit="grupo"
-    ):
+        benford_results = {}
+        step_start = datetime.now()
+        for (emp, no_conta_1d), grp in train_df.groupby(["emp", "no_conta_1d"], dropna=False, observed=False):
         grp_n = len(grp)
         group_key = f"{emp}_{no_conta_1d}"
         benford_results[group_key] = {}
@@ -187,35 +215,68 @@ def main() -> None:
             "mad_result": mad_result_12
         }
     
-    # Criar pasta de output se não existir
-    print("Salvando resultados...")
-    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
-    MODELS_DIR.mkdir(parents=True, exist_ok=True)
+        step_end = datetime.now()
+        log_execution_event(
+            logger,
+            executed_file=__file__,
+            process_step=f"4/{total_steps} - calcular chi2 e mad",
+            start_time=step_start,
+            end_time=step_end,
+            result=f"grupos_avaliados={len(benford_results)}",
+        )
+        pbar.update(1)
 
-    # Salvar CSV
-    print("  → CSV")
-    csv_path = OUTPUT_DIR / "benford.csv"
-    result_df.to_csv(
-        csv_path,
-        sep=";",
-        encoding="utf-8",
-        index=False,
-    )
-    print(f"  ✓ CSV: {csv_path}")
+        # Criar pasta de output se não existir
+        print("Salvando resultados...")
+        OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+        MODELS_DIR.mkdir(parents=True, exist_ok=True)
 
-    # Salvar Parquet
-    print("  ↳ Parquet")
-    parquet_path = OUTPUT_DIR / "benford.parquet"
-    table = pa.Table.from_pandas(result_df, preserve_index=False)
-    pq.write_table(table, parquet_path, compression="brotli", compression_level=11)
-    print(f"  ✓ Parquet: {parquet_path}")
-    
-    # Salvar JSON com resultados do teste
-    print("  ↳ JSON")
-    json_path = MODELS_DIR / "result_benford.json"
-    with open(json_path, "w", encoding="utf-8") as f:
-        json.dump(benford_results, f, indent=2, ensure_ascii=False)
-    print(f"  ✓ JSON: {json_path}")
+        step_start = datetime.now()
+        # Salvar CSV
+        print("  → CSV")
+        csv_path = BENFORD_OUTPUT_CSV_PATH
+        result_df.to_csv(
+            csv_path,
+            sep=";",
+            encoding="utf-8",
+            index=False,
+        )
+        print(f"  ✓ CSV: {csv_path}")
+
+        # Salvar Parquet
+        print("  ↳ Parquet")
+        parquet_path = BENFORD_OUTPUT_PARQUET_PATH
+        table = pa.Table.from_pandas(result_df, preserve_index=False)
+        pq.write_table(table, parquet_path, compression="brotli", compression_level=11)
+        print(f"  ✓ Parquet: {parquet_path}")
+        step_end = datetime.now()
+        log_execution_event(
+            logger,
+            executed_file=__file__,
+            process_step=f"5/{total_steps} - gravar csv e parquet",
+            start_time=step_start,
+            end_time=step_end,
+            result=f"parquet_registros={len(result_df)}",
+        )
+        pbar.update(1)
+
+        step_start = datetime.now()
+        # Salvar JSON com resultados do teste
+        print("  ↳ JSON")
+        json_path = BENFORD_RESULT_JSON_PATH
+        with open(json_path, "w", encoding="utf-8") as f:
+            json.dump(benford_results, f, indent=2, ensure_ascii=False)
+        print(f"  ✓ JSON: {json_path}")
+        step_end = datetime.now()
+        log_execution_event(
+            logger,
+            executed_file=__file__,
+            process_step=f"6/{total_steps} - gravar resultado json",
+            start_time=step_start,
+            end_time=step_end,
+            result=f"grupos_json={len(benford_results)}",
+        )
+        pbar.update(1)
 
     print(f"\n✅ Conclusão: {len(result_df):,} registros processados")
 

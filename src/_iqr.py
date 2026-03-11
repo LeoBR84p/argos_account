@@ -1,5 +1,6 @@
 from pathlib import Path
 from typing import Any
+from datetime import datetime
 import json
 
 import pandas as pd
@@ -7,45 +8,108 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 from tqdm import tqdm
 
-from paths import MODELS_DIR, OUTPUT_DIR, PROCESSED_DIR
+from helpers import get_general_logger, log_execution_event
+from paths import DICT_IQR_PATH, IQR_OUTPUT_CSV_PATH, IQR_OUTPUT_PARQUET_PATH, OUTPUT_DIR, PANEL_SCORE_PATH
 
 
 def main() -> None:
 	"""Gera arquivo de atipicos por IQR com base no dicionario do treino."""
-	source_path = PROCESSED_DIR / "painel_score.parquet"
-	dict_path = MODELS_DIR / "dict_iqr.json"
+	logger = get_general_logger(__file__)
+	total_steps = 6
+	source_path = PANEL_SCORE_PATH
+	dict_path = DICT_IQR_PATH
 	if not source_path.exists():
 		raise FileNotFoundError(f"Arquivo nao encontrado: {source_path}")
 	if not dict_path.exists():
 		raise FileNotFoundError(f"Dicionario IQR nao encontrado: {dict_path}")
 
 	OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
-	out_csv = OUTPUT_DIR / "iqr.csv"
-	out_parquet = OUTPUT_DIR / "iqr.parquet"
+	out_csv = IQR_OUTPUT_CSV_PATH
+	out_parquet = IQR_OUTPUT_PARQUET_PATH
 
-	with tqdm(total=7, desc="Pipeline IQR", unit="etapa") as pbar:
+	with tqdm(total=total_steps, desc="Pipeline IQR", unit="etapa") as pbar:
+		step_start = datetime.now()
 		df = pd.read_parquet(source_path, engine="pyarrow")
+		step_end = datetime.now()
+		log_execution_event(
+			logger,
+			executed_file=__file__,
+			process_step=f"1/{total_steps} - carregar painel_score",
+			start_time=step_start,
+			end_time=step_end,
+			result=f"registros_lidos={len(df)}",
+		)
 		pbar.set_postfix_str(f"lidos={len(df):,}")
 		pbar.update(1)
 
+		step_start = datetime.now()
 		_validate_required_columns(df)
+		step_end = datetime.now()
+		log_execution_event(
+			logger,
+			executed_file=__file__,
+			process_step=f"2/{total_steps} - validar colunas obrigatorias",
+			start_time=step_start,
+			end_time=step_end,
+			result="colunas_ok",
+		)
 		pbar.update(1)
 
+		step_start = datetime.now()
 		df["mont_mi"] = pd.to_numeric(df["mont_mi"], errors="coerce")
 		df = _prepare_account_keys(df)
 		df["area_depto"] = df["area_depto"].astype(str)
+		step_end = datetime.now()
+		log_execution_event(
+			logger,
+			executed_file=__file__,
+			process_step=f"3/{total_steps} - preparar chaves",
+			start_time=step_start,
+			end_time=step_end,
+			result=f"registros_preparados={len(df)}",
+		)
 		pbar.update(1)
 
+		step_start = datetime.now()
 		dict_df, dict_1d_df = _load_iqr_dictionary(dict_path)
+		step_end = datetime.now()
+		log_execution_event(
+			logger,
+			executed_file=__file__,
+			process_step=f"4/{total_steps} - carregar dicionario iqr",
+			start_time=step_start,
+			end_time=step_end,
+			result=f"pares={len(dict_df)}; fallback_1d={len(dict_1d_df)}",
+		)
 		pbar.update(1)
 
+		step_start = datetime.now()
 		out_df = _build_output(df, dict_df, dict_1d_df)
+		step_end = datetime.now()
+		log_execution_event(
+			logger,
+			executed_file=__file__,
+			process_step=f"5/{total_steps} - detectar atipicos",
+			start_time=step_start,
+			end_time=step_end,
+			result=f"atipicos={len(out_df)}",
+		)
 		pbar.set_postfix_str(f"atipicos={len(out_df):,}")
 		pbar.update(1)
 
+		step_start = datetime.now()
 		_save_parquet(out_df, out_parquet)
 		_save_csv_brl(out_df, out_csv)
-		pbar.update(2)
+		step_end = datetime.now()
+		log_execution_event(
+			logger,
+			executed_file=__file__,
+			process_step=f"6/{total_steps} - gravar parquet e csv",
+			start_time=step_start,
+			end_time=step_end,
+			result=f"parquet_registros={len(out_df)}",
+		)
+		pbar.update(1)
 
 	print(f"CSV salvo: {out_csv}")
 	print(f"Parquet salvo: {out_parquet}")
@@ -201,7 +265,7 @@ def _save_csv_brl(df: pd.DataFrame, path: Path) -> None:
 		"median",
 	]
 
-	for col in tqdm(money_cols, desc="Formatando valores BRL", unit="coluna"):
+	for col in money_cols:
 		csv_df[col] = csv_df[col].apply(_format_brl_number)
 
 	csv_df.to_csv(path, sep=";", encoding="utf-8", index=False)

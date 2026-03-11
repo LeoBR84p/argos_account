@@ -10,6 +10,43 @@ MODELS_DIR = SRC_DIR / "models"
 INPUT_DIR = PROJ_DIR / "input"
 PROCESSED_DIR = INPUT_DIR / "processed"
 OUTPUT_DIR = PROJ_DIR / "output"
+LOG_DIR = PROJ_DIR / "log"
+
+# Shared input files
+RAW_LEDGER_PATH = INPUT_DIR / "lanc_contabeis_sap.parquet"
+PANEL_TRAIN_PATH = PROCESSED_DIR / "painel_train.parquet"
+PANEL_TEST_PATH = PROCESSED_DIR / "painel_test.parquet"
+PANEL_SCORE_PATH = PROCESSED_DIR / "painel_score.parquet"
+
+# Shared dictionaries/config artifacts
+DICT_IQR_PATH = MODELS_DIR / "dict_iqr.json"
+RULER_PATH = MODELS_DIR / "ruler.json"
+DICT_ACCOUNT_PATH = MODELS_DIR / "dict_account.json"
+DICT_UNIT_PATH = MODELS_DIR / "dict_unit.json"
+
+# Autoencoder artifacts
+AUTOENCODER_MODEL_PATH = MODELS_DIR / "autoencoder.pt"
+AUTOENCODER_META_PATH = MODELS_DIR / "autoencoder_meta.json"
+AUTOENCODER_OUTPUT_CSV_PATH = OUTPUT_DIR / "autoencoder.csv"
+AUTOENCODER_OUTPUT_PARQUET_PATH = OUTPUT_DIR / "autoencoder.parquet"
+
+# Isolation Forest artifacts
+ISOFOREST_MODEL_PATH = MODELS_DIR / "isoforest.joblib"
+ISOFOREST_META_PATH = MODELS_DIR / "isoforest_meta.json"
+ISOFOREST_OUTPUT_CSV_PATH = OUTPUT_DIR / "isoforest.csv"
+ISOFOREST_OUTPUT_PARQUET_PATH = OUTPUT_DIR / "isoforest.parquet"
+
+# Benford artifacts
+BENFORD_OUTPUT_CSV_PATH = OUTPUT_DIR / "benford.csv"
+BENFORD_OUTPUT_PARQUET_PATH = OUTPUT_DIR / "benford.parquet"
+BENFORD_RESULT_JSON_PATH = MODELS_DIR / "result_benford.json"
+
+# IQR artifacts
+IQR_OUTPUT_CSV_PATH = OUTPUT_DIR / "iqr.csv"
+IQR_OUTPUT_PARQUET_PATH = OUTPUT_DIR / "iqr.parquet"
+
+# Shared logs
+GENERAL_LOG_PATH = LOG_DIR / "pipeline_log.jsonl"
 
 """
 print(f"Models dir: {MODELS_DIR}")

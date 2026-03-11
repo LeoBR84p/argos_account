@@ -1,13 +1,5 @@
-from pathlib import Path
 from dataclasses import dataclass, field
 from typing import List
-
-import pandas as pd
-import pyarrow as pa
-import pyarrow.parquet as pq
-from tqdm import tqdm
-
-from paths import INPUT_DIR, PROCESSED_DIR
 
 # início e fim do período de interesse
 START_TRAIN = "2024-01-01"
@@ -66,10 +58,16 @@ ISOFOR_FEATURE_COLUMNS = [
     "cos_data",
     "dias_ultimo",
     "e_primeiro",
-    "var_media_3m",
-    "no_conta_5d_e",
-    "area_depto_e",
+    "log1p_var_median_3m",
+    "no_conta_5d",
+    "area_depto",
 ]
+
+# shared tokens and numeric guards
+OOV_TOKEN = "OOV"
+AUTO_TOKEN = "AUTO"
+EMBEDDING_DIM = 15
+FEATURE_ABS_CLIP = 1_000_000.0
 
 # Benford - Critérios de Nigrini
 # https://en.wikipedia.org/wiki/Benford%27s_law#Forensic_accounting_application
@@ -131,4 +129,3 @@ class AutoencoderConfig:
 
 
 AUTOENCODER_CONFIG = AutoencoderConfig()
-

@@ -1,6 +1,7 @@
 #%%
 import re
 import sqlite3
+from datetime import datetime
 from pathlib import Path
 
 import pandas as pd
@@ -9,6 +10,7 @@ import pyarrow.parquet as pq
 from tqdm import tqdm
 
 from config import END_SCORE, START_TRAIN
+from helpers import get_general_logger, log_execution_event
 from paths import INPUT_DIR, MODELS_DIR, OUTPUT_DIR, PROCESSED_DIR
 
 
@@ -19,11 +21,36 @@ def main():
     e area_depto) calculadas diretamente no SQL. A winsorização é aplicada
     posteriormente por features.build_train, restrita ao período de treino.
     """
+    logger = get_general_logger(__file__)
+    total_steps = 2
+
+    step_start = datetime.now()
     ensure_project_dirs()
+    step_end = datetime.now()
+    log_execution_event(
+        logger,
+        executed_file=__file__,
+        process_step=f"1/{total_steps} - preparar diretorios",
+        start_time=step_start,
+        end_time=step_end,
+        result="diretorios verificados",
+    )
+
     db_name = "lanc_contabeis_sap.sqlite"
     start_train = pd.Timestamp(START_TRAIN).strftime("%d/%m/%Y")
     end_score = pd.Timestamp(END_SCORE).strftime("%d/%m/%Y")
-    read_sqlite(db_name, date_from=start_train, date_to=end_score)
+
+    step_start = datetime.now()
+    out_path, rows_written = read_sqlite(db_name, date_from=start_train, date_to=end_score)
+    step_end = datetime.now()
+    log_execution_event(
+        logger,
+        executed_file=__file__,
+        process_step=f"2/{total_steps} - extrair sqlite e gravar parquet",
+        start_time=step_start,
+        end_time=step_end,
+        result=f"parquet={out_path.name}; registros_gravados={rows_written}",
+    )
 
 
 def ensure_project_dirs() -> None:
@@ -37,7 +64,7 @@ def read_sqlite(
     date_from: str | None = None,
     date_to: str | None = None,
     chunk_size: int = 200_000,
-) -> Path:
+) -> tuple[Path, int]:
     """Lê um banco/view SQLite, filtra os registros e salva em parquet.
 
     A ordenação e a exclusão de colunas são delegadas ao SQLite para que o Python
@@ -210,7 +237,7 @@ def read_sqlite(
             writer.close()
         conn.close()
 
-    return out_path
+    return out_path, rows_written
 
 
 if __name__ == "__main__":
