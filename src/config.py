@@ -1,0 +1,134 @@
+from pathlib import Path
+from dataclasses import dataclass, field
+from typing import List
+
+import pandas as pd
+import pyarrow as pa
+import pyarrow.parquet as pq
+from tqdm import tqdm
+
+from paths import INPUT_DIR, PROCESSED_DIR
+
+# início e fim do período de interesse
+START_TRAIN = "2024-01-01"
+END_TRAIN = "2025-09-30"
+START_SCORE = "2025-10-01"
+END_SCORE = "2025-12-31"
+
+# tipo_doc automatico
+
+DOC_AUTO = [ "00" , "12" , "15" , "16" , "17" , "19" , "1A" , "1C" , "1E" , "1F" , "1G" ,
+         "1M" , "1O" , "1Q" , "1R" , "1S" , "1T" , "1V" , "34" , "35" , "41" , "43" , 
+         "44" , "55" , "64" , "76" , "78" , "79" , "80" , "84" , "89" , "90" , "91" , 
+         "92" , "93" , "94" , "95" , "96" , "97" , "98" , "99" , "9A" , "9C" , "9E" , 
+         "9F" , "9G" , "9H" , "9I" , "9J" , "9K" , "9L" , "9M" , "9O" , "9Q" , "9R" , 
+         "9S" , "9T" , "9V" , "9X" , "9Y" , "9Z" , "AA" , "AB" , "AD" , "AE" , "AF" , 
+         "AG" , "AH" , "AI" , "AJ" , "AN" , "AS" , "AZ" , "BC" , "BT" , "C0" , "C1" , 
+         "C2" , "C3" , "C4" , "C5" , "C6" , "C7" , "C8" , "C9" , "CA" , "CD" , "CG" , 
+         "CH" , "CN" , "CP" , "CT" , "D0" , "D1" , "D2" , "DA" , "DG" , "DR" , "DZ" , 
+         "E1" , "E2" , "EB" , "EC" , "ER" , "ES" , "EU" , "EW" , "EX" , "FM" , "FP" , 
+         "JA" , "JB" , "JC" , "JP" , "JR" , "KA" , "KG" , "KN" , "KP" , "KR" , "KZ" , 
+         "L0" , "L1" , "L2" , "L3" , "L4" , "L5" , "L6" , "L7" , "L8" , "L9" , "LC" , 
+         "LD" , "LE" , "LG" , "LH" , "LI" , "LN" , "LP" , "LQ" , "LS" , "LT" , "LZ" , 
+         "MF" , "ML" , "N2" , "N4" , "N5" , "N6" , "N7" , "N8" , "NE" , "NF" , "NG" , 
+         "NH" , "NL" , "NO" , "NT" , "NX" , "PR" , "R1" , "RA" , "RB" , "RE" , "RJ" , 
+         "RN" , "RP" , "RV" , "S0" , "S2" , "SA" , "SB" , "SK" , "SU" , "T1" , "T2" , 
+         "T3" , "T4" , "T5" , "T6" , "T7" , "TA" , "TB" , "TC" , "TD" , "TE" , "TF" , 
+         "TG" , "TH" , "TI" , "TJ" , "TK" , "TL" , "TM" , "TN" , "TO" , "TP" , "TQ" , 
+         "TR" , "TS" , "TU" , "TV" , "TW" , "TX" , "TY" , "TZ" , "UA" , "UB" , "UE" , 
+         "VC" , "WA" , "WE" , "WI" , "WL" , "WN" , "ZA" , "ZP" , "ZR" , "ZS" , "ZV"]
+
+# embeddings
+MIN_OCCURRENCES = 30
+VECTOR_SIZE = 15
+RARE_CODE = "00V"
+
+# proporção do conjunto de teste em relação ao treino (para validação local)
+TEST_TO_TRAIN_RATIO = 0.2
+
+# distancia interquartil
+IQR_MULTIPLIER = 3.0
+
+# isolation forest
+ISOFOR_N_ESTIMATORS = 200
+ISOFOR_CONTAMINATION = 0.0025
+ISOFOR_MAX_SAMPLES = 100000
+ISOFOR_BOOTSTRAP = True
+ISOFOR_RANDOM_STATE = 42
+ISOFOR_N_JOBS = 1
+ISOFOR_TRAINING_ROWS_CAP = 1000000
+ISOFOR_SCORE_BATCH_SIZE = 250000
+
+ISOFOR_FEATURE_COLUMNS = [
+    "mont_mi_z",
+    "tipo_doc_hot",
+    "sin_data",
+    "cos_data",
+    "dias_ultimo",
+    "e_primeiro",
+    "var_media_3m",
+    "no_conta_5d_e",
+    "area_depto_e",
+]
+
+# Benford - Critérios de Nigrini
+# https://en.wikipedia.org/wiki/Benford%27s_law#Forensic_accounting_application
+# Baseado em: Nigrini, M. J. (2012). Benford's Law: Applications for Forensic Accounting, Auditing, and Fraud Detection
+
+BENFORD_CRITERIA = {
+    "tipo_teste_1": [  # 1º dígito
+        {"max": 0.006, "resultado": "OK"},  # 0.000 <= MAD <= 0.006
+        {"min": 0.006, "max": 0.012, "resultado": "Aceitável"},  # 0.006 < MAD <= 0.012
+        {"min": 0.012, "max": 0.015, "resultado": "Atenção"},  # 0.012 < MAD <= 0.015
+    ],
+    "tipo_teste_2": [  # 2º dígito
+        {"max": 0.008, "resultado": "OK"},  # 0.000 <= MAD <= 0.008
+        {"min": 0.008, "max": 0.010, "resultado": "Aceitável"},  # 0.008 < MAD <= 0.010
+        {"min": 0.010, "max": 0.012, "resultado": "Atenção"},  # 0.010 < MAD <= 0.012
+    ],
+    "tipo_teste_12": [  # 1º e 2º dígito
+        {"max": 0.012, "resultado": "OK"},  # 0.000 <= MAD <= 0.012
+        {"min": 0.012, "max": 0.018, "resultado": "Aceitável"},  # 0.012 < MAD <= 0.018
+        {"min": 0.018, "max": 0.022, "resultado": "Atenção"},  # 0.018 < MAD <= 0.022
+    ],
+}
+
+
+@dataclass(frozen=True)
+class AutoencoderConfig:
+    # Runtime
+    device: str = "cpu"
+    random_state: int = 67
+    input_dim: int = 32
+    score_batch_size: int = 8192
+    train_num_workers: int = 0
+    batch_progress: bool = False
+    log_epoch_metrics: bool = True
+
+    # Warm start
+    warm_start: bool = False
+    strict_warm_start: bool = False
+
+    # Training
+    batch_size: int = 32
+    noise_std: float = 0.05
+    noise_fraction_train: float = 0.02
+    noise_resample_each_epoch: bool = True
+    dropout_rate: float = 0.15
+    learning_rate: float = 1e-3
+    weight_decay: float = 1e-4
+    scheduler_factor: float = 0.05
+    scheduler_patience: int = 7
+    early_stopping_patience: int = 10
+    epochs: int = 100
+
+    # Architecture: 32 -> 16 -> 8 -> 4 <- 8 <- 16 <- 32
+    layer_dims: List[int] = field(default_factory=lambda: [32, 16, 8])
+    bottleneck_dim: int = 4
+
+    # Output
+    anomaly_significance_level: float = 0.005
+
+
+AUTOENCODER_CONFIG = AutoencoderConfig()
+

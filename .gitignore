@@ -1,0 +1,14 @@
+# Ignore all files under input and output
+input/**
+output/**
+
+# Python cache
+**/__pycache__/
+
+# Virtual environment
+.venv/
+**/.venv/
+
+# Model artifacts
+*.joblib
+**/*.joblib
