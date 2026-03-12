@@ -19,9 +19,7 @@ def get_general_logger(executed_file: str | Path, log_path: Path = GENERAL_LOG_P
     LOG_DIR.mkdir(parents=True, exist_ok=True)
     log_path.parent.mkdir(parents=True, exist_ok=True)
 
-    file_name = Path(executed_file).name
-    logger_name = f"contabil.{file_name}"
-    logger = logging.getLogger(logger_name)
+    logger = logging.getLogger("contabil")
     logger.setLevel(logging.INFO)
     logger.propagate = False
 

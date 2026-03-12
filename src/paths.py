@@ -30,6 +30,12 @@ AUTOENCODER_META_PATH = MODELS_DIR / "autoencoder_meta.json"
 AUTOENCODER_OUTPUT_CSV_PATH = OUTPUT_DIR / "autoencoder.csv"
 AUTOENCODER_OUTPUT_PARQUET_PATH = OUTPUT_DIR / "autoencoder.parquet"
 
+# TCN Autoencoder artifacts
+TCN_AUTOENCODER_MODEL_PATH = MODELS_DIR / "tcnautoencoder.pt"
+TCN_AUTOENCODER_META_PATH = MODELS_DIR / "tcnautoencoder_meta.json"
+TCN_AUTOENCODER_OUTPUT_CSV_PATH = OUTPUT_DIR / "tcnautoencoder.csv"
+TCN_AUTOENCODER_OUTPUT_PARQUET_PATH = OUTPUT_DIR / "tcnautoencoder.parquet"
+
 # Isolation Forest artifacts
 ISOFOREST_MODEL_PATH = MODELS_DIR / "isoforest.joblib"
 ISOFOREST_META_PATH = MODELS_DIR / "isoforest_meta.json"

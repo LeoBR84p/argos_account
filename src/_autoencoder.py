@@ -247,6 +247,7 @@ def main() -> None:
             test_unit_idx,
             cfg,
             device,
+            logger,
         )
         _log_step(8, "treinar autoencoder", step_start, f"epochs={len(train_history)}")
         pbar.update(1)
@@ -299,7 +300,11 @@ def main() -> None:
 
         step_start = datetime.now()
         if anomaly_count > 0:
-            bg_idx = np.random.default_rng(cfg.random_state).choice(len(x_train_scalar), size=min(512, len(x_train_scalar)), replace=False)
+            bg_idx = np.random.default_rng(cfg.random_state).choice(
+                len(x_train_scalar),
+                size=min(cfg.shap_sample, len(x_train_scalar)),
+                replace=False,
+            )
             background_np = _compose_dense_numpy(
                 model,
                 x_train_scalar[bg_idx],
@@ -502,6 +507,7 @@ def _train_autoencoder(
     val_unit_idx: np.ndarray,
     cfg: Any,
     device: torch.device,
+    logger: Any,
 ) -> dict[str, Any]:
     optimizer = AdamW(model.parameters(), lr=cfg.learning_rate, weight_decay=cfg.weight_decay)
     scheduler = ReduceLROnPlateau(
@@ -541,6 +547,7 @@ def _train_autoencoder(
 
     epoch_bar = tqdm(range(cfg.epochs), desc="Treinando autoencoder", unit="epoca")
     for epoch in epoch_bar:
+        epoch_start = datetime.now()
         model.train()
         train_loss_acc = 0.0
         train_batches = 0
@@ -607,6 +614,14 @@ def _train_autoencoder(
                 f"Epoch {epoch + 1}/{cfg.epochs} | train_loss={train_loss:.6f} | "
                 f"val_loss={val_loss:.6f} | lr={current_lr:.2e}"
             )
+        log_execution_event(
+            logger,
+            executed_file=__file__,
+            process_step=f"8/13 - treinar autoencoder - epoch {epoch + 1}/{cfg.epochs}",
+            start_time=epoch_start,
+            end_time=datetime.now(),
+            result=f"epoch={epoch + 1}; train_loss={train_loss:.6f}; val_loss={val_loss:.6f}; lr={current_lr:.2e}",
+        )
         history.append({"epoch": epoch + 1, "train_loss": train_loss, "val_loss": val_loss})
 
         if val_loss < best_val:
@@ -882,7 +897,7 @@ def _persist_model(
 def _save_outputs(df: pd.DataFrame) -> None:
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
     table = pa.Table.from_pandas(df, preserve_index=False)
-    pq.write_table(table, OUTPUT_PARQUET_PATH, compression="brotli", compression_level=11)
+    pq.write_table(table, OUTPUT_PARQUET_PATH, compression="zstd")
     df.to_csv(OUTPUT_CSV_PATH, sep=";", encoding="utf-8", index=False)
 
 

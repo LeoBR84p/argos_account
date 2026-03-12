@@ -98,8 +98,9 @@ class AutoencoderConfig:
     device: str = "cpu"
     random_state: int = 67
     input_dim: int = 32
-    score_batch_size: int = 8192
-    train_num_workers: int = 0
+    score_batch_size: int = 32768
+    shap_sample: int = 300
+    train_num_workers: int = 4
     batch_progress: bool = False
     log_epoch_metrics: bool = True
 
@@ -108,12 +109,12 @@ class AutoencoderConfig:
     strict_warm_start: bool = False
 
     # Training
-    batch_size: int = 32
+    batch_size: int = 16384
     noise_std: float = 0.05
     noise_fraction_train: float = 0.02
     noise_resample_each_epoch: bool = True
     dropout_rate: float = 0.15
-    learning_rate: float = 1e-3
+    learning_rate: float = 3e-3
     weight_decay: float = 1e-4
     scheduler_factor: float = 0.05
     scheduler_patience: int = 7
@@ -129,3 +130,36 @@ class AutoencoderConfig:
 
 
 AUTOENCODER_CONFIG = AutoencoderConfig()
+
+
+@dataclass(frozen=True)
+class TcnAutoencoderConfig:
+    # Runtime
+    device: str = AUTOENCODER_CONFIG.device
+    random_state: int = AUTOENCODER_CONFIG.random_state
+    score_batch_size: int = AUTOENCODER_CONFIG.score_batch_size
+    shap_sample: int = AUTOENCODER_CONFIG.shap_sample
+    train_num_workers: int = 4
+    batch_progress: bool = AUTOENCODER_CONFIG.batch_progress
+    log_epoch_metrics: bool = AUTOENCODER_CONFIG.log_epoch_metrics
+
+    # TCN Parameters (v2 Otimizado)
+    sequence_length: int = 30
+    bottleneck_channels: int = 16
+    bottleneck_time: int = 5
+    dropout: float = 0.10
+    kernel_size: int = 3
+
+    # Training
+    batch_size: int = 2048
+    epochs: int = 150
+    learning_rate: float = 5e-4
+    patience: int = 15
+    weight_decay: float = 0.0
+    gradient_clip: float = 1.0
+
+    # Output
+    anomaly_significance_level: float = AUTOENCODER_CONFIG.anomaly_significance_level
+
+
+TCN_AUTOENCODER_CONFIG = TcnAutoencoderConfig()

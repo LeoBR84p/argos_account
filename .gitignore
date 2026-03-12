@@ -12,3 +12,7 @@ output/**
 # Model artifacts
 *.joblib
 **/*.joblib
+
+# Generated numpy arrays (TCN mmap cache)
+*.npy
+**/*.npy
