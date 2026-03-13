@@ -7,7 +7,7 @@ import getpass
 import json
 import logging
 
-from paths import GENERAL_LOG_PATH, LOG_DIR
+from paths import DRIFT_MONITOR_LOG_PATH, GENERAL_LOG_PATH, LOG_DIR
 
 
 def get_general_logger(executed_file: str | Path, log_path: Path = GENERAL_LOG_PATH) -> logging.Logger:
@@ -24,6 +24,25 @@ def get_general_logger(executed_file: str | Path, log_path: Path = GENERAL_LOG_P
     logger.propagate = False
 
     # Prevent duplicate handlers when main() is called more than once.
+    if logger.handlers:
+        return logger
+
+    handler = logging.FileHandler(log_path, encoding="utf-8")
+    handler.setLevel(logging.INFO)
+    handler.setFormatter(logging.Formatter("%(message)s"))
+    logger.addHandler(handler)
+    return logger
+
+
+def get_drift_logger(log_path: Path = DRIFT_MONITOR_LOG_PATH) -> logging.Logger:
+    """Create or retrieve the drift monitor JSONL logger."""
+    LOG_DIR.mkdir(parents=True, exist_ok=True)
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+
+    logger = logging.getLogger("contabil.drift")
+    logger.setLevel(logging.INFO)
+    logger.propagate = False
+
     if logger.handlers:
         return logger
 
@@ -61,6 +80,34 @@ def log_execution_event(
         "inicio": start_text,
         "fim": end_text,
         "resultado": result,
+    }
+    message = json.dumps(payload, ensure_ascii=False, default=str)
+    logger.info(message)
+
+
+def log_drift_event(
+    logger: logging.Logger,
+    *,
+    executed_file: str | Path,
+    model_name: str,
+    stage: str,
+    stats_all: dict[str, Any],
+    stats_anomalies: dict[str, Any],
+    extra: dict[str, Any] | None = None,
+    user: str | None = None,
+) -> None:
+    """Write score distribution statistics to the dedicated drift monitor log."""
+    event_time = datetime.now().isoformat(timespec="seconds")
+    sys_user = user or getpass.getuser()
+    payload = {
+        "user": sys_user,
+        "timestamp": event_time,
+        "arquivo": Path(executed_file).name,
+        "model": model_name,
+        "stage": stage,
+        "stats_all": stats_all,
+        "stats_anomalies": stats_anomalies,
+        "extra": extra or {},
     }
     message = json.dumps(payload, ensure_ascii=False, default=str)
     logger.info(message)

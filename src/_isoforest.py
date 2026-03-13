@@ -27,7 +27,7 @@ from config import (
     ISOFOR_TRAINING_ROWS_CAP,
     OOV_TOKEN,
 )
-from helpers import get_general_logger, log_execution_event
+from helpers import get_drift_logger, get_general_logger, log_drift_event, log_execution_event
 from paths import (
     DICT_ACCOUNT_AUTOENCODER_PATH,
     DICT_IQR_PATH,
@@ -105,6 +105,7 @@ def main() -> None:
     - sem match mapeia para OOV
     """
     logger = get_general_logger(__file__)
+    drift_logger = get_drift_logger()
     total_steps = 9
 
     def _log_step(step_idx: int, step_name: str, step_start: datetime, result: str) -> None:
@@ -177,8 +178,36 @@ def main() -> None:
         pbar.update(1)
 
         step_start = datetime.now()
-        result_df = _predict_isolation_forest(model, score_df, account_dict, unit_dict)
-        _log_step(7, "pontuar score", step_start, f"atipicos={int(result_df['atipico'].sum())}")
+        result_df, threshold_degree = _predict_isolation_forest(model, score_df, account_dict, unit_dict)
+        all_stats = _compute_degree_stats(result_df["atipico_degree"].to_numpy(dtype=np.float32, copy=False))
+        anomaly_stats = _compute_degree_stats(
+            result_df.loc[result_df["atipico"] == 1, "atipico_degree"].to_numpy(dtype=np.float32, copy=False)
+        )
+        log_drift_event(
+            drift_logger,
+            executed_file=__file__,
+            model_name="isoforest",
+            stage="score",
+            stats_all=all_stats,
+            stats_anomalies=anomaly_stats,
+            extra={
+                "threshold_degree": threshold_degree,
+                "contamination": float(ISOFOR_CONTAMINATION),
+                "score_rows": int(len(result_df)),
+                "anomaly_rows": int((result_df["atipico"] == 1).sum()),
+            },
+        )
+        _log_step(
+            7,
+            "pontuar score",
+            step_start,
+            (
+                f"atipicos={int(result_df['atipico'].sum())}; "
+                f"threshold_degree={threshold_degree:.6f}; "
+                f"p50={all_stats['p50']:.6f}; p90={all_stats['p90']:.6f}; "
+                f"p95={all_stats['p95']:.6f}; p99={all_stats['p99']:.6f}; max={all_stats['max']:.6f}"
+            ),
+        )
         pbar.set_postfix_str(f"atipicos={int(result_df['atipico'].sum()):,}")
         pbar.update(1)
 
@@ -291,15 +320,78 @@ def _downsample_training_frame(train_full: pd.DataFrame) -> pd.DataFrame:
     if ISOFOR_TRAINING_ROWS_CAP <= 0 or len(train_full) <= ISOFOR_TRAINING_ROWS_CAP:
         return train_full
 
+    # Fallback to simple sampling only if required stratification columns are unavailable.
+    if "data_lancto" not in train_full.columns or "no_conta_5d" not in train_full.columns:
+        print(
+            "Treino muito grande para ajuste integral; "
+            f"amostrando {ISOFOR_TRAINING_ROWS_CAP:,} de {len(train_full):,} linhas."
+        )
+        return (
+            train_full.sample(n=ISOFOR_TRAINING_ROWS_CAP, random_state=ISOFOR_RANDOM_STATE)
+            .sort_index(kind="stable")
+            .reset_index(drop=True)
+        )
+
+    work = train_full.copy()
+    work["data_lancto"] = pd.to_datetime(work["data_lancto"], errors="coerce")
+    work["period_ym"] = work["data_lancto"].dt.to_period("M").astype(str)
+    work["no_conta_1d"] = work["no_conta_5d"].astype(str).str[0]
+    work["stratum"] = work["period_ym"].fillna("unknown") + "|" + work["no_conta_1d"].fillna("?")
+
+    total_rows = len(work)
+    if total_rows == 0:
+        return work
+
+    by_stratum = work.groupby("stratum", sort=False).size().reset_index(name="n")
+    target = int(ISOFOR_TRAINING_ROWS_CAP)
+    by_stratum["quota_float"] = by_stratum["n"] * (target / total_rows)
+    by_stratum["quota"] = np.floor(by_stratum["quota_float"]).astype(int)
+    by_stratum["quota"] = by_stratum[["quota", "n"]].min(axis=1)
+
+    allocated = int(by_stratum["quota"].sum())
+    remainder = max(target - allocated, 0)
+
+    if remainder > 0:
+        by_stratum["frac"] = by_stratum["quota_float"] - np.floor(by_stratum["quota_float"])
+        by_stratum = by_stratum.sort_values(by=["frac", "n"], ascending=[False, False], kind="stable").reset_index(drop=True)
+        quota_arr = by_stratum["quota"].to_numpy(dtype=np.int64, copy=True)
+        n_arr = by_stratum["n"].to_numpy(dtype=np.int64, copy=False)
+        for i in range(len(quota_arr)):
+            if remainder <= 0:
+                break
+            if quota_arr[i] < n_arr[i]:
+                quota_arr[i] += 1
+                remainder -= 1
+        by_stratum["quota"] = quota_arr
+
+    quota_map = dict(
+        zip(
+            by_stratum["stratum"].astype(str).tolist(),
+            by_stratum["quota"].to_numpy(dtype=np.int64, copy=False).tolist(),
+        )
+    )
+    parts: list[pd.DataFrame] = []
+    for stratum, grp in work.groupby("stratum", sort=False):
+        n_take = quota_map.get(str(stratum), 0)
+        if n_take <= 0:
+            continue
+        if n_take >= len(grp):
+            parts.append(grp)
+        else:
+            parts.append(grp.sample(n=n_take, random_state=ISOFOR_RANDOM_STATE))
+
+    sampled = pd.concat(parts, axis=0, ignore_index=False) if parts else work.iloc[0:0].copy()
+    if len(sampled) > target:
+        sampled = sampled.sample(n=target, random_state=ISOFOR_RANDOM_STATE)
+    sampled = sampled.sort_index(kind="stable").reset_index(drop=True)
+    sampled = sampled.drop(columns=["period_ym", "stratum"], errors="ignore")
+
     print(
         "Treino muito grande para ajuste integral; "
-        f"amostrando {ISOFOR_TRAINING_ROWS_CAP:,} de {len(train_full):,} linhas."
+        f"amostrando {len(sampled):,} de {len(train_full):,} linhas "
+        "com estratificacao proporcional por periodo e no_conta_1d."
     )
-    return (
-        train_full.sample(n=ISOFOR_TRAINING_ROWS_CAP, random_state=ISOFOR_RANDOM_STATE)
-        .sort_index(kind="stable")
-        .reset_index(drop=True)
-    )
+    return sampled
 
 
 def _to_float32_feature(series: pd.Series, fill_value: float) -> np.ndarray:
@@ -314,25 +406,28 @@ def _extract_embedding_matrix(
     embedding_dim: int,
     fill_auto: bool,
 ) -> np.ndarray:
-    rows = np.zeros((len(series), embedding_dim), dtype=np.float32)
     fallback_oov = np.asarray(category_to_vector[OOV_TOKEN], dtype=np.float32)
-    fallback_auto = np.asarray(category_to_vector[AUTO_TOKEN], dtype=np.float32)
+    if fallback_oov.shape[0] != embedding_dim:
+        raise ValueError(
+            f"Dimensao de embedding invalida para token='{OOV_TOKEN}': esperado {embedding_dim}, recebido {fallback_oov.shape[0]}"
+        )
 
-    for idx, raw in enumerate(series):
-        token = _normalize_category(raw, fill_auto=fill_auto)
-        vector = category_to_vector.get(token)
-        if vector is None:
-            rows[idx, :] = fallback_oov
-            continue
-        arr = np.asarray(vector, dtype=np.float32)
-        if arr.shape[0] != embedding_dim:
+    normalized = series.map(lambda raw: _normalize_category(raw, fill_auto=fill_auto)).astype(str)
+    mapped = normalized.map(category_to_vector)
+    values = mapped.to_numpy(dtype=object)
+    missing_mask = mapped.isna().to_numpy()
+
+    rows = np.empty((len(series), embedding_dim), dtype=np.float32)
+    rows[missing_mask] = fallback_oov
+
+    if (~missing_mask).any():
+        valid_vectors = values[~missing_mask]
+        stacked = np.vstack(valid_vectors).astype(np.float32, copy=False)
+        if stacked.shape[1] != embedding_dim:
             raise ValueError(
-                f"Dimensao de embedding invalida para token='{token}': esperado {embedding_dim}, recebido {arr.shape[0]}"
+                f"Dimensao de embedding invalida em mapeamento vetorizado: esperado {embedding_dim}, recebido {stacked.shape[1]}"
             )
-        if token == AUTO_TOKEN and fill_auto:
-            rows[idx, :] = fallback_auto
-        else:
-            rows[idx, :] = arr
+        rows[~missing_mask] = stacked
 
     return rows
 
@@ -403,21 +498,49 @@ def _predict_isolation_forest(
     score_df: pd.DataFrame,
     account_dict: dict[str, Any],
     unit_dict: dict[str, Any],
-) -> pd.DataFrame:
-    result = score_df.copy()
-    predictions = np.empty(len(result), dtype=np.int8)
-    score_samples = np.empty(len(result), dtype=np.float32)
+) -> tuple[pd.DataFrame, float]:
+    predictions = np.empty(len(score_df), dtype=np.int8)
+    atipico_degree = np.empty(len(score_df), dtype=np.float32)
+    threshold_degree = float(-model.offset_)
 
-    for start in tqdm(range(0, len(result), ISOFOR_SCORE_BATCH_SIZE), desc="Aplicando score", unit="lote", leave=False):
-        stop = min(start + ISOFOR_SCORE_BATCH_SIZE, len(result))
-        chunk = result.iloc[start:stop]
+    for start in tqdm(range(0, len(score_df), ISOFOR_SCORE_BATCH_SIZE), desc="Aplicando score", unit="lote", leave=False):
+        stop = min(start + ISOFOR_SCORE_BATCH_SIZE, len(score_df))
+        chunk = score_df.iloc[start:stop]
         X_chunk, _, _ = _prepare_model_matrix(chunk, account_dict, unit_dict)
-        predictions[start:stop] = np.where(model.predict(X_chunk) == -1, 1, 0).astype(np.int8)
-        score_samples[start:stop] = (-model.score_samples(X_chunk)).astype(np.float32)
+        chunk_degree = (-model.score_samples(X_chunk)).astype(np.float32)
+        atipico_degree[start:stop] = chunk_degree
+        predictions[start:stop] = (chunk_degree > threshold_degree).astype(np.int8)
 
-    result["atipico"] = predictions
-    result["atipico_degree"] = score_samples
-    return result
+    score_df["atipico"] = predictions
+    score_df["atipico_degree"] = atipico_degree
+    return score_df, threshold_degree
+
+
+def _compute_degree_stats(values: np.ndarray) -> dict[str, float]:
+    arr = np.asarray(values, dtype=np.float64)
+    arr = arr[np.isfinite(arr)]
+    if arr.size == 0:
+        return {
+            "count": 0.0,
+            "mean": 0.0,
+            "std": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p95": 0.0,
+            "p99": 0.0,
+            "max": 0.0,
+        }
+    percentiles = np.percentile(arr, [50, 90, 95, 99])
+    return {
+        "count": float(arr.size),
+        "mean": float(arr.mean()),
+        "std": float(arr.std(ddof=0)),
+        "p50": float(percentiles[0]),
+        "p90": float(percentiles[1]),
+        "p95": float(percentiles[2]),
+        "p99": float(percentiles[3]),
+        "max": float(arr.max()),
+    }
 
 
 def _load_embedding_dictionary(path: Path, field_name: str) -> dict[str, Any]:

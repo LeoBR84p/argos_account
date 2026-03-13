@@ -39,15 +39,17 @@ RARE_CODE = "00V"
 TEST_TO_TRAIN_RATIO = 0.2
 
 # distancia interquartil
-IQR_MULTIPLIER = 3.0
+IQR_MULTIPLIER = 3.0 # regra de negócio definida para identificar outliers extremos - Teste de Tukey padrão é 1,5
 
 # isolation forest
 ISOFOR_N_ESTIMATORS = 200
 ISOFOR_CONTAMINATION = 0.0025
+# Fixed subsample chosen to balance tree diversity and representation of rare accounts
+# under the 1M training cap; avoids the very small sample used by sklearn "auto".
 ISOFOR_MAX_SAMPLES = 100000
-ISOFOR_BOOTSTRAP = True
+ISOFOR_BOOTSTRAP = False
 ISOFOR_RANDOM_STATE = 42
-ISOFOR_N_JOBS = 1
+ISOFOR_N_JOBS = -1
 ISOFOR_TRAINING_ROWS_CAP = 1000000
 ISOFOR_SCORE_BATCH_SIZE = 250000
 
@@ -62,6 +64,23 @@ ISOFOR_FEATURE_COLUMNS = [
     "no_conta_5d",
     "area_depto",
 ]
+
+# local outlier factor
+LOF_N_NEIGHBORS = 20
+LOF_CONTAMINATION = 0.0025
+LOF_NOVELTY = True
+LOF_METRIC = "minkowski"
+LOF_P = 2
+LOF_ALGORITHM = 2  # 1=auto, 2=ball_tree, 3=brute
+LOF_N_JOBS = -1
+LOF_LEAF_SIZE = 50
+LOF_TRAINING_ROWS_CAP = 1_000_000
+LOF_SCORE_BATCH_SIZE = 250_000
+LOF_RANDOM_STATE = 67
+
+# ensemble de modelos
+ENSEMBLER_MIN_MODELS = 3
+TOTALLY_ATYPICAL = True
 
 # shared tokens and numeric guards
 OOV_TOKEN = "OOV"
@@ -97,7 +116,6 @@ class AutoencoderConfig:
     # Runtime
     device: str = "cpu"
     random_state: int = 67
-    input_dim: int = 25
     score_batch_size: int = 32768
     shap_sample: int = 200
     train_num_workers: int = 4
@@ -116,14 +134,15 @@ class AutoencoderConfig:
     dropout_rate: float = 0.20
     learning_rate: float = 1e-3
     weight_decay: float = 5e-4
-    scheduler_factor: float = 0.05
+    scheduler_factor: float = 0.3
     scheduler_patience: int = 7
     early_stopping_patience: int = 10
     epochs: int = 100
 
-    # Architecture: INPUT_DIM -> 16 -> 8 -> 4 <- 8 <- 16 <- INPUT_DIM
+    # Architecture: derived input -> 16 -> 8 -> 6 <- 8 <- 16 <- derived input
+    # Derived input is computed at runtime as scalar_dim + 2 * EMBEDDING_DIM.
     layer_dims: List[int] = field(default_factory=lambda: [16, 8])
-    bottleneck_dim: int = 4
+    bottleneck_dim: int = 6
 
     # Output
     anomaly_significance_level: float = 0.005
@@ -154,6 +173,8 @@ class TcnAutoencoderConfig:
     batch_size: int = 3072
     epochs: int = 80
     learning_rate: float = 7e-4
+    scheduler_factor: float = AUTOENCODER_CONFIG.scheduler_factor
+    scheduler_patience: int = 2
     patience: int = 6
     weight_decay: float = 0.0
     gradient_clip: float = 1.0

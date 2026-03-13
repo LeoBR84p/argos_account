@@ -48,6 +48,12 @@ ISOFOREST_META_PATH = MODELS_DIR / "isoforest_meta.json"
 ISOFOREST_OUTPUT_CSV_PATH = OUTPUT_DIR / "isoforest.csv"
 ISOFOREST_OUTPUT_PARQUET_PATH = OUTPUT_DIR / "isoforest.parquet"
 
+# Local Outlier Factor artifacts
+LOF_MODEL_PATH = MODELS_DIR / "lof.joblib"
+LOF_META_PATH = MODELS_DIR / "lof_meta.json"
+LOF_OUTPUT_CSV_PATH = OUTPUT_DIR / "lof.csv"
+LOF_OUTPUT_PARQUET_PATH = OUTPUT_DIR / "lof.parquet"
+
 # Benford artifacts
 BENFORD_OUTPUT_CSV_PATH = OUTPUT_DIR / "benford.csv"
 BENFORD_OUTPUT_PARQUET_PATH = OUTPUT_DIR / "benford.parquet"
@@ -59,6 +65,7 @@ IQR_OUTPUT_PARQUET_PATH = OUTPUT_DIR / "iqr.parquet"
 
 # Shared logs
 GENERAL_LOG_PATH = LOG_DIR / "pipeline_log.jsonl"
+DRIFT_MONITOR_LOG_PATH = LOG_DIR / "drift_monitor.jsonl"
 
 """
 print(f"Models dir: {MODELS_DIR}")

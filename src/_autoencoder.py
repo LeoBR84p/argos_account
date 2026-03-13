@@ -21,6 +21,7 @@ from tqdm import tqdm
 
 from config import AUTOENCODER_CONFIG, AUTO_TOKEN, EMBEDDING_DIM, FEATURE_ABS_CLIP, OOV_TOKEN
 from helpers import get_general_logger, log_execution_event
+from helpers import get_drift_logger, log_drift_event
 from paths import (
     AUTOENCODER_META_PATH,
     AUTOENCODER_MODEL_PATH,
@@ -167,6 +168,7 @@ def main() -> None:
     _seed_everything(cfg.random_state)
     device = torch.device(cfg.device)
     logger = get_general_logger(__file__)
+    drift_logger = get_drift_logger()
     total_steps = 13
 
     def _log_step(step_idx: int, step_name: str, step_start: datetime, result: str) -> None:
@@ -292,7 +294,32 @@ def main() -> None:
         )
         anomaly_mask = score_errors > threshold
         anomaly_count = int(anomaly_mask.sum())
-        _log_step(10, "aplicar score no painel", step_start, f"atipicos={anomaly_count}")
+        all_stats = _compute_degree_stats(score_errors)
+        anomaly_stats = _compute_degree_stats(score_errors[anomaly_mask])
+        log_drift_event(
+            drift_logger,
+            executed_file=__file__,
+            model_name="autoencoder",
+            stage="score",
+            stats_all=all_stats,
+            stats_anomalies=anomaly_stats,
+            extra={
+                "threshold_degree": float(threshold),
+                "score_rows": int(score_errors.shape[0]),
+                "anomaly_rows": int(anomaly_count),
+            },
+        )
+        _log_step(
+            10,
+            "aplicar score no painel",
+            step_start,
+            (
+                f"atipicos={anomaly_count}; "
+                f"threshold_degree={threshold:.6f}; "
+                f"p50={all_stats['p50']:.6f}; p90={all_stats['p90']:.6f}; "
+                f"p95={all_stats['p95']:.6f}; p99={all_stats['p99']:.6f}; max={all_stats['max']:.6f}"
+            ),
+        )
         pbar.set_postfix_str(f"atipicos={anomaly_count:,}")
         pbar.update(1)
 
@@ -825,6 +852,33 @@ def _calibrate_threshold(val_errors: np.ndarray, anomaly_significance_level: flo
     q = 1.0 - float(anomaly_significance_level)
     q = min(max(q, 0.0), 1.0)
     return float(np.quantile(val_errors, q=q))
+
+
+def _compute_degree_stats(values: np.ndarray) -> dict[str, float]:
+    arr = np.asarray(values, dtype=np.float64)
+    arr = arr[np.isfinite(arr)]
+    if arr.size == 0:
+        return {
+            "count": 0.0,
+            "mean": 0.0,
+            "std": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p95": 0.0,
+            "p99": 0.0,
+            "max": 0.0,
+        }
+    percentiles = np.percentile(arr, [50, 90, 95, 99])
+    return {
+        "count": float(arr.size),
+        "mean": float(arr.mean()),
+        "std": float(arr.std(ddof=0)),
+        "p50": float(percentiles[0]),
+        "p90": float(percentiles[1]),
+        "p95": float(percentiles[2]),
+        "p99": float(percentiles[3]),
+        "max": float(arr.max()),
+    }
 
 
 def _compute_shap_values_dense(

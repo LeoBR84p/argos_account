@@ -1,0 +1,148 @@
+import sys
+import unittest
+from pathlib import Path
+from typing import Any
+
+import pandas as pd
+
+ROOT = Path(__file__).resolve().parents[1]
+SRC = ROOT / "src"
+if str(SRC) not in sys.path:
+    sys.path.insert(0, str(SRC))
+
+import ensembler
+
+
+def _as_float(value: Any) -> float:
+    return float(pd.to_numeric(value, errors="coerce"))
+
+
+def _as_int(value: Any) -> int:
+    return int(_as_float(value))
+
+
+class TestEnsembler(unittest.TestCase):
+    def setUp(self):
+        self.keys_cols = ["emp", "no_doc", "data_lancto_key"]
+        self.base = pd.DataFrame(
+            {
+                "id": ["1", "2", "3"],
+                "emp": ["E1", "E1", "E2"],
+                "no_doc": ["D1", "D2", "D3"],
+                "data_lancto_key": pd.to_datetime(["2024-01-01", "2024-01-01", "2024-01-02"]),
+            }
+        )
+
+    def test_select_qualified_keys(self):
+        """Verifica que apenas chaves presentes em pelo menos min_models sao selecionadas."""
+        iqr = self.base.iloc[[0, 1]]
+        iso = self.base.iloc[[0, 2]]
+        lof = self.base.iloc[[0]]
+        ae = self.base.iloc[[0, 2]]
+        out = ensembler._select_qualified_keys(iqr, iso, lof, ae, min_models=3)
+        self.assertEqual(len(out), 1)
+        self.assertEqual(out.iloc[0]["emp"], "E1")
+        self.assertEqual(out.iloc[0]["no_doc"], "D1")
+
+    def test_filter_by_keys(self):
+        """Verifica filtragem por chaves e retorno vazio quando alguma entrada esta vazia."""
+        keys = self.base.loc[[0], self.keys_cols].copy()
+        out = ensembler._filter_by_keys(self.base, keys)
+        self.assertEqual(len(out), 1)
+        self.assertEqual(out.iloc[0]["id"], "1")
+        self.assertEqual(len(ensembler._filter_by_keys(self.base, keys.iloc[0:0])), 0)
+        self.assertEqual(len(ensembler._filter_by_keys(self.base.iloc[0:0], keys)), 0)
+
+    def test_apply_totally_atypical_rule(self):
+        """Verifica regra TOTALLY_ATYPICAL habilitada e desabilitada com contagem de grupos removidos."""
+        df = pd.DataFrame(
+            {
+                "emp": ["E1", "E1", "E2"],
+                "no_doc": ["D1", "D1", "D2"],
+                "data_lancto": pd.to_datetime(["2024-01-01", "2024-01-01", "2024-01-02"]),
+                "signal": [1, 0, 1],
+            }
+        )
+        same, dropped = ensembler._apply_totally_atypical_rule(df.copy(), enabled=False)
+        self.assertEqual(len(same), 3)
+        self.assertEqual(dropped, 0)
+        filtered, dropped2 = ensembler._apply_totally_atypical_rule(df.copy(), enabled=True)
+        self.assertEqual(len(filtered), 1)
+        self.assertEqual(dropped2, 1)
+
+    def test_collect_signal_ids(self):
+        """Verifica uniao de ids sem duplicidade e tolerancia a frames vazios."""
+        df1 = pd.DataFrame({"id": ["1", "2"]})
+        df2 = pd.DataFrame({"id": ["2", "3"]})
+        out = ensembler._collect_signal_ids(df1, df2, pd.DataFrame(columns=["id"]), pd.DataFrame())
+        self.assertEqual(out, {"1", "2", "3"})
+
+    def test_build_iqr_features(self):
+        """Verifica construcao de features IQR para casos vazio e valido."""
+        empty = ensembler._build_iqr_features(pd.DataFrame())
+        self.assertIn("atipico_iqr", empty.columns)
+        df = pd.DataFrame({"id": ["1"], "atipico_degree": [2.5], "upper_bound": [9], "lower_bound": [1]})
+        out = ensembler._build_iqr_features(df)
+        self.assertEqual(_as_int(out.loc[0, "atipico_iqr"]), 1)
+        self.assertAlmostEqual(_as_float(out.loc[0, "atipico_degree_iqr"]), 2.5, places=4)
+
+    def test_build_isoforest_features(self):
+        """Verifica construcao de features do Isolation Forest para casos vazio e valido."""
+        empty = ensembler._build_isoforest_features(pd.DataFrame())
+        self.assertIn("atipico_isoforest", empty.columns)
+        out = ensembler._build_isoforest_features(pd.DataFrame({"id": ["1"], "atipico_degree": [0.7]}))
+        self.assertEqual(_as_int(out.loc[0, "atipico_isoforest"]), 1)
+        self.assertAlmostEqual(_as_float(out.loc[0, "atipico_degree_isoforest"]), 0.7, places=4)
+
+    def test_build_lof_features(self):
+        """Verifica construcao de features do LOF para casos vazio e valido."""
+        empty = ensembler._build_lof_features(pd.DataFrame())
+        self.assertIn("atipico_lof", empty.columns)
+        out = ensembler._build_lof_features(pd.DataFrame({"id": ["1"], "atipico_degree": [0.9]}))
+        self.assertEqual(_as_int(out.loc[0, "atipico_lof"]), 1)
+        self.assertAlmostEqual(_as_float(out.loc[0, "atipico_degree_lof"]), 0.9, places=4)
+
+    def test_build_autoencoder_features(self):
+        """Verifica construcao de features do autoencoder incluindo colunas SHAP quando disponiveis."""
+        shap_cols = ["shap_mont_mi_z"]
+        empty = ensembler._build_autoencoder_features(pd.DataFrame(), shap_cols)
+        self.assertIn("shap_mont_mi_z", empty.columns)
+        df = pd.DataFrame({"id": ["1"], "atipico_degree": [1.3], "shap_mont_mi_z": [0.2]})
+        out = ensembler._build_autoencoder_features(df, shap_cols)
+        self.assertEqual(_as_int(out.loc[0, "atipico_autoencoder"]), 1)
+        self.assertAlmostEqual(_as_float(out.loc[0, "shap_mont_mi_z"]), 0.2, places=4)
+
+    def test_build_avg_median_reference(self):
+        """Verifica prioridade da referencia IQR e fallback por media nos demais modelos."""
+        iqr = pd.DataFrame({"id": ["1"], "avg": [2.0], "median": [1.0]})
+        iso = pd.DataFrame({"id": ["1", "2"], "avg": [3.0, 10.0], "median": [1.5, 9.0]})
+        lof = pd.DataFrame({"id": ["2"], "avg": [14.0], "median": [13.0]})
+        out = ensembler._build_avg_median_reference(iqr, iso, lof, pd.DataFrame())
+        self.assertEqual(len(out), 2)
+        row1 = out.loc[out["id"] == "1"].iloc[0]
+        row2 = out.loc[out["id"] == "2"].iloc[0]
+        self.assertAlmostEqual(_as_float(row1["avg"]), 2.0, places=4)
+        self.assertAlmostEqual(_as_float(row1["median"]), 1.0, places=4)
+        self.assertAlmostEqual(_as_float(row2["avg"]), 12.0, places=4)
+        self.assertAlmostEqual(_as_float(row2["median"]), 11.0, places=4)
+
+    def test_collapse_by_id(self):
+        """Verifica colapso por id usando max sem perda de colunas numericas."""
+        df = pd.DataFrame({"id": ["1", "1", "2"], "x": [1, 3, 2], "y": [4.0, 2.0, 1.0]})
+        out = ensembler._collapse_by_id(df)
+        self.assertEqual(len(out), 2)
+        row1 = out.loc[out["id"] == "1"].iloc[0]
+        self.assertEqual(_as_int(row1["x"]), 3)
+        self.assertAlmostEqual(_as_float(row1["y"]), 4.0, places=4)
+
+    def test_format_brl_number(self):
+        """Verifica formatacao BRL para positivos, negativos, zero e NaN."""
+        self.assertEqual(ensembler._format_brl_number(1234.5), "1.234,50")
+        self.assertEqual(ensembler._format_brl_number(-12.34), "-12,34")
+        self.assertEqual(ensembler._format_brl_number(0), "0,00")
+        self.assertEqual(ensembler._format_brl_number(0.1234567, decimals=6), "0,123457")
+        self.assertEqual(ensembler._format_brl_number(float("nan")), "")
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

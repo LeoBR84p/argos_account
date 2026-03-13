@@ -17,11 +17,12 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 from torch.optim import AdamW
+from torch.optim.lr_scheduler import ReduceLROnPlateau
 from torch.utils.data import DataLoader, Dataset
 from tqdm import tqdm
 
 from config import AUTO_TOKEN, EMBEDDING_DIM, FEATURE_ABS_CLIP, OOV_TOKEN, TCN_AUTOENCODER_CONFIG
-from helpers import get_general_logger, log_execution_event
+from helpers import get_drift_logger, get_general_logger, log_drift_event, log_execution_event
 from paths import (
 	DICT_ACCOUNT_TCN_AUTOENCODER_PATH,
 	DICT_IQR_PATH,
@@ -364,6 +365,7 @@ def main() -> None:
 	_seed_everything(cfg.random_state)
 	device = torch.device(cfg.device)
 	logger = get_general_logger(__file__)
+	drift_logger = get_drift_logger()
 	total_steps = 13
 
 	def _log_step(step_idx: int, step_name: str, step_start: datetime, result: str) -> None:
@@ -437,6 +439,9 @@ def main() -> None:
 		train_windows = _build_sliding_windows(train_df, cfg.sequence_length)
 		test_windows = _build_sliding_windows(test_df, cfg.sequence_length)
 		score_windows = _build_sliding_windows(score_df, cfg.sequence_length)
+		score_group_sizes = score_df.groupby(["emp", "no_conta_5d", "area_depto"], dropna=False, observed=False).size()
+		score_groups_total = int(score_group_sizes.shape[0])
+		score_groups_excluded = int((score_group_sizes < int(cfg.sequence_length)).sum())
 		train_dataset = SlidingWindowDataset(train_scalar_ref, train_account_ref, train_unit_ref, train_windows)
 		test_dataset = SlidingWindowDataset(test_scalar_ref, test_account_ref, test_unit_ref, test_windows)
 		score_dataset = SlidingWindowDataset(score_scalar_ref, score_account_ref, score_unit_ref, score_windows)
@@ -444,7 +449,11 @@ def main() -> None:
 			6,
 			"construir janelas temporais",
 			step_start,
-			f"train_windows={train_windows.count}; test_windows={test_windows.count}; score_windows={score_windows.count}",
+			(
+				f"train_windows={train_windows.count}; test_windows={test_windows.count}; score_windows={score_windows.count}; "
+				f"{score_groups_excluded} contas excluidas do score TCN por sequencia insuficiente (< {cfg.sequence_length} lancamentos) "
+				f"em {score_groups_total} grupos"
+			),
 		)
 		pbar.update(1)
 
@@ -493,12 +502,40 @@ def main() -> None:
 		step_start = datetime.now()
 		score_errors = _compute_reconstruction_errors(model, score_dataset, cfg.score_batch_size, cfg.train_num_workers, device, "Erro score")
 		score_window_anomaly_mask = score_errors > threshold
+		score_window_anomaly_count = int(score_window_anomaly_mask.sum())
+		all_stats = _compute_degree_stats(score_errors)
+		anomaly_stats = _compute_degree_stats(score_errors[score_window_anomaly_mask])
+		log_drift_event(
+			drift_logger,
+			executed_file=__file__,
+			model_name="tcnautoencoder",
+			stage="score",
+			stats_all=all_stats,
+			stats_anomalies=anomaly_stats,
+			extra={
+				"threshold_degree": float(threshold),
+				"score_windows": int(score_errors.shape[0]),
+				"anomaly_windows": int(score_window_anomaly_count),
+				"score_rows": int(len(score_df)),
+				"anomaly_rows": int(score_window_anomaly_count),
+			},
+		)
 		row_error = np.full(len(score_df), np.nan, dtype=np.float32)
 		row_error[score_windows.endpoint_row_idx] = score_errors
 		row_anomaly_mask = np.zeros(len(score_df), dtype=bool)
 		row_anomaly_mask[score_windows.endpoint_row_idx] = score_window_anomaly_mask
 		anomaly_count = int(row_anomaly_mask.sum())
-		_log_step(10, "aplicar score no painel", step_start, f"atipicos={anomaly_count}")
+		_log_step(
+			10,
+			"aplicar score no painel",
+			step_start,
+			(
+				f"atipicos={anomaly_count}; "
+				f"threshold_degree={threshold:.6f}; "
+				f"p50={all_stats['p50']:.6f}; p90={all_stats['p90']:.6f}; "
+				f"p95={all_stats['p95']:.6f}; p99={all_stats['p99']:.6f}; max={all_stats['max']:.6f}"
+			),
+		)
 		pbar.update(1)
 
 		step_start = datetime.now()
@@ -534,19 +571,29 @@ def main() -> None:
 					torch.from_numpy(tg_account).to(device),
 					torch.from_numpy(tg_unit).to(device),
 				).detach().cpu().numpy().astype(np.float32)
-			shap_values = _compute_shap_values_temporal(model, bg_x_full, tg_x_full, cfg.score_batch_size, device)
+			shap_values, shap_peak_timestep, shap_peak_contribution = _compute_shap_values_temporal(
+				model,
+				bg_x_full,
+				tg_x_full,
+				cfg.score_batch_size,
+				device,
+			)
 			shap_values = shap_values[:, : len(shap_feature_names)]
+			result_df["shap_peak_timestep"] = shap_peak_timestep
+			result_df["shap_peak_contribution"] = shap_peak_contribution
 			for idx, feature_name in enumerate(shap_feature_names):
 				result_df[f"shap_{feature_name}"] = shap_values[:, idx]
 		else:
 			shap_feature_names = list(scalar_feature_names)
+			result_df["shap_peak_timestep"] = pd.Series(dtype="int32")
+			result_df["shap_peak_contribution"] = pd.Series(dtype="float32")
 			for feature_name in shap_feature_names:
 				result_df[f"shap_{feature_name}"] = pd.Series(dtype="float32")
 		_log_step(12, "gerar explicabilidade shap", step_start, f"features_shap={len(shap_feature_names)}; atipicos={anomaly_count}")
 		pbar.update(1)
 
 		step_start = datetime.now()
-		ordered_columns = OUTPUT_BASE_COLUMNS + [f"shap_{name}" for name in shap_feature_names]
+		ordered_columns = OUTPUT_BASE_COLUMNS + ["shap_peak_timestep", "shap_peak_contribution"] + [f"shap_{name}" for name in shap_feature_names]
 		result_df = result_df.loc[:, [col for col in ordered_columns if col in result_df.columns]].copy()
 		_save_embedding_dict(
 			DICT_ACCOUNT_TCN_AUTOENCODER_PATH,
@@ -771,6 +818,7 @@ def _train_model(
 			"patience_counter": int(patience),
 			"model_state_dict": model.state_dict(),
 			"optimizer_state_dict": optimizer.state_dict(),
+			"scheduler_state_dict": scheduler.state_dict(),
 			"best_state_dict": best_model_state,
 			"history": history_state,
 			"config": asdict(cfg),
@@ -785,6 +833,12 @@ def _train_model(
 		os.replace(temp_checkpoint_path, CHECKPOINT_PATH)
 
 	optimizer = AdamW(model.parameters(), lr=cfg.learning_rate, weight_decay=cfg.weight_decay)
+	scheduler = ReduceLROnPlateau(
+		optimizer,
+		mode="min",
+		factor=float(cfg.scheduler_factor),
+		patience=int(cfg.scheduler_patience),
+	)
 	criterion = nn.MSELoss(reduction="mean")
 	use_pin_memory = device.type != "cpu"
 	use_persistent_workers = cfg.train_num_workers > 0
@@ -820,9 +874,12 @@ def _train_model(
 			checkpoint = torch.load(CHECKPOINT_PATH, map_location="cpu")
 			model_state_dict = checkpoint.get("model_state_dict")
 			optimizer_state_dict = checkpoint.get("optimizer_state_dict")
+			scheduler_state_dict = checkpoint.get("scheduler_state_dict")
 			if model_state_dict is not None and optimizer_state_dict is not None:
 				model.load_state_dict(model_state_dict)
 				optimizer.load_state_dict(optimizer_state_dict)
+				if scheduler_state_dict is not None:
+					scheduler.load_state_dict(scheduler_state_dict)
 				last_epoch = int(checkpoint.get("epoch", -1))
 				start_epoch = max(0, last_epoch + 1)
 				best_val = float(checkpoint.get("best_val_loss", float("inf")))
@@ -897,6 +954,7 @@ def _train_model(
 				val_loss_acc += float(loss.item())
 				val_batches += 1
 		val_loss = val_loss_acc / max(val_batches, 1)
+		scheduler.step(val_loss)
 
 		current_lr = float(optimizer.param_groups[0]["lr"])
 		epoch_bar.set_postfix_str(
@@ -1003,15 +1061,44 @@ def _calibrate_threshold(val_errors: np.ndarray, anomaly_significance_level: flo
 	return float(np.quantile(val_errors, q=q))
 
 
+def _compute_degree_stats(values: np.ndarray) -> dict[str, float]:
+	if values.size == 0:
+		return {
+			"count": 0.0,
+			"mean": 0.0,
+			"std": 0.0,
+			"p50": 0.0,
+			"p90": 0.0,
+			"p95": 0.0,
+			"p99": 0.0,
+			"max": 0.0,
+		}
+	arr = np.asarray(values, dtype=np.float64)
+	return {
+		"count": float(arr.size),
+		"mean": float(arr.mean()),
+		"std": float(arr.std()),
+		"p50": float(np.quantile(arr, 0.50)),
+		"p90": float(np.quantile(arr, 0.90)),
+		"p95": float(np.quantile(arr, 0.95)),
+		"p99": float(np.quantile(arr, 0.99)),
+		"max": float(arr.max()),
+	}
+
+
 def _compute_shap_values_temporal(
 	model: TcnAutoencoder,
 	background_np: np.ndarray,
 	target_np: np.ndarray,
 	batch_size: int,
 	device: torch.device,
-) -> np.ndarray:
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
 	if len(target_np) == 0:
-		return np.empty((0, background_np.shape[2]), dtype=np.float32)
+		return (
+			np.empty((0, background_np.shape[2]), dtype=np.float32),
+			np.empty((0,), dtype=np.int32),
+			np.empty((0,), dtype=np.float32),
+		)
 
 	model.eval()
 	wrapped = ReconstructionErrorTemporalModel(model).to(device)
@@ -1019,6 +1106,8 @@ def _compute_shap_values_temporal(
 	explainer = shap.GradientExplainer(wrapped, background_tensor)
 
 	chunks: list[np.ndarray] = []
+	peak_timestep_chunks: list[np.ndarray] = []
+	peak_contribution_chunks: list[np.ndarray] = []
 	for start in tqdm(range(0, len(target_np), batch_size), desc="Calculando SHAP", unit="lote", leave=False):
 		stop = min(start + batch_size, len(target_np))
 		target_tensor = torch.from_numpy(target_np[start:stop]).to(device)
@@ -1028,17 +1117,31 @@ def _compute_shap_values_temporal(
 		if arr.ndim == 4 and arr.shape[-1] == 1:
 			arr = arr[..., 0]
 		if arr.ndim == 3:
+			temporal_contrib = np.mean(np.abs(arr), axis=2)
+			peak_idx = np.argmax(temporal_contrib, axis=1).astype(np.int32, copy=False)
+			peak_val = temporal_contrib[np.arange(temporal_contrib.shape[0]), peak_idx].astype(np.float32, copy=False)
 			agg = np.mean(np.abs(arr), axis=1)
 		elif arr.ndim == 4:
+			temporal_contrib = np.mean(np.abs(arr), axis=(2, 3))
+			peak_idx = np.argmax(temporal_contrib, axis=1).astype(np.int32, copy=False)
+			peak_val = temporal_contrib[np.arange(temporal_contrib.shape[0]), peak_idx].astype(np.float32, copy=False)
 			agg = np.mean(np.abs(arr), axis=(1, 3))
 		elif arr.ndim == 2:
 			agg = np.abs(arr)
+			peak_idx = np.zeros((arr.shape[0],), dtype=np.int32)
+			peak_val = np.max(np.abs(arr), axis=1).astype(np.float32, copy=False)
 		else:
 			raise RuntimeError(f"Formato inesperado de SHAP: ndim={arr.ndim}, shape={arr.shape}")
 
 		chunks.append(agg.astype(np.float32, copy=False))
+		peak_timestep_chunks.append(peak_idx)
+		peak_contribution_chunks.append(peak_val)
 
-	return np.concatenate(chunks, axis=0).astype(np.float32, copy=False)
+	return (
+		np.concatenate(chunks, axis=0).astype(np.float32, copy=False),
+		np.concatenate(peak_timestep_chunks, axis=0).astype(np.int32, copy=False),
+		np.concatenate(peak_contribution_chunks, axis=0).astype(np.float32, copy=False),
+	)
 
 
 def _vector_key(vector: np.ndarray) -> str:
