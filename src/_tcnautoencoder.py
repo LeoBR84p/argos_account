@@ -23,9 +23,9 @@ from tqdm import tqdm
 from config import AUTO_TOKEN, EMBEDDING_DIM, FEATURE_ABS_CLIP, OOV_TOKEN, TCN_AUTOENCODER_CONFIG
 from helpers import get_general_logger, log_execution_event
 from paths import (
-	DICT_ACCOUNT_PATH,
+	DICT_ACCOUNT_TCN_AUTOENCODER_PATH,
 	DICT_IQR_PATH,
-	DICT_UNIT_PATH,
+	DICT_UNIT_TCN_AUTOENCODER_PATH,
 	MODELS_DIR,
 	OUTPUT_DIR,
 	PANEL_SCORE_PATH,
@@ -52,6 +52,7 @@ MODEL_PATH = TCN_AUTOENCODER_MODEL_PATH
 MODEL_META_PATH = TCN_AUTOENCODER_META_PATH
 OUTPUT_CSV_PATH = TCN_AUTOENCODER_OUTPUT_CSV_PATH
 OUTPUT_PARQUET_PATH = TCN_AUTOENCODER_OUTPUT_PARQUET_PATH
+CHECKPOINT_PATH = MODEL_PATH.with_name(f"{MODEL_PATH.stem}_checkpoint.pt")
 
 SCALAR_FEATURES = [
 	"mont_mi_z",
@@ -120,7 +121,9 @@ class TemporalResidualBlock(nn.Module):
 class TcnAutoencoder(nn.Module):
 	def __init__(
 		self,
-		input_dim: int,
+		scalar_dim: int,
+		account_vocab_size: int,
+		unit_vocab_size: int,
 		sequence_length: int,
 		bottleneck_channels: int,
 		bottleneck_time: int,
@@ -128,7 +131,12 @@ class TcnAutoencoder(nn.Module):
 		dropout: float,
 	) -> None:
 		super().__init__()
-		self.input_dim = int(input_dim)
+		self.scalar_dim = int(scalar_dim)
+		self.embedding_dim = int(EMBEDDING_DIM)
+		self.account_embedding = nn.Embedding(account_vocab_size, self.embedding_dim)
+		self.unit_embedding = nn.Embedding(unit_vocab_size, self.embedding_dim)
+		self.input_dim = self.scalar_dim + (2 * self.embedding_dim)
+		self.output_dim = self.scalar_dim
 		self.sequence_length = int(sequence_length)
 		self.bottleneck_channels = int(bottleneck_channels)
 		self.bottleneck_time = int(bottleneck_time)
@@ -155,10 +163,20 @@ class TcnAutoencoder(nn.Module):
 			nn.ReLU(),
 			nn.Dropout(dropout),
 		)
-		self.out_conv = nn.Conv1d(64, self.input_dim, kernel_size=1)
+		self.out_conv = nn.Conv1d(64, self.output_dim, kernel_size=1)
 
-	def encode(self, x_seq: torch.Tensor) -> torch.Tensor:
-		x = x_seq.transpose(1, 2)
+	def compose_input(
+		self,
+		scalar_seq: torch.Tensor,
+		account_idx_seq: torch.Tensor,
+		unit_idx_seq: torch.Tensor,
+	) -> torch.Tensor:
+		account_vec = self.account_embedding(account_idx_seq)
+		unit_vec = self.unit_embedding(unit_idx_seq)
+		return torch.cat([scalar_seq, account_vec, unit_vec], dim=2)
+
+	def encode(self, x_full_seq: torch.Tensor) -> torch.Tensor:
+		x = x_full_seq.transpose(1, 2)
 		x = self.stem(x)
 		x = self.enc_block1(x)
 		x = self.down1(x)
@@ -175,8 +193,19 @@ class TcnAutoencoder(nn.Module):
 		x = self.out_conv(x)
 		return x.transpose(1, 2)
 
-	def forward(self, x_seq: torch.Tensor) -> torch.Tensor:
-		z = self.encode(x_seq)
+	def forward(
+		self,
+		scalar_seq: torch.Tensor,
+		account_idx_seq: torch.Tensor,
+		unit_idx_seq: torch.Tensor,
+	) -> tuple[torch.Tensor, torch.Tensor]:
+		x_full = self.compose_input(scalar_seq, account_idx_seq, unit_idx_seq)
+		z = self.encode(x_full)
+		recon = self.decode(z)
+		return recon, scalar_seq
+
+	def forward_dense(self, x_full_seq: torch.Tensor) -> torch.Tensor:
+		z = self.encode(x_full_seq)
 		return self.decode(z)
 
 
@@ -185,9 +214,10 @@ class ReconstructionErrorTemporalModel(nn.Module):
 		super().__init__()
 		self.model = model
 
-	def forward(self, x_seq: torch.Tensor) -> torch.Tensor:
-		recon = self.model(x_seq)
-		return ((recon - x_seq) ** 2).mean(dim=(1, 2), keepdim=True)
+	def forward(self, x_full_seq: torch.Tensor) -> torch.Tensor:
+		recon = self.model.forward_dense(x_full_seq)
+		scalar_target = x_full_seq[:, :, : self.model.scalar_dim]
+		return ((recon - scalar_target) ** 2).mean(dim=(1, 2), keepdim=True)
 
 
 @dataclass(frozen=True)
@@ -213,14 +243,31 @@ class DenseMatrixRef:
 		return int(self.shape[1])
 
 
+@dataclass(frozen=True)
+class IndexVectorRef:
+	path: Path
+	shape: tuple[int]
+	dtype: str
+
+
 class SlidingWindowDataset(Dataset):
-	def __init__(self, dense_ref: DenseMatrixRef, window_spec: SlidingWindowSpec) -> None:
-		self.dense_ref = dense_ref
+	def __init__(
+		self,
+		scalar_ref: DenseMatrixRef,
+		account_idx_ref: IndexVectorRef,
+		unit_idx_ref: IndexVectorRef,
+		window_spec: SlidingWindowSpec,
+	) -> None:
+		self.scalar_ref = scalar_ref
+		self.account_idx_ref = account_idx_ref
+		self.unit_idx_ref = unit_idx_ref
 		self.sorted_row_idx = window_spec.sorted_row_idx
 		self.endpoint_sorted_pos = window_spec.endpoint_sorted_pos
 		self.sequence_length = int(window_spec.sequence_length)
 		self._window_offsets = np.arange(self.sequence_length, dtype=np.int64)
-		self._dense_matrix_cache: np.ndarray | None = None
+		self._scalar_matrix_cache: np.ndarray | None = None
+		self._account_idx_cache: np.ndarray | None = None
+		self._unit_idx_cache: np.ndarray | None = None
 
 	def __len__(self) -> int:
 		return int(self.endpoint_sorted_pos.shape[0])
@@ -230,35 +277,56 @@ class SlidingWindowDataset(Dataset):
 
 	def __getstate__(self) -> dict[str, Any]:
 		state = self.__dict__.copy()
-		state["_dense_matrix_cache"] = None
+		state["_scalar_matrix_cache"] = None
+		state["_account_idx_cache"] = None
+		state["_unit_idx_cache"] = None
 		return state
 
-	def _dense_matrix(self) -> np.ndarray:
-		if self._dense_matrix_cache is None:
-			self._dense_matrix_cache = np.load(self.dense_ref.path, mmap_mode="r")
-		return self._dense_matrix_cache
+	def _scalar_matrix(self) -> np.ndarray:
+		if self._scalar_matrix_cache is None:
+			self._scalar_matrix_cache = np.load(self.scalar_ref.path, mmap_mode="r")
+		return self._scalar_matrix_cache
 
-	def materialize_by_endpoints(self, endpoint_sorted_pos: np.ndarray) -> np.ndarray:
+	def _account_idx(self) -> np.ndarray:
+		if self._account_idx_cache is None:
+			self._account_idx_cache = np.load(self.account_idx_ref.path, mmap_mode="r")
+		return self._account_idx_cache
+
+	def _unit_idx(self) -> np.ndarray:
+		if self._unit_idx_cache is None:
+			self._unit_idx_cache = np.load(self.unit_idx_ref.path, mmap_mode="r")
+		return self._unit_idx_cache
+
+	def materialize_by_endpoints(self, endpoint_sorted_pos: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
 		if len(endpoint_sorted_pos) == 0:
-			return np.empty((0, self.sequence_length, self.dense_ref.feature_dim), dtype=np.float32)
+			empty_scalar = np.empty((0, self.sequence_length, self.scalar_ref.feature_dim), dtype=np.float32)
+			empty_idx = np.empty((0, self.sequence_length), dtype=np.int64)
+			return empty_scalar, empty_idx, empty_idx
 
-		dense_matrix = self._dense_matrix()
+		scalar_matrix = self._scalar_matrix()
+		account_idx = self._account_idx()
+		unit_idx = self._unit_idx()
 
 		window_starts = endpoint_sorted_pos - (self.sequence_length - 1)
 		window_sorted_pos = window_starts[:, None] + self._window_offsets[None, :]
 		window_row_idx = self.sorted_row_idx[window_sorted_pos]
-		return dense_matrix[window_row_idx].astype(np.float32, copy=False)
+		scalar_seq = scalar_matrix[window_row_idx].astype(np.float32, copy=False)
+		account_seq = account_idx[window_row_idx].astype(np.int64, copy=False)
+		unit_seq = unit_idx[window_row_idx].astype(np.int64, copy=False)
+		return scalar_seq, account_seq, unit_seq
 
-	def materialize_by_indices(self, sample_indices: np.ndarray) -> np.ndarray:
+	def materialize_by_indices(self, sample_indices: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
 		if len(sample_indices) == 0:
-			return np.empty((0, self.sequence_length, self.dense_matrix.shape[1]), dtype=np.float32)
+			empty_scalar = np.empty((0, self.sequence_length, self.scalar_ref.feature_dim), dtype=np.float32)
+			empty_idx = np.empty((0, self.sequence_length), dtype=np.int64)
+			return empty_scalar, empty_idx, empty_idx
 		endpoints = self.endpoint_sorted_pos[sample_indices]
 		return self.materialize_by_endpoints(endpoints)
 
-	def collate_endpoints(self, batch_endpoints: list[int]) -> torch.Tensor:
+	def collate_endpoints(self, batch_endpoints: list[int]) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
 		endpoints_np = np.asarray(batch_endpoints, dtype=np.int64)
-		x_np = self.materialize_by_endpoints(endpoints_np)
-		return torch.from_numpy(x_np)
+		scalar_np, account_np, unit_np = self.materialize_by_endpoints(endpoints_np)
+		return torch.from_numpy(scalar_np), torch.from_numpy(account_np), torch.from_numpy(unit_np)
 
 
 def _configure_torch_threads() -> dict[str, int]:
@@ -281,6 +349,13 @@ def _save_dense_matrix_to_npy(name: str, matrix: np.ndarray) -> DenseMatrixRef:
 	path = MODELS_DIR / f"{name}_dense.npy"
 	np.save(path, matrix, allow_pickle=False)
 	return DenseMatrixRef(path=path, shape=(int(matrix.shape[0]), int(matrix.shape[1])), dtype=str(matrix.dtype))
+
+
+def _save_index_vector_to_npy(name: str, vector: np.ndarray) -> IndexVectorRef:
+	MODELS_DIR.mkdir(parents=True, exist_ok=True)
+	path = MODELS_DIR / f"{name}.npy"
+	np.save(path, vector, allow_pickle=False)
+	return IndexVectorRef(path=path, shape=(int(vector.shape[0]),), dtype=str(vector.dtype))
 
 
 def main() -> None:
@@ -322,29 +397,49 @@ def main() -> None:
 		pbar.update(1)
 
 		step_start = datetime.now()
-		account_vectors = _load_embedding_dict(DICT_ACCOUNT_PATH)
-		unit_vectors = _load_embedding_dict(DICT_UNIT_PATH)
-		_log_step(4, "carregar dicionarios de embeddings", step_start, f"account={len(account_vectors)}; unit={len(unit_vectors)}")
+		account_vocab, unit_vocab = _build_vocabs_from_train(train_df)
+		_log_step(4, "construir vocabularios", step_start, f"account_vocab={len(account_vocab)}; unit_vocab={len(unit_vocab)}")
 		pbar.update(1)
 
 		step_start = datetime.now()
-		dense_train, dense_feature_names = _prepare_dense_matrix(train_df, account_vectors, unit_vectors)
-		dense_test, _ = _prepare_dense_matrix(test_df, account_vectors, unit_vectors)
-		dense_score, _ = _prepare_dense_matrix(score_df, account_vectors, unit_vectors)
-		train_dense_ref = _save_dense_matrix_to_npy("tcnautoencoder_train", dense_train)
-		test_dense_ref = _save_dense_matrix_to_npy("tcnautoencoder_test", dense_test)
-		score_dense_ref = _save_dense_matrix_to_npy("tcnautoencoder_score", dense_score)
-		del dense_train, dense_test, dense_score
-		_log_step(5, "montar matriz densa", step_start, f"features={len(dense_feature_names)}")
+		x_train_scalar, scalar_feature_names = _prepare_scalar_matrix(train_df)
+		x_test_scalar, _ = _prepare_scalar_matrix(test_df)
+		x_score_scalar, _ = _prepare_scalar_matrix(score_df)
+
+		train_account_idx = _map_category_to_index(train_df["no_conta_5d"], account_vocab, fill_auto=False)
+		test_account_idx = _map_category_to_index(test_df["no_conta_5d"], account_vocab, fill_auto=False)
+		score_account_idx = _map_category_to_index(score_df["no_conta_5d"], account_vocab, fill_auto=False)
+
+		train_unit_idx = _map_category_to_index(train_df["area_depto"], unit_vocab, fill_auto=True)
+		test_unit_idx = _map_category_to_index(test_df["area_depto"], unit_vocab, fill_auto=True)
+		score_unit_idx = _map_category_to_index(score_df["area_depto"], unit_vocab, fill_auto=True)
+
+		train_scalar_ref = _save_dense_matrix_to_npy("tcnautoencoder_train_scalar", x_train_scalar)
+		test_scalar_ref = _save_dense_matrix_to_npy("tcnautoencoder_test_scalar", x_test_scalar)
+		score_scalar_ref = _save_dense_matrix_to_npy("tcnautoencoder_score_scalar", x_score_scalar)
+
+		train_account_ref = _save_index_vector_to_npy("tcnautoencoder_train_account_idx", train_account_idx)
+		test_account_ref = _save_index_vector_to_npy("tcnautoencoder_test_account_idx", test_account_idx)
+		score_account_ref = _save_index_vector_to_npy("tcnautoencoder_score_account_idx", score_account_idx)
+
+		train_unit_ref = _save_index_vector_to_npy("tcnautoencoder_train_unit_idx", train_unit_idx)
+		test_unit_ref = _save_index_vector_to_npy("tcnautoencoder_test_unit_idx", test_unit_idx)
+		score_unit_ref = _save_index_vector_to_npy("tcnautoencoder_score_unit_idx", score_unit_idx)
+
+		del x_train_scalar, x_test_scalar, x_score_scalar
+		del train_account_idx, test_account_idx, score_account_idx
+		del train_unit_idx, test_unit_idx, score_unit_idx
+
+		_log_step(5, "montar matrizes escalares e indices", step_start, f"features={len(scalar_feature_names)}")
 		pbar.update(1)
 
 		step_start = datetime.now()
 		train_windows = _build_sliding_windows(train_df, cfg.sequence_length)
 		test_windows = _build_sliding_windows(test_df, cfg.sequence_length)
 		score_windows = _build_sliding_windows(score_df, cfg.sequence_length)
-		train_dataset = SlidingWindowDataset(train_dense_ref, train_windows)
-		test_dataset = SlidingWindowDataset(test_dense_ref, test_windows)
-		score_dataset = SlidingWindowDataset(score_dense_ref, score_windows)
+		train_dataset = SlidingWindowDataset(train_scalar_ref, train_account_ref, train_unit_ref, train_windows)
+		test_dataset = SlidingWindowDataset(test_scalar_ref, test_account_ref, test_unit_ref, test_windows)
+		score_dataset = SlidingWindowDataset(score_scalar_ref, score_account_ref, score_unit_ref, score_windows)
 		_log_step(
 			6,
 			"construir janelas temporais",
@@ -358,7 +453,9 @@ def main() -> None:
 
 		step_start = datetime.now()
 		model = TcnAutoencoder(
-			input_dim=train_dense_ref.feature_dim,
+			scalar_dim=train_scalar_ref.feature_dim,
+			account_vocab_size=len(account_vocab),
+			unit_vocab_size=len(unit_vocab),
 			sequence_length=cfg.sequence_length,
 			bottleneck_channels=cfg.bottleneck_channels,
 			bottleneck_time=cfg.bottleneck_time,
@@ -369,13 +466,22 @@ def main() -> None:
 			7,
 			"inicializar modelo",
 			step_start,
-			f"input_dim={train_dense_ref.feature_dim}; torch_threads={thread_info['num_threads']}; torch_interop={thread_info['num_interop_threads']}",
+			f"input_dim={model.input_dim}; torch_threads={thread_info['num_threads']}; torch_interop={thread_info['num_interop_threads']}",
 		)
 		pbar.update(1)
 
 		step_start = datetime.now()
 		train_history = _train_model(model, train_dataset, test_dataset, cfg, device, logger, total_steps)
-		_log_step(8, "treinar autoencoder temporal", step_start, f"epochs_ran={train_history['epochs_ran']}")
+		_log_step(
+			8,
+			"treinar autoencoder temporal",
+			step_start,
+			(
+				f"epochs_ran={train_history['epochs_ran']}; "
+				f"best_epoch={train_history['best_epoch']}; "
+				f"best_val_loss={train_history['best_val_loss']:.6f}"
+			),
+		)
 		pbar.update(1)
 
 		step_start = datetime.now()
@@ -407,27 +513,54 @@ def main() -> None:
 
 		step_start = datetime.now()
 		if anomaly_count > 0 and train_windows.count > 0:
+			shap_feature_names = list(scalar_feature_names)
 			bg_idx = np.random.default_rng(cfg.random_state).choice(
 				train_windows.count,
 				size=min(cfg.shap_sample, train_windows.count),
 				replace=False,
 			)
-			background_np = train_dataset.materialize_by_indices(bg_idx)
+			bg_scalar, bg_account, bg_unit = train_dataset.materialize_by_indices(bg_idx)
 			target_idx = np.flatnonzero(score_window_anomaly_mask).astype(np.int64, copy=False)
-			target_np = score_dataset.materialize_by_indices(target_idx)
-			shap_values = _compute_shap_values_temporal(model, background_np, target_np, cfg.score_batch_size, device)
-			for idx, feature_name in enumerate(dense_feature_names):
+			tg_scalar, tg_account, tg_unit = score_dataset.materialize_by_indices(target_idx)
+
+			with torch.no_grad():
+				bg_x_full = model.compose_input(
+					torch.from_numpy(bg_scalar).to(device),
+					torch.from_numpy(bg_account).to(device),
+					torch.from_numpy(bg_unit).to(device),
+				).detach().cpu().numpy().astype(np.float32)
+				tg_x_full = model.compose_input(
+					torch.from_numpy(tg_scalar).to(device),
+					torch.from_numpy(tg_account).to(device),
+					torch.from_numpy(tg_unit).to(device),
+				).detach().cpu().numpy().astype(np.float32)
+			shap_values = _compute_shap_values_temporal(model, bg_x_full, tg_x_full, cfg.score_batch_size, device)
+			shap_values = shap_values[:, : len(shap_feature_names)]
+			for idx, feature_name in enumerate(shap_feature_names):
 				result_df[f"shap_{feature_name}"] = shap_values[:, idx]
 		else:
-			for feature_name in dense_feature_names:
+			shap_feature_names = list(scalar_feature_names)
+			for feature_name in shap_feature_names:
 				result_df[f"shap_{feature_name}"] = pd.Series(dtype="float32")
-		_log_step(12, "gerar explicabilidade shap", step_start, f"features_shap={len(dense_feature_names)}; atipicos={anomaly_count}")
+		_log_step(12, "gerar explicabilidade shap", step_start, f"features_shap={len(shap_feature_names)}; atipicos={anomaly_count}")
 		pbar.update(1)
 
 		step_start = datetime.now()
-		ordered_columns = OUTPUT_BASE_COLUMNS + [f"shap_{name}" for name in dense_feature_names]
+		ordered_columns = OUTPUT_BASE_COLUMNS + [f"shap_{name}" for name in shap_feature_names]
 		result_df = result_df.loc[:, [col for col in ordered_columns if col in result_df.columns]].copy()
-		_persist_model(model, dense_feature_names, threshold, cfg, train_history)
+		_save_embedding_dict(
+			DICT_ACCOUNT_TCN_AUTOENCODER_PATH,
+			"no_conta_5d",
+			account_vocab,
+			model.account_embedding.weight.detach().cpu().numpy(),
+		)
+		_save_embedding_dict(
+			DICT_UNIT_TCN_AUTOENCODER_PATH,
+			"area_depto",
+			unit_vocab,
+			model.unit_embedding.weight.detach().cpu().numpy(),
+		)
+		_persist_model(model, shap_feature_names, threshold, cfg, train_history)
 		_save_outputs(result_df)
 		_log_step(13, "persistir artefatos e saidas", step_start, f"parquet_registros={len(result_df)}")
 		pbar.update(1)
@@ -440,7 +573,7 @@ def main() -> None:
 
 
 def _load_panels() -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
-	for path in [TRAIN_PATH, TEST_PATH, SCORE_PATH, DICT_IQR_PATH, DICT_ACCOUNT_PATH, DICT_UNIT_PATH]:
+	for path in [TRAIN_PATH, TEST_PATH, SCORE_PATH, DICT_IQR_PATH]:
 		if not path.exists():
 			raise FileNotFoundError(f"Arquivo nao encontrado: {path}")
 	return _read_panel(TRAIN_PATH), _read_panel(TEST_PATH), _read_panel(SCORE_PATH)
@@ -480,6 +613,32 @@ def _normalize_category(value: Any, fill_auto: bool) -> str:
 	return text
 
 
+def _build_vocabs_from_train(train_df: pd.DataFrame) -> tuple[dict[str, int], dict[str, int]]:
+	account_tokens = train_df["no_conta_5d"].map(lambda x: _normalize_category(x, fill_auto=False)).astype(str)
+	unit_tokens = train_df["area_depto"].map(lambda x: _normalize_category(x, fill_auto=True)).astype(str)
+
+	account_unique = sorted(set(account_tokens.tolist()))
+	unit_unique = sorted(set(unit_tokens.tolist()) | {AUTO_TOKEN})
+
+	account_vocab = {OOV_TOKEN: 0}
+	for idx, token in enumerate(account_unique, start=1):
+		if token != OOV_TOKEN:
+			account_vocab[token] = idx
+
+	unit_vocab = {OOV_TOKEN: 0}
+	for idx, token in enumerate(unit_unique, start=1):
+		if token != OOV_TOKEN:
+			unit_vocab[token] = idx
+
+	return account_vocab, unit_vocab
+
+
+def _map_category_to_index(series: pd.Series, vocab: dict[str, int], fill_auto: bool) -> np.ndarray:
+	normalized = series.map(lambda x: _normalize_category(x, fill_auto=fill_auto)).astype(str)
+	mapped = normalized.map(lambda token: vocab.get(token, vocab[OOV_TOKEN]))
+	return mapped.to_numpy(dtype=np.int64, copy=False)
+
+
 def _prepare_reference_keys(df: pd.DataFrame) -> pd.DataFrame:
 	df = df.copy()
 	df["no_conta_5d"] = df["no_conta_5d"].astype(str)
@@ -515,46 +674,6 @@ def _prepare_scalar_matrix(df: pd.DataFrame) -> tuple[np.ndarray, list[str]]:
 	matrix = np.nan_to_num(matrix, nan=0.0, posinf=0.0, neginf=0.0)
 	np.clip(matrix, -FEATURE_ABS_CLIP, FEATURE_ABS_CLIP, out=matrix)
 	return matrix, list(SCALAR_FEATURES)
-
-
-def _load_embedding_dict(path: Path) -> dict[str, np.ndarray]:
-	with open(path, "r", encoding="utf-8") as fp:
-		payload = json.load(fp)
-	raw_map = payload.get("category_to_vector", {})
-	out: dict[str, np.ndarray] = {}
-	for key, vector in raw_map.items():
-		out[str(key)] = np.asarray(vector, dtype=np.float32)
-	if OOV_TOKEN not in out:
-		out[OOV_TOKEN] = np.zeros(EMBEDDING_DIM, dtype=np.float32)
-	return out
-
-
-def _map_embeddings(series: pd.Series, embedding_map: dict[str, np.ndarray], fill_auto: bool) -> np.ndarray:
-	vectors: list[np.ndarray] = []
-	oov_vec = embedding_map[OOV_TOKEN]
-	for value in series:
-		token = _normalize_category(value, fill_auto=fill_auto)
-		vec = embedding_map.get(token)
-		if vec is None:
-			vec = oov_vec
-		vectors.append(vec)
-	return np.vstack(vectors).astype(np.float32, copy=False)
-
-
-def _prepare_dense_matrix(
-	df: pd.DataFrame,
-	account_vectors: dict[str, np.ndarray],
-	unit_vectors: dict[str, np.ndarray],
-) -> tuple[np.ndarray, list[str]]:
-	scalar_matrix, scalar_feature_names = _prepare_scalar_matrix(df)
-	account_matrix = _map_embeddings(df["no_conta_5d"], account_vectors, fill_auto=False)
-	unit_matrix = _map_embeddings(df["area_depto"], unit_vectors, fill_auto=True)
-	dense = np.column_stack([scalar_matrix, account_matrix, unit_matrix]).astype(np.float32, copy=False)
-
-	dense_feature_names = scalar_feature_names + [f"no_conta_5d_emb_{i}" for i in range(EMBEDDING_DIM)] + [
-		f"area_depto_emb_{i}" for i in range(EMBEDDING_DIM)
-	]
-	return dense, dense_feature_names
 
 
 def _build_sliding_windows(df: pd.DataFrame, sequence_length: int) -> SlidingWindowSpec:
@@ -610,6 +729,61 @@ def _train_model(
 	logger: Any,
 	total_steps: int,
 ) -> dict[str, Any]:
+	def _capture_rng_state() -> dict[str, Any]:
+		return {
+			"python_random_state": random.getstate(),
+			"numpy_random_state": np.random.get_state(),
+			"torch_random_state": torch.get_rng_state(),
+			"torch_cuda_random_state_all": torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None,
+		}
+
+	def _restore_rng_state(rng_state: dict[str, Any] | None) -> None:
+		if not rng_state:
+			return
+		python_state = rng_state.get("python_random_state")
+		numpy_state = rng_state.get("numpy_random_state")
+		torch_state = rng_state.get("torch_random_state")
+		torch_cuda_state_all = rng_state.get("torch_cuda_random_state_all")
+		if python_state is not None:
+			random.setstate(python_state)
+		if numpy_state is not None:
+			np.random.set_state(numpy_state)
+		if torch_state is not None:
+			torch.set_rng_state(torch_state)
+		if torch_cuda_state_all is not None and torch.cuda.is_available():
+			torch.cuda.set_rng_state_all(torch_cuda_state_all)
+
+	def _save_checkpoint(
+		epoch_idx: int,
+		best_val_loss: float,
+		best_epoch_idx: int,
+		patience: int,
+		history_state: list[dict[str, float]],
+		best_model_state: dict[str, torch.Tensor] | None,
+	) -> None:
+		checkpoint_payload = {
+			"created_at": datetime.now().isoformat(timespec="seconds"),
+			"checkpoint_version": 1,
+			"epoch": int(epoch_idx),
+			"epochs_target": int(cfg.epochs),
+			"best_val_loss": float(best_val_loss),
+			"best_epoch": int(best_epoch_idx),
+			"patience_counter": int(patience),
+			"model_state_dict": model.state_dict(),
+			"optimizer_state_dict": optimizer.state_dict(),
+			"best_state_dict": best_model_state,
+			"history": history_state,
+			"config": asdict(cfg),
+			"device": str(device),
+			"train_windows": int(len(train_dataset)),
+			"val_windows": int(len(val_dataset)),
+			"rng_state": _capture_rng_state(),
+		}
+		CHECKPOINT_PATH.parent.mkdir(parents=True, exist_ok=True)
+		temp_checkpoint_path = CHECKPOINT_PATH.with_suffix(CHECKPOINT_PATH.suffix + ".tmp")
+		torch.save(checkpoint_payload, temp_checkpoint_path)
+		os.replace(temp_checkpoint_path, CHECKPOINT_PATH)
+
 	optimizer = AdamW(model.parameters(), lr=cfg.learning_rate, weight_decay=cfg.weight_decay)
 	criterion = nn.MSELoss(reduction="mean")
 	use_pin_memory = device.type != "cpu"
@@ -636,11 +810,41 @@ def _train_model(
 
 	best_val = float("inf")
 	best_epoch = 0
-	best_state = None
+	best_state: dict[str, torch.Tensor] | None = None
 	patience_counter = 0
 	history: list[dict[str, float]] = []
+	start_epoch = 0
 
-	epoch_bar = tqdm(range(cfg.epochs), desc="Treinando TCN autoencoder", unit="epoca")
+	if CHECKPOINT_PATH.exists():
+		try:
+			checkpoint = torch.load(CHECKPOINT_PATH, map_location="cpu")
+			model_state_dict = checkpoint.get("model_state_dict")
+			optimizer_state_dict = checkpoint.get("optimizer_state_dict")
+			if model_state_dict is not None and optimizer_state_dict is not None:
+				model.load_state_dict(model_state_dict)
+				optimizer.load_state_dict(optimizer_state_dict)
+				last_epoch = int(checkpoint.get("epoch", -1))
+				start_epoch = max(0, last_epoch + 1)
+				best_val = float(checkpoint.get("best_val_loss", float("inf")))
+				best_epoch = int(checkpoint.get("best_epoch", 0))
+				best_state = checkpoint.get("best_state_dict")
+				patience_counter = int(checkpoint.get("patience_counter", 0))
+				history = list(checkpoint.get("history", []))
+				_restore_rng_state(checkpoint.get("rng_state"))
+				if start_epoch < cfg.epochs:
+					print(f"Checkpoint carregado de {CHECKPOINT_PATH}. Retomando na epoca {start_epoch + 1}/{cfg.epochs}.")
+				else:
+					print(f"Checkpoint carregado de {CHECKPOINT_PATH}. Treino ja concluiu {start_epoch} epocas alvo.")
+		except Exception as exc:
+			print(f"Falha ao carregar checkpoint {CHECKPOINT_PATH}: {exc}. Iniciando treino do zero.")
+			start_epoch = 0
+			best_val = float("inf")
+			best_epoch = 0
+			best_state = None
+			patience_counter = 0
+			history = []
+
+	epoch_bar = tqdm(range(start_epoch, cfg.epochs), desc="Treinando TCN autoencoder", unit="epoca")
 	for epoch in epoch_bar:
 		epoch_start = datetime.now()
 
@@ -654,10 +858,13 @@ def _train_model(
 			leave=False,
 			disable=not cfg.batch_progress,
 		):
-			x_batch = x_batch.to(device, non_blocking=use_pin_memory)
+			scalar_batch, account_batch, unit_batch = x_batch
+			scalar_batch = scalar_batch.to(device, non_blocking=use_pin_memory)
+			account_batch = account_batch.to(device, non_blocking=use_pin_memory)
+			unit_batch = unit_batch.to(device, non_blocking=use_pin_memory)
 			optimizer.zero_grad(set_to_none=True)
-			recon = model(x_batch)
-			loss = criterion(recon, x_batch)
+			recon, target = model(scalar_batch, account_batch, unit_batch)
+			loss = criterion(recon, target)
 			if not torch.isfinite(loss):
 				continue
 			loss.backward()
@@ -679,9 +886,12 @@ def _train_model(
 				leave=False,
 				disable=not cfg.batch_progress,
 			):
-				x_batch = x_batch.to(device, non_blocking=use_pin_memory)
-				recon = model(x_batch)
-				loss = criterion(recon, x_batch)
+				scalar_batch, account_batch, unit_batch = x_batch
+				scalar_batch = scalar_batch.to(device, non_blocking=use_pin_memory)
+				account_batch = account_batch.to(device, non_blocking=use_pin_memory)
+				unit_batch = unit_batch.to(device, non_blocking=use_pin_memory)
+				recon, target = model(scalar_batch, account_batch, unit_batch)
+				loss = criterion(recon, target)
 				if not torch.isfinite(loss):
 					continue
 				val_loss_acc += float(loss.item())
@@ -715,11 +925,27 @@ def _train_model(
 			patience_counter = 0
 		else:
 			patience_counter += 1
-			if patience_counter >= cfg.patience:
-				break
+
+		_save_checkpoint(
+			epoch_idx=epoch,
+			best_val_loss=best_val,
+			best_epoch_idx=best_epoch,
+			patience=patience_counter,
+			history_state=history,
+			best_model_state=best_state,
+		)
+
+		if patience_counter >= cfg.patience:
+			break
 
 	if best_state is not None:
 		model.load_state_dict(best_state)
+
+	if CHECKPOINT_PATH.exists():
+		try:
+			CHECKPOINT_PATH.unlink()
+		except OSError as exc:
+			print(f"Aviso: nao foi possivel remover checkpoint {CHECKPOINT_PATH}: {exc}")
 
 	return {
 		"best_val_loss": float(best_val),
@@ -756,10 +982,12 @@ def _compute_reconstruction_errors(
 	errors = np.empty(len(dataset), dtype=np.float32)
 	offset = 0
 	with torch.no_grad():
-		for x in tqdm(loader, desc=progress_desc, unit="lote", leave=False):
-			x = x.to(device, non_blocking=use_pin_memory)
-			recon = model(x)
-			err = ((recon - x) ** 2).mean(dim=(1, 2))
+		for scalar_x, account_x, unit_x in tqdm(loader, desc=progress_desc, unit="lote", leave=False):
+			scalar_x = scalar_x.to(device, non_blocking=use_pin_memory)
+			account_x = account_x.to(device, non_blocking=use_pin_memory)
+			unit_x = unit_x.to(device, non_blocking=use_pin_memory)
+			recon, target = model(scalar_x, account_x, unit_x)
+			err = ((recon - target) ** 2).mean(dim=(1, 2))
 			err_np = err.detach().cpu().numpy().astype(np.float32)
 			batch_len = len(err_np)
 			errors[offset : offset + batch_len] = err_np
@@ -811,6 +1039,41 @@ def _compute_shap_values_temporal(
 		chunks.append(agg.astype(np.float32, copy=False))
 
 	return np.concatenate(chunks, axis=0).astype(np.float32, copy=False)
+
+
+def _vector_key(vector: np.ndarray) -> str:
+	return "|".join(f"{float(v):.8f}" for v in vector.tolist())
+
+
+def _save_embedding_dict(path: Path, field: str, vocab: dict[str, int], embedding_weights: np.ndarray) -> None:
+	index_to_category = {int(idx): category for category, idx in vocab.items()}
+	category_to_vector: dict[str, list[float]] = {}
+	vector_to_category: dict[str, str] = {}
+
+	for idx, vector in enumerate(embedding_weights):
+		category = index_to_category.get(idx, OOV_TOKEN)
+		vector_list = [float(x) for x in vector.tolist()]
+		category_to_vector[category] = vector_list
+		vector_to_category[_vector_key(vector)] = category
+
+	payload = {
+		"meta": {
+			"field": field,
+			"embedding_dim": int(embedding_weights.shape[1]),
+			"total_categories": int(len(vocab)),
+			"oov_token": OOV_TOKEN,
+			"auto_token": AUTO_TOKEN,
+			"created_at": datetime.now().isoformat(timespec="seconds"),
+		},
+		"category_to_index": vocab,
+		"index_to_category": {str(idx): category for category, idx in vocab.items()},
+		"category_to_vector": category_to_vector,
+		"vector_to_category": vector_to_category,
+	}
+
+	MODELS_DIR.mkdir(parents=True, exist_ok=True)
+	with open(path, "w", encoding="utf-8") as fp:
+		json.dump(payload, fp, ensure_ascii=True, indent=2)
 
 
 def _load_iqr_dictionary(path: Path) -> tuple[pd.DataFrame, pd.DataFrame]:
@@ -892,7 +1155,10 @@ def _persist_model(
 		"feature_names": feature_names,
 		"threshold": threshold,
 		"config": asdict(cfg),
+		"scalar_dim": int(model.scalar_dim),
+		"embedding_dim": int(model.embedding_dim),
 		"input_dim": int(model.input_dim),
+		"output_dim": int(model.output_dim),
 		"sequence_length": int(model.sequence_length),
 		"bottleneck_channels": int(model.bottleneck_channels),
 		"bottleneck_time": int(model.bottleneck_time),
@@ -907,8 +1173,8 @@ def _persist_model(
 			"test": str(TEST_PATH),
 			"score": str(SCORE_PATH),
 			"dict_iqr": str(DICT_IQR_PATH),
-			"dict_account": str(DICT_ACCOUNT_PATH),
-			"dict_unit": str(DICT_UNIT_PATH),
+			"dict_account": str(DICT_ACCOUNT_TCN_AUTOENCODER_PATH),
+			"dict_unit": str(DICT_UNIT_TCN_AUTOENCODER_PATH),
 		},
 		"output_files": {
 			"model": str(MODEL_PATH),

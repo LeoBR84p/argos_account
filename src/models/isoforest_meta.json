@@ -1,11 +1,13 @@
 {
   "model_type": "IsolationForest",
-  "created_at": "2026-03-11T13:01:19",
+  "created_at": "2026-03-13T13:25:50",
   "input_files": {
     "train": "C:\\projetos\\contabil\\input\\processed\\painel_train.parquet",
     "test": "C:\\projetos\\contabil\\input\\processed\\painel_test.parquet",
     "score": "C:\\projetos\\contabil\\input\\processed\\painel_score.parquet",
-    "dict_iqr": "C:\\projetos\\contabil\\src\\models\\dict_iqr.json"
+    "dict_iqr": "C:\\projetos\\contabil\\src\\models\\dict_iqr.json",
+    "dict_account": "C:\\projetos\\contabil\\src\\models\\dict_account_autoencoder.json",
+    "dict_unit": "C:\\projetos\\contabil\\src\\models\\dict_unit_autoencoder.json"
   },
   "output_files": {
     "model": "C:\\projetos\\contabil\\src\\models\\isoforest.joblib",
@@ -29,9 +31,9 @@
     "cos_data",
     "dias_ultimo",
     "e_primeiro",
-    "var_media_3m",
-    "no_conta_5d_e",
-    "area_depto_e"
+    "log1p_var_median_3m",
+    "no_conta_5d",
+    "area_depto"
   ],
   "feature_names": [
     "mont_mi_z",
@@ -40,37 +42,27 @@
     "cos_data",
     "dias_ultimo",
     "e_primeiro",
-    "var_media_3m",
-    "no_conta_5d_e_0",
-    "no_conta_5d_e_1",
-    "no_conta_5d_e_2",
-    "no_conta_5d_e_3",
-    "no_conta_5d_e_4",
-    "no_conta_5d_e_5",
-    "no_conta_5d_e_6",
-    "no_conta_5d_e_7",
-    "no_conta_5d_e_8",
-    "no_conta_5d_e_9",
-    "no_conta_5d_e_10",
-    "no_conta_5d_e_11",
-    "no_conta_5d_e_12",
-    "no_conta_5d_e_13",
-    "no_conta_5d_e_14",
-    "area_depto_e_0",
-    "area_depto_e_1",
-    "area_depto_e_2",
-    "area_depto_e_3",
-    "area_depto_e_4",
-    "area_depto_e_5",
-    "area_depto_e_6",
-    "area_depto_e_7",
-    "area_depto_e_8",
-    "area_depto_e_9",
-    "area_depto_e_10",
-    "area_depto_e_11",
-    "area_depto_e_12",
-    "area_depto_e_13",
-    "area_depto_e_14"
+    "log1p_var_median_3m",
+    "no_conta_5d_emb_0",
+    "no_conta_5d_emb_1",
+    "no_conta_5d_emb_2",
+    "no_conta_5d_emb_3",
+    "no_conta_5d_emb_4",
+    "no_conta_5d_emb_5",
+    "no_conta_5d_emb_6",
+    "no_conta_5d_emb_7",
+    "no_conta_5d_emb_8",
+    "no_conta_5d_emb_9",
+    "area_depto_emb_0",
+    "area_depto_emb_1",
+    "area_depto_emb_2",
+    "area_depto_emb_3",
+    "area_depto_emb_4",
+    "area_depto_emb_5",
+    "area_depto_emb_6",
+    "area_depto_emb_7",
+    "area_depto_emb_8",
+    "area_depto_emb_9"
   ],
   "scalar_features": [
     "mont_mi_z",
@@ -79,15 +71,23 @@
     "cos_data",
     "dias_ultimo",
     "e_primeiro",
-    "var_media_3m"
+    "log1p_var_median_3m"
   ],
-  "embedding_features": [
-    "no_conta_5d_e",
-    "area_depto_e"
+  "category_features": [
+    "no_conta_5d",
+    "area_depto"
   ],
   "embedding_sizes": {
-    "no_conta_5d_e": 15,
-    "area_depto_e": 15
+    "no_conta_5d": 10,
+    "area_depto": 10
+  },
+  "embedding_source": {
+    "account_dim": 10,
+    "unit_dim": 10,
+    "account_categories": 233,
+    "unit_categories": 158,
+    "oov_token": "OOV",
+    "auto_token": "AUTO"
   },
   "training_rows": 17438658,
   "training_rows_fit": 1000000,

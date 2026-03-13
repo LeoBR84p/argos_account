@@ -5,6 +5,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 import json
+import os
 import random
 
 import numpy as np
@@ -25,9 +26,9 @@ from paths import (
     AUTOENCODER_MODEL_PATH,
     AUTOENCODER_OUTPUT_CSV_PATH,
     AUTOENCODER_OUTPUT_PARQUET_PATH,
-    DICT_ACCOUNT_PATH,
+    DICT_ACCOUNT_AUTOENCODER_PATH,
     DICT_IQR_PATH,
-    DICT_UNIT_PATH,
+    DICT_UNIT_AUTOENCODER_PATH,
     MODELS_DIR,
     PANEL_SCORE_PATH,
     PANEL_TEST_PATH,
@@ -50,6 +51,7 @@ MODEL_PATH = AUTOENCODER_MODEL_PATH
 MODEL_META_PATH = AUTOENCODER_META_PATH
 OUTPUT_CSV_PATH = AUTOENCODER_OUTPUT_CSV_PATH
 OUTPUT_PARQUET_PATH = AUTOENCODER_OUTPUT_PARQUET_PATH
+CHECKPOINT_PATH = MODEL_PATH.with_name(f"{MODEL_PATH.stem}_checkpoint.pt")
 
 SCALAR_FEATURES = [
     "mont_mi_z",
@@ -108,9 +110,10 @@ class Autoencoder(nn.Module):
         self.account_embedding = nn.Embedding(account_vocab_size, self.embedding_dim)
         self.unit_embedding = nn.Embedding(unit_vocab_size, self.embedding_dim)
         self.input_dim = self.scalar_dim + (2 * self.embedding_dim)
+        self.output_dim = self.scalar_dim
 
         encoder_dims = [self.input_dim] + layer_dims + [bottleneck_dim]
-        decoder_dims = [bottleneck_dim] + list(reversed(layer_dims)) + [self.input_dim]
+        decoder_dims = [bottleneck_dim] + list(reversed(layer_dims)) + [self.output_dim]
 
         enc_layers: list[nn.Module] = []
         for idx in range(len(encoder_dims) - 1):
@@ -141,7 +144,7 @@ class Autoencoder(nn.Module):
         x_full = self.compose_input(scalar_x, account_idx, unit_idx)
         z = self.encoder(x_full)
         recon = self.decoder(z)
-        return recon, x_full
+        return recon, scalar_x
 
     def forward_dense(self, x_full: torch.Tensor) -> torch.Tensor:
         z = self.encoder(x_full)
@@ -155,7 +158,8 @@ class ReconstructionErrorDenseModel(nn.Module):
 
     def forward(self, x_full: torch.Tensor) -> torch.Tensor:
         recon = self.model.forward_dense(x_full)
-        return ((recon - x_full) ** 2).mean(dim=1, keepdim=True)
+        scalar_target = x_full[:, : self.model.scalar_dim]
+        return ((recon - scalar_target) ** 2).mean(dim=1, keepdim=True)
 
 
 def main() -> None:
@@ -249,7 +253,16 @@ def main() -> None:
             device,
             logger,
         )
-        _log_step(8, "treinar autoencoder", step_start, f"epochs={len(train_history)}")
+        _log_step(
+            8,
+            "treinar autoencoder",
+            step_start,
+            (
+                f"epochs_ran={train_history['epochs_ran']}; "
+                f"best_epoch={train_history['best_epoch']}; "
+                f"best_val_loss={train_history['best_val_loss']:.6f}"
+            ),
+        )
         pbar.update(1)
 
         step_start = datetime.now()
@@ -294,9 +307,7 @@ def main() -> None:
         _log_step(11, "enriquecer referencias iqr", step_start, f"registros_saida={len(result_df)}")
         pbar.update(1)
 
-        dense_feature_names = scalar_feature_names + [f"no_conta_5d_emb_{i}" for i in range(EMBEDDING_DIM)] + [
-            f"area_depto_emb_{i}" for i in range(EMBEDDING_DIM)
-        ]
+        shap_feature_names = list(scalar_feature_names)
 
         step_start = datetime.now()
         if anomaly_count > 0:
@@ -322,21 +333,22 @@ def main() -> None:
                 device,
             )
             shap_values = _compute_shap_values_dense(model, background_np, target_np, cfg.score_batch_size, device)
-            for idx, feature_name in enumerate(dense_feature_names):
+            shap_values = shap_values[:, : len(shap_feature_names)]
+            for idx, feature_name in enumerate(shap_feature_names):
                 result_df[f"shap_{feature_name}"] = shap_values[:, idx]
         else:
-            for feature_name in dense_feature_names:
+            for feature_name in shap_feature_names:
                 result_df[f"shap_{feature_name}"] = pd.Series(dtype="float32")
-        _log_step(12, "gerar explicabilidade shap", step_start, f"features_shap={len(dense_feature_names)}; atipicos={anomaly_count}")
+        _log_step(12, "gerar explicabilidade shap", step_start, f"features_shap={len(shap_feature_names)}; atipicos={anomaly_count}")
         pbar.update(1)
 
-        ordered_columns = OUTPUT_BASE_COLUMNS + [f"shap_{name}" for name in dense_feature_names]
+        ordered_columns = OUTPUT_BASE_COLUMNS + [f"shap_{name}" for name in shap_feature_names]
         result_df = result_df.loc[:, [col for col in ordered_columns if col in result_df.columns]].copy()
 
         step_start = datetime.now()
-        _save_embedding_dict(DICT_ACCOUNT_PATH, "no_conta_5d", account_vocab, model.account_embedding.weight.detach().cpu().numpy())
-        _save_embedding_dict(DICT_UNIT_PATH, "area_depto", unit_vocab, model.unit_embedding.weight.detach().cpu().numpy())
-        _persist_model(model, dense_feature_names, threshold, cfg, train_history, warm_start_info)
+        _save_embedding_dict(DICT_ACCOUNT_AUTOENCODER_PATH, "no_conta_5d", account_vocab, model.account_embedding.weight.detach().cpu().numpy())
+        _save_embedding_dict(DICT_UNIT_AUTOENCODER_PATH, "area_depto", unit_vocab, model.unit_embedding.weight.detach().cpu().numpy())
+        _persist_model(model, shap_feature_names, threshold, cfg, train_history, warm_start_info)
         _save_outputs(result_df)
         _log_step(13, "persistir artefatos e saidas", step_start, f"parquet_registros={len(result_df)}")
         pbar.update(1)
@@ -345,8 +357,8 @@ def main() -> None:
     print(f"Parquet salvo: {OUTPUT_PARQUET_PATH}")
     print(f"Modelo salvo: {MODEL_PATH}")
     print(f"Metadados salvos: {MODEL_META_PATH}")
-    print(f"Dict account salvo: {DICT_ACCOUNT_PATH}")
-    print(f"Dict unit salvo: {DICT_UNIT_PATH}")
+    print(f"Dict account salvo: {DICT_ACCOUNT_AUTOENCODER_PATH}")
+    print(f"Dict unit salvo: {DICT_UNIT_AUTOENCODER_PATH}")
     print(f"Total de registros atipicos: {len(result_df):,}")
 
 
@@ -509,6 +521,62 @@ def _train_autoencoder(
     device: torch.device,
     logger: Any,
 ) -> dict[str, Any]:
+    def _capture_rng_state() -> dict[str, Any]:
+        return {
+            "python_random_state": random.getstate(),
+            "numpy_random_state": np.random.get_state(),
+            "torch_random_state": torch.get_rng_state(),
+            "torch_cuda_random_state_all": torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None,
+        }
+
+    def _restore_rng_state(rng_state: dict[str, Any] | None) -> None:
+        if not rng_state:
+            return
+        python_state = rng_state.get("python_random_state")
+        numpy_state = rng_state.get("numpy_random_state")
+        torch_state = rng_state.get("torch_random_state")
+        torch_cuda_state_all = rng_state.get("torch_cuda_random_state_all")
+        if python_state is not None:
+            random.setstate(python_state)
+        if numpy_state is not None:
+            np.random.set_state(numpy_state)
+        if torch_state is not None:
+            torch.set_rng_state(torch_state)
+        if torch_cuda_state_all is not None and torch.cuda.is_available():
+            torch.cuda.set_rng_state_all(torch_cuda_state_all)
+
+    def _save_checkpoint(
+        epoch_idx: int,
+        best_val_loss: float,
+        best_epoch_idx: int,
+        patience: int,
+        history_state: list[dict[str, float]],
+        best_model_state: dict[str, torch.Tensor] | None,
+    ) -> None:
+        checkpoint_payload = {
+            "created_at": datetime.now().isoformat(timespec="seconds"),
+            "checkpoint_version": 1,
+            "epoch": int(epoch_idx),
+            "epochs_target": int(cfg.epochs),
+            "best_val_loss": float(best_val_loss),
+            "best_epoch": int(best_epoch_idx),
+            "patience_counter": int(patience),
+            "model_state_dict": model.state_dict(),
+            "optimizer_state_dict": optimizer.state_dict(),
+            "scheduler_state_dict": scheduler.state_dict(),
+            "best_state_dict": best_model_state,
+            "history": history_state,
+            "config": asdict(cfg),
+            "device": str(device),
+            "train_rows": int(len(train_scalar)),
+            "val_rows": int(len(val_scalar)),
+            "rng_state": _capture_rng_state(),
+        }
+        CHECKPOINT_PATH.parent.mkdir(parents=True, exist_ok=True)
+        temp_checkpoint_path = CHECKPOINT_PATH.with_suffix(CHECKPOINT_PATH.suffix + ".tmp")
+        torch.save(checkpoint_payload, temp_checkpoint_path)
+        os.replace(temp_checkpoint_path, CHECKPOINT_PATH)
+
     optimizer = AdamW(model.parameters(), lr=cfg.learning_rate, weight_decay=cfg.weight_decay)
     scheduler = ReduceLROnPlateau(
         optimizer,
@@ -544,8 +612,40 @@ def _train_autoencoder(
     best_state = None
     patience_counter = 0
     history: list[dict[str, float]] = []
+    start_epoch = 0
 
-    epoch_bar = tqdm(range(cfg.epochs), desc="Treinando autoencoder", unit="epoca")
+    if CHECKPOINT_PATH.exists():
+        try:
+            checkpoint = torch.load(CHECKPOINT_PATH, map_location="cpu")
+            model_state_dict = checkpoint.get("model_state_dict")
+            optimizer_state_dict = checkpoint.get("optimizer_state_dict")
+            scheduler_state_dict = checkpoint.get("scheduler_state_dict")
+            if model_state_dict is not None and optimizer_state_dict is not None and scheduler_state_dict is not None:
+                model.load_state_dict(model_state_dict)
+                optimizer.load_state_dict(optimizer_state_dict)
+                scheduler.load_state_dict(scheduler_state_dict)
+                last_epoch = int(checkpoint.get("epoch", -1))
+                start_epoch = max(0, last_epoch + 1)
+                best_val = float(checkpoint.get("best_val_loss", float("inf")))
+                best_epoch = int(checkpoint.get("best_epoch", 0))
+                best_state = checkpoint.get("best_state_dict")
+                patience_counter = int(checkpoint.get("patience_counter", 0))
+                history = list(checkpoint.get("history", []))
+                _restore_rng_state(checkpoint.get("rng_state"))
+                if start_epoch < cfg.epochs:
+                    print(f"Checkpoint carregado de {CHECKPOINT_PATH}. Retomando na epoca {start_epoch + 1}/{cfg.epochs}.")
+                else:
+                    print(f"Checkpoint carregado de {CHECKPOINT_PATH}. Treino ja concluiu {start_epoch} epocas alvo.")
+        except Exception as exc:
+            print(f"Falha ao carregar checkpoint {CHECKPOINT_PATH}: {exc}. Iniciando treino do zero.")
+            start_epoch = 0
+            best_val = float("inf")
+            best_epoch = 0
+            best_state = None
+            patience_counter = 0
+            history = []
+
+    epoch_bar = tqdm(range(start_epoch, cfg.epochs), desc="Treinando autoencoder", unit="epoca")
     for epoch in epoch_bar:
         epoch_start = datetime.now()
         model.train()
@@ -564,13 +664,13 @@ def _train_autoencoder(
             unit_idx = unit_idx.to(device)
 
             optimizer.zero_grad(set_to_none=True)
-            recon, target = model(scalar_x, account_idx, unit_idx)
             if cfg.noise_resample_each_epoch and cfg.noise_fraction_train > 0 and cfg.noise_std > 0:
-                target_in = _apply_noise_on_batch(target, cfg.noise_fraction_train, cfg.noise_std)
-                recon = model.forward_dense(target_in)
-                loss = criterion(recon, target)
+                noisy_scalar = _apply_noise_on_batch(scalar_x, cfg.noise_fraction_train, cfg.noise_std)
+                recon, clean_target = model(noisy_scalar, account_idx, unit_idx)
+                loss = criterion(recon, clean_target)
             else:
-                loss = criterion(recon, target)
+                recon, clean_target = model(scalar_x, account_idx, unit_idx)
+                loss = criterion(recon, clean_target)
 
             if not torch.isfinite(loss):
                 continue
@@ -632,11 +732,26 @@ def _train_autoencoder(
         else:
             patience_counter += 1
 
+        _save_checkpoint(
+            epoch_idx=epoch,
+            best_val_loss=best_val,
+            best_epoch_idx=best_epoch,
+            patience=patience_counter,
+            history_state=history,
+            best_model_state=best_state,
+        )
+
         if patience_counter >= cfg.early_stopping_patience:
             break
 
     if best_state is not None:
         model.load_state_dict(best_state)
+
+    if CHECKPOINT_PATH.exists():
+        try:
+            CHECKPOINT_PATH.unlink()
+        except OSError as exc:
+            print(f"Aviso: nao foi possivel remover checkpoint {CHECKPOINT_PATH}: {exc}")
 
     return {
         "best_val_loss": float(best_val),
@@ -876,8 +991,8 @@ def _persist_model(
         "output_files": {
             "model": str(MODEL_PATH),
             "meta": str(MODEL_META_PATH),
-            "dict_account": str(DICT_ACCOUNT_PATH),
-            "dict_unit": str(DICT_UNIT_PATH),
+            "dict_account": str(DICT_ACCOUNT_AUTOENCODER_PATH),
+            "dict_unit": str(DICT_UNIT_AUTOENCODER_PATH),
             "csv": str(OUTPUT_CSV_PATH),
             "parquet": str(OUTPUT_PARQUET_PATH),
         },

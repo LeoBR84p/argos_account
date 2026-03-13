@@ -21,8 +21,14 @@ PANEL_SCORE_PATH = PROCESSED_DIR / "painel_score.parquet"
 # Shared dictionaries/config artifacts
 DICT_IQR_PATH = MODELS_DIR / "dict_iqr.json"
 RULER_PATH = MODELS_DIR / "ruler.json"
-DICT_ACCOUNT_PATH = MODELS_DIR / "dict_account.json"
-DICT_UNIT_PATH = MODELS_DIR / "dict_unit.json"
+DICT_ACCOUNT_AUTOENCODER_PATH = MODELS_DIR / "dict_account_autoencoder.json"
+DICT_UNIT_AUTOENCODER_PATH = MODELS_DIR / "dict_unit_autoencoder.json"
+DICT_ACCOUNT_TCN_AUTOENCODER_PATH = MODELS_DIR / "dict_account_tcnautoencoder.json"
+DICT_UNIT_TCN_AUTOENCODER_PATH = MODELS_DIR / "dict_unit_tcnautoencoder.json"
+
+# Backward-compatible aliases (pointing to autoencoder dictionaries)
+DICT_ACCOUNT_PATH = DICT_ACCOUNT_AUTOENCODER_PATH
+DICT_UNIT_PATH = DICT_UNIT_AUTOENCODER_PATH
 
 # Autoencoder artifacts
 AUTOENCODER_MODEL_PATH = MODELS_DIR / "autoencoder.pt"

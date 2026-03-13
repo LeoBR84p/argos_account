@@ -66,7 +66,7 @@ ISOFOR_FEATURE_COLUMNS = [
 # shared tokens and numeric guards
 OOV_TOKEN = "OOV"
 AUTO_TOKEN = "AUTO"
-EMBEDDING_DIM = 15
+EMBEDDING_DIM = 10
 FEATURE_ABS_CLIP = 1_000_000.0
 
 # Benford - Critérios de Nigrini
@@ -97,9 +97,9 @@ class AutoencoderConfig:
     # Runtime
     device: str = "cpu"
     random_state: int = 67
-    input_dim: int = 32
+    input_dim: int = 25
     score_batch_size: int = 32768
-    shap_sample: int = 300
+    shap_sample: int = 200
     train_num_workers: int = 4
     batch_progress: bool = False
     log_epoch_metrics: bool = True
@@ -109,20 +109,20 @@ class AutoencoderConfig:
     strict_warm_start: bool = False
 
     # Training
-    batch_size: int = 16384
+    batch_size: int = 4096
     noise_std: float = 0.05
-    noise_fraction_train: float = 0.02
+    noise_fraction_train: float = 0.1
     noise_resample_each_epoch: bool = True
-    dropout_rate: float = 0.15
-    learning_rate: float = 3e-3
-    weight_decay: float = 1e-4
+    dropout_rate: float = 0.20
+    learning_rate: float = 1e-3
+    weight_decay: float = 5e-4
     scheduler_factor: float = 0.05
     scheduler_patience: int = 7
     early_stopping_patience: int = 10
     epochs: int = 100
 
-    # Architecture: 32 -> 16 -> 8 -> 4 <- 8 <- 16 <- 32
-    layer_dims: List[int] = field(default_factory=lambda: [32, 16, 8])
+    # Architecture: INPUT_DIM -> 16 -> 8 -> 4 <- 8 <- 16 <- INPUT_DIM
+    layer_dims: List[int] = field(default_factory=lambda: [16, 8])
     bottleneck_dim: int = 4
 
     # Output
@@ -143,18 +143,18 @@ class TcnAutoencoderConfig:
     batch_progress: bool = AUTOENCODER_CONFIG.batch_progress
     log_epoch_metrics: bool = AUTOENCODER_CONFIG.log_epoch_metrics
 
-    # TCN Parameters (v2 Otimizado)
-    sequence_length: int = 30
-    bottleneck_channels: int = 16
+    # TCN Parameters
+    sequence_length: int = 24
+    bottleneck_channels: int = 12
     bottleneck_time: int = 5
     dropout: float = 0.10
     kernel_size: int = 3
 
     # Training
-    batch_size: int = 2048
-    epochs: int = 150
-    learning_rate: float = 5e-4
-    patience: int = 15
+    batch_size: int = 3072
+    epochs: int = 80
+    learning_rate: float = 7e-4
+    patience: int = 6
     weight_decay: float = 0.0
     gradient_clip: float = 1.0
 

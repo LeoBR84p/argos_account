@@ -29,9 +29,9 @@ from config import (
 )
 from helpers import get_general_logger, log_execution_event
 from paths import (
-    DICT_ACCOUNT_PATH,
+    DICT_ACCOUNT_AUTOENCODER_PATH,
     DICT_IQR_PATH,
-    DICT_UNIT_PATH,
+    DICT_UNIT_AUTOENCODER_PATH,
     ISOFOREST_META_PATH,
     ISOFOREST_MODEL_PATH,
     ISOFOREST_OUTPUT_CSV_PATH,
@@ -100,7 +100,7 @@ def main() -> None:
 
     Estrategia alinhada ao autoencoder:
     - usa log1p_var_median_3m
-    - usa embeddings salvos em dict_account.json/dict_unit.json
+    - usa embeddings salvos em dict_account_autoencoder.json/dict_unit_autoencoder.json
     - considera area_depto vazio/nan como AUTO
     - sem match mapeia para OOV
     """
@@ -134,8 +134,8 @@ def main() -> None:
         pbar.update(1)
 
         step_start = datetime.now()
-        account_dict = _load_embedding_dictionary(DICT_ACCOUNT_PATH, "no_conta_5d")
-        unit_dict = _load_embedding_dictionary(DICT_UNIT_PATH, "area_depto")
+        account_dict = _load_embedding_dictionary(DICT_ACCOUNT_AUTOENCODER_PATH, "no_conta_5d")
+        unit_dict = _load_embedding_dictionary(DICT_UNIT_AUTOENCODER_PATH, "area_depto")
         embedding_meta = {
             "account_dim": int(account_dict["embedding_dim"]),
             "unit_dim": int(unit_dict["embedding_dim"]),
@@ -217,7 +217,7 @@ def main() -> None:
 
 
 def _load_panels() -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
-    for path in [TRAIN_PATH, TEST_PATH, SCORE_PATH, DICT_IQR_PATH, DICT_ACCOUNT_PATH, DICT_UNIT_PATH]:
+    for path in [TRAIN_PATH, TEST_PATH, SCORE_PATH, DICT_IQR_PATH, DICT_ACCOUNT_AUTOENCODER_PATH, DICT_UNIT_AUTOENCODER_PATH]:
         if not path.exists():
             raise FileNotFoundError(f"Arquivo nao encontrado: {path}")
 
@@ -541,8 +541,8 @@ def _persist_model(
         "category_features": CATEGORY_FEATURES,
         "embedding_sizes": embedding_sizes,
         "embedding_source": {
-            "dict_account": str(DICT_ACCOUNT_PATH),
-            "dict_unit": str(DICT_UNIT_PATH),
+            "dict_account": str(DICT_ACCOUNT_AUTOENCODER_PATH),
+            "dict_unit": str(DICT_UNIT_AUTOENCODER_PATH),
             "account_dim": embedding_meta["account_dim"],
             "unit_dim": embedding_meta["unit_dim"],
         },
@@ -568,8 +568,8 @@ def _persist_model(
             "test": str(TEST_PATH),
             "score": str(SCORE_PATH),
             "dict_iqr": str(DICT_IQR_PATH),
-            "dict_account": str(DICT_ACCOUNT_PATH),
-            "dict_unit": str(DICT_UNIT_PATH),
+            "dict_account": str(DICT_ACCOUNT_AUTOENCODER_PATH),
+            "dict_unit": str(DICT_UNIT_AUTOENCODER_PATH),
         },
         "output_files": {
             "model": str(MODEL_PATH),

@@ -399,7 +399,7 @@ def build_train(df: pd.DataFrame, dias_lookup: pd.DataFrame, var_3m_lookup: pd.D
 
     grouped = train_df.groupby("no_conta_1d", sort=True)
     for no_conta_1d, grp in grouped:
-        grp = grp.copy()
+        grp = grp.sample(frac=1.0, random_state=67).reset_index(drop=True)
         grp_n = len(grp)
         grp_test_size = int(grp_n * ratio)
         if grp_test_size <= 0 and grp_n > 1:
@@ -420,8 +420,8 @@ def build_train(df: pd.DataFrame, dias_lookup: pd.DataFrame, var_3m_lookup: pd.D
             f"Split no_conta_1d={no_conta_1d}: total={grp_n:,}  treino={len(grp_train):,}  teste={len(grp_test):,}"
         )
 
-    train_split_df = pd.concat(train_parts, axis=0).sort_index()
-    test_split_df = pd.concat(test_parts, axis=0).sort_index()
+    train_split_df = pd.concat(train_parts, axis=0, ignore_index=True)
+    test_split_df = pd.concat(test_parts, axis=0, ignore_index=True)
     train_split_df = train_split_df.drop(columns=["no_conta_1d"], errors="ignore")
     test_split_df = test_split_df.drop(columns=["no_conta_1d"], errors="ignore")
 
