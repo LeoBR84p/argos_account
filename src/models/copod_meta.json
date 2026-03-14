@@ -1,0 +1,112 @@
+{
+  "model_type": "COPOD",
+  "created_at": "2026-03-14T13:47:02",
+  "input_files": {
+    "train": "C:\\projetos\\contabil\\input\\processed\\painel_train.parquet",
+    "test": "C:\\projetos\\contabil\\input\\processed\\painel_test.parquet",
+    "score": "C:\\projetos\\contabil\\input\\processed\\painel_score.parquet",
+    "dict_iqr": "C:\\projetos\\contabil\\src\\models\\dict_iqr.json"
+  },
+  "output_files": {
+    "model": "C:\\projetos\\contabil\\src\\models\\copod.joblib",
+    "meta": "C:\\projetos\\contabil\\src\\models\\copod_meta.json",
+    "csv": "C:\\projetos\\contabil\\output\\copod.csv",
+    "parquet": "C:\\projetos\\contabil\\output\\copod.parquet"
+  },
+  "parameters": {
+    "contamination": 0.0025,
+    "n_jobs": -1,
+    "training_rows_cap": 1000000,
+    "zero_variance_epsilon": 1e-12,
+    "threshold_degree": 13.56796341662897
+  },
+  "scoring_mode": "full_batch",
+  "n_jobs": -1,
+  "n_jobs_effective": -1,
+  "n_jobs_regulatory_rationale": "COPOD_N_JOBS=-1 para consistencia operacional e performance; classificacao final usa threshold_train_model para auditabilidade",
+  "pyod_version": "2.0.7",
+  "configured_features": [
+    "mont_mi_z",
+    "tipo_doc_hot",
+    "sin_data",
+    "cos_data",
+    "dias_ultimo",
+    "e_primeiro",
+    "log1p_var_median_3m"
+  ],
+  "configured_features_count": 7,
+  "feature_inclusion_rationale": {
+    "sin_data": "par circular com cos_data - dependencia modelada por copula",
+    "cos_data": "par circular com sin_data - dependencia modelada por copula",
+    "e_primeiro": "raridade estrutural menos problematica no COPOD - modelo pontua combinacoes"
+  },
+  "active_features": [
+    "mont_mi_z",
+    "tipo_doc_hot",
+    "sin_data",
+    "cos_data",
+    "dias_ultimo",
+    "e_primeiro",
+    "log1p_var_median_3m"
+  ],
+  "active_features_count": 7,
+  "excluded_features": [],
+  "active_mask": [
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true
+  ],
+  "feature_variances": {
+    "mont_mi_z": 1.0019852045959237,
+    "tipo_doc_hot": 0.00659591040006984,
+    "sin_data": 0.49895739169149383,
+    "cos_data": 0.48415069515441944,
+    "dias_ultimo": 1.793847323220405,
+    "e_primeiro": 5.7996636000385276e-05,
+    "log1p_var_median_3m": 39.26363218769107
+  },
+  "features_dropped_constant": [],
+  "threshold_train_model": 13.56796341662897,
+  "threshold_test_calibrated": 13.622970128303855,
+  "threshold_delta_abs": 0.05500671167488491,
+  "threshold_delta_rel": 0.0040541612610385126,
+  "threshold_stability_warning": false,
+  "training_rows": 17438658,
+  "training_rows_fit": 1000000,
+  "train_rows_after_downsampling": 1000000,
+  "score_rows": 2509267,
+  "anomaly_rows": 10019,
+  "drift_stats_all": {
+    "count": 2509267.0,
+    "mean": 4.82838152352313,
+    "std": 1.7316940875160127,
+    "p50": 4.4233078956604,
+    "p90": 6.827405166625976,
+    "p95": 8.112275123596186,
+    "p99": 11.076008872985838,
+    "max": 30.568363189697266
+  },
+  "drift_stats_anomalies": {
+    "count": 10019.0,
+    "mean": 15.662145630615369,
+    "std": 1.8539406589122789,
+    "p50": 15.190790176391602,
+    "p90": 18.062217712402344,
+    "p95": 19.177077484130862,
+    "p99": 22.1920684814453,
+    "max": 30.568363189697266
+  },
+  "training_period": {
+    "start": "2024-01-01",
+    "end": "2025-09-30"
+  },
+  "fit_sampling": "estratificado proporcional por periodo (YYYY-MM) e no_conta_1d",
+  "feature_selection": "exclui colunas com variancia nula ou nao finita antes do fit e do score",
+  "reference_stats_source": "dict_iqr.json com fallback para no_conta_1d e media/mediana global do treino",
+  "anomaly_degree_def": "decision_function output - maior = mais anomalo",
+  "output_filter": "apenas registros com atipico = 1"
+}

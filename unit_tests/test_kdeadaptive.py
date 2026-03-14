@@ -1,0 +1,171 @@
+import json
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+import numpy as np
+import pandas as pd
+
+ROOT = Path(__file__).resolve().parents[1]
+SRC = ROOT / "src"
+if str(SRC) not in sys.path:
+    sys.path.insert(0, str(SRC))
+
+import _kdeadaptive as kde
+
+
+class TestKDEAdaptive(unittest.TestCase):
+    def test_score_adaptive_kde_returns_finite_values(self):
+        """Verifica estabilidade numerica do score adaptativo (sem nan/-inf) para entradas normais."""
+        X_train = np.array([[0.0, 0.0], [1.0, 1.0], [0.5, 0.5]], dtype=np.float64)
+        X_new = np.array([[0.1, 0.2], [0.8, 0.9]], dtype=np.float64)
+        h_local = np.array([0.5, 0.6, 0.7], dtype=np.float64)
+        log_density = kde._score_adaptive_kde(X_new, X_train, h_local)
+        self.assertEqual(log_density.shape[0], 2)
+        self.assertTrue(np.all(np.isfinite(log_density)))
+
+    def test_fit_kde_account_handles_zero_variance_scale(self):
+        """Verifica que variancia zero por feature usa scale=1.0 sem quebrar o fit."""
+        X = np.array(
+            [
+                [5.0, 10.0, 2.0],
+                [5.0, 11.0, 2.0],
+                [5.0, 12.0, 2.0],
+            ],
+            dtype=np.float64,
+        )
+        _, h_local, _, scaler_scale, h_global = kde._fit_kde_account(X, alpha=0.5, h_clip_min=0.1, h_clip_max=10.0)
+        self.assertEqual(float(scaler_scale[0]), 1.0)
+        self.assertEqual(float(scaler_scale[2]), 1.0)
+        self.assertTrue(np.all(np.isfinite(h_local)))
+        self.assertGreaterEqual(float(h_global), kde.KDEADAPTIVE_H_GLOBAL_MIN)
+        self.assertGreaterEqual(float(np.min(h_local)), kde.KDEADAPTIVE_H_GLOBAL_MIN)
+
+    def test_build_score_groups_new_account_uses_fallback_with_valid_score(self):
+        """Verifica conta nova com fallback global e score valido (nao NaN)."""
+        df = pd.DataFrame(
+            {
+                "no_conta_5d": ["99999", "99999"],
+                "area_depto": ["NOVO", "NOVO"],
+                "data_lancto": pd.to_datetime(["2025-10-01", "2025-10-02"]),
+                "sign": ["positive", "positive"],
+                "mont_mi_z": [0.1, 0.2],
+                "log1p_var_median_3m": [0.3, 0.1],
+                "dias_ultimo": [10.0, 11.0],
+                "sin_data": [0.5, 0.6],
+                "cos_data": [0.8, 0.7],
+            }
+        )
+        global_kde = {
+            "X_train_scaled": np.array([[0.0, 0.0, 0.0, 0.0, 0.0], [1.0, 1.0, 1.0, 1.0, 1.0]], dtype=np.float64),
+            "h_local": np.array([0.5, 0.5], dtype=np.float64),
+            "scaler_mean": np.zeros((5,), dtype=np.float64),
+            "scaler_scale": np.ones((5,), dtype=np.float64),
+            "n_train": 2,
+            "h_global": 0.5,
+        }
+        out = kde._build_score_groups(df, kde_models={}, global_kde=global_kde, threshold=1.0, threshold_global=1.0)
+        self.assertEqual(len(out), 1)
+        self.assertTrue(bool(out.iloc[0]["is_new_account"]))
+        self.assertTrue(bool(out.iloc[0]["is_fallback"]))
+        self.assertFalse(np.isnan(float(out.iloc[0]["score_raw"])))
+        self.assertFalse(np.isnan(float(out.iloc[0]["atipico_degree"])))
+
+    def test_atipico_rule_from_degree(self):
+        """Verifica criterio: atipico=1 quando atipico_degree>1.0."""
+        df = pd.DataFrame(
+            {
+                "no_conta_5d": ["10000", "20000"],
+                "area_depto": ["ADM", "FIN"],
+                "data_lancto": pd.to_datetime(["2025-10-01", "2025-10-01"]),
+                "sign": ["positive", "positive"],
+                "mont_mi_z": [0.0, 2.0],
+                "log1p_var_median_3m": [0.0, 2.0],
+                "dias_ultimo": [0.0, 2.0],
+                "sin_data": [0.0, 0.9],
+                "cos_data": [1.0, -0.9],
+            }
+        )
+        model_entry = {
+            "X_train_scaled": np.array([[0.0, 0.0, 0.0, 0.0, 1.0]], dtype=np.float64),
+            "h_local": np.array([0.2], dtype=np.float64),
+            "scaler_mean": np.zeros((5,), dtype=np.float64),
+            "scaler_scale": np.ones((5,), dtype=np.float64),
+            "n_train": 1,
+            "h_global": 0.2,
+        }
+        kde_models = {
+            "10000|ADM": model_entry,
+            "20000|FIN": model_entry,
+        }
+        out = kde._build_score_groups(df, kde_models=kde_models, global_kde=model_entry, threshold=0.3, threshold_global=0.3)
+        self.assertEqual(len(out), 2)
+        self.assertEqual(int(out.loc[out["no_conta_5d"] == "10000", "atipico"].iloc[0]), 0)
+        self.assertEqual(int(out.loc[out["no_conta_5d"] == "20000", "atipico"].iloc[0]), 1)
+
+    def test_group_score_propagation_merge_integrity(self):
+        """Verifica propagacao por grupo e integridade de cardinalidade no merge."""
+        score_df = pd.DataFrame(
+            {
+                "id": ["1", "2", "3"],
+                "no_conta_5d": ["12345", "12345", "99999"],
+                "area_depto": ["ADM", "ADM", "FIN"],
+            }
+        )
+        groups = pd.DataFrame(
+            {
+                "no_conta_5d": ["12345", "99999"],
+                "area_depto": ["ADM", "FIN"],
+                "atipico": [1, 0],
+                "atipico_degree": [2.2, 0.1],
+            }
+        )
+        merged = score_df.merge(groups, on=["no_conta_5d", "area_depto"], how="left", validate="many_to_one")
+        self.assertEqual(len(merged), len(score_df))
+        vals = merged.loc[merged["no_conta_5d"] == "12345", "atipico_degree"].unique().tolist()
+        self.assertEqual(vals, [2.2])
+
+    def test_persist_model_records_required_meta_fields(self):
+        """Verifica metadados obrigatorios incluindo estabilidade, postprocessing fixo e consistencia de contagens."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            model_path = tmp / "kdeadaptive.joblib"
+            meta_path = tmp / "kdeadaptive_meta.json"
+            with patch("_kdeadaptive.MODELS_DIR", tmp), patch("_kdeadaptive.MODEL_PATH", model_path), patch("_kdeadaptive.MODEL_META_PATH", meta_path):
+                kde._persist_model(
+                    kde_models={"12345|ADM": {"n_train": 10}},
+                    global_kde={"n_train": 50},
+                    feature_names=kde.KDE_FEATURE_COLUMNS,
+                    threshold=1.2,
+                    threshold_global=1.4,
+                    threshold_test_calibrated=1.35,
+                    threshold_delta_abs=0.15,
+                    threshold_delta_rel=0.125,
+                    threshold_stability_warning=True,
+                    n_kde_models_trained=7,
+                    n_kde_models_fallback=3,
+                    score_groups_individual=7,
+                    n_train_distribution={"p25": 10.0, "p50": 20.0, "p75": 30.0, "max": 200.0},
+                    score_groups=10,
+                    score_groups_fallback=3,
+                    score_rows=1000,
+                    score_rows_after_merge=1000,
+                    anomaly_rows=80,
+                    anomaly_groups=9,
+                    train_rows_total=12000,
+                    drift_stats_all={"count": 10.0, "p95": 1.8},
+                    drift_stats_anomalies={"count": 9.0, "p95": 2.6},
+                )
+                with open(meta_path, "r", encoding="utf-8") as fp:
+                    meta = json.load(fp)
+                self.assertEqual(meta["model_type"], "KDEAdaptive")
+                self.assertTrue(bool(meta["threshold_stability_warning"]))
+                self.assertEqual(meta["freq_postprocessing"], "nao_aplicavel_kde_nao_usa_predicao_de_frequencias")
+                self.assertEqual(int(meta["n_kde_models_trained"]) + int(meta["n_kde_models_fallback"]), int(meta["score_groups"]))
+                self.assertEqual(int(meta["score_groups_individual"]), 7)
+
+
+if __name__ == "__main__":
+    __import__("helpers").run_logged_unittest_main(module_name=__name__, module_file=__file__)

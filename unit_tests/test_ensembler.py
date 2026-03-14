@@ -44,7 +44,8 @@ class TestEnsembler(unittest.TestCase):
         hbos = self.base.iloc[[0, 1, 2]]
         copod = self.base.iloc[[0, 2]]
         benfordregression = self.base.iloc[[0, 1]]
-        out = ensembler._select_qualified_keys(iqr, iso, lof, ae, tcn, ecod, hbos, copod, benfordregression, min_models=4)
+        kdeadaptive = self.base.iloc[[1, 2]]
+        out = ensembler._select_qualified_keys(iqr, iso, lof, ae, tcn, ecod, hbos, copod, benfordregression, kdeadaptive, min_models=4)
         self.assertEqual(len(out), 3)
         self.assertEqual(set(out["no_doc"].tolist()), {"D1", "D2", "D3"})
 
@@ -186,8 +187,8 @@ class TestEnsembler(unittest.TestCase):
         self.assertEqual(_as_int(row1["x"]), 3)
         self.assertAlmostEqual(_as_float(row1["y"]), 4.0, places=4)
 
-    def test_assemble_output_with_tcn_ecod_hbos_copod_benfordregression(self):
-        """Verifica consolidacao final com flags de TCN, ECOD, HBOS, COPOD e BenfordRegression."""
+    def test_assemble_output_with_tcn_ecod_hbos_copod_benfordregression_kdeadaptive(self):
+        """Verifica consolidacao final com flags de TCN, ECOD, HBOS, COPOD, BenfordRegression e KDEAdaptive."""
         scoped_score_df = pd.DataFrame(
             {
                 "id": ["1", "2"],
@@ -221,6 +222,7 @@ class TestEnsembler(unittest.TestCase):
         hbos_df = pd.DataFrame({"id": ["1"], "atipico": [1], "atipico_degree": [0.6]})
         copod_df = pd.DataFrame({"id": ["1"], "atipico": [1], "atipico_degree": [0.7]})
         benfordregression_df = pd.DataFrame({"id": ["1"], "atipico": [1], "atipico_degree": [0.95]})
+        kdeadaptive_df = pd.DataFrame({"id": ["1"], "atipico": [1], "atipico_degree": [1.25]})
         mapping = ensembler._build_tcn_shap_mapping(tcn_df)
         out = ensembler._assemble_output(
             scoped_score_df=scoped_score_df,
@@ -233,6 +235,7 @@ class TestEnsembler(unittest.TestCase):
             hbos_df=hbos_df,
             copod_df=copod_df,
             benfordregression_df=benfordregression_df,
+            kdeadaptive_df=kdeadaptive_df,
             shap_columns=["shap_mont_mi_z"],
             tcn_shap_mapping=mapping,
         )
@@ -243,6 +246,7 @@ class TestEnsembler(unittest.TestCase):
         self.assertEqual(_as_int(row["atipico_hbos"]), 1)
         self.assertEqual(_as_int(row["atipico_copod"]), 1)
         self.assertEqual(_as_int(row["atipico_benfordregression"]), 1)
+        self.assertEqual(_as_int(row["atipico_kdeadaptive"]), 1)
         self.assertEqual(_as_int(row["shap_tcn_peak_timestep"]), 3)
         self.assertAlmostEqual(_as_float(row["shap_tcn_mont_mi_z"]), 0.15, places=4)
 
@@ -261,6 +265,14 @@ class TestEnsembler(unittest.TestCase):
         out = ensembler._build_benfordregression_features(pd.DataFrame({"id": ["1"], "atipico_degree": [2.1]}))
         self.assertEqual(_as_int(out.loc[0, "atipico_benfordregression"]), 1)
         self.assertAlmostEqual(_as_float(out.loc[0, "atipico_degree_benfordregression"]), 2.1, places=4)
+
+    def test_build_kdeadaptive_features(self):
+        """Verifica construcao de features do KDEAdaptive para casos vazio e valido."""
+        empty = ensembler._build_kdeadaptive_features(pd.DataFrame())
+        self.assertIn("atipico_kdeadaptive", empty.columns)
+        out = ensembler._build_kdeadaptive_features(pd.DataFrame({"id": ["1"], "atipico_degree": [1.7]}))
+        self.assertEqual(_as_int(out.loc[0, "atipico_kdeadaptive"]), 1)
+        self.assertAlmostEqual(_as_float(out.loc[0, "atipico_degree_kdeadaptive"]), 1.7, places=4)
 
     def test_format_brl_number(self):
         """Verifica formatacao BRL para positivos, negativos, zero e NaN."""

@@ -27,6 +27,8 @@ class TestPaths(unittest.TestCase):
         self.assertIsInstance(paths.COPOD_OUTPUT_PARQUET_PATH, Path)
         self.assertIsInstance(paths.BENFORDREGRESSION_MODEL_PATH, Path)
         self.assertIsInstance(paths.BENFORDREGRESSION_OUTPUT_PARQUET_PATH, Path)
+        self.assertIsInstance(paths.KDEADAPTIVE_MODEL_PATH, Path)
+        self.assertIsInstance(paths.KDEADAPTIVE_OUTPUT_PARQUET_PATH, Path)
 
 
 if __name__ == "__main__":

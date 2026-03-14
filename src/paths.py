@@ -78,6 +78,12 @@ BENFORDREGRESSION_META_PATH = MODELS_DIR / "benfordregression_meta.json"
 BENFORDREGRESSION_OUTPUT_CSV_PATH = OUTPUT_DIR / "benfordregression.csv"
 BENFORDREGRESSION_OUTPUT_PARQUET_PATH = OUTPUT_DIR / "benfordregression.parquet"
 
+# KDEAdaptive artifacts
+KDEADAPTIVE_MODEL_PATH = MODELS_DIR / "kdeadaptive.joblib"
+KDEADAPTIVE_META_PATH = MODELS_DIR / "kdeadaptive_meta.json"
+KDEADAPTIVE_OUTPUT_CSV_PATH = OUTPUT_DIR / "kdeadaptive.csv"
+KDEADAPTIVE_OUTPUT_PARQUET_PATH = OUTPUT_DIR / "kdeadaptive.parquet"
+
 # Benford artifacts
 BENFORD_OUTPUT_CSV_PATH = OUTPUT_DIR / "benford.csv"
 BENFORD_OUTPUT_PARQUET_PATH = OUTPUT_DIR / "benford.parquet"

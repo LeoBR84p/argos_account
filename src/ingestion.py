@@ -223,8 +223,7 @@ def read_sqlite(
                 if writer is None:
                     fixed_schema = upgrade_dict_indices(table.schema)
                     writer = pq.ParquetWriter(out_path, fixed_schema,
-                                              compression="brotli",
-                                              compression_level=11)
+                                              compression="zstd")
                 # Garante schema idêntico ao do arquivo (cast tipos compatíveis)
                 table = table.cast(fixed_schema)
                 writer.write_table(table)

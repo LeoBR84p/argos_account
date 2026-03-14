@@ -55,6 +55,19 @@ class TestConfig(unittest.TestCase):
         self.assertGreater(config.BENFORDREGRESSION_THRESHOLD_STABILITY_ALERT, 0.0)
         self.assertFalse(hasattr(config, "BENFORDREGRESSION_SCORE_BATCH_SIZE"))
 
+    def test_kdeadaptive_config(self):
+        """Verifica parametros basicos do KDEAdaptive e contrato sem score em batches."""
+        self.assertGreater(config.KDEADAPTIVE_MIN_LANCAMENTOS, 0)
+        self.assertGreater(config.KDEADAPTIVE_TRAIN_CAP_PER_ACCOUNT, 0)
+        self.assertGreater(config.KDEADAPTIVE_GLOBAL_TRAIN_CAP, 0)
+        self.assertGreater(config.KDEADAPTIVE_ALPHA, 0.0)
+        self.assertGreater(config.KDEADAPTIVE_H_CLIP_MAX, config.KDEADAPTIVE_H_CLIP_MIN)
+        self.assertGreater(config.KDEADAPTIVE_H_GLOBAL_MIN, 0.0)
+        self.assertGreater(config.KDEADAPTIVE_SCALE_EPSILON, 0.0)
+        self.assertGreater(config.KDEADAPTIVE_SCORE_CHUNK_SIZE, 0)
+        self.assertGreater(config.KDEADAPTIVE_THRESHOLD_STABILITY_ALERT, 0.0)
+        self.assertFalse(hasattr(config, "KDEADAPTIVE_SCORE_BATCH_SIZE"))
+
 
 if __name__ == "__main__":
     __import__("helpers").run_logged_unittest_main(module_name=__name__, module_file=__file__)

@@ -574,7 +574,7 @@ def _persist_model(
 		},
 		"threshold_degree": threshold_degree,
 	}
-	joblib.dump(payload, MODEL_PATH)
+	joblib.dump(payload, MODEL_PATH, compress="lz4")
 
 	meta = {
 		"model_type": "ECOD",
@@ -634,7 +634,7 @@ def _save_outputs(df: pd.DataFrame) -> None:
 
 def _save_parquet(df: pd.DataFrame, path: Path) -> None:
 	table = pa.Table.from_pandas(df, preserve_index=False)
-	pq.write_table(table, path, compression="brotli", compression_level=11)
+	pq.write_table(table, path, compression="zstd")
 
 
 def _save_csv_brl(df: pd.DataFrame, path: Path) -> None:

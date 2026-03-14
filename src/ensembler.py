@@ -17,6 +17,7 @@ from paths import (
 	HBOS_OUTPUT_PARQUET_PATH,
 	IQR_OUTPUT_PARQUET_PATH,
 	ISOFOREST_OUTPUT_PARQUET_PATH,
+	KDEADAPTIVE_OUTPUT_PARQUET_PATH,
 	LOF_OUTPUT_PARQUET_PATH,
 	OUTPUT_DIR,
 	PANEL_SCORE_PATH,
@@ -46,6 +47,7 @@ FLAG_COLUMNS = [
 	"atipico_hbos",
 	"atipico_copod",
 	"atipico_benfordregression",
+	"atipico_kdeadaptive",
 	"signal",
 ]
 DEGREE_COLUMNS = [
@@ -58,6 +60,7 @@ DEGREE_COLUMNS = [
 	"atipico_degree_hbos",
 	"atipico_degree_copod",
 	"atipico_degree_benfordregression",
+	"atipico_degree_kdeadaptive",
 ]
 IQR_BOUND_COLUMNS = ["upper_bound", "lower_bound"]
 
@@ -92,6 +95,7 @@ def main() -> None:
 	hbos_df = pd.read_parquet(HBOS_OUTPUT_PARQUET_PATH, engine="pyarrow")
 	copod_df = pd.read_parquet(COPOD_OUTPUT_PARQUET_PATH, engine="pyarrow")
 	benfordregression_df = pd.read_parquet(BENFORDREGRESSION_OUTPUT_PARQUET_PATH, engine="pyarrow")
+	kdeadaptive_df = pd.read_parquet(KDEADAPTIVE_OUTPUT_PARQUET_PATH, engine="pyarrow")
 	_log_step(
 		1,
 		"carregar outputs dos modelos",
@@ -105,7 +109,8 @@ def main() -> None:
 			f"ecod={len(ecod_df)}; "
 			f"hbos={len(hbos_df)}; "
 			f"copod={len(copod_df)}; "
-			f"benfordregression={len(benfordregression_df)}"
+			f"benfordregression={len(benfordregression_df)}; "
+			f"kdeadaptive={len(kdeadaptive_df)}"
 		),
 	)
 
@@ -124,6 +129,7 @@ def main() -> None:
 	hbos_df = _prepare_model_frame(hbos_df)
 	copod_df = _prepare_model_frame(copod_df)
 	benfordregression_df = _prepare_model_frame(benfordregression_df)
+	kdeadaptive_df = _prepare_model_frame(kdeadaptive_df)
 	score_df = _prepare_score_frame(score_df)
 	total_score_unique_cases = int(score_df.loc[:, ["emp", "no_doc", "data_lancto"]].drop_duplicates().shape[0])
 	_log_step(3, "normalizar chaves e datas", step_start, "normalizacao_ok")
@@ -139,6 +145,7 @@ def main() -> None:
 		hbos_df,
 		copod_df,
 		benfordregression_df,
+		kdeadaptive_df,
 		ENSEMBLER_MIN_MODELS,
 	)
 	_log_step(
@@ -162,6 +169,7 @@ def main() -> None:
 	hbos_scoped = _filter_by_keys(hbos_df, qualified_keys)
 	copod_scoped = _filter_by_keys(copod_df, qualified_keys)
 	benfordregression_scoped = _filter_by_keys(benfordregression_df, qualified_keys)
+	kdeadaptive_scoped = _filter_by_keys(kdeadaptive_df, qualified_keys)
 
 	shap_columns = sorted([col for col in autoencoder_scoped.columns if col.startswith("shap_")])
 	tcn_shap_mapping = _build_tcn_shap_mapping(tcn_autoencoder_scoped)
@@ -176,6 +184,7 @@ def main() -> None:
 		hbos_df=hbos_scoped,
 		copod_df=copod_scoped,
 		benfordregression_df=benfordregression_scoped,
+		kdeadaptive_df=kdeadaptive_scoped,
 		shap_columns=shap_columns,
 		tcn_shap_mapping=tcn_shap_mapping,
 	)
@@ -214,7 +223,7 @@ def main() -> None:
 	unique_cases = int(consolidated.loc[:, ["emp", "no_doc", "data_lancto"]].drop_duplicates().shape[0])
 	comparison_pct = (float(unique_cases) / float(total_score_unique_cases) * 100.0) if total_score_unique_cases > 0 else 0.0
 	OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
-	consolidated.to_parquet(output_parquet_path, engine="pyarrow", index=False, compression="brotli")
+	consolidated.to_parquet(output_parquet_path, engine="pyarrow", index=False, compression="zstd")
 	_log_step(
 		7,
 		"persistir parquet consolidado",
@@ -261,6 +270,7 @@ def _validate_inputs() -> None:
 		HBOS_OUTPUT_PARQUET_PATH,
 		COPOD_OUTPUT_PARQUET_PATH,
 		BENFORDREGRESSION_OUTPUT_PARQUET_PATH,
+		KDEADAPTIVE_OUTPUT_PARQUET_PATH,
 	]
 	missing = [str(path) for path in required_paths if not path.exists()]
 	if missing:
@@ -312,6 +322,7 @@ def _select_qualified_keys(
 	hbos_df: pd.DataFrame | None,
 	copod_df: pd.DataFrame | None,
 	benfordregression_df: pd.DataFrame | None,
+	kdeadaptive_df: pd.DataFrame | None,
 	min_models: int,
 ) -> pd.DataFrame:
 	key_sources = []
@@ -325,6 +336,7 @@ def _select_qualified_keys(
 		("hbos", hbos_df if hbos_df is not None else pd.DataFrame()),
 		("copod", copod_df if copod_df is not None else pd.DataFrame()),
 		("benfordregression", benfordregression_df if benfordregression_df is not None else pd.DataFrame()),
+		("kdeadaptive", kdeadaptive_df if kdeadaptive_df is not None else pd.DataFrame()),
 	]:
 		model_keys = model_df.loc[:, KEY_COLUMNS].drop_duplicates().copy()
 		model_keys["model"] = model_name
@@ -361,12 +373,13 @@ def _assemble_output(
 	hbos_df: pd.DataFrame,
 	copod_df: pd.DataFrame,
 	benfordregression_df: pd.DataFrame,
+	kdeadaptive_df: pd.DataFrame,
 	tcn_shap_mapping: dict[str, str],
 ) -> pd.DataFrame:
 	output_df = scoped_score_df.loc[:, [col for col in BASE_COLUMNS + SCORE_EXTRA_COLUMNS if col in scoped_score_df.columns]].copy()
 
 	output_df["signal"] = output_df["id"].isin(
-		_collect_signal_ids(iqr_df, isoforest_df, lof_df, autoencoder_df, tcn_autoencoder_df, ecod_df, hbos_df, copod_df, benfordregression_df)
+		_collect_signal_ids(iqr_df, isoforest_df, lof_df, autoencoder_df, tcn_autoencoder_df, ecod_df, hbos_df, copod_df, benfordregression_df, kdeadaptive_df)
 	).astype("int8")
 
 	iqr_features = _build_iqr_features(iqr_df)
@@ -378,6 +391,7 @@ def _assemble_output(
 	hbos_features = _build_hbos_features(hbos_df)
 	copod_features = _build_copod_features(copod_df)
 	benfordregression_features = _build_benfordregression_features(benfordregression_df)
+	kdeadaptive_features = _build_kdeadaptive_features(kdeadaptive_df)
 	avg_median = _build_avg_median_reference(
 		iqr_df,
 		isoforest_df,
@@ -388,6 +402,7 @@ def _assemble_output(
 		hbos_df,
 		copod_df,
 		benfordregression_df,
+		kdeadaptive_df,
 	)
 
 	output_df = output_df.merge(iqr_features, on="id", how="left")
@@ -399,6 +414,7 @@ def _assemble_output(
 	output_df = output_df.merge(hbos_features, on="id", how="left")
 	output_df = output_df.merge(copod_features, on="id", how="left")
 	output_df = output_df.merge(benfordregression_features, on="id", how="left")
+	output_df = output_df.merge(kdeadaptive_features, on="id", how="left")
 	output_df = output_df.merge(avg_median, on="id", how="left")
 
 	tcn_output_columns = list(tcn_shap_mapping.values())
@@ -417,6 +433,7 @@ def _assemble_output(
 		"atipico_hbos",
 		"atipico_copod",
 		"atipico_benfordregression",
+		"atipico_kdeadaptive",
 		"signal",
 	]:
 		if col in output_df.columns:
@@ -444,6 +461,7 @@ def _assemble_output(
 		"atipico_hbos",
 		"atipico_copod",
 		"atipico_benfordregression",
+		"atipico_kdeadaptive",
 		"atipico_degree_iqr",
 		"atipico_degree_isoforest",
 		"atipico_degree_lof",
@@ -453,6 +471,7 @@ def _assemble_output(
 		"atipico_degree_hbos",
 		"atipico_degree_copod",
 		"atipico_degree_benfordregression",
+		"atipico_degree_kdeadaptive",
 		"upper_bound",
 		"lower_bound",
 		"avg",
@@ -620,6 +639,17 @@ def _build_benfordregression_features(df: pd.DataFrame) -> pd.DataFrame:
 	return _collapse_by_id(out)
 
 
+def _build_kdeadaptive_features(df: pd.DataFrame) -> pd.DataFrame:
+	if "atipico" in df.columns:
+		df = df.loc[pd.to_numeric(df["atipico"], errors="coerce") == 1].copy()
+	if len(df) == 0:
+		return pd.DataFrame(columns=["id", "atipico_kdeadaptive", "atipico_degree_kdeadaptive"])
+	out = pd.DataFrame({"id": df["id"].astype(str)})
+	out["atipico_kdeadaptive"] = 1
+	out["atipico_degree_kdeadaptive"] = pd.to_numeric(df.get("atipico_degree", 0), errors="coerce")
+	return _collapse_by_id(out)
+
+
 def _build_avg_median_reference(
 	iqr_df: pd.DataFrame,
 	isoforest_df: pd.DataFrame,
@@ -630,6 +660,7 @@ def _build_avg_median_reference(
 	hbos_df: pd.DataFrame | None = None,
 	copod_df: pd.DataFrame | None = None,
 	benfordregression_df: pd.DataFrame | None = None,
+	kdeadaptive_df: pd.DataFrame | None = None,
 ) -> pd.DataFrame:
 	def _extract_refs(frame: pd.DataFrame, source: str) -> pd.DataFrame:
 		existing = [col for col in ["id", "avg", "median"] if col in frame.columns]
@@ -649,6 +680,7 @@ def _build_avg_median_reference(
 		_extract_refs(hbos_df if hbos_df is not None else pd.DataFrame(), "hbos"),
 		_extract_refs(copod_df if copod_df is not None else pd.DataFrame(), "copod"),
 		_extract_refs(benfordregression_df if benfordregression_df is not None else pd.DataFrame(), "benfordregression"),
+		_extract_refs(kdeadaptive_df if kdeadaptive_df is not None else pd.DataFrame(), "kdeadaptive"),
 	]
 	refs = [ref for ref in refs if len(ref) > 0]
 	if not refs:
@@ -703,6 +735,7 @@ def _save_csv_brl(df: pd.DataFrame, path: Path) -> None:
 		"atipico_hbos",
 		"atipico_copod",
 		"atipico_benfordregression",
+		"atipico_kdeadaptive",
 		"signal",
 		"shap_tcn_peak_timestep",
 	]
