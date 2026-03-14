@@ -1,0 +1,96 @@
+{
+  "model_type": "ECOD",
+  "created_at": "2026-03-13T23:35:46",
+  "input_files": {
+    "train": "C:\\projetos\\contabil\\input\\processed\\painel_train.parquet",
+    "test": "C:\\projetos\\contabil\\input\\processed\\painel_test.parquet",
+    "score": "C:\\projetos\\contabil\\input\\processed\\painel_score.parquet",
+    "dict_iqr": "C:\\projetos\\contabil\\src\\models\\dict_iqr.json"
+  },
+  "output_files": {
+    "model": "C:\\projetos\\contabil\\src\\models\\ecod.joblib",
+    "meta": "C:\\projetos\\contabil\\src\\models\\ecod_meta.json",
+    "csv": "C:\\projetos\\contabil\\output\\ecod.csv",
+    "parquet": "C:\\projetos\\contabil\\output\\ecod.parquet"
+  },
+  "parameters": {
+    "contamination": 0.0025,
+    "n_jobs": -1,
+    "sample_cap": 1000000,
+    "score_batch_size": 250000,
+    "zero_variance_epsilon": 1e-12,
+    "threshold_degree": 16.158337278121657
+  },
+  "configured_features": [
+    "mont_mi_z",
+    "tipo_doc_hot",
+    "sin_data",
+    "cos_data",
+    "dias_ultimo",
+    "e_primeiro",
+    "log1p_var_median_3m"
+  ],
+  "active_features": [
+    "mont_mi_z",
+    "tipo_doc_hot",
+    "sin_data",
+    "cos_data",
+    "dias_ultimo",
+    "e_primeiro",
+    "log1p_var_median_3m"
+  ],
+  "excluded_features": [],
+  "active_mask": [
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true
+  ],
+  "feature_variances": {
+    "mont_mi_z": 1.0037146114591642,
+    "tipo_doc_hot": 0.006644257279002546,
+    "sin_data": 0.4989579530962273,
+    "cos_data": 0.48411665352619077,
+    "dias_ultimo": 1.4037890216946012,
+    "e_primeiro": 8.299311099951654e-05,
+    "log1p_var_median_3m": 39.05562515010912
+  },
+  "features_dropped_constant": [],
+  "training_rows": 17438658,
+  "training_rows_fit": 1000000,
+  "train_rows_after_downsampling": 1000000,
+  "score_rows": 2509267,
+  "anomaly_rows": 7808,
+  "drift_stats_all": {
+    "count": 2509267.0,
+    "mean": 6.589978759941154,
+    "std": 1.993683937566636,
+    "p50": 6.167507648468018,
+    "p90": 9.13715991973877,
+    "p95": 10.168512725830077,
+    "p99": 13.472892837524412,
+    "max": 38.555782318115234
+  },
+  "drift_stats_anomalies": {
+    "count": 7808.0,
+    "mean": 18.223586900800957,
+    "std": 2.168220174545625,
+    "p50": 17.556422233581543,
+    "p90": 20.97623062133789,
+    "p95": 22.494666671752928,
+    "p99": 26.388214035034217,
+    "max": 38.555782318115234
+  },
+  "training_period": {
+    "start": "2024-01-01",
+    "end": "2025-09-30"
+  },
+  "fit_sampling": "estratificado proporcional por periodo (YYYY-MM) e no_conta_1d",
+  "feature_selection": "exclui colunas com variancia nula ou nao finita antes do fit e do score",
+  "reference_stats_source": "dict_iqr.json com fallback para no_conta_1d e media/mediana global do treino",
+  "anomaly_degree_definition": "decision_function",
+  "output_filter": "apenas registros com atipico = 1"
+}

@@ -56,6 +56,26 @@ class TestHelpers(unittest.TestCase):
         self.assertEqual(payload["stage"], "score")
         self.assertEqual(payload["extra"]["x"], 1)
 
+    def test_log_test_event(self):
+        """Verifica serializacao do resumo consolidado de execucao dos testes."""
+        logger = MagicMock(spec=logging.Logger)
+        with patch("helpers.getpass.getuser", return_value="u"):
+            helpers.log_test_event(
+                logger,
+                executed_file="test_x.py",
+                tests_run=10,
+                failures=1,
+                errors=0,
+                skipped=2,
+                duration_seconds=0.25,
+            )
+        payload = json.loads(logger.info.call_args[0][0])
+        self.assertEqual(payload["arquivo"], "test_x.py")
+        self.assertEqual(payload["suite"], "unit_tests")
+        self.assertEqual(payload["tests_run"], 10)
+        self.assertEqual(payload["skipped"], 2)
+        self.assertFalse(payload["success"])
+
 
 if __name__ == "__main__":
-    unittest.main(verbosity=2)
+    helpers.run_logged_unittest_main(module_name=__name__, module_file=__file__)

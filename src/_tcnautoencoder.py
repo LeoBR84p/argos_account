@@ -871,7 +871,7 @@ def _train_model(
 
 	if CHECKPOINT_PATH.exists():
 		try:
-			checkpoint = torch.load(CHECKPOINT_PATH, map_location="cpu")
+			checkpoint = torch.load(CHECKPOINT_PATH, map_location="cpu", weights_only=False)
 			model_state_dict = checkpoint.get("model_state_dict")
 			optimizer_state_dict = checkpoint.get("optimizer_state_dict")
 			scheduler_state_dict = checkpoint.get("scheduler_state_dict")

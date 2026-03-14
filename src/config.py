@@ -78,6 +78,24 @@ LOF_TRAINING_ROWS_CAP = 1_000_000
 LOF_SCORE_BATCH_SIZE = 250_000
 LOF_RANDOM_STATE = 67
 
+# ECOD (Empirical Cumulative Distribution Outlier Detection)
+ECOD_CONTAMINATION = 0.0025
+ECOD_N_JOBS = -1
+ECOD_TRAINING_ROWS_CAP = 1_000_000
+ECOD_SCORE_BATCH_SIZE = 250_000
+ECOD_RANDOM_STATE = 71
+ECOD_ZERO_VARIANCE_EPSILON = 1e-12
+
+ECOD_FEATURE_COLUMNS = [
+    "mont_mi_z",
+    "tipo_doc_hot",
+    "sin_data",
+    "cos_data",
+    "dias_ultimo",
+    "e_primeiro",
+    "log1p_var_median_3m",
+]
+
 # ensemble de modelos
 ENSEMBLER_MIN_MODELS = 3
 TOTALLY_ATYPICAL = True

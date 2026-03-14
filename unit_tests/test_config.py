@@ -25,6 +25,13 @@ class TestConfig(unittest.TestCase):
         self.assertGreater(cfg.learning_rate, 0)
         self.assertEqual(cfg.scheduler_factor, config.AUTOENCODER_CONFIG.scheduler_factor)
 
+    def test_ecod_config(self):
+        """Verifica parametros basicos do ECOD e protecao de variancia zero."""
+        self.assertGreater(config.ECOD_SCORE_BATCH_SIZE, 0)
+        self.assertGreater(config.ECOD_TRAINING_ROWS_CAP, 0)
+        self.assertGreater(config.ECOD_ZERO_VARIANCE_EPSILON, 0.0)
+        self.assertIn("mont_mi_z", config.ECOD_FEATURE_COLUMNS)
+
 
 if __name__ == "__main__":
-    unittest.main(verbosity=2)
+    __import__("helpers").run_logged_unittest_main(module_name=__name__, module_file=__file__)

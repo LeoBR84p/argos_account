@@ -161,4 +161,4 @@ class TestFeatures(unittest.TestCase):
 
 
 if __name__ == "__main__":
-    unittest.main(verbosity=2)
+    __import__("helpers").run_logged_unittest_main(module_name=__name__, module_file=__file__)

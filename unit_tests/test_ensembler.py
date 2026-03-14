@@ -39,10 +39,11 @@ class TestEnsembler(unittest.TestCase):
         iso = self.base.iloc[[0, 2]]
         lof = self.base.iloc[[0]]
         ae = self.base.iloc[[0, 2]]
-        out = ensembler._select_qualified_keys(iqr, iso, lof, ae, min_models=3)
-        self.assertEqual(len(out), 1)
-        self.assertEqual(out.iloc[0]["emp"], "E1")
-        self.assertEqual(out.iloc[0]["no_doc"], "D1")
+        tcn = self.base.iloc[[1]]
+        ecod = self.base.iloc[[2]]
+        out = ensembler._select_qualified_keys(iqr, iso, lof, ae, tcn, ecod, min_models=3)
+        self.assertEqual(len(out), 2)
+        self.assertEqual(set(out["no_doc"].tolist()), {"D1", "D3"})
 
     def test_filter_by_keys(self):
         """Verifica filtragem por chaves e retorno vazio quando alguma entrada esta vazia."""
@@ -112,6 +113,35 @@ class TestEnsembler(unittest.TestCase):
         self.assertEqual(_as_int(out.loc[0, "atipico_autoencoder"]), 1)
         self.assertAlmostEqual(_as_float(out.loc[0, "shap_mont_mi_z"]), 0.2, places=4)
 
+    def test_build_tcn_features(self):
+        """Verifica renomeacao das colunas SHAP do TCN e consolidacao por id."""
+        mapping = {
+            "shap_peak_timestep": "shap_tcn_peak_timestep",
+            "shap_peak_contribution": "shap_tcn_peak_contribution",
+            "shap_mont_mi_z": "shap_tcn_mont_mi_z",
+        }
+        df = pd.DataFrame(
+            {
+                "id": ["1"],
+                "atipico_degree": [1.7],
+                "shap_peak_timestep": [4],
+                "shap_peak_contribution": [0.55],
+                "shap_mont_mi_z": [0.12],
+            }
+        )
+        out = ensembler._build_tcn_features(df, mapping)
+        self.assertEqual(_as_int(out.loc[0, "atipico_tcnautoencoder"]), 1)
+        self.assertEqual(_as_int(out.loc[0, "shap_tcn_peak_timestep"]), 4)
+        self.assertAlmostEqual(_as_float(out.loc[0, "shap_tcn_peak_contribution"]), 0.55, places=4)
+
+    def test_build_ecod_features(self):
+        """Verifica construcao de features do ECOD para casos vazio e valido."""
+        empty = ensembler._build_ecod_features(pd.DataFrame())
+        self.assertIn("atipico_ecod", empty.columns)
+        out = ensembler._build_ecod_features(pd.DataFrame({"id": ["1"], "atipico_degree": [1.1]}))
+        self.assertEqual(_as_int(out.loc[0, "atipico_ecod"]), 1)
+        self.assertAlmostEqual(_as_float(out.loc[0, "atipico_degree_ecod"]), 1.1, places=4)
+
     def test_build_avg_median_reference(self):
         """Verifica prioridade da referencia IQR e fallback por media nos demais modelos."""
         iqr = pd.DataFrame({"id": ["1"], "avg": [2.0], "median": [1.0]})
@@ -135,6 +165,57 @@ class TestEnsembler(unittest.TestCase):
         self.assertEqual(_as_int(row1["x"]), 3)
         self.assertAlmostEqual(_as_float(row1["y"]), 4.0, places=4)
 
+    def test_assemble_output_with_tcn_and_ecod(self):
+        """Verifica consolidacao final com flags de TCN e ECOD e renomeacao SHAP do TCN."""
+        scoped_score_df = pd.DataFrame(
+            {
+                "id": ["1", "2"],
+                "emp": ["E1", "E1"],
+                "no_doc": ["D1", "D2"],
+                "tipo_doc": ["AA", "BB"],
+                "no_conta_5d": ["10000", "20000"],
+                "area_depto": ["ADM", "FIN"],
+                "data_lancto": pd.to_datetime(["2024-01-01", "2024-01-02"]),
+                "mont_mi": [10.0, 20.0],
+                "dias_ultimo": [1, 2],
+                "e_primeiro": [0, 1],
+                "tipo_doc_hot": [1, 0],
+            }
+        )
+        iqr_df = pd.DataFrame({"id": ["1"], "atipico": [1], "atipico_degree": [3.0], "avg": [2.0], "median": [1.0]})
+        isoforest_df = pd.DataFrame({"id": ["1"], "atipico": [1], "atipico_degree": [2.0]})
+        lof_df = pd.DataFrame({"id": ["1"], "atipico": [1], "atipico_degree": [1.5]})
+        autoencoder_df = pd.DataFrame({"id": ["1"], "atipico": [1], "atipico_degree": [1.2], "shap_mont_mi_z": [0.3]})
+        tcn_df = pd.DataFrame(
+            {
+                "id": ["1"],
+                "atipico": [1],
+                "atipico_degree": [0.8],
+                "shap_peak_timestep": [3],
+                "shap_peak_contribution": [0.4],
+                "shap_mont_mi_z": [0.15],
+            }
+        )
+        ecod_df = pd.DataFrame({"id": ["1"], "atipico": [1], "atipico_degree": [0.9]})
+        mapping = ensembler._build_tcn_shap_mapping(tcn_df)
+        out = ensembler._assemble_output(
+            scoped_score_df=scoped_score_df,
+            iqr_df=iqr_df,
+            isoforest_df=isoforest_df,
+            lof_df=lof_df,
+            autoencoder_df=autoencoder_df,
+            tcn_autoencoder_df=tcn_df,
+            ecod_df=ecod_df,
+            shap_columns=["shap_mont_mi_z"],
+            tcn_shap_mapping=mapping,
+        )
+        row = out.loc[out["no_doc"] == "D1"].iloc[0]
+        self.assertEqual(_as_int(row["signal"]), 1)
+        self.assertEqual(_as_int(row["atipico_tcnautoencoder"]), 1)
+        self.assertEqual(_as_int(row["atipico_ecod"]), 1)
+        self.assertEqual(_as_int(row["shap_tcn_peak_timestep"]), 3)
+        self.assertAlmostEqual(_as_float(row["shap_tcn_mont_mi_z"]), 0.15, places=4)
+
     def test_format_brl_number(self):
         """Verifica formatacao BRL para positivos, negativos, zero e NaN."""
         self.assertEqual(ensembler._format_brl_number(1234.5), "1.234,50")
@@ -145,4 +226,4 @@ class TestEnsembler(unittest.TestCase):
 
 
 if __name__ == "__main__":
-    unittest.main(verbosity=2)
+    __import__("helpers").run_logged_unittest_main(module_name=__name__, module_file=__file__)

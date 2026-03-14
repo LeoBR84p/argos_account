@@ -54,6 +54,12 @@ LOF_META_PATH = MODELS_DIR / "lof_meta.json"
 LOF_OUTPUT_CSV_PATH = OUTPUT_DIR / "lof.csv"
 LOF_OUTPUT_PARQUET_PATH = OUTPUT_DIR / "lof.parquet"
 
+# ECOD artifacts
+ECOD_MODEL_PATH = MODELS_DIR / "ecod.joblib"
+ECOD_META_PATH = MODELS_DIR / "ecod_meta.json"
+ECOD_OUTPUT_CSV_PATH = OUTPUT_DIR / "ecod.csv"
+ECOD_OUTPUT_PARQUET_PATH = OUTPUT_DIR / "ecod.parquet"
+
 # Benford artifacts
 BENFORD_OUTPUT_CSV_PATH = OUTPUT_DIR / "benford.csv"
 BENFORD_OUTPUT_PARQUET_PATH = OUTPUT_DIR / "benford.parquet"
@@ -66,6 +72,7 @@ IQR_OUTPUT_PARQUET_PATH = OUTPUT_DIR / "iqr.parquet"
 # Shared logs
 GENERAL_LOG_PATH = LOG_DIR / "pipeline_log.jsonl"
 DRIFT_MONITOR_LOG_PATH = LOG_DIR / "drift_monitor.jsonl"
+TESTS_LOG_PATH = LOG_DIR / "tests_log.jsonl"
 
 """
 print(f"Models dir: {MODELS_DIR}")

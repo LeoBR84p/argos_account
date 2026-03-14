@@ -518,7 +518,7 @@ def _maybe_warm_start(
         return info
 
     info["warm_start_source_found"] = True
-    checkpoint = torch.load(model_path, map_location=device)
+    checkpoint = torch.load(model_path, map_location=device, weights_only=False)
     state_dict = checkpoint.get("state_dict") if isinstance(checkpoint, dict) else checkpoint
     if state_dict is None:
         if strict_warm_start:
@@ -643,7 +643,7 @@ def _train_autoencoder(
 
     if CHECKPOINT_PATH.exists():
         try:
-            checkpoint = torch.load(CHECKPOINT_PATH, map_location="cpu")
+            checkpoint = torch.load(CHECKPOINT_PATH, map_location="cpu", weights_only=False)
             model_state_dict = checkpoint.get("model_state_dict")
             optimizer_state_dict = checkpoint.get("optimizer_state_dict")
             scheduler_state_dict = checkpoint.get("scheduler_state_dict")

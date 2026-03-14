@@ -11,11 +11,13 @@ from config import END_SCORE, ENSEMBLER_MIN_MODELS, START_SCORE, TOTALLY_ATYPICA
 from helpers import get_general_logger, log_execution_event
 from paths import (
 	AUTOENCODER_OUTPUT_PARQUET_PATH,
+	ECOD_OUTPUT_PARQUET_PATH,
 	IQR_OUTPUT_PARQUET_PATH,
 	ISOFOREST_OUTPUT_PARQUET_PATH,
 	LOF_OUTPUT_PARQUET_PATH,
 	OUTPUT_DIR,
 	PANEL_SCORE_PATH,
+	TCN_AUTOENCODER_OUTPUT_PARQUET_PATH,
 )
 
 
@@ -31,8 +33,23 @@ BASE_COLUMNS = [
 	"mont_mi",
 ]
 SCORE_EXTRA_COLUMNS = ["dias_ultimo", "e_primeiro", "tipo_doc_hot"]
-FLAG_COLUMNS = ["atipico_iqr", "atipico_isoforest", "atipico_lof", "atipico_autoencoder", "signal"]
-DEGREE_COLUMNS = ["atipico_degree_iqr", "atipico_degree_isoforest", "atipico_degree_lof", "atipico_degree_autoencoder"]
+FLAG_COLUMNS = [
+	"atipico_iqr",
+	"atipico_isoforest",
+	"atipico_lof",
+	"atipico_autoencoder",
+	"atipico_tcnautoencoder",
+	"atipico_ecod",
+	"signal",
+]
+DEGREE_COLUMNS = [
+	"atipico_degree_iqr",
+	"atipico_degree_isoforest",
+	"atipico_degree_lof",
+	"atipico_degree_autoencoder",
+	"atipico_degree_tcnautoencoder",
+	"atipico_degree_ecod",
+]
 IQR_BOUND_COLUMNS = ["upper_bound", "lower_bound"]
 
 
@@ -61,6 +78,8 @@ def main() -> None:
 	isoforest_df = pd.read_parquet(ISOFOREST_OUTPUT_PARQUET_PATH, engine="pyarrow")
 	lof_df = pd.read_parquet(LOF_OUTPUT_PARQUET_PATH, engine="pyarrow")
 	autoencoder_df = pd.read_parquet(AUTOENCODER_OUTPUT_PARQUET_PATH, engine="pyarrow")
+	tcn_autoencoder_df = pd.read_parquet(TCN_AUTOENCODER_OUTPUT_PARQUET_PATH, engine="pyarrow")
+	ecod_df = pd.read_parquet(ECOD_OUTPUT_PARQUET_PATH, engine="pyarrow")
 	_log_step(
 		1,
 		"carregar outputs dos modelos",
@@ -69,7 +88,9 @@ def main() -> None:
 			f"iqr={len(iqr_df)}; "
 			f"isoforest={len(isoforest_df)}; "
 			f"lof={len(lof_df)}; "
-			f"autoencoder={len(autoencoder_df)}"
+			f"autoencoder={len(autoencoder_df)}; "
+			f"tcnautoencoder={len(tcn_autoencoder_df)}; "
+			f"ecod={len(ecod_df)}"
 		),
 	)
 
@@ -83,12 +104,22 @@ def main() -> None:
 	isoforest_df = _prepare_model_frame(isoforest_df)
 	lof_df = _prepare_model_frame(lof_df)
 	autoencoder_df = _prepare_model_frame(autoencoder_df)
+	tcn_autoencoder_df = _prepare_model_frame(tcn_autoencoder_df)
+	ecod_df = _prepare_model_frame(ecod_df)
 	score_df = _prepare_score_frame(score_df)
 	total_score_unique_cases = int(score_df.loc[:, ["emp", "no_doc", "data_lancto"]].drop_duplicates().shape[0])
 	_log_step(3, "normalizar chaves e datas", step_start, "normalizacao_ok")
 
 	step_start = datetime.now()
-	qualified_keys = _select_qualified_keys(iqr_df, isoforest_df, lof_df, autoencoder_df, ENSEMBLER_MIN_MODELS)
+	qualified_keys = _select_qualified_keys(
+		iqr_df,
+		isoforest_df,
+		lof_df,
+		autoencoder_df,
+		tcn_autoencoder_df,
+		ecod_df,
+		ENSEMBLER_MIN_MODELS,
+	)
 	_log_step(
 		4,
 		"selecionar chaves consenso",
@@ -105,15 +136,21 @@ def main() -> None:
 	isoforest_scoped = _filter_by_keys(isoforest_df, qualified_keys)
 	lof_scoped = _filter_by_keys(lof_df, qualified_keys)
 	autoencoder_scoped = _filter_by_keys(autoencoder_df, qualified_keys)
+	tcn_autoencoder_scoped = _filter_by_keys(tcn_autoencoder_df, qualified_keys)
+	ecod_scoped = _filter_by_keys(ecod_df, qualified_keys)
 
 	shap_columns = sorted([col for col in autoencoder_scoped.columns if col.startswith("shap_")])
+	tcn_shap_mapping = _build_tcn_shap_mapping(tcn_autoencoder_scoped)
 	consolidated = _assemble_output(
 		scoped_score_df=scoped_score_df,
 		iqr_df=iqr_scoped,
 		isoforest_df=isoforest_scoped,
 		lof_df=lof_scoped,
 		autoencoder_df=autoencoder_scoped,
+		tcn_autoencoder_df=tcn_autoencoder_scoped,
+		ecod_df=ecod_scoped,
 		shap_columns=shap_columns,
+		tcn_shap_mapping=tcn_shap_mapping,
 	)
 	rows_before_rule = len(consolidated)
 	groups_before_rule = int(consolidated.groupby(["emp", "no_doc", "data_lancto"], dropna=False).ngroups)
@@ -136,7 +173,8 @@ def main() -> None:
 			f"registros_final={len(consolidated)}; "
 			f"signal_1={int((consolidated['signal'] == 1).sum())}; "
 			f"signal_0={int((consolidated['signal'] == 0).sum())}; "
-			f"shap_cols={len(shap_columns)}"
+			f"shap_auto_cols={len(shap_columns)}; "
+			f"shap_tcn_cols={len(tcn_shap_mapping)}"
 		),
 	)
 
@@ -191,6 +229,8 @@ def _validate_inputs() -> None:
 		ISOFOREST_OUTPUT_PARQUET_PATH,
 		LOF_OUTPUT_PARQUET_PATH,
 		AUTOENCODER_OUTPUT_PARQUET_PATH,
+		TCN_AUTOENCODER_OUTPUT_PARQUET_PATH,
+		ECOD_OUTPUT_PARQUET_PATH,
 	]
 	missing = [str(path) for path in required_paths if not path.exists()]
 	if missing:
@@ -237,6 +277,8 @@ def _select_qualified_keys(
 	isoforest_df: pd.DataFrame,
 	lof_df: pd.DataFrame,
 	autoencoder_df: pd.DataFrame,
+	tcn_autoencoder_df: pd.DataFrame | None,
+	ecod_df: pd.DataFrame | None,
 	min_models: int,
 ) -> pd.DataFrame:
 	key_sources = []
@@ -245,6 +287,8 @@ def _select_qualified_keys(
 		("isoforest", isoforest_df),
 		("lof", lof_df),
 		("autoencoder", autoencoder_df),
+		("tcnautoencoder", tcn_autoencoder_df if tcn_autoencoder_df is not None else pd.DataFrame()),
+		("ecod", ecod_df if ecod_df is not None else pd.DataFrame()),
 	]:
 		model_keys = model_df.loc[:, KEY_COLUMNS].drop_duplicates().copy()
 		model_keys["model"] = model_name
@@ -276,31 +320,51 @@ def _assemble_output(
 	lof_df: pd.DataFrame,
 	autoencoder_df: pd.DataFrame,
 	shap_columns: list[str],
+	tcn_autoencoder_df: pd.DataFrame,
+	ecod_df: pd.DataFrame,
+	tcn_shap_mapping: dict[str, str],
 ) -> pd.DataFrame:
 	output_df = scoped_score_df.loc[:, [col for col in BASE_COLUMNS + SCORE_EXTRA_COLUMNS if col in scoped_score_df.columns]].copy()
 
-	output_df["signal"] = output_df["id"].isin(_collect_signal_ids(iqr_df, isoforest_df, lof_df, autoencoder_df)).astype("int8")
+	output_df["signal"] = output_df["id"].isin(
+		_collect_signal_ids(iqr_df, isoforest_df, lof_df, autoencoder_df, tcn_autoencoder_df, ecod_df)
+	).astype("int8")
 
 	iqr_features = _build_iqr_features(iqr_df)
 	isoforest_features = _build_isoforest_features(isoforest_df)
 	lof_features = _build_lof_features(lof_df)
 	auto_features = _build_autoencoder_features(autoencoder_df, shap_columns)
-	avg_median = _build_avg_median_reference(iqr_df, isoforest_df, lof_df, autoencoder_df)
+	tcn_features = _build_tcn_features(tcn_autoencoder_df, tcn_shap_mapping)
+	ecod_features = _build_ecod_features(ecod_df)
+	avg_median = _build_avg_median_reference(iqr_df, isoforest_df, lof_df, autoencoder_df, tcn_autoencoder_df, ecod_df)
 
 	output_df = output_df.merge(iqr_features, on="id", how="left")
 	output_df = output_df.merge(isoforest_features, on="id", how="left")
 	output_df = output_df.merge(lof_features, on="id", how="left")
 	output_df = output_df.merge(auto_features, on="id", how="left")
+	output_df = output_df.merge(tcn_features, on="id", how="left")
+	output_df = output_df.merge(ecod_features, on="id", how="left")
 	output_df = output_df.merge(avg_median, on="id", how="left")
 
-	fill_zero_columns = FLAG_COLUMNS + DEGREE_COLUMNS + IQR_BOUND_COLUMNS + shap_columns + ["avg", "median"]
+	tcn_output_columns = list(tcn_shap_mapping.values())
+	fill_zero_columns = FLAG_COLUMNS + DEGREE_COLUMNS + IQR_BOUND_COLUMNS + shap_columns + tcn_output_columns + ["avg", "median"]
 	for col in fill_zero_columns:
 		if col in output_df.columns:
 			output_df[col] = pd.to_numeric(output_df[col], errors="coerce").fillna(0)
 
-	for col in ["atipico_iqr", "atipico_isoforest", "atipico_lof", "atipico_autoencoder", "signal"]:
+	for col in [
+		"atipico_iqr",
+		"atipico_isoforest",
+		"atipico_lof",
+		"atipico_autoencoder",
+		"atipico_tcnautoencoder",
+		"atipico_ecod",
+		"signal",
+	]:
 		if col in output_df.columns:
 			output_df[col] = output_df[col].astype("int8")
+	if "shap_tcn_peak_timestep" in output_df.columns:
+		output_df["shap_tcn_peak_timestep"] = pd.to_numeric(output_df["shap_tcn_peak_timestep"], errors="coerce").fillna(0).astype("int32")
 
 	required_columns = [
 		"emp",
@@ -317,16 +381,20 @@ def _assemble_output(
 		"atipico_isoforest",
 		"atipico_lof",
 		"atipico_autoencoder",
+		"atipico_tcnautoencoder",
+		"atipico_ecod",
 		"atipico_degree_iqr",
 		"atipico_degree_isoforest",
 		"atipico_degree_lof",
 		"atipico_degree_autoencoder",
+		"atipico_degree_tcnautoencoder",
+		"atipico_degree_ecod",
 		"upper_bound",
 		"lower_bound",
 		"avg",
 		"median",
 		"signal",
-	] + shap_columns
+	] + shap_columns + tcn_output_columns
 
 	for col in required_columns:
 		if col not in output_df.columns:
@@ -353,9 +421,9 @@ def _apply_totally_atypical_rule(df: pd.DataFrame, *, enabled: bool) -> tuple[pd
 	return filtered, max(groups_before - groups_after, 0)
 
 
-def _collect_signal_ids(iqr_df: pd.DataFrame, isoforest_df: pd.DataFrame, lof_df: pd.DataFrame, autoencoder_df: pd.DataFrame) -> set[str]:
+def _collect_signal_ids(*frames: pd.DataFrame) -> set[str]:
 	ids = set()
-	for frame in [iqr_df, isoforest_df, lof_df, autoencoder_df]:
+	for frame in frames:
 		if "id" in frame.columns and len(frame) > 0:
 			ids.update(frame["id"].astype(str).tolist())
 	return ids
@@ -416,7 +484,53 @@ def _build_autoencoder_features(df: pd.DataFrame, shap_columns: list[str]) -> pd
 	return _collapse_by_id(out)
 
 
-def _build_avg_median_reference(iqr_df: pd.DataFrame, isoforest_df: pd.DataFrame, lof_df: pd.DataFrame, autoencoder_df: pd.DataFrame) -> pd.DataFrame:
+def _build_tcn_shap_mapping(df: pd.DataFrame) -> dict[str, str]:
+	shap_columns = sorted([col for col in df.columns if col.startswith("shap_")])
+	mapping: dict[str, str] = {}
+	for col in shap_columns:
+		if col == "shap_peak_timestep":
+			mapping[col] = "shap_tcn_peak_timestep"
+		elif col == "shap_peak_contribution":
+			mapping[col] = "shap_tcn_peak_contribution"
+		else:
+			mapping[col] = f"shap_tcn_{col.removeprefix('shap_')}"
+	return mapping
+
+
+def _build_tcn_features(df: pd.DataFrame, shap_mapping: dict[str, str]) -> pd.DataFrame:
+	columns = ["id", "atipico_tcnautoencoder", "atipico_degree_tcnautoencoder"] + list(shap_mapping.values())
+	if "atipico" in df.columns:
+		df = df.loc[pd.to_numeric(df["atipico"], errors="coerce") == 1].copy()
+	if len(df) == 0:
+		return pd.DataFrame(columns=columns)
+
+	out = pd.DataFrame({"id": df["id"].astype(str)})
+	out["atipico_tcnautoencoder"] = 1
+	out["atipico_degree_tcnautoencoder"] = pd.to_numeric(df.get("atipico_degree", 0), errors="coerce")
+	for source_col, target_col in shap_mapping.items():
+		out[target_col] = pd.to_numeric(df.get(source_col, 0), errors="coerce")
+	return _collapse_by_id(out)
+
+
+def _build_ecod_features(df: pd.DataFrame) -> pd.DataFrame:
+	if "atipico" in df.columns:
+		df = df.loc[pd.to_numeric(df["atipico"], errors="coerce") == 1].copy()
+	if len(df) == 0:
+		return pd.DataFrame(columns=["id", "atipico_ecod", "atipico_degree_ecod"])
+	out = pd.DataFrame({"id": df["id"].astype(str)})
+	out["atipico_ecod"] = 1
+	out["atipico_degree_ecod"] = pd.to_numeric(df.get("atipico_degree", 0), errors="coerce")
+	return _collapse_by_id(out)
+
+
+def _build_avg_median_reference(
+	iqr_df: pd.DataFrame,
+	isoforest_df: pd.DataFrame,
+	lof_df: pd.DataFrame,
+	autoencoder_df: pd.DataFrame,
+	tcn_autoencoder_df: pd.DataFrame | None = None,
+	ecod_df: pd.DataFrame | None = None,
+) -> pd.DataFrame:
 	def _extract_refs(frame: pd.DataFrame, source: str) -> pd.DataFrame:
 		existing = [col for col in ["id", "avg", "median"] if col in frame.columns]
 		if len(existing) != 3:
@@ -430,6 +544,8 @@ def _build_avg_median_reference(iqr_df: pd.DataFrame, isoforest_df: pd.DataFrame
 		_extract_refs(isoforest_df, "isoforest"),
 		_extract_refs(lof_df, "lof"),
 		_extract_refs(autoencoder_df, "autoencoder"),
+		_extract_refs(tcn_autoencoder_df if tcn_autoencoder_df is not None else pd.DataFrame(), "tcnautoencoder"),
+		_extract_refs(ecod_df if ecod_df is not None else pd.DataFrame(), "ecod"),
 	]
 	refs = [ref for ref in refs if len(ref) > 0]
 	if not refs:
@@ -474,7 +590,16 @@ def _save_csv_brl(df: pd.DataFrame, path: Path) -> None:
 	csv_df = df.copy()
 	csv_df["data_lancto"] = pd.to_datetime(csv_df["data_lancto"], errors="coerce").dt.strftime("%d/%m/%Y")
 
-	integer_cols = ["atipico_iqr", "atipico_isoforest", "atipico_lof", "atipico_autoencoder", "signal"]
+	integer_cols = [
+		"atipico_iqr",
+		"atipico_isoforest",
+		"atipico_lof",
+		"atipico_autoencoder",
+		"atipico_tcnautoencoder",
+		"atipico_ecod",
+		"signal",
+		"shap_tcn_peak_timestep",
+	]
 	for col in integer_cols:
 		if col in csv_df.columns:
 			csv_df[col] = pd.to_numeric(csv_df[col], errors="coerce").fillna(0).astype("int64")

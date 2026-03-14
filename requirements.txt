@@ -2,6 +2,7 @@ joblib
 numpy
 pandas
 polars
+pyod
 pyarrow
 scikit-learn
 scipy

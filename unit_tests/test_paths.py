@@ -18,7 +18,10 @@ class TestPaths(unittest.TestCase):
         self.assertIsInstance(paths.PANEL_TRAIN_PATH, Path)
         self.assertIsInstance(paths.GENERAL_LOG_PATH, Path)
         self.assertIsInstance(paths.DRIFT_MONITOR_LOG_PATH, Path)
+        self.assertIsInstance(paths.TESTS_LOG_PATH, Path)
+        self.assertIsInstance(paths.ECOD_MODEL_PATH, Path)
+        self.assertIsInstance(paths.ECOD_OUTPUT_PARQUET_PATH, Path)
 
 
 if __name__ == "__main__":
-    unittest.main(verbosity=2)
+    __import__("helpers").run_logged_unittest_main(module_name=__name__, module_file=__file__)
