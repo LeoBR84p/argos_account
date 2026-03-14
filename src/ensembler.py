@@ -11,7 +11,10 @@ from config import END_SCORE, ENSEMBLER_MIN_MODELS, START_SCORE, TOTALLY_ATYPICA
 from helpers import get_general_logger, log_execution_event
 from paths import (
 	AUTOENCODER_OUTPUT_PARQUET_PATH,
+	BENFORDREGRESSION_OUTPUT_PARQUET_PATH,
+	COPOD_OUTPUT_PARQUET_PATH,
 	ECOD_OUTPUT_PARQUET_PATH,
+	HBOS_OUTPUT_PARQUET_PATH,
 	IQR_OUTPUT_PARQUET_PATH,
 	ISOFOREST_OUTPUT_PARQUET_PATH,
 	LOF_OUTPUT_PARQUET_PATH,
@@ -40,6 +43,9 @@ FLAG_COLUMNS = [
 	"atipico_autoencoder",
 	"atipico_tcnautoencoder",
 	"atipico_ecod",
+	"atipico_hbos",
+	"atipico_copod",
+	"atipico_benfordregression",
 	"signal",
 ]
 DEGREE_COLUMNS = [
@@ -49,6 +55,9 @@ DEGREE_COLUMNS = [
 	"atipico_degree_autoencoder",
 	"atipico_degree_tcnautoencoder",
 	"atipico_degree_ecod",
+	"atipico_degree_hbos",
+	"atipico_degree_copod",
+	"atipico_degree_benfordregression",
 ]
 IQR_BOUND_COLUMNS = ["upper_bound", "lower_bound"]
 
@@ -80,6 +89,9 @@ def main() -> None:
 	autoencoder_df = pd.read_parquet(AUTOENCODER_OUTPUT_PARQUET_PATH, engine="pyarrow")
 	tcn_autoencoder_df = pd.read_parquet(TCN_AUTOENCODER_OUTPUT_PARQUET_PATH, engine="pyarrow")
 	ecod_df = pd.read_parquet(ECOD_OUTPUT_PARQUET_PATH, engine="pyarrow")
+	hbos_df = pd.read_parquet(HBOS_OUTPUT_PARQUET_PATH, engine="pyarrow")
+	copod_df = pd.read_parquet(COPOD_OUTPUT_PARQUET_PATH, engine="pyarrow")
+	benfordregression_df = pd.read_parquet(BENFORDREGRESSION_OUTPUT_PARQUET_PATH, engine="pyarrow")
 	_log_step(
 		1,
 		"carregar outputs dos modelos",
@@ -90,7 +102,10 @@ def main() -> None:
 			f"lof={len(lof_df)}; "
 			f"autoencoder={len(autoencoder_df)}; "
 			f"tcnautoencoder={len(tcn_autoencoder_df)}; "
-			f"ecod={len(ecod_df)}"
+			f"ecod={len(ecod_df)}; "
+			f"hbos={len(hbos_df)}; "
+			f"copod={len(copod_df)}; "
+			f"benfordregression={len(benfordregression_df)}"
 		),
 	)
 
@@ -106,6 +121,9 @@ def main() -> None:
 	autoencoder_df = _prepare_model_frame(autoencoder_df)
 	tcn_autoencoder_df = _prepare_model_frame(tcn_autoencoder_df)
 	ecod_df = _prepare_model_frame(ecod_df)
+	hbos_df = _prepare_model_frame(hbos_df)
+	copod_df = _prepare_model_frame(copod_df)
+	benfordregression_df = _prepare_model_frame(benfordregression_df)
 	score_df = _prepare_score_frame(score_df)
 	total_score_unique_cases = int(score_df.loc[:, ["emp", "no_doc", "data_lancto"]].drop_duplicates().shape[0])
 	_log_step(3, "normalizar chaves e datas", step_start, "normalizacao_ok")
@@ -118,6 +136,9 @@ def main() -> None:
 		autoencoder_df,
 		tcn_autoencoder_df,
 		ecod_df,
+		hbos_df,
+		copod_df,
+		benfordregression_df,
 		ENSEMBLER_MIN_MODELS,
 	)
 	_log_step(
@@ -138,6 +159,9 @@ def main() -> None:
 	autoencoder_scoped = _filter_by_keys(autoencoder_df, qualified_keys)
 	tcn_autoencoder_scoped = _filter_by_keys(tcn_autoencoder_df, qualified_keys)
 	ecod_scoped = _filter_by_keys(ecod_df, qualified_keys)
+	hbos_scoped = _filter_by_keys(hbos_df, qualified_keys)
+	copod_scoped = _filter_by_keys(copod_df, qualified_keys)
+	benfordregression_scoped = _filter_by_keys(benfordregression_df, qualified_keys)
 
 	shap_columns = sorted([col for col in autoencoder_scoped.columns if col.startswith("shap_")])
 	tcn_shap_mapping = _build_tcn_shap_mapping(tcn_autoencoder_scoped)
@@ -149,6 +173,9 @@ def main() -> None:
 		autoencoder_df=autoencoder_scoped,
 		tcn_autoencoder_df=tcn_autoencoder_scoped,
 		ecod_df=ecod_scoped,
+		hbos_df=hbos_scoped,
+		copod_df=copod_scoped,
+		benfordregression_df=benfordregression_scoped,
 		shap_columns=shap_columns,
 		tcn_shap_mapping=tcn_shap_mapping,
 	)
@@ -231,6 +258,9 @@ def _validate_inputs() -> None:
 		AUTOENCODER_OUTPUT_PARQUET_PATH,
 		TCN_AUTOENCODER_OUTPUT_PARQUET_PATH,
 		ECOD_OUTPUT_PARQUET_PATH,
+		HBOS_OUTPUT_PARQUET_PATH,
+		COPOD_OUTPUT_PARQUET_PATH,
+		BENFORDREGRESSION_OUTPUT_PARQUET_PATH,
 	]
 	missing = [str(path) for path in required_paths if not path.exists()]
 	if missing:
@@ -279,6 +309,9 @@ def _select_qualified_keys(
 	autoencoder_df: pd.DataFrame,
 	tcn_autoencoder_df: pd.DataFrame | None,
 	ecod_df: pd.DataFrame | None,
+	hbos_df: pd.DataFrame | None,
+	copod_df: pd.DataFrame | None,
+	benfordregression_df: pd.DataFrame | None,
 	min_models: int,
 ) -> pd.DataFrame:
 	key_sources = []
@@ -289,6 +322,9 @@ def _select_qualified_keys(
 		("autoencoder", autoencoder_df),
 		("tcnautoencoder", tcn_autoencoder_df if tcn_autoencoder_df is not None else pd.DataFrame()),
 		("ecod", ecod_df if ecod_df is not None else pd.DataFrame()),
+		("hbos", hbos_df if hbos_df is not None else pd.DataFrame()),
+		("copod", copod_df if copod_df is not None else pd.DataFrame()),
+		("benfordregression", benfordregression_df if benfordregression_df is not None else pd.DataFrame()),
 	]:
 		model_keys = model_df.loc[:, KEY_COLUMNS].drop_duplicates().copy()
 		model_keys["model"] = model_name
@@ -322,12 +358,15 @@ def _assemble_output(
 	shap_columns: list[str],
 	tcn_autoencoder_df: pd.DataFrame,
 	ecod_df: pd.DataFrame,
+	hbos_df: pd.DataFrame,
+	copod_df: pd.DataFrame,
+	benfordregression_df: pd.DataFrame,
 	tcn_shap_mapping: dict[str, str],
 ) -> pd.DataFrame:
 	output_df = scoped_score_df.loc[:, [col for col in BASE_COLUMNS + SCORE_EXTRA_COLUMNS if col in scoped_score_df.columns]].copy()
 
 	output_df["signal"] = output_df["id"].isin(
-		_collect_signal_ids(iqr_df, isoforest_df, lof_df, autoencoder_df, tcn_autoencoder_df, ecod_df)
+		_collect_signal_ids(iqr_df, isoforest_df, lof_df, autoencoder_df, tcn_autoencoder_df, ecod_df, hbos_df, copod_df, benfordregression_df)
 	).astype("int8")
 
 	iqr_features = _build_iqr_features(iqr_df)
@@ -336,7 +375,20 @@ def _assemble_output(
 	auto_features = _build_autoencoder_features(autoencoder_df, shap_columns)
 	tcn_features = _build_tcn_features(tcn_autoencoder_df, tcn_shap_mapping)
 	ecod_features = _build_ecod_features(ecod_df)
-	avg_median = _build_avg_median_reference(iqr_df, isoforest_df, lof_df, autoencoder_df, tcn_autoencoder_df, ecod_df)
+	hbos_features = _build_hbos_features(hbos_df)
+	copod_features = _build_copod_features(copod_df)
+	benfordregression_features = _build_benfordregression_features(benfordregression_df)
+	avg_median = _build_avg_median_reference(
+		iqr_df,
+		isoforest_df,
+		lof_df,
+		autoencoder_df,
+		tcn_autoencoder_df,
+		ecod_df,
+		hbos_df,
+		copod_df,
+		benfordregression_df,
+	)
 
 	output_df = output_df.merge(iqr_features, on="id", how="left")
 	output_df = output_df.merge(isoforest_features, on="id", how="left")
@@ -344,6 +396,9 @@ def _assemble_output(
 	output_df = output_df.merge(auto_features, on="id", how="left")
 	output_df = output_df.merge(tcn_features, on="id", how="left")
 	output_df = output_df.merge(ecod_features, on="id", how="left")
+	output_df = output_df.merge(hbos_features, on="id", how="left")
+	output_df = output_df.merge(copod_features, on="id", how="left")
+	output_df = output_df.merge(benfordregression_features, on="id", how="left")
 	output_df = output_df.merge(avg_median, on="id", how="left")
 
 	tcn_output_columns = list(tcn_shap_mapping.values())
@@ -359,6 +414,9 @@ def _assemble_output(
 		"atipico_autoencoder",
 		"atipico_tcnautoencoder",
 		"atipico_ecod",
+		"atipico_hbos",
+		"atipico_copod",
+		"atipico_benfordregression",
 		"signal",
 	]:
 		if col in output_df.columns:
@@ -383,12 +441,18 @@ def _assemble_output(
 		"atipico_autoencoder",
 		"atipico_tcnautoencoder",
 		"atipico_ecod",
+		"atipico_hbos",
+		"atipico_copod",
+		"atipico_benfordregression",
 		"atipico_degree_iqr",
 		"atipico_degree_isoforest",
 		"atipico_degree_lof",
 		"atipico_degree_autoencoder",
 		"atipico_degree_tcnautoencoder",
 		"atipico_degree_ecod",
+		"atipico_degree_hbos",
+		"atipico_degree_copod",
+		"atipico_degree_benfordregression",
 		"upper_bound",
 		"lower_bound",
 		"avg",
@@ -523,6 +587,39 @@ def _build_ecod_features(df: pd.DataFrame) -> pd.DataFrame:
 	return _collapse_by_id(out)
 
 
+def _build_hbos_features(df: pd.DataFrame) -> pd.DataFrame:
+	if "atipico" in df.columns:
+		df = df.loc[pd.to_numeric(df["atipico"], errors="coerce") == 1].copy()
+	if len(df) == 0:
+		return pd.DataFrame(columns=["id", "atipico_hbos", "atipico_degree_hbos"])
+	out = pd.DataFrame({"id": df["id"].astype(str)})
+	out["atipico_hbos"] = 1
+	out["atipico_degree_hbos"] = pd.to_numeric(df.get("atipico_degree", 0), errors="coerce")
+	return _collapse_by_id(out)
+
+
+def _build_copod_features(df: pd.DataFrame) -> pd.DataFrame:
+	if "atipico" in df.columns:
+		df = df.loc[pd.to_numeric(df["atipico"], errors="coerce") == 1].copy()
+	if len(df) == 0:
+		return pd.DataFrame(columns=["id", "atipico_copod", "atipico_degree_copod"])
+	out = pd.DataFrame({"id": df["id"].astype(str)})
+	out["atipico_copod"] = 1
+	out["atipico_degree_copod"] = pd.to_numeric(df.get("atipico_degree", 0), errors="coerce")
+	return _collapse_by_id(out)
+
+
+def _build_benfordregression_features(df: pd.DataFrame) -> pd.DataFrame:
+	if "atipico" in df.columns:
+		df = df.loc[pd.to_numeric(df["atipico"], errors="coerce") == 1].copy()
+	if len(df) == 0:
+		return pd.DataFrame(columns=["id", "atipico_benfordregression", "atipico_degree_benfordregression"])
+	out = pd.DataFrame({"id": df["id"].astype(str)})
+	out["atipico_benfordregression"] = 1
+	out["atipico_degree_benfordregression"] = pd.to_numeric(df.get("atipico_degree", 0), errors="coerce")
+	return _collapse_by_id(out)
+
+
 def _build_avg_median_reference(
 	iqr_df: pd.DataFrame,
 	isoforest_df: pd.DataFrame,
@@ -530,6 +627,9 @@ def _build_avg_median_reference(
 	autoencoder_df: pd.DataFrame,
 	tcn_autoencoder_df: pd.DataFrame | None = None,
 	ecod_df: pd.DataFrame | None = None,
+	hbos_df: pd.DataFrame | None = None,
+	copod_df: pd.DataFrame | None = None,
+	benfordregression_df: pd.DataFrame | None = None,
 ) -> pd.DataFrame:
 	def _extract_refs(frame: pd.DataFrame, source: str) -> pd.DataFrame:
 		existing = [col for col in ["id", "avg", "median"] if col in frame.columns]
@@ -546,6 +646,9 @@ def _build_avg_median_reference(
 		_extract_refs(autoencoder_df, "autoencoder"),
 		_extract_refs(tcn_autoencoder_df if tcn_autoencoder_df is not None else pd.DataFrame(), "tcnautoencoder"),
 		_extract_refs(ecod_df if ecod_df is not None else pd.DataFrame(), "ecod"),
+		_extract_refs(hbos_df if hbos_df is not None else pd.DataFrame(), "hbos"),
+		_extract_refs(copod_df if copod_df is not None else pd.DataFrame(), "copod"),
+		_extract_refs(benfordregression_df if benfordregression_df is not None else pd.DataFrame(), "benfordregression"),
 	]
 	refs = [ref for ref in refs if len(ref) > 0]
 	if not refs:
@@ -597,6 +700,9 @@ def _save_csv_brl(df: pd.DataFrame, path: Path) -> None:
 		"atipico_autoencoder",
 		"atipico_tcnautoencoder",
 		"atipico_ecod",
+		"atipico_hbos",
+		"atipico_copod",
+		"atipico_benfordregression",
 		"signal",
 		"shap_tcn_peak_timestep",
 	]

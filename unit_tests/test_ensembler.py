@@ -41,9 +41,12 @@ class TestEnsembler(unittest.TestCase):
         ae = self.base.iloc[[0, 2]]
         tcn = self.base.iloc[[1]]
         ecod = self.base.iloc[[2]]
-        out = ensembler._select_qualified_keys(iqr, iso, lof, ae, tcn, ecod, min_models=3)
-        self.assertEqual(len(out), 2)
-        self.assertEqual(set(out["no_doc"].tolist()), {"D1", "D3"})
+        hbos = self.base.iloc[[0, 1, 2]]
+        copod = self.base.iloc[[0, 2]]
+        benfordregression = self.base.iloc[[0, 1]]
+        out = ensembler._select_qualified_keys(iqr, iso, lof, ae, tcn, ecod, hbos, copod, benfordregression, min_models=4)
+        self.assertEqual(len(out), 3)
+        self.assertEqual(set(out["no_doc"].tolist()), {"D1", "D2", "D3"})
 
     def test_filter_by_keys(self):
         """Verifica filtragem por chaves e retorno vazio quando alguma entrada esta vazia."""
@@ -142,12 +145,30 @@ class TestEnsembler(unittest.TestCase):
         self.assertEqual(_as_int(out.loc[0, "atipico_ecod"]), 1)
         self.assertAlmostEqual(_as_float(out.loc[0, "atipico_degree_ecod"]), 1.1, places=4)
 
+    def test_build_hbos_features(self):
+        """Verifica construcao de features do HBOS para casos vazio e valido."""
+        empty = ensembler._build_hbos_features(pd.DataFrame())
+        self.assertIn("atipico_hbos", empty.columns)
+        out = ensembler._build_hbos_features(pd.DataFrame({"id": ["1"], "atipico_degree": [1.4]}))
+        self.assertEqual(_as_int(out.loc[0, "atipico_hbos"]), 1)
+        self.assertAlmostEqual(_as_float(out.loc[0, "atipico_degree_hbos"]), 1.4, places=4)
+
     def test_build_avg_median_reference(self):
         """Verifica prioridade da referencia IQR e fallback por media nos demais modelos."""
         iqr = pd.DataFrame({"id": ["1"], "avg": [2.0], "median": [1.0]})
         iso = pd.DataFrame({"id": ["1", "2"], "avg": [3.0, 10.0], "median": [1.5, 9.0]})
         lof = pd.DataFrame({"id": ["2"], "avg": [14.0], "median": [13.0]})
-        out = ensembler._build_avg_median_reference(iqr, iso, lof, pd.DataFrame())
+        out = ensembler._build_avg_median_reference(
+            iqr,
+            iso,
+            lof,
+            pd.DataFrame(),
+            pd.DataFrame(),
+            pd.DataFrame(),
+            pd.DataFrame(),
+            pd.DataFrame(),
+            pd.DataFrame(),
+        )
         self.assertEqual(len(out), 2)
         row1 = out.loc[out["id"] == "1"].iloc[0]
         row2 = out.loc[out["id"] == "2"].iloc[0]
@@ -165,8 +186,8 @@ class TestEnsembler(unittest.TestCase):
         self.assertEqual(_as_int(row1["x"]), 3)
         self.assertAlmostEqual(_as_float(row1["y"]), 4.0, places=4)
 
-    def test_assemble_output_with_tcn_and_ecod(self):
-        """Verifica consolidacao final com flags de TCN e ECOD e renomeacao SHAP do TCN."""
+    def test_assemble_output_with_tcn_ecod_hbos_copod_benfordregression(self):
+        """Verifica consolidacao final com flags de TCN, ECOD, HBOS, COPOD e BenfordRegression."""
         scoped_score_df = pd.DataFrame(
             {
                 "id": ["1", "2"],
@@ -197,6 +218,9 @@ class TestEnsembler(unittest.TestCase):
             }
         )
         ecod_df = pd.DataFrame({"id": ["1"], "atipico": [1], "atipico_degree": [0.9]})
+        hbos_df = pd.DataFrame({"id": ["1"], "atipico": [1], "atipico_degree": [0.6]})
+        copod_df = pd.DataFrame({"id": ["1"], "atipico": [1], "atipico_degree": [0.7]})
+        benfordregression_df = pd.DataFrame({"id": ["1"], "atipico": [1], "atipico_degree": [0.95]})
         mapping = ensembler._build_tcn_shap_mapping(tcn_df)
         out = ensembler._assemble_output(
             scoped_score_df=scoped_score_df,
@@ -206,6 +230,9 @@ class TestEnsembler(unittest.TestCase):
             autoencoder_df=autoencoder_df,
             tcn_autoencoder_df=tcn_df,
             ecod_df=ecod_df,
+            hbos_df=hbos_df,
+            copod_df=copod_df,
+            benfordregression_df=benfordregression_df,
             shap_columns=["shap_mont_mi_z"],
             tcn_shap_mapping=mapping,
         )
@@ -213,8 +240,27 @@ class TestEnsembler(unittest.TestCase):
         self.assertEqual(_as_int(row["signal"]), 1)
         self.assertEqual(_as_int(row["atipico_tcnautoencoder"]), 1)
         self.assertEqual(_as_int(row["atipico_ecod"]), 1)
+        self.assertEqual(_as_int(row["atipico_hbos"]), 1)
+        self.assertEqual(_as_int(row["atipico_copod"]), 1)
+        self.assertEqual(_as_int(row["atipico_benfordregression"]), 1)
         self.assertEqual(_as_int(row["shap_tcn_peak_timestep"]), 3)
         self.assertAlmostEqual(_as_float(row["shap_tcn_mont_mi_z"]), 0.15, places=4)
+
+    def test_build_copod_features(self):
+        """Verifica construcao de features do COPOD para casos vazio e valido."""
+        empty = ensembler._build_copod_features(pd.DataFrame())
+        self.assertIn("atipico_copod", empty.columns)
+        out = ensembler._build_copod_features(pd.DataFrame({"id": ["1"], "atipico_degree": [1.8]}))
+        self.assertEqual(_as_int(out.loc[0, "atipico_copod"]), 1)
+        self.assertAlmostEqual(_as_float(out.loc[0, "atipico_degree_copod"]), 1.8, places=4)
+
+    def test_build_benfordregression_features(self):
+        """Verifica construcao de features do BenfordRegression para casos vazio e valido."""
+        empty = ensembler._build_benfordregression_features(pd.DataFrame())
+        self.assertIn("atipico_benfordregression", empty.columns)
+        out = ensembler._build_benfordregression_features(pd.DataFrame({"id": ["1"], "atipico_degree": [2.1]}))
+        self.assertEqual(_as_int(out.loc[0, "atipico_benfordregression"]), 1)
+        self.assertAlmostEqual(_as_float(out.loc[0, "atipico_degree_benfordregression"]), 2.1, places=4)
 
     def test_format_brl_number(self):
         """Verifica formatacao BRL para positivos, negativos, zero e NaN."""

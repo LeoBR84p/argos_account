@@ -1,0 +1,331 @@
+import json
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+import numpy as np
+import pandas as pd
+
+ROOT = Path(__file__).resolve().parents[1]
+SRC = ROOT / "src"
+if str(SRC) not in sys.path:
+    sys.path.insert(0, str(SRC))
+
+import _benfordregression as br
+
+
+class TestBenfordRegression(unittest.TestCase):
+    def test_universal_vectors_sum_to_one(self):
+        """Verifica vetores universais auditaveis com soma 1.0."""
+        self.assertAlmostEqual(float(br.BENFORD_UNIVERSAL_1D.sum()), 1.0, places=10)
+        self.assertAlmostEqual(float(br.BENFORD_UNIVERSAL_2D.sum()), 1.0, places=10)
+
+    def test_postprocess_freq_handles_negatives_and_zero_rows(self):
+        """Verifica clip, normalizacao e fallback uniforme quando soma de linha e zero."""
+        raw = np.array(
+            [
+                [-0.2, 0.4, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            ],
+            dtype=np.float64,
+        )
+        out = br._postprocess_freq(raw, expected_dim=9)
+        self.assertTrue(np.all(out >= 0.0))
+        self.assertAlmostEqual(float(out[0].sum()), 1.0, places=8)
+        self.assertAlmostEqual(float(out[1].sum()), 1.0, places=8)
+        self.assertTrue(np.allclose(out[1], br.UNIFORM_1D))
+
+    def test_score_groups_marks_zero_valid_as_fallback(self):
+        """Verifica regra de protecao: total_validos=0 gera score zero e fallback."""
+        score_groups_dataset = {
+            "X_df": pd.DataFrame(
+                [
+                    {
+                        "log_n_lancamentos": 0.0,
+                        "pct_tipo_doc_auto": 0.0,
+                        "media_mont_mi_z": 0.0,
+                        "sin_mes": 0.0,
+                        "cos_mes": 1.0,
+                        "no_conta_1d_enc": 0.0,
+                        "area_depto_enc": 0.0,
+                        "n_periodos_historico": 1.0,
+                    }
+                ]
+            ),
+            "keys_df": pd.DataFrame(
+                [
+                    {
+                        "no_conta_5d": "12345",
+                        "area_depto": "ADM",
+                        "ano_mes": "score_full",
+                        "no_conta_1d": "1",
+                        "total_validos": 0,
+                    }
+                ]
+            ),
+            "y_1d": np.zeros((1, 9), dtype=np.float64),
+            "y_2d": np.zeros((1, 10), dtype=np.float64),
+        }
+        fallback_dict = {
+            "account_dept": {},
+            "account_1d": {},
+            "global": {
+                "1d": br.BENFORD_UNIVERSAL_1D.tolist(),
+                "2d": br.BENFORD_UNIVERSAL_2D.tolist(),
+            },
+        }
+        out = br._score_groups(
+            score_groups_dataset=score_groups_dataset,
+            model_1d=None,
+            model_1d_name="fallback_mean",
+            model_2d=None,
+            model_2d_name="fallback_mean",
+            threshold_1d=0.1,
+            threshold_2d=0.1,
+            fallback_dict=fallback_dict,
+        )
+        self.assertEqual(len(out), 1)
+        self.assertEqual(int(out.iloc[0]["atipico"]), 0)
+        self.assertAlmostEqual(float(out.iloc[0]["atipico_degree"]), 0.0, places=8)
+        self.assertTrue(bool(out.iloc[0]["is_fallback"]))
+
+    def test_group_score_propagation_merge_integrity(self):
+        """Verifica que merge por (conta,depto) preserva cardinalidade e propaga score identico."""
+        score_df = pd.DataFrame(
+            {
+                "id": ["1", "2", "3"],
+                "no_conta_5d": ["12345", "12345", "99999"],
+                "area_depto": ["ADM", "ADM", "FIN"],
+            }
+        )
+        groups = pd.DataFrame(
+            {
+                "no_conta_5d": ["12345", "99999"],
+                "area_depto": ["ADM", "FIN"],
+                "atipico": [1, 0],
+                "atipico_degree": [2.2, 0.1],
+            }
+        )
+        merged = score_df.merge(groups, on=["no_conta_5d", "area_depto"], how="left", validate="many_to_one")
+        self.assertEqual(len(merged), len(score_df))
+        vals = merged.loc[merged["no_conta_5d"] == "12345", "atipico_degree"].unique().tolist()
+        self.assertEqual(vals, [2.2])
+
+    def test_score_groups_applies_atipico_threshold_rule(self):
+        """Criterio 5: atipico=1 se atipico_degree>1.0 e 0 caso contrario."""
+        score_groups_dataset = {
+            "X_df": pd.DataFrame(
+                [
+                    {
+                        "log_n_lancamentos": 0.0,
+                        "pct_tipo_doc_auto": 0.0,
+                        "media_mont_mi_z": 0.0,
+                        "sin_mes": 0.0,
+                        "cos_mes": 1.0,
+                        "no_conta_1d_enc": 0.0,
+                        "area_depto_enc": 0.0,
+                        "n_periodos_historico": 1.0,
+                    },
+                    {
+                        "log_n_lancamentos": 0.0,
+                        "pct_tipo_doc_auto": 0.0,
+                        "media_mont_mi_z": 0.0,
+                        "sin_mes": 0.0,
+                        "cos_mes": 1.0,
+                        "no_conta_1d_enc": 0.0,
+                        "area_depto_enc": 0.0,
+                        "n_periodos_historico": 1.0,
+                    },
+                ]
+            ),
+            "keys_df": pd.DataFrame(
+                [
+                    {
+                        "no_conta_5d": "12345",
+                        "area_depto": "ADM",
+                        "ano_mes": "score_full",
+                        "no_conta_1d": "1",
+                        "total_validos": 5,
+                    },
+                    {
+                        "no_conta_5d": "54321",
+                        "area_depto": "FIN",
+                        "ano_mes": "score_full",
+                        "no_conta_1d": "5",
+                        "total_validos": 5,
+                    },
+                ]
+            ),
+            "y_1d": np.vstack([br.BENFORD_UNIVERSAL_1D, np.zeros(9)]).astype(np.float64),
+            "y_2d": np.vstack([br.BENFORD_UNIVERSAL_2D, np.zeros(10)]).astype(np.float64),
+        }
+        fallback_dict = {
+            "account_dept": {},
+            "account_1d": {},
+            "global": {
+                "1d": br.BENFORD_UNIVERSAL_1D.tolist(),
+                "2d": br.BENFORD_UNIVERSAL_2D.tolist(),
+            },
+        }
+        out = br._score_groups(
+            score_groups_dataset=score_groups_dataset,
+            model_1d=None,
+            model_1d_name="fallback_mean",
+            model_2d=None,
+            model_2d_name="fallback_mean",
+            threshold_1d=0.05,
+            threshold_2d=0.05,
+            fallback_dict=fallback_dict,
+        )
+        self.assertEqual(int(out.iloc[0]["atipico"]), 0)
+        self.assertLess(float(out.iloc[0]["atipico_degree"]), 1.0)
+        self.assertEqual(int(out.iloc[1]["atipico"]), 1)
+        self.assertGreater(float(out.iloc[1]["atipico_degree"]), 1.0)
+
+    def test_score_groups_new_account_uses_model_prediction_not_fallback(self):
+        """Criterio 6: conta nova com modelo ativo deve ter score valido (sem NaN)."""
+
+        class ConstantModel:
+            def __init__(self, vector: np.ndarray):
+                self.vector = np.asarray(vector, dtype=np.float64)
+
+            def predict(self, X):
+                return np.tile(self.vector.reshape(1, -1), (len(X), 1))
+
+        pred_1d = np.full(9, 1.0 / 9.0, dtype=np.float64)
+        pred_2d = np.full(10, 1.0 / 10.0, dtype=np.float64)
+
+        score_groups_dataset = {
+            "X_df": pd.DataFrame(
+                [
+                    {
+                        "log_n_lancamentos": 1.0,
+                        "pct_tipo_doc_auto": 0.2,
+                        "media_mont_mi_z": 0.1,
+                        "sin_mes": 0.5,
+                        "cos_mes": 0.8,
+                        "no_conta_1d_enc": 9.0,
+                        "area_depto_enc": 99.0,
+                        "n_periodos_historico": 0.0,
+                    }
+                ]
+            ),
+            "keys_df": pd.DataFrame(
+                [
+                    {
+                        "no_conta_5d": "98765",
+                        "area_depto": "NOVO",
+                        "ano_mes": "score_full",
+                        "no_conta_1d": "9",
+                        "total_validos": 7,
+                    }
+                ]
+            ),
+            "y_1d": pred_1d.reshape(1, -1),
+            "y_2d": pred_2d.reshape(1, -1),
+        }
+
+        fallback_dict = {
+            "account_dept": {},
+            "account_1d": {
+                "9": {
+                    "1d": br.BENFORD_UNIVERSAL_1D.tolist(),
+                    "2d": br.BENFORD_UNIVERSAL_2D.tolist(),
+                }
+            },
+            "global": {
+                "1d": br.BENFORD_UNIVERSAL_1D.tolist(),
+                "2d": br.BENFORD_UNIVERSAL_2D.tolist(),
+            },
+        }
+
+        out = br._score_groups(
+            score_groups_dataset=score_groups_dataset,
+            model_1d=ConstantModel(pred_1d),
+            model_1d_name="random_forest",
+            model_2d=ConstantModel(pred_2d),
+            model_2d_name="ridge",
+            threshold_1d=0.1,
+            threshold_2d=0.1,
+            fallback_dict=fallback_dict,
+        )
+
+        self.assertEqual(len(out), 1)
+        self.assertTrue(bool(out.iloc[0]["is_new_account"]))
+        self.assertFalse(bool(out.iloc[0]["is_fallback"]))
+        self.assertFalse(np.isnan(float(out.iloc[0]["atipico_degree"])))
+        self.assertAlmostEqual(float(out.iloc[0]["atipico_degree"]), 0.0, places=8)
+
+    def test_persist_model_records_required_meta_fields(self):
+        """Verifica campos obrigatorios de meta incluindo estabilidade e vetores universais."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            model_path = tmp / "benfordregression.joblib"
+            meta_path = tmp / "benfordregression_meta.json"
+            with patch("_benfordregression.MODELS_DIR", tmp), patch("_benfordregression.MODEL_PATH", model_path), patch("_benfordregression.MODEL_META_PATH", meta_path):
+                br._persist_model(
+                    model_1d=None,
+                    model_2d=None,
+                    model_1d_selected="fallback_mean",
+                    model_2d_selected="ridge",
+                    r2_1d_ridge=-0.1,
+                    r2_1d_rf=-0.2,
+                    r2_2d_ridge=0.2,
+                    r2_2d_rf=0.1,
+                    threshold_1d=0.2,
+                    threshold_2d=0.3,
+                    threshold_test_calibrated_1d=0.25,
+                    threshold_test_calibrated_2d=0.31,
+                    threshold_delta_abs_1d=0.05,
+                    threshold_delta_rel_1d=0.25,
+                    threshold_delta_abs_2d=0.01,
+                    threshold_delta_rel_2d=0.033,
+                    threshold_stability_warning=True,
+                    train_groups=100,
+                    test_groups=40,
+                    score_groups=30,
+                    score_groups_fallback=5,
+                    score_groups_zero_validos=2,
+                    score_rows=1000,
+                    score_rows_after_merge=1000,
+                    anomaly_rows=45,
+                    anomaly_groups=6,
+                    train_rows_total=12000,
+                    drift_stats_all={"count": 30.0, "p95": 1.8},
+                    drift_stats_anomalies={"count": 6.0, "p95": 2.5},
+                    feature_names=br.FEATURE_NAMES,
+                    area_encoder={"ADM": 0},
+                    no_conta_1d_map={"1": 0},
+                    periods_map={("12345", "ADM"): 10},
+                    fallback_dict={
+                        "account_dept": {},
+                        "account_1d": {},
+                        "global": {
+                            "1d": br.BENFORD_UNIVERSAL_1D.tolist(),
+                            "2d": br.BENFORD_UNIVERSAL_2D.tolist(),
+                        },
+                    },
+                    exceedance_rate_1d=0.2,
+                    exceedance_rate_2d=0.1,
+                )
+                with open(meta_path, "r", encoding="utf-8") as fp:
+                    meta = json.load(fp)
+                self.assertEqual(meta["model_type"], "BenfordRegression")
+                self.assertTrue(bool(meta["threshold_stability_warning"]))
+                self.assertIn(meta["model_1d_selected"], ["ridge", "random_forest", "fallback_mean"])
+                self.assertIn(meta["model_2d_selected"], ["ridge", "random_forest", "fallback_mean"])
+                self.assertEqual(int(meta["score_groups_fallback"]), 5)
+                self.assertEqual(int(meta["score_groups_zero_validos"]), 2)
+                self.assertEqual(int(meta["score_rows_after_merge"]), int(meta["score_rows"]))
+                self.assertEqual(
+                    meta["freq_postprocessing"],
+                    "clip[0,1]_renormalize_row_uniform_on_non_positive_or_non_finite_sum",
+                )
+                self.assertAlmostEqual(sum(meta["benford_universal_1d"]), 1.0, places=8)
+                self.assertAlmostEqual(sum(meta["benford_universal_2d"]), 1.0, places=8)
+
+
+if __name__ == "__main__":
+    __import__("helpers").run_logged_unittest_main(module_name=__name__, module_file=__file__)

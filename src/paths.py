@@ -60,6 +60,24 @@ ECOD_META_PATH = MODELS_DIR / "ecod_meta.json"
 ECOD_OUTPUT_CSV_PATH = OUTPUT_DIR / "ecod.csv"
 ECOD_OUTPUT_PARQUET_PATH = OUTPUT_DIR / "ecod.parquet"
 
+# HBOS artifacts
+HBOS_MODEL_PATH = MODELS_DIR / "hbos.joblib"
+HBOS_META_PATH = MODELS_DIR / "hbos_meta.json"
+HBOS_OUTPUT_CSV_PATH = OUTPUT_DIR / "hbos.csv"
+HBOS_OUTPUT_PARQUET_PATH = OUTPUT_DIR / "hbos.parquet"
+
+# COPOD artifacts
+COPOD_MODEL_PATH = MODELS_DIR / "copod.joblib"
+COPOD_META_PATH = MODELS_DIR / "copod_meta.json"
+COPOD_OUTPUT_CSV_PATH = OUTPUT_DIR / "copod.csv"
+COPOD_OUTPUT_PARQUET_PATH = OUTPUT_DIR / "copod.parquet"
+
+# BenfordRegression artifacts
+BENFORDREGRESSION_MODEL_PATH = MODELS_DIR / "benfordregression.joblib"
+BENFORDREGRESSION_META_PATH = MODELS_DIR / "benfordregression_meta.json"
+BENFORDREGRESSION_OUTPUT_CSV_PATH = OUTPUT_DIR / "benfordregression.csv"
+BENFORDREGRESSION_OUTPUT_PARQUET_PATH = OUTPUT_DIR / "benfordregression.parquet"
+
 # Benford artifacts
 BENFORD_OUTPUT_CSV_PATH = OUTPUT_DIR / "benford.csv"
 BENFORD_OUTPUT_PARQUET_PATH = OUTPUT_DIR / "benford.parquet"

@@ -1,0 +1,110 @@
+{
+  "model_type": "HBOS",
+  "created_at": "2026-03-14T10:14:03",
+  "input_files": {
+    "train": "C:\\projetos\\contabil\\input\\processed\\painel_train.parquet",
+    "test": "C:\\projetos\\contabil\\input\\processed\\painel_test.parquet",
+    "score": "C:\\projetos\\contabil\\input\\processed\\painel_score.parquet",
+    "dict_iqr": "C:\\projetos\\contabil\\src\\models\\dict_iqr.json"
+  },
+  "output_files": {
+    "model": "C:\\projetos\\contabil\\src\\models\\hbos.joblib",
+    "meta": "C:\\projetos\\contabil\\src\\models\\hbos_meta.json",
+    "csv": "C:\\projetos\\contabil\\output\\hbos.csv",
+    "parquet": "C:\\projetos\\contabil\\output\\hbos.parquet"
+  },
+  "parameters": {
+    "contamination": 0.0025,
+    "n_bins_strategy": "auto",
+    "min_bins": 5,
+    "max_bins": 100,
+    "fallback_bins": 10,
+    "training_rows_cap": 1000000,
+    "score_batch_size": 250000,
+    "zero_variance_epsilon": 1e-12,
+    "threshold_train_model": -3.8383077997314325,
+    "threshold_test_calibrated": -3.837988369034936
+  },
+  "configured_features": [
+    "mont_mi_z",
+    "log1p_var_median_3m",
+    "dias_ultimo",
+    "tipo_doc_hot"
+  ],
+  "feature_exclusion_rationale": {
+    "sin_data": "distribuicao uniforme - risco de FP sazonal",
+    "cos_data": "distribuicao uniforme - risco de FP sazonal",
+    "e_primeiro": "raridade estrutural - nao indicativa de anomalia"
+  },
+  "active_features": [
+    "mont_mi_z",
+    "log1p_var_median_3m",
+    "dias_ultimo",
+    "tipo_doc_hot"
+  ],
+  "excluded_features": [],
+  "active_mask": [
+    true,
+    true,
+    true,
+    true
+  ],
+  "feature_variances": {
+    "mont_mi_z": 1.0130131459527614,
+    "log1p_var_median_3m": 39.210375682956524,
+    "dias_ultimo": 1.3267602043811284,
+    "tipo_doc_hot": 0.006713315918940389
+  },
+  "features_dropped_constant": [],
+  "n_bins_effective": {
+    "mont_mi_z": 577,
+    "log1p_var_median_3m": 74,
+    "dias_ultimo": 670,
+    "tipo_doc_hot": 670
+  },
+  "n_bins_effective_min": 74,
+  "n_bins_effective_max": 670,
+  "n_bins_effective_mean": 497.75,
+  "bins_out_of_range_warning": {
+    "mont_mi_z": 577,
+    "dias_ultimo": 670,
+    "tipo_doc_hot": 670
+  },
+  "bins_strategy_requested": "auto",
+  "bins_strategy_applied": "auto",
+  "pyod_version": "2.0.7",
+  "training_rows": 17438658,
+  "training_rows_fit": 1000000,
+  "train_rows_after_downsampling": 1000000,
+  "score_rows": 2509267,
+  "anomaly_rows": 22041,
+  "drift_stats_all": {
+    "count": 2509267.0,
+    "mean": -12.204200126589543,
+    "std": 2.498882094703094,
+    "p50": -12.560347557067871,
+    "p90": -7.484772205352783,
+    "p95": -5.122020244598389,
+    "p99": -3.8463294506073,
+    "max": 7.7496337890625
+  },
+  "drift_stats_anomalies": {
+    "count": 22041.0,
+    "mean": -2.798936115292167,
+    "std": 2.076726248831926,
+    "p50": -3.8291800022125244,
+    "p90": 0.3032306730747223,
+    "p95": 2.0861926078796387,
+    "p99": 5.497105503082275,
+    "max": 7.7496337890625
+  },
+  "training_period": {
+    "start": "2024-01-01",
+    "end": "2025-09-30"
+  },
+  "fit_sampling": "estratificado proporcional por periodo (YYYY-MM) e no_conta_1d",
+  "feature_selection": "exclui colunas com variancia nula ou nao finita antes do fit e do score",
+  "reference_stats_source": "dict_iqr.json com fallback para no_conta_1d e media/mediana global do treino",
+  "anomaly_degree_def": "decision_function output - maior = mais anomalo",
+  "output_filter": "apenas registros com atipico = 1"
+}

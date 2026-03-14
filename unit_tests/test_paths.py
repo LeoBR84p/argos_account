@@ -21,6 +21,12 @@ class TestPaths(unittest.TestCase):
         self.assertIsInstance(paths.TESTS_LOG_PATH, Path)
         self.assertIsInstance(paths.ECOD_MODEL_PATH, Path)
         self.assertIsInstance(paths.ECOD_OUTPUT_PARQUET_PATH, Path)
+        self.assertIsInstance(paths.HBOS_MODEL_PATH, Path)
+        self.assertIsInstance(paths.HBOS_OUTPUT_PARQUET_PATH, Path)
+        self.assertIsInstance(paths.COPOD_MODEL_PATH, Path)
+        self.assertIsInstance(paths.COPOD_OUTPUT_PARQUET_PATH, Path)
+        self.assertIsInstance(paths.BENFORDREGRESSION_MODEL_PATH, Path)
+        self.assertIsInstance(paths.BENFORDREGRESSION_OUTPUT_PARQUET_PATH, Path)
 
 
 if __name__ == "__main__":

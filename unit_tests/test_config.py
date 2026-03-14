@@ -32,6 +32,29 @@ class TestConfig(unittest.TestCase):
         self.assertGreater(config.ECOD_ZERO_VARIANCE_EPSILON, 0.0)
         self.assertIn("mont_mi_z", config.ECOD_FEATURE_COLUMNS)
 
+    def test_hbos_config(self):
+        """Verifica parametros basicos do HBOS e observabilidade de bins."""
+        self.assertGreater(config.HBOS_SCORE_BATCH_SIZE, 0)
+        self.assertGreater(config.HBOS_TRAINING_ROWS_CAP, 0)
+        self.assertGreater(config.HBOS_ZERO_VARIANCE_EPSILON, 0.0)
+        self.assertGreaterEqual(config.HBOS_MAX_BINS, config.HBOS_MIN_BINS)
+        self.assertEqual(config.ENSEMBLER_MIN_MODELS, 4)
+
+    def test_copod_config(self):
+        """Verifica parametros basicos do COPOD e contrato sem score em batches."""
+        self.assertGreater(config.COPOD_TRAINING_ROWS_CAP, 0)
+        self.assertGreater(config.COPOD_ZERO_VARIANCE_EPSILON, 0.0)
+        self.assertEqual(config.COPOD_N_JOBS, -1)
+        self.assertFalse(hasattr(config, "COPOD_SCORE_BATCH_SIZE"))
+
+    def test_benfordregression_config(self):
+        """Verifica parametros basicos do BenfordRegression e contrato sem score em batches."""
+        self.assertGreater(config.BENFORDREGRESSION_MIN_LANCAMENTOS, 0)
+        self.assertGreater(config.BENFORDREGRESSION_RF_N_ESTIMATORS, 0)
+        self.assertGreater(config.BENFORDREGRESSION_RF_MIN_SAMPLES_LEAF, 0)
+        self.assertGreater(config.BENFORDREGRESSION_THRESHOLD_STABILITY_ALERT, 0.0)
+        self.assertFalse(hasattr(config, "BENFORDREGRESSION_SCORE_BATCH_SIZE"))
+
 
 if __name__ == "__main__":
     __import__("helpers").run_logged_unittest_main(module_name=__name__, module_file=__file__)
