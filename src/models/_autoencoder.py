@@ -954,7 +954,7 @@ def _save_embedding_dict(path: Path, field: str, vocab: dict[str, int], embeddin
 
 
 def _load_iqr_dictionary(path: Path) -> tuple[pd.DataFrame, pd.DataFrame]:
-    with open(path, "r", encoding="utf-8") as fp:
+    with open(path, "r", encoding="utf-8-sig") as fp:
         payload = json.load(fp)
 
     dict_pair_df = pd.DataFrame(payload.get("rows", []))

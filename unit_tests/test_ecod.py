@@ -30,8 +30,8 @@ class DummyECOD:
 fake_pyod = types.ModuleType("pyod")
 fake_pyod_models = types.ModuleType("pyod.models")
 fake_pyod_models_ecod = types.ModuleType("pyod.models.ecod")
-fake_pyod_models_ecod.ECOD = DummyECOD
-fake_pyod.models = fake_pyod_models
+setattr(fake_pyod_models_ecod, "ECOD", DummyECOD)
+setattr(fake_pyod, "models", fake_pyod_models)
 sys.modules.setdefault("pyod", fake_pyod)
 sys.modules.setdefault("pyod.models", fake_pyod_models)
 sys.modules.setdefault("pyod.models.ecod", fake_pyod_models_ecod)
@@ -178,7 +178,7 @@ class TestEcod(unittest.TestCase):
                 self.assertEqual(payload["active_mask"], [True, False])
                 self.assertEqual(payload["excluded_features"], ["b"])
                 self.assertEqual(payload["features_dropped_constant"], ["b"])
-                with open(meta_path, "r", encoding="utf-8") as fp:
+                with open(meta_path, "r", encoding="utf-8-sig") as fp:
                     meta = json.load(fp)
                 self.assertEqual(meta["active_mask"], [True, False])
                 self.assertEqual(meta["excluded_features"], ["b"])

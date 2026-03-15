@@ -18,8 +18,8 @@ Aplicar alteracoes de contamination de forma auditavel e validada, com backup e 
 
 | Entrada | Tipo | Funcao |
 |---|---|---|
-| elbow_analysis_*.json | JSON | referencia tecnica da analise |
-| decisions*.json | JSON | decisao aprovada do analista |
+| contamination_elbow_analysis.json | JSON | referencia tecnica da analise |
+| contamination_decisions_template_*.json | JSON | decisao aprovada do analista |
 | src/config.py | Python | alvo de alteracao |
 
 ## 5. Saidas e efeitos
@@ -28,7 +28,7 @@ Aplicar alteracoes de contamination de forma auditavel e validada, com backup e 
 |---|---|
 | alteracao em src/config.py | novos valores de contamination por modelo |
 | backup config.py.bak_<timestamp> | rollback manual |
-| contamination_audit/audit_<timestamp>.json | trilha completa: antes/depois, hashes e contexto |
+| audit/audit_<timestamp>.json | trilha completa: antes/depois, hashes e contexto |
 
 ## 6. Modos de execucao
 - Interativo: escolha de arquivos e confirmacao no terminal.

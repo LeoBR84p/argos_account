@@ -498,7 +498,7 @@ def _fit_knn(X_train: np.ndarray) -> KNN:
 
 def _predict_knn(
 	*,
-	model: KNN,
+	model: Any,
 	score_df: pd.DataFrame,
 	account_dict: dict[str, Any],
 	unit_dict: dict[str, Any],
@@ -522,7 +522,7 @@ def _predict_knn(
 
 
 def _calibrate_threshold_test(
-	model: KNN,
+	model: Any,
 	test_df: pd.DataFrame,
 	account_dict: dict[str, Any],
 	unit_dict: dict[str, Any],
@@ -669,7 +669,7 @@ def _build_global_reference_stats(train_full: pd.DataFrame) -> tuple[float, floa
 
 def _persist_model(
 	*,
-	model: KNN,
+	model: Any,
 	feature_names: list[str],
 	embedding_sizes: dict[str, int],
 	embedding_meta: dict[str, int],

@@ -119,6 +119,166 @@ CONTAMINATION_CURRENT = {
 	"benfordregression": BENFORDREGRESSION_CONTAMINATION,
 }
 
+PREFILTER_FULL_MODELS = ["ecod", "gmm", "hbos", "mcd", "isoforest", "eif"]
+PREFILTER_CANDIDATE_MODELS = ["fastabod", "lof", "knn", "kdeadaptive", "benfordregression"]
+PREFILTER_TOP_FRACTION = 0.10
+PREFILTER_MIN_CANDIDATE_FRACTION = 0.05
+PREFILTER_MAX_CANDIDATE_FRACTION = 0.35
+
+
+def main(logger: Any | None = None) -> None:
+	active_logger = logger or get_general_logger(__file__)
+	OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+	total_steps = 9 + len(MODEL_PATHS)
+	total_stage_count = 21
+	model_stage_map = {name: idx for idx, name in enumerate(_ordered_model_names(), start=5)}
+	with tqdm(total=total_steps, desc="Pipeline Analyze Contamination", unit="etapa") as pbar:
+		step_start = datetime.now()
+		_validate_inputs()
+		pbar.set_postfix_str("inputs validados")
+		pbar.update(1)
+		log_execution_event(
+			active_logger,
+			executed_file=__file__,
+			process_step=f"1/{total_stage_count} - validar inputs",
+			start_time=step_start,
+			end_time=datetime.now(),
+			result="inputs_ok",
+		)
+
+		step_start = datetime.now()
+		score_df = _load_panel(PANEL_SCORE_PATH)
+		score_df = _prepare_reference_keys(score_df)
+		pbar.set_postfix_str(f"painel_score={len(score_df):,}")
+		pbar.update(1)
+		log_execution_event(
+			active_logger,
+			executed_file=__file__,
+			process_step=f"2/{total_stage_count} - carregar e preparar painel_score",
+			start_time=step_start,
+			end_time=datetime.now(),
+			result=f"rows={len(score_df)}",
+		)
+
+		step_start = datetime.now()
+		account_dict = _load_embedding_dict(DICT_ACCOUNT_AUTOENCODER_PATH)
+		unit_dict = _load_embedding_dict(DICT_UNIT_AUTOENCODER_PATH)
+		pbar.set_postfix_str(
+			f"embeddings conta={account_dict['embedding_dim']}, area={unit_dict['embedding_dim']}"
+		)
+		pbar.update(1)
+		log_execution_event(
+			active_logger,
+			executed_file=__file__,
+			process_step=f"3/{total_stage_count} - carregar dicionarios de embedding",
+			start_time=step_start,
+			end_time=datetime.now(),
+			result=f"account_dim={account_dict['embedding_dim']}; unit_dim={unit_dict['embedding_dim']}",
+		)
+
+		step_start = datetime.now()
+		precompute_t0 = perf_counter()
+		precomputed, cache_status = _load_or_build_precomputed_matrices(score_df, account_dict, unit_dict)
+		precompute_sec = perf_counter() - precompute_t0
+		pbar.set_postfix_str(f"matrizes em {precompute_sec:.1f}s | {cache_status}")
+		pbar.update(1)
+		log_execution_event(
+			active_logger,
+			executed_file=__file__,
+			process_step=f"4/{total_stage_count} - preparar matrizes precomputadas",
+			start_time=step_start,
+			end_time=datetime.now(),
+			result=f"elapsed_s={precompute_sec:.3f}; {cache_status}",
+		)
+
+		all_scores, errors, prefilter_summary = _collect_scores_by_group(
+			score_df=score_df,
+			account_dict=account_dict,
+			unit_dict=unit_dict,
+			precomputed=precomputed,
+			pbar=pbar,
+			logger=active_logger,
+			model_stage_map=model_stage_map,
+		)
+
+		step_start = datetime.now()
+		scores_df = _build_scores_frame(score_df, all_scores)
+		scores_parquet_path = _save_scores_parquet(scores_df, TIMESTAMP)
+		pbar.set_postfix_str(f"scores_cols={scores_df.shape[1]}")
+		pbar.update(1)
+		log_execution_event(
+			active_logger,
+			executed_file=__file__,
+			process_step=f"17/{total_stage_count} - persistir scores_raw",
+			start_time=step_start,
+			end_time=datetime.now(),
+			result=f"rows={scores_df.shape[0]}; cols={scores_df.shape[1]}; path={scores_parquet_path.name}",
+		)
+
+		step_start = datetime.now()
+		analysis = _compute_elbow_analysis(
+			all_scores=all_scores,
+			errors=errors,
+			timestamp=TIMESTAMP,
+			n_records_scored=len(score_df),
+			prefilter_summary=prefilter_summary,
+		)
+		pbar.set_postfix_str("elbow computado")
+		pbar.update(1)
+		log_execution_event(
+			active_logger,
+			executed_file=__file__,
+			process_step=f"18/{total_stage_count} - calcular analise elbow",
+			start_time=step_start,
+			end_time=datetime.now(),
+			result=f"models_ok={len(all_scores)}; models_error={len(errors)}",
+		)
+
+		step_start = datetime.now()
+		analysis_json_path = _save_analysis_json(analysis, TIMESTAMP)
+		pbar.set_postfix_str("json salvo")
+		pbar.update(1)
+		log_execution_event(
+			active_logger,
+			executed_file=__file__,
+			process_step=f"19/{total_stage_count} - persistir contamination_elbow_analysis json",
+			start_time=step_start,
+			end_time=datetime.now(),
+			result=f"path={analysis_json_path.name}",
+		)
+
+		step_start = datetime.now()
+		decisions_template_path = _save_decisions_template(analysis, TIMESTAMP)
+		pbar.set_postfix_str("template salvo")
+		pbar.update(1)
+		log_execution_event(
+			active_logger,
+			executed_file=__file__,
+			process_step=f"20/{total_stage_count} - persistir contamination_decisions_template",
+			start_time=step_start,
+			end_time=datetime.now(),
+			result=f"path={decisions_template_path.name}",
+		)
+
+		step_start = datetime.now()
+		html_report_path = _generate_html_report(analysis, all_scores, timestamp=TIMESTAMP)
+		pbar.set_postfix_str("html salvo")
+		pbar.update(1)
+		log_execution_event(
+			active_logger,
+			executed_file=__file__,
+			process_step=f"21/{total_stage_count} - persistir contamination_elbow_report html",
+			start_time=step_start,
+			end_time=datetime.now(),
+			result=f"path={html_report_path.name}",
+		)
+
+	print("\nArtifacts generated:")
+	print(f"  - {scores_parquet_path}")
+	print(f"  - {analysis_json_path}")
+	print(f"  - {decisions_template_path}")
+	print(f"  - {html_report_path}")
+
 
 def _cache_key_inputs() -> str:
 	parts: list[str] = [
@@ -190,20 +350,96 @@ def _resolve_parallel_workers() -> int:
 	return max(1, min(value, 8))
 
 
-def _collect_scores_by_group(
+def _prefilter_enabled() -> bool:
+	raw = os.getenv("ANALYZE_CONTAMINATION_PREFILTER_ENABLED", "1").strip().lower()
+	return raw in {"1", "true", "yes", "on"}
+
+
+def _resolve_prefilter_top_fraction() -> float:
+	raw = os.getenv("ANALYZE_CONTAMINATION_PREFILTER_TOP_FRACTION", str(PREFILTER_TOP_FRACTION)).strip()
+	try:
+		value = float(raw)
+	except ValueError:
+		value = PREFILTER_TOP_FRACTION
+	return min(max(value, 0.01), 0.80)
+
+
+def _build_prefilter_mask(
+	collected_so_far: dict[str, dict[str, Any]],
+	n_total: int,
+	top_fraction: float,
+) -> tuple[np.ndarray, np.ndarray]:
+	mask = np.zeros((n_total,), dtype=bool)
+	k = max(1, int(n_total * top_fraction))
+
+	available = [m for m in PREFILTER_FULL_MODELS if m in collected_so_far]
+	if not available:
+		mask[:] = True
+		return mask, np.flatnonzero(mask)
+
+	for model_name in available:
+		scores = np.asarray(collected_so_far[model_name].get("scores", np.array([], dtype=np.float64)), dtype=np.float64)
+		if scores.shape[0] != n_total:
+			continue
+		kk = min(k, n_total)
+		idx = np.argpartition(scores, -kk)[-kk:]
+		mask[idx] = True
+
+	if not np.any(mask):
+		mask[:] = True
+
+	return mask, np.flatnonzero(mask)
+
+
+def _score_floor_value(scores: np.ndarray) -> float:
+	arr = np.asarray(scores, dtype=np.float64)
+	arr = arr[np.isfinite(arr)]
+	if arr.size == 0:
+		return -1e12
+	min_v = float(np.min(arr))
+	eps = max(abs(min_v) * 1e-6, 1e-12)
+	return min_v - eps
+
+
+def _expand_candidate_scores(scores: np.ndarray, n_total: int, candidate_indices: np.ndarray) -> np.ndarray:
+	arr = np.asarray(scores, dtype=np.float64)
+	if arr.shape[0] != candidate_indices.shape[0]:
+		raise ValueError(
+			f"Candidate score length mismatch: got {arr.shape[0]}, expected {candidate_indices.shape[0]}."
+		)
+	floor_v = _score_floor_value(arr)
+	expanded = np.full((n_total,), floor_v, dtype=np.float64)
+	expanded[candidate_indices] = arr
+	return expanded
+
+
+def _run_model_collection_phase(
+	*,
+	phase_models: set[str],
 	score_df: pd.DataFrame,
 	account_dict: dict[str, Any],
 	unit_dict: dict[str, Any],
 	precomputed: dict[str, np.ndarray],
 	pbar: tqdm,
-) -> tuple[dict[str, dict[str, Any]], dict[str, str]]:
-	all_scores: dict[str, dict[str, Any]] = {}
-	errors: dict[str, str] = {}
+	logger: Any,
+	model_stage_map: dict[str, int],
+	all_scores: dict[str, dict[str, Any]],
+	errors: dict[str, str],
+	n_total: int,
+	candidate_indices: np.ndarray | None = None,
+) -> None:
 	base_workers = _resolve_parallel_workers()
+	phase_label = "candidates" if candidate_indices is not None else "full"
 
 	for group_name, model_names, group_cap in MODEL_GROUP_ORDER:
+		target_names = [m for m in model_names if m in phase_models]
+		if not target_names:
+			continue
+
 		loaded_payloads: dict[str, dict[str, Any]] = {}
-		for model_name in model_names:
+		model_started_at: dict[str, datetime] = {}
+		for model_name in target_names:
+			model_started_at[model_name] = datetime.now()
 			try:
 				loaded_payloads[model_name] = _load_model_payload(MODEL_PATHS[model_name])
 			except Exception as exc:
@@ -212,17 +448,38 @@ def _collect_scores_by_group(
 				traceback.print_exc()
 				pbar.set_postfix_str(f"grupo {group_name} | falha no load de {model_name}")
 				pbar.update(1)
+				log_execution_event(
+					logger,
+					executed_file=__file__,
+					process_step=f"{model_stage_map[model_name]}/21 - coletar scores {model_name}",
+					start_time=model_started_at[model_name],
+					end_time=datetime.now(),
+					result=f"erro load ({phase_label}): {errors[model_name]}",
+				)
 
-		ready_model_names = [m for m in model_names if m in loaded_payloads]
+		ready_model_names = [m for m in target_names if m in loaded_payloads]
 		if not ready_model_names:
 			continue
 
 		workers = max(1, min(base_workers, group_cap, len(ready_model_names)))
+
+		def _materialize_result(model_name: str, data: dict[str, Any]) -> dict[str, Any]:
+			if candidate_indices is None:
+				return data
+			if not data.get("aligned", False):
+				return data
+			data_out = dict(data)
+			data_out["scores"] = _expand_candidate_scores(data_out.get("scores", np.array([], dtype=np.float64)), n_total, candidate_indices)
+			data_out["prefilter_applied"] = True
+			data_out["prefilter_candidate_count"] = int(candidate_indices.shape[0])
+			data_out["prefilter_total_count"] = int(n_total)
+			return data_out
+
 		if workers == 1:
 			for model_name in ready_model_names:
 				model_t0 = perf_counter()
 				try:
-					all_scores[model_name] = _collect_scores(
+					data = _collect_scores(
 						model_name,
 						score_df,
 						account_dict,
@@ -230,15 +487,26 @@ def _collect_scores_by_group(
 						precomputed=precomputed,
 						payload=loaded_payloads[model_name],
 					)
+					all_scores[model_name] = _materialize_result(model_name, data)
 					elapsed = perf_counter() - model_t0
 					print(f"OK: {model_name} ({elapsed:.2f}s)")
 					pbar.set_postfix_str(f"grupo {group_name} | {model_name} em {elapsed:.1f}s")
+					result = f"ok; phase={phase_label}; elapsed_s={elapsed:.3f}; score_source={data.get('score_source', 'unknown')}"
 				except Exception as exc:
 					errors[model_name] = f"{type(exc).__name__}: {exc}"
 					print(f"ERROR: {model_name} -> {errors[model_name]}")
 					traceback.print_exc()
 					pbar.set_postfix_str(f"grupo {group_name} | falha em {model_name}")
+					result = f"erro score ({phase_label}): {errors[model_name]}"
 				pbar.update(1)
+				log_execution_event(
+					logger,
+					executed_file=__file__,
+					process_step=f"{model_stage_map[model_name]}/21 - coletar scores {model_name}",
+					start_time=model_started_at[model_name],
+					end_time=datetime.now(),
+					result=result,
+				)
 			continue
 
 		def _run_one(model_name: str) -> tuple[str, dict[str, Any], float]:
@@ -259,21 +527,173 @@ def _collect_scores_by_group(
 				model_name = futures[fut]
 				try:
 					name, data, elapsed = fut.result()
-					all_scores[name] = data
+					all_scores[name] = _materialize_result(name, data)
 					print(f"OK: {name} ({elapsed:.2f}s)")
 					pbar.set_postfix_str(f"grupo {group_name} | {name} em {elapsed:.1f}s")
+					result = f"ok; phase={phase_label}; elapsed_s={elapsed:.3f}; score_source={data.get('score_source', 'unknown')}"
 				except Exception as exc:
 					errors[model_name] = f"{type(exc).__name__}: {exc}"
 					print(f"ERROR: {model_name} -> {errors[model_name]}")
 					traceback.print_exc()
 					pbar.set_postfix_str(f"grupo {group_name} | falha em {model_name}")
+					result = f"erro score ({phase_label}): {errors[model_name]}"
 				pbar.update(1)
+				log_execution_event(
+					logger,
+					executed_file=__file__,
+					process_step=f"{model_stage_map[model_name]}/21 - coletar scores {model_name}",
+					start_time=model_started_at[model_name],
+					end_time=datetime.now(),
+					result=result,
+				)
 
-	return all_scores, errors
+
+def _collect_scores_by_group(
+	score_df: pd.DataFrame,
+	account_dict: dict[str, Any],
+	unit_dict: dict[str, Any],
+	precomputed: dict[str, np.ndarray],
+	pbar: tqdm,
+	logger: Any,
+	model_stage_map: dict[str, int],
+
+) -> tuple[dict[str, dict[str, Any]], dict[str, str], dict[str, Any]]:
+	all_scores: dict[str, dict[str, Any]] = {}
+	errors: dict[str, str] = {}
+	n_total = len(score_df)
+	enabled = _prefilter_enabled()
+	top_fraction = _resolve_prefilter_top_fraction()
+
+	prefilter_summary: dict[str, Any] = {
+		"enabled": bool(enabled),
+		"top_fraction": float(top_fraction),
+		"full_models": list(PREFILTER_FULL_MODELS),
+		"candidate_models": list(PREFILTER_CANDIDATE_MODELS),
+		"candidate_count": int(n_total),
+		"candidate_fraction": 1.0,
+		"candidate_mode": "full_fallback",
+		"reason": "prefilter_disabled" if not enabled else "not_evaluated",
+	}
+
+	if not enabled:
+		_run_model_collection_phase(
+			phase_models=set(MODEL_PATHS.keys()),
+			score_df=score_df,
+			account_dict=account_dict,
+			unit_dict=unit_dict,
+			precomputed=precomputed,
+			pbar=pbar,
+			logger=logger,
+			model_stage_map=model_stage_map,
+			all_scores=all_scores,
+			errors=errors,
+			n_total=n_total,
+		)
+		log_execution_event(
+			logger,
+			executed_file=__file__,
+			process_step="prefilter - resumo",
+			start_time=datetime.now(),
+			end_time=datetime.now(),
+			result=f"enabled=False; candidates={n_total}/{n_total} (100.00%)",
+		)
+		return all_scores, errors, prefilter_summary
+
+	_run_model_collection_phase(
+		phase_models=set(PREFILTER_FULL_MODELS),
+		score_df=score_df,
+		account_dict=account_dict,
+		unit_dict=unit_dict,
+		precomputed=precomputed,
+		pbar=pbar,
+		logger=logger,
+		model_stage_map=model_stage_map,
+		all_scores=all_scores,
+		errors=errors,
+		n_total=n_total,
+	)
+
+	_candidate_mask, candidate_indices = _build_prefilter_mask(all_scores, n_total, top_fraction)
+	candidate_count = int(candidate_indices.shape[0])
+	candidate_fraction = float(candidate_count / max(1, n_total))
+
+	reason = "union_of_fast_models"
+	if candidate_fraction < PREFILTER_MIN_CANDIDATE_FRACTION or candidate_fraction > PREFILTER_MAX_CANDIDATE_FRACTION:
+		candidate_indices = np.arange(n_total, dtype=np.int64)
+		_candidate_mask = np.ones((n_total,), dtype=bool)
+		candidate_count = int(n_total)
+		candidate_fraction = 1.0
+		reason = "guardrail_fallback_full"
+
+	prefilter_summary = {
+		"enabled": True,
+		"top_fraction": float(top_fraction),
+		"full_models": list(PREFILTER_FULL_MODELS),
+		"candidate_models": list(PREFILTER_CANDIDATE_MODELS),
+		"candidate_count": int(candidate_count),
+		"candidate_fraction": float(candidate_fraction),
+		"candidate_mode": "reduced" if candidate_count < n_total else "full_fallback",
+		"reason": reason,
+	}
+
+	log_execution_event(
+		logger,
+		executed_file=__file__,
+		process_step="prefilter - resumo",
+		start_time=datetime.now(),
+		end_time=datetime.now(),
+		result=(
+			f"enabled=True; top_fraction={top_fraction:.4f}; "
+			f"candidates={candidate_count}/{n_total} ({candidate_fraction:.2%}); "
+			f"mode={prefilter_summary['candidate_mode']}; reason={reason}"
+		),
+	)
+
+	score_df_candidates = score_df.iloc[candidate_indices]
+	precomputed_candidates = {
+		"scalar_matrix": precomputed["scalar_matrix"][candidate_indices],
+		"model_matrix_unscaled": precomputed["model_matrix_unscaled"][candidate_indices],
+	}
+
+	_run_model_collection_phase(
+		phase_models=set(PREFILTER_CANDIDATE_MODELS),
+		score_df=score_df_candidates,
+		account_dict=account_dict,
+		unit_dict=unit_dict,
+		precomputed=precomputed_candidates,
+		pbar=pbar,
+		logger=logger,
+		model_stage_map=model_stage_map,
+		all_scores=all_scores,
+		errors=errors,
+		n_total=n_total,
+		candidate_indices=candidate_indices,
+	)
+
+	remaining = [m for m in MODEL_PATHS if m not in PREFILTER_FULL_MODELS and m not in PREFILTER_CANDIDATE_MODELS]
+	if remaining:
+		_run_model_collection_phase(
+			phase_models=set(remaining),
+			score_df=score_df,
+			account_dict=account_dict,
+			unit_dict=unit_dict,
+			precomputed=precomputed,
+			pbar=pbar,
+			logger=logger,
+			model_stage_map=model_stage_map,
+			all_scores=all_scores,
+			errors=errors,
+			n_total=n_total,
+		)
+
+	return all_scores, errors, prefilter_summary
 
 
-def main() -> None:
-	_main_impl()
+def _ordered_model_names() -> list[str]:
+	ordered: list[str] = []
+	for _group_name, model_names, _group_cap in MODEL_GROUP_ORDER:
+		ordered.extend(model_names)
+	return ordered
 
 
 def _to_float32_feature(series: pd.Series, fill_value: float) -> np.ndarray:
@@ -552,7 +972,7 @@ def _load_model_payload(path: Path) -> dict[str, Any]:
 		return joblib.load(buffer)
 
 
-def _score_group_a(model_name: str, payload: dict[str, Any], score_df: pd.DataFrame) -> np.ndarray:
+def _score_group_a(model_name: str, payload: dict[str, Any], score_df: pd.DataFrame | np.ndarray) -> np.ndarray:
 	model = payload["model"]
 	X = score_df if isinstance(score_df, np.ndarray) else _prepare_scalar_matrix(score_df)
 	if model_name in {"ecod", "hbos"}:
@@ -602,7 +1022,7 @@ def _score_group_a(model_name: str, payload: dict[str, Any], score_df: pd.DataFr
 def _score_group_b(
 	model_name: str,
 	payload: dict[str, Any],
-	score_df: pd.DataFrame,
+	score_df: pd.DataFrame | np.ndarray,
 	account_dict: dict[str, Any],
 	unit_dict: dict[str, Any],
 ) -> np.ndarray:
@@ -807,6 +1227,7 @@ def _compute_elbow_analysis(
 	errors: dict[str, str],
 	timestamp: str,
 	n_records_scored: int,
+	prefilter_summary: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
 	analysis: dict[str, Any] = {
 		"generated_at": datetime.now().isoformat(timespec="seconds"),
@@ -823,6 +1244,7 @@ def _compute_elbow_analysis(
 			"Erro esperado de 16-100% em dados sinteticos. "
 			"Ponto de partida para analise humana, nao determinacao automatica."
 		),
+		"prefilter": prefilter_summary or {"enabled": False, "reason": "not_reported"},
 		"models": {},
 	}
 
@@ -867,7 +1289,8 @@ def _compute_elbow_analysis(
 
 
 def _save_analysis_json(analysis: dict[str, Any], timestamp: str) -> Path:
-	output_path = OUTPUT_DIR / f"elbow_analysis_{timestamp}.json"
+	_ = timestamp
+	output_path = OUTPUT_DIR / "contamination_elbow_analysis.json"
 	with open(output_path, "w", encoding="utf-8") as fp:
 		json.dump(analysis, fp, indent=2, ensure_ascii=True)
 	return output_path
@@ -917,9 +1340,9 @@ def _build_decisions_template(analysis: dict[str, Any], analysis_file_path: str)
 
 
 def _save_decisions_template(analysis: dict[str, Any], timestamp: str) -> Path:
-	analysis_path_rel = Path("analyze") / f"elbow_analysis_{timestamp}.json"
+	analysis_path_rel = Path("analyze") / "contamination_elbow_analysis.json"
 	template = _build_decisions_template(analysis, analysis_file_path=analysis_path_rel.as_posix())
-	output_path = OUTPUT_DIR / f"decisions_template_{timestamp}.json"
+	output_path = OUTPUT_DIR / f"contamination_decisions_template_{timestamp}.json"
 	with open(output_path, "w", encoding="utf-8") as fp:
 		json.dump(template, fp, indent=2, ensure_ascii=True)
 	return output_path
@@ -999,7 +1422,7 @@ def _plot_model_panel(
 		if elbow_pct is None:
 			continue
 		ax2.axvline(float(elbow_pct), color=color_map.get(label, "#444444"), linestyle="--", linewidth=1.4)
-		ax2.text(float(elbow_pct), np.max(scores_at_pct), label, rotation=90, va="top", fontsize=8)
+		ax2.text(float(elbow_pct), float(np.max(scores_at_pct)), label, rotation=90, va="top", fontsize=8)
 
 	ax2.set_title("Curva percentil vs score (95%-100%)")
 	ax2.set_xlabel("percentil")
@@ -1056,8 +1479,19 @@ def _build_top_percentiles_table(scores: np.ndarray, top_n: int = 20) -> str:
 
 
 def _generate_html_report(analysis: dict[str, Any], all_scores: dict[str, dict[str, Any]], timestamp: str) -> Path:
-	output_path = OUTPUT_DIR / f"elbow_report_{timestamp}.html"
+	output_path = OUTPUT_DIR / f"contamination_elbow_report_{timestamp}.html"
 	model_rows: list[str] = []
+	prefilter = analysis.get("prefilter", {}) if isinstance(analysis, dict) else {}
+	prefilter_enabled = bool(prefilter.get("enabled", False))
+	prefilter_top_fraction = prefilter.get("top_fraction", "n/a")
+	prefilter_candidate_count = prefilter.get("candidate_count", "n/a")
+	prefilter_candidate_fraction = prefilter.get("candidate_fraction", "n/a")
+	prefilter_mode = prefilter.get("candidate_mode", "n/a")
+	prefilter_reason = prefilter.get("reason", "n/a")
+	if isinstance(prefilter_candidate_fraction, (float, int)):
+		prefilter_candidate_fraction_text = f"{float(prefilter_candidate_fraction):.2%}"
+	else:
+		prefilter_candidate_fraction_text = str(prefilter_candidate_fraction)
 
 	for model_name in MODEL_PATHS:
 		model_info = analysis["models"].get(model_name, {})
@@ -1153,6 +1587,7 @@ def _generate_html_report(analysis: dict[str, Any], all_scores: dict[str, dict[s
 	body {{ font-family: 'Segoe UI', Tahoma, sans-serif; margin: 20px; color: #222; background: #f8f9fb; }}
 	h1, h2, h3, h4 {{ margin: 0.2rem 0 0.6rem; }}
 	.meta {{ padding: 12px; background: #eef3fb; border: 1px solid #d5e1f3; border-radius: 8px; }}
+	.prefilter {{ margin-top: 10px; padding: 10px; background: #f7fbf7; border: 1px solid #cfe7cf; border-radius: 8px; }}
 	table {{ border-collapse: collapse; width: 100%; margin: 8px 0 18px; background: #fff; }}
 	th, td {{ border: 1px solid #d7dce5; padding: 6px 8px; text-align: left; font-size: 13px; }}
 	th {{ background: #f0f3f8; }}
@@ -1174,6 +1609,13 @@ def _generate_html_report(analysis: dict[str, Any], all_scores: dict[str, dict[s
 	<p><strong>Method:</strong> {analysis['method']}</p>
 	<p><strong>Description:</strong> {analysis['method_description']}</p>
 	<p><strong>Limitations:</strong> {analysis['method_limitations']}</p>
+	<div class="prefilter">
+	  <p><strong>Prefilter enabled:</strong> {prefilter_enabled}</p>
+	  <p><strong>Top fraction:</strong> {prefilter_top_fraction}</p>
+	  <p><strong>Candidates:</strong> {prefilter_candidate_count} ({prefilter_candidate_fraction_text})</p>
+	  <p><strong>Mode:</strong> {prefilter_mode}</p>
+	  <p><strong>Reason:</strong> {prefilter_reason}</p>
+	</div>
   </div>
 
   <h2>Executive Summary</h2>
@@ -1201,6 +1643,7 @@ def _generate_html_report(analysis: dict[str, Any], all_scores: dict[str, dict[s
 	<li>Metodo heuristico para suporte a decisao humana; nao e calibracao automatica.</li>
 	<li>Quando nao ha salto robusto, candidatos podem retornar n/a.</li>
 	<li>COPOD usa proxy de treino e e reportado sem coluna por registro no parquet.</li>
+	<li>Quando prefilter estiver ativo, modelos lentos podem ser avaliados apenas nos candidatos e expandidos para o total com piso seguro por modelo.</li>
   </ul>
 </body>
 </html>
@@ -1211,79 +1654,12 @@ def _generate_html_report(analysis: dict[str, Any], all_scores: dict[str, dict[s
 	return output_path
 
 
-def _main_impl() -> None:
-	OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
-	total_steps = 9 + len(MODEL_PATHS)
-	with tqdm(total=total_steps, desc="Pipeline Analyze Contamination", unit="etapa") as pbar:
-		_validate_inputs()
-		pbar.set_postfix_str("inputs validados")
-		pbar.update(1)
-
-		score_df = _load_panel(PANEL_SCORE_PATH)
-		score_df = _prepare_reference_keys(score_df)
-		pbar.set_postfix_str(f"painel_score={len(score_df):,}")
-		pbar.update(1)
-
-		account_dict = _load_embedding_dict(DICT_ACCOUNT_AUTOENCODER_PATH)
-		unit_dict = _load_embedding_dict(DICT_UNIT_AUTOENCODER_PATH)
-		pbar.set_postfix_str(
-			f"embeddings conta={account_dict['embedding_dim']}, area={unit_dict['embedding_dim']}"
-		)
-		pbar.update(1)
-
-		precompute_t0 = perf_counter()
-		precomputed, cache_status = _load_or_build_precomputed_matrices(score_df, account_dict, unit_dict)
-		precompute_sec = perf_counter() - precompute_t0
-		pbar.set_postfix_str(f"matrizes em {precompute_sec:.1f}s | {cache_status}")
-		pbar.update(1)
-
-		all_scores, errors = _collect_scores_by_group(
-			score_df=score_df,
-			account_dict=account_dict,
-			unit_dict=unit_dict,
-			precomputed=precomputed,
-			pbar=pbar,
-		)
-
-		scores_df = _build_scores_frame(score_df, all_scores)
-		scores_parquet_path = _save_scores_parquet(scores_df, TIMESTAMP)
-		pbar.set_postfix_str(f"scores_cols={scores_df.shape[1]}")
-		pbar.update(1)
-
-		analysis = _compute_elbow_analysis(
-			all_scores=all_scores,
-			errors=errors,
-			timestamp=TIMESTAMP,
-			n_records_scored=len(score_df),
-		)
-		pbar.set_postfix_str("elbow computado")
-		pbar.update(1)
-
-		analysis_json_path = _save_analysis_json(analysis, TIMESTAMP)
-		pbar.set_postfix_str("json salvo")
-		pbar.update(1)
-
-		decisions_template_path = _save_decisions_template(analysis, TIMESTAMP)
-		pbar.set_postfix_str("template salvo")
-		pbar.update(1)
-
-		html_report_path = _generate_html_report(analysis, all_scores, TIMESTAMP)
-		pbar.set_postfix_str("html salvo")
-		pbar.update(1)
-
-	print("\nArtifacts generated:")
-	print(f"  - {scores_parquet_path}")
-	print(f"  - {analysis_json_path}")
-	print(f"  - {decisions_template_path}")
-	print(f"  - {html_report_path}")
-
-
 if __name__ == "__main__":
 	logger = get_general_logger(__file__)
 	step_start = datetime.now()
 	result = "ok"
 	try:
-		main()
+		main(logger=logger)
 	except Exception as exc:
 		result = f"erro: {type(exc).__name__}: {exc}"
 		raise

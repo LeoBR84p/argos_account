@@ -611,7 +611,8 @@ def _apply_totally_atypical_rule(df: pd.DataFrame, *, enabled: bool) -> tuple[pd
 	signal_by_group = (
 		df.groupby(group_cols, as_index=False, dropna=False)["signal"]
 		.min()
-		.rename(columns={"signal": "group_all_signal_1"})
+		.rename("group_all_signal_1")
+		.reset_index()
 	)
 	valid_groups = signal_by_group.loc[signal_by_group["group_all_signal_1"] == 1, group_cols]
 	groups_before = int(signal_by_group.shape[0])

@@ -108,7 +108,7 @@ class TestEmbeddingSet(unittest.TestCase):
             self.assertEqual(list(tmp.glob("config.py.bak_emb_*")), [])
             audits = list(audit_dir.glob("audit_emb_*.json"))
             self.assertEqual(len(audits), 1)
-            payload = json.loads(audits[0].read_text(encoding="utf-8"))
+            payload = json.loads(audits[0].read_text(encoding="utf-8-sig"))
             self.assertTrue(bool(payload["no_change"]))
             self.assertIsNone(payload["config_backup"])
 
@@ -138,7 +138,7 @@ class TestEmbeddingSet(unittest.TestCase):
             self.assertEqual(code, 0)
             audits = list(audit_dir.glob("audit_emb_*.json"))
             self.assertEqual(len(audits), 1)
-            payload = json.loads(audits[0].read_text(encoding="utf-8"))
+            payload = json.loads(audits[0].read_text(encoding="utf-8-sig"))
             self.assertIn("execution_context", payload)
             self.assertIn("decisions_snapshot", payload)
             self.assertEqual(payload["decisions_snapshot"], decisions)

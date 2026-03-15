@@ -139,6 +139,7 @@ def log_test_event(
     logger: logging.Logger,
     *,
     executed_file: str | Path,
+    suite_name: str = "unit_tests",
     tests_run: int,
     failures: int,
     errors: int,
@@ -146,6 +147,7 @@ def log_test_event(
     expected_failures: int = 0,
     unexpected_successes: int = 0,
     duration_seconds: float | None = None,
+    extra: dict[str, Any] | None = None,
     user: str | None = None,
 ) -> None:
     """Write a consolidated unit test execution summary to the dedicated test log."""
@@ -155,7 +157,7 @@ def log_test_event(
         "user": sys_user,
         "timestamp": event_time,
         "arquivo": Path(executed_file).name,
-        "suite": "unit_tests",
+        "suite": suite_name,
         "tests_run": int(tests_run),
         "failures": int(failures),
         "errors": int(errors),
@@ -164,6 +166,7 @@ def log_test_event(
         "unexpected_successes": int(unexpected_successes),
         "duration_seconds": None if duration_seconds is None else round(float(duration_seconds), 6),
         "success": int(failures) == 0 and int(errors) == 0,
+        "extra": extra or {},
     }
     message = json.dumps(payload, ensure_ascii=False, default=str)
     logger.info(message)

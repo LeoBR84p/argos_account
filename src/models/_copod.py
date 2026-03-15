@@ -545,7 +545,7 @@ def _compute_degree_stats(values: np.ndarray) -> dict[str, float]:
 
 
 def _load_iqr_dictionary(path: Path) -> tuple[pd.DataFrame, pd.DataFrame]:
-	with open(path, "r", encoding="utf-8") as fp:
+	with open(path, "r", encoding="utf-8-sig") as fp:
 		payload = json.load(fp)
 
 	dict_pair_df = pd.DataFrame(payload.get("rows", []))
@@ -659,7 +659,7 @@ def _persist_model(
 		"n_jobs_regulatory_rationale": N_JOBS_REGULATORY_RATIONALE,
 		"pyod_version": pyod_version,
 	}
-	joblib.dump(payload, MODEL_PATH, compress="lz4")
+	joblib.dump(payload, MODEL_PATH, compress="lz4")  # type: ignore[arg-type]
 
 	meta = {
 		"model_type": "COPOD",

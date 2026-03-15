@@ -98,8 +98,8 @@ class TestGMM(unittest.TestCase):
 		model = gmm._fit_gmm(X_train)
 		normal = np.zeros((1, 7), dtype=np.float32)
 		extreme = np.full((1, 7), 6.0, dtype=np.float32)
-		normal_score = float(model.decision_function(normal)[0])
-		extreme_score = float(model.decision_function(extreme)[0])
+		normal_score = float(np.asarray(model.decision_function(normal), dtype=np.float64)[0])
+		extreme_score = float(np.asarray(model.decision_function(extreme), dtype=np.float64)[0])
 		self.assertGreater(extreme_score, normal_score)
 
 	def test_threshold_train_model_is_positive_by_construction(self):
@@ -175,15 +175,21 @@ class TestGMM(unittest.TestCase):
 		"""Verifica convergencia do EM em dados sinteticos bem condicionados."""
 		rng = np.random.default_rng(117)
 		model = gmm._fit_gmm(rng.normal(size=(500, 7)).astype(np.float32))
-		self.assertTrue(bool(model.detector_.converged_))
+		detector = model.detector_
+		self.assertIsNotNone(detector)
+		assert detector is not None
+		self.assertTrue(bool(detector.converged_))
 
 	def test_bic_aic_are_finite_and_positive(self):
 		"""Verifica BIC/AIC finitos e positivos em dados sinteticos bem condicionados."""
 		rng = np.random.default_rng(117)
 		X_train = rng.normal(size=(500, 7)).astype(np.float32)
 		model = gmm._fit_gmm(X_train)
-		bic = float(model.detector_.bic(X_train))
-		aic = float(model.detector_.aic(X_train))
+		detector = model.detector_
+		self.assertIsNotNone(detector)
+		assert detector is not None
+		bic = float(detector.bic(X_train))
+		aic = float(detector.aic(X_train))
 		self.assertTrue(np.isfinite(bic))
 		self.assertTrue(np.isfinite(aic))
 		self.assertGreater(bic, 0.0)
@@ -226,7 +232,7 @@ class TestGMM(unittest.TestCase):
 					drift_stats_all={"count": 500.0, "p95": 9.0},
 					drift_stats_anomalies={"count": 12.0, "p95": 15.0},
 				)
-			with open(meta_path, "r", encoding="utf-8") as fp:
+			with open(meta_path, "r", encoding="utf-8-sig") as fp:
 				meta = json.load(fp)
 			self.assertEqual(meta["model_type"], "GMM")
 			self.assertIn("weights_fitted", meta)

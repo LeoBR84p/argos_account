@@ -169,7 +169,7 @@ class TestCopod(unittest.TestCase):
                 self.assertEqual(payload["n_jobs_effective"], -1)
                 self.assertAlmostEqual(float(payload["threshold_delta_abs"]), 0.05, places=6)
                 self.assertTrue(payload["threshold_stability_warning"])
-                with open(meta_path, "r", encoding="utf-8") as fp:
+                with open(meta_path, "r", encoding="utf-8-sig") as fp:
                     meta = json.load(fp)
                 self.assertEqual(meta["model_type"], "COPOD")
                 self.assertEqual(meta["scoring_mode"], "full_batch")

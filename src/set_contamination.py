@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeGuard
 import getpass
 import hashlib
 import json
@@ -25,7 +25,7 @@ SRC_DIR = _THIS.parent
 PROJ_DIR = _THIS.parents[1]
 CONFIG_PATH = SRC_DIR / "config.py"
 ANALYSIS_DIR = SRC_DIR / "analyze"
-AUDIT_DIR = PROJ_DIR / "contamination_audit"
+AUDIT_DIR = PROJ_DIR / "audit"
 
 
 MODEL_TO_CONFIG_KEY: dict[str, str] = {
@@ -45,14 +45,15 @@ MODEL_TO_CONFIG_KEY: dict[str, str] = {
 
 
 def _load_json(path: Path) -> dict[str, Any]:
-    with open(path, "r", encoding="utf-8") as fp:
+    # Accept UTF-8 files with or without BOM.
+    with open(path, "r", encoding="utf-8-sig") as fp:
         payload = json.load(fp)
     if not isinstance(payload, dict):
         raise ValueError(f"JSON root must be object: {path}")
     return payload
 
 
-def _is_number(value: Any) -> bool:
+def _is_number(value: Any) -> TypeGuard[int | float]:
     return isinstance(value, (int, float)) and not isinstance(value, bool)
 
 
@@ -62,6 +63,24 @@ def _sha256_bytes(data: bytes) -> str:
 
 def _canonical_path(path: Path) -> str:
     return str(path.resolve()).replace("\\", "/").lower()
+
+
+def _resolve_analysis_path_from_metadata(path_text: str) -> Path:
+    p = Path(path_text)
+    if p.is_absolute():
+        return p
+
+    candidates = [
+        PROJ_DIR / p,
+        SRC_DIR / p,
+        Path.cwd() / p,
+    ]
+    for candidate in candidates:
+        if candidate.exists():
+            return candidate
+
+    # Keep deterministic behavior even if file does not exist.
+    return candidates[0]
 
 
 def _read_config_text() -> str:
@@ -94,7 +113,7 @@ def update_config_value_in_string(content: str, key: str, new_value: float) -> s
 def _validate_all(
     *,
     analysis: dict[str, Any],
-    analysis_file: Path,
+    analysis_file: Path | None,
     decisions_doc: dict[str, Any],
     config_values: dict[str, float],
 ) -> list[str]:
@@ -119,8 +138,9 @@ def _validate_all(
     analysis_file_meta = metadata.get("analysis_file")
     if not isinstance(analysis_file_meta, str) or not analysis_file_meta.strip():
         errors.append("_metadata.analysis_file must be a non-empty string")
-    else:
-        if _canonical_path(Path(analysis_file_meta)) != _canonical_path(analysis_file):
+    elif analysis_file is not None:
+        resolved_meta_path = _resolve_analysis_path_from_metadata(analysis_file_meta)
+        if _canonical_path(resolved_meta_path) != _canonical_path(analysis_file):
             errors.append("_metadata.analysis_file does not match the selected analysis file")
 
     decisions = decisions_doc.get("decisions")
@@ -139,7 +159,7 @@ def _validate_all(
         if model_name not in MODEL_TO_CONFIG_KEY:
             errors.append(f"decisions.{model_name}: unknown model")
             continue
-        if model_name not in analysis_models:
+        if analysis_file is not None and model_name not in analysis_models:
             errors.append(f"decisions.{model_name}: model not found in analysis.models")
         if not isinstance(decision, dict):
             errors.append(f"decisions.{model_name}: must be an object")
@@ -211,7 +231,13 @@ def _resolve_model_decisions(
 
         new_raw = decision.get("contamination_new")
         missing_new = "contamination_new" not in decision or new_raw is None
-        after = before if missing_new else float(new_raw)
+        if missing_new:
+            after = before
+        else:
+            if not _is_number(new_raw):
+                after = before
+            else:
+                after = float(new_raw)
 
         resolved[model_name] = {
             "model": model_name,
@@ -230,8 +256,7 @@ def _resolve_model_decisions(
 def _build_audit_record(
     *,
     timestamp: str,
-    dry_run: bool,
-    analysis_file: Path,
+    analysis_file: Path | None,
     decisions_file: Path,
     decisions_doc: dict[str, Any],
     config_backup: str | None,
@@ -246,8 +271,9 @@ def _build_audit_record(
     return {
         "audit_schema_version": 1,
         "applied_at": datetime.now().isoformat(timespec="seconds"),
-        "dry_run": bool(dry_run),
-        "analysis_file": str(analysis_file),
+        "dry_run": False,
+        "detached_mode": analysis_file is None,
+        "analysis_file": None if analysis_file is None else str(analysis_file),
         "decisions_file": str(decisions_file),
         "analyst": str(metadata.get("analyst", "")),
         "analyst_justification": str(metadata.get("justification", "")),
@@ -269,7 +295,7 @@ def _build_audit_record(
             "Usar o pipeline normal (features.py ou modulos individuais)."
         ),
         "hashes": {
-            "analysis_sha256": _sha256_bytes(analysis_file.read_bytes()),
+            "analysis_sha256": None if analysis_file is None else _sha256_bytes(analysis_file.read_bytes()),
             "decisions_sha256": _sha256_bytes(decisions_file.read_bytes()),
             "config_before_sha256": _sha256_bytes(config_before_text.encode("utf-8")),
             "config_after_sha256": _sha256_bytes(config_after_text.encode("utf-8")),
@@ -282,12 +308,11 @@ def _print_summary(
     changes_applied: list[dict[str, Any]],
     changes_skipped: list[str],
     changes_omitted: list[dict[str, Any]],
-    dry_run: bool,
     backup_path: Path | None,
     audit_path: Path | None,
 ) -> None:
     print("\n=== APPLY CONTAMINATION SUMMARY ===")
-    print(f"dry_run: {dry_run}")
+    print("dry_run: False")
 
     print("\nDiff planned/applied:")
     if changes_applied:
@@ -331,13 +356,9 @@ def _write_config_atomically(target_path: Path, content: str) -> None:
 
 def apply_contamination(
     *,
-    analysis_file: Path,
+    analysis_file: Path | None,
     decisions_file: Path,
-    dry_run: bool,
 ) -> int:
-    if not analysis_file.exists():
-        print(f"ERRO: analysis file not found: {analysis_file}")
-        return 1
     if not decisions_file.exists():
         print(f"ERRO: decisions file not found: {decisions_file}")
         return 1
@@ -345,8 +366,24 @@ def apply_contamination(
         print(f"ERRO: config file not found: {CONFIG_PATH}")
         return 1
 
-    analysis = _load_json(analysis_file)
     decisions_doc = _load_json(decisions_file)
+
+    if analysis_file is None:
+        analysis_from_meta = str((decisions_doc.get("_metadata") or {}).get("analysis_file", "")).strip()
+        if analysis_from_meta:
+            candidate = _resolve_analysis_path_from_metadata(analysis_from_meta)
+            if candidate.exists():
+                analysis_file = candidate
+
+    if analysis_file is not None:
+        if not analysis_file.exists():
+            print(f"ERRO: analysis file not found: {analysis_file}")
+            return 1
+        analysis = _load_json(analysis_file)
+    else:
+        print("AVISO: analysis file ausente; seguindo em detached_mode com validacao focada em decisions/config.")
+        analysis = {"models": {name: {} for name in MODEL_TO_CONFIG_KEY}}
+
     config_before = _read_config_text()
     config_values = _parse_config_values(config_before)
 
@@ -409,16 +446,16 @@ def apply_contamination(
         )
 
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    backup_path = CONFIG_PATH.with_name(f"config.py.bak_{timestamp}")
+    AUDIT_DIR.mkdir(parents=True, exist_ok=True)
+    backup_path = AUDIT_DIR / f"config.py.bak_{timestamp}"
     audit_path = AUDIT_DIR / f"audit_{timestamp}.json"
 
     audit_payload = _build_audit_record(
         timestamp=timestamp,
-        dry_run=dry_run,
         analysis_file=analysis_file,
         decisions_file=decisions_file,
         decisions_doc=decisions_doc,
-        config_backup=(str(backup_path) if not dry_run else None),
+        config_backup=str(backup_path),
         changes_applied=changes_applied,
         changes_skipped=changes_skipped,
         changes_omitted=changes_omitted,
@@ -426,20 +463,17 @@ def apply_contamination(
         config_after_text=config_after,
     )
 
-    if not dry_run:
-        shutil.copy2(CONFIG_PATH, backup_path)
-        _write_config_atomically(CONFIG_PATH, config_after)
-        AUDIT_DIR.mkdir(parents=True, exist_ok=True)
-        with open(audit_path, "w", encoding="utf-8") as fp:
-            json.dump(audit_payload, fp, indent=2, ensure_ascii=True)
+    shutil.copy2(CONFIG_PATH, backup_path)
+    _write_config_atomically(CONFIG_PATH, config_after)
+    with open(audit_path, "w", encoding="utf-8") as fp:
+        json.dump(audit_payload, fp, indent=2, ensure_ascii=True)
 
     _print_summary(
         changes_applied=changes_applied,
         changes_skipped=changes_skipped,
         changes_omitted=changes_omitted,
-        dry_run=dry_run,
-        backup_path=(backup_path if not dry_run else None),
-        audit_path=(audit_path if not dry_run else None),
+        backup_path=backup_path,
+        audit_path=audit_path,
     )
     return 0
 
@@ -473,10 +507,10 @@ def _choose_file(prompt: str, files: list[Path]) -> Path:
 
 
 def _run_interactive() -> int:
-    analysis_candidates = sorted(ANALYSIS_DIR.glob("elbow_analysis_*.json"), reverse=True)
+    analysis_candidates = sorted(ANALYSIS_DIR.glob("contamination_elbow_analysis.json"), reverse=True)
     if not analysis_candidates:
-        print(f"ERRO: no analysis files found in {ANALYSIS_DIR}")
-        return 1
+        # Backward compatibility for older generated artifacts.
+        analysis_candidates = sorted(ANALYSIS_DIR.glob("elbow_analysis_*.json"), reverse=True)
 
     decision_candidates = sorted(PROJ_DIR.glob("**/*decisions*.json"), reverse=True)
     if not decision_candidates:
@@ -484,14 +518,17 @@ def _run_interactive() -> int:
         return 1
 
     print("Apply contamination calibration")
-    analysis_file = _choose_file("Selecione o arquivo de analise:", analysis_candidates)
+    analysis_file: Path | None = None
+    if analysis_candidates:
+        analysis_file = _choose_file("Selecione o arquivo de analise:", analysis_candidates)
+    else:
+        print(f"AVISO: no analysis files found in {ANALYSIS_DIR}. O script vai usar detached_mode.")
     decisions_file = _choose_file("Selecione o arquivo de decisao:", decision_candidates)
-    dry_run = _prompt_yes_no("Executar em modo dry-run?", default=True)
 
     print("\nResumo da execucao:")
-    print(f"  analysis_file: {analysis_file}")
+    print(f"  analysis_file: {analysis_file if analysis_file is not None else '<detached_mode>'}")
     print(f"  decisions_file: {decisions_file}")
-    print(f"  dry_run: {dry_run}")
+    print("  dry_run: False")
 
     if not _prompt_yes_no("Confirmar execucao?", default=False):
         print("Operacao cancelada.")
@@ -500,7 +537,6 @@ def _run_interactive() -> int:
     return apply_contamination(
         analysis_file=analysis_file,
         decisions_file=decisions_file,
-        dry_run=dry_run,
     )
 
 

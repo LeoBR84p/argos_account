@@ -63,9 +63,9 @@ class TestTrainIsolationKernelEmbeddings(unittest.TestCase):
             self.assertTrue(unit_dict_path.exists())
             self.assertTrue(meta_path.exists())
 
-            account_payload = json.loads(account_dict_path.read_text(encoding="utf-8"))
-            unit_payload = json.loads(unit_dict_path.read_text(encoding="utf-8"))
-            meta_payload = json.loads(meta_path.read_text(encoding="utf-8"))
+            account_payload = json.loads(account_dict_path.read_text(encoding="utf-8-sig"))
+            unit_payload = json.loads(unit_dict_path.read_text(encoding="utf-8-sig"))
+            meta_payload = json.loads(meta_path.read_text(encoding="utf-8-sig"))
 
             self.assertEqual(account_payload["embedding_type"], "isolation_kernel")
             self.assertEqual(unit_payload["embedding_type"], "isolation_kernel")

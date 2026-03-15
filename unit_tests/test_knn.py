@@ -189,7 +189,7 @@ class TestKNN(unittest.TestCase):
                     drift_stats_all={"count": 2000.0, "p95": 1.2},
                     drift_stats_anomalies={"count": 40.0, "p95": 2.5},
                 )
-            with open(meta_path, "r", encoding="utf-8") as fp:
+            with open(meta_path, "r", encoding="utf-8-sig") as fp:
                 meta = json.load(fp)
             self.assertEqual(meta["model_type"], "kNN")
             self.assertIn("score_definition", meta)

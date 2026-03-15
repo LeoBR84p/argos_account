@@ -492,7 +492,9 @@ def _build_label_encoders(train_df: pd.DataFrame) -> tuple[dict[str, int], dict[
 def _build_periods_history_map(df: pd.DataFrame) -> dict[tuple[str, str], int]:
 	work = df.loc[df["data_lancto"].notna(), ["no_conta_5d", "area_depto", "data_lancto"]].copy()
 	work["ano_mes"] = work["data_lancto"].dt.to_period("M").astype(str)
-	grouped = work.groupby(["no_conta_5d", "area_depto"], as_index=False)["ano_mes"].nunique()
+	grouped = work.groupby(["no_conta_5d", "area_depto"], as_index=False, dropna=False).agg(
+		ano_mes=("ano_mes", "nunique")
+	)
 	return {
 		(str(row["no_conta_5d"]), str(row["area_depto"])): int(row["ano_mes"])
 		for _, row in grouped.iterrows()
@@ -615,11 +617,22 @@ def _build_regression_dataset(
 		no_conta_1d = str(no_conta_5d)[0] if len(str(no_conta_5d)) > 0 else "0"
 		period_key = (str(no_conta_5d), str(area_depto))
 
+		tipo_doc_hot_series = (
+			pd.to_numeric(grp["tipo_doc_hot"], errors="coerce")
+			if "tipo_doc_hot" in grp.columns
+			else pd.Series(0.0, index=grp.index, dtype=np.float64)
+		)
+		mont_mi_z_series = (
+			pd.to_numeric(grp["mont_mi_z"], errors="coerce")
+			if "mont_mi_z" in grp.columns
+			else pd.Series(0.0, index=grp.index, dtype=np.float64)
+		)
+
 		feature_rows.append(
 			{
 				"log_n_lancamentos": float(np.log1p(len(grp))),
-				"pct_tipo_doc_auto": float(pd.to_numeric(grp.get("tipo_doc_hot", 0), errors="coerce").fillna(0.0).mean()),
-				"media_mont_mi_z": float(pd.to_numeric(grp.get("mont_mi_z", 0), errors="coerce").fillna(0.0).mean()),
+				"pct_tipo_doc_auto": float(tipo_doc_hot_series.fillna(0.0).mean()),
+				"media_mont_mi_z": float(mont_mi_z_series.fillna(0.0).mean()),
 				"sin_mes": float(np.sin((2.0 * np.pi * float(month_num)) / 12.0)),
 				"cos_mes": float(np.cos((2.0 * np.pi * float(month_num)) / 12.0)),
 				"no_conta_1d_enc": float(no_conta_1d_map.get(no_conta_1d, OOV_ENCODER_VALUE)),
@@ -744,8 +757,16 @@ def _quantile_threshold(values: np.ndarray, contamination: float) -> float:
 
 def _build_fallback_dict(keys_df: pd.DataFrame, y_1d: np.ndarray, y_2d: np.ndarray) -> dict[str, Any]:
 	work = keys_df.copy()
-	work["freq_1d"] = [y_1d[idx, :].astype(np.float64, copy=False) for idx in range(len(work))]
-	work["freq_2d"] = [y_2d[idx, :].astype(np.float64, copy=False) for idx in range(len(work))]
+	work["freq_1d"] = pd.Series(
+		[y_1d[idx, :].astype(np.float64, copy=False) for idx in range(len(work))],
+		index=work.index,
+		dtype=object,
+	)
+	work["freq_2d"] = pd.Series(
+		[y_2d[idx, :].astype(np.float64, copy=False) for idx in range(len(work))],
+		index=work.index,
+		dtype=object,
+	)
 
 	account_dept: dict[str, dict[str, list[float]]] = {}
 	for (no_conta_5d, area_depto), grp in work.groupby(["no_conta_5d", "area_depto"], sort=False):
@@ -782,9 +803,9 @@ def _build_fallback_dict(keys_df: pd.DataFrame, y_1d: np.ndarray, y_2d: np.ndarr
 def _score_groups(
 	*,
 	score_groups_dataset: dict[str, Any],
-	model_1d: Ridge | RandomForestRegressor | None,
+	model_1d: Any | None,
 	model_1d_name: str,
-	model_2d: Ridge | RandomForestRegressor | None,
+	model_2d: Any | None,
 	model_2d_name: str,
 	threshold_1d: float,
 	threshold_2d: float,
@@ -926,7 +947,7 @@ def _compute_degree_stats(values: np.ndarray) -> dict[str, float]:
 
 
 def _load_iqr_dictionary(path: Path) -> tuple[pd.DataFrame, pd.DataFrame]:
-	with open(path, "r", encoding="utf-8") as fp:
+	with open(path, "r", encoding="utf-8-sig") as fp:
 		payload = json.load(fp)
 
 	dict_pair_df = pd.DataFrame(payload.get("rows", []))
@@ -1037,7 +1058,7 @@ def _persist_model(
 		"benford_universal_1d": BENFORD_UNIVERSAL_1D.astype(np.float64).tolist(),
 		"benford_universal_2d": BENFORD_UNIVERSAL_2D.astype(np.float64).tolist(),
 	}
-	joblib.dump(payload, MODEL_PATH, compress="lz4")
+	joblib.dump(payload, MODEL_PATH, compress="lz4")  # type: ignore[arg-type]
 
 	meta = {
 		"model_type": "BenfordRegression",

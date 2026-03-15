@@ -130,7 +130,7 @@ class TestEmbeddingSize(unittest.TestCase):
             finally:
                 emb.OUTPUT_DIR = old_dir
 
-            payload = __import__("json").loads(path.read_text(encoding="utf-8"))
+            payload = __import__("json").loads(path.read_text(encoding="utf-8-sig"))
             self.assertEqual(payload["ik_embedding_dim"], 15)
             self.assertEqual(payload["_metadata"]["approved"], False)
             self.assertIn("cumvar=0.66", payload["justification"])

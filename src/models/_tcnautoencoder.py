@@ -292,16 +292,19 @@ class SlidingWindowDataset(Dataset):
 	def _scalar_matrix(self) -> np.ndarray:
 		if self._scalar_matrix_cache is None:
 			self._scalar_matrix_cache = np.load(self.scalar_ref.path, mmap_mode="r")
+		assert self._scalar_matrix_cache is not None
 		return self._scalar_matrix_cache
 
 	def _account_idx(self) -> np.ndarray:
 		if self._account_idx_cache is None:
 			self._account_idx_cache = np.load(self.account_idx_ref.path, mmap_mode="r")
+		assert self._account_idx_cache is not None
 		return self._account_idx_cache
 
 	def _unit_idx(self) -> np.ndarray:
 		if self._unit_idx_cache is None:
 			self._unit_idx_cache = np.load(self.unit_idx_ref.path, mmap_mode="r")
+		assert self._unit_idx_cache is not None
 		return self._unit_idx_cache
 
 	def materialize_by_endpoints(self, endpoint_sorted_pos: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
@@ -1186,7 +1189,7 @@ def _save_embedding_dict(path: Path, field: str, vocab: dict[str, int], embeddin
 
 
 def _load_iqr_dictionary(path: Path) -> tuple[pd.DataFrame, pd.DataFrame]:
-	with open(path, "r", encoding="utf-8") as fp:
+	with open(path, "r", encoding="utf-8-sig") as fp:
 		payload = json.load(fp)
 
 	dict_pair_df = pd.DataFrame(payload.get("rows", []))

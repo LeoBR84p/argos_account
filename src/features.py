@@ -135,7 +135,7 @@ def _save_standardization_ruler(path: Path, mean: float, std: float) -> None:
 
 def _load_standardization_ruler(path: Path) -> tuple[float, float]:
     """Carrega média e desvio padrão do JSON da régua."""
-    with open(path, "r", encoding="utf-8") as fp:
+    with open(path, "r", encoding="utf-8-sig") as fp:
         payload = json.load(fp)
     return float(payload["mean"]), float(payload["std"])
 

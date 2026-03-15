@@ -428,7 +428,7 @@ def _extract_embedding_matrix(
 
     if (~missing_mask).any():
         valid_vectors = values[~missing_mask]
-        stacked = np.vstack(valid_vectors).astype(np.float32, copy=False)
+        stacked = np.vstack([np.asarray(v, dtype=np.float32) for v in valid_vectors.tolist()]).astype(np.float32, copy=False)
         if stacked.shape[1] != embedding_dim:
             raise ValueError(
                 f"Dimensao de embedding invalida em mapeamento vetorizado: esperado {embedding_dim}, recebido {stacked.shape[1]}"
@@ -687,7 +687,7 @@ def _persist_model(
             "auto_token": AUTO_TOKEN,
         },
     }
-    joblib.dump(payload, MODEL_PATH, compress="lz4")
+    joblib.dump(payload, MODEL_PATH, compress="lz4")  # type: ignore[arg-type]
 
     meta = {
         "model_type": "IsolationForest",

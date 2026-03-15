@@ -33,7 +33,7 @@ MAX_DIM = 50
 
 
 def _load_json(path: Path) -> dict[str, Any]:
-    with open(path, "r", encoding="utf-8") as fp:
+    with open(path, "r", encoding="utf-8-sig") as fp:
         payload = json.load(fp)
     if not isinstance(payload, dict):
         raise ValueError(f"JSON root must be object: {path}")

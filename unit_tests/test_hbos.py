@@ -211,7 +211,7 @@ class TestHbos(unittest.TestCase):
                 payload = hbos.joblib.load(model_path)
                 self.assertEqual(payload["features_dropped_constant"], ["tipo_doc_hot", "log1p_var_median_3m"])
                 self.assertEqual(payload["bins_strategy_applied"], "fallback_int")
-                with open(meta_path, "r", encoding="utf-8") as fp:
+                with open(meta_path, "r", encoding="utf-8-sig") as fp:
                     meta = json.load(fp)
                 self.assertEqual(meta["model_type"], "HBOS")
                 self.assertEqual(meta["configured_features"], hbos.HBOS_FEATURE_COLUMNS)

@@ -457,7 +457,7 @@ def _fit_gmm(X_train: np.ndarray) -> GMM:
 
 def _predict_gmm(
 	*,
-	model: GMM,
+	model: Any,
 	score_df: pd.DataFrame,
 	threshold_train_model: float,
 ) -> pd.DataFrame:
@@ -478,7 +478,7 @@ def _predict_gmm(
 	return out
 
 
-def _calibrate_threshold_test(model: GMM, test_df: pd.DataFrame) -> tuple[float, int, float]:
+def _calibrate_threshold_test(model: Any, test_df: pd.DataFrame) -> tuple[float, int, float]:
 	if len(test_df) == 0:
 		return 0.0, 0, 0.0
 
@@ -523,7 +523,7 @@ def _compute_degree_stats(values: np.ndarray) -> dict[str, float]:
 
 
 def _load_iqr_dictionary(path: Path) -> tuple[pd.DataFrame, pd.DataFrame]:
-	with open(path, "r", encoding="utf-8") as fp:
+	with open(path, "r", encoding="utf-8-sig") as fp:
 		payload = json.load(fp)
 
 	dict_pair_df = pd.DataFrame(payload.get("rows", []))
@@ -586,7 +586,7 @@ def _build_global_reference_stats(train_full: pd.DataFrame) -> tuple[float, floa
 
 def _persist_model(
 	*,
-	model: GMM,
+	model: Any,
 	feature_names: list[str],
 	training_meta: dict[str, Any],
 	threshold_train_model: float,

@@ -174,7 +174,7 @@ class TestEIF(unittest.TestCase):
                     drift_stats_all={"count": 500.0, "p95": 0.9},
                     drift_stats_anomalies={"count": 12.0, "p95": 1.2},
                 )
-            with open(meta_path, "r", encoding="utf-8") as fp:
+            with open(meta_path, "r", encoding="utf-8-sig") as fp:
                 meta = json.load(fp)
             self.assertEqual(meta["model_type"], "EIF")
             self.assertIn("implementation", meta)

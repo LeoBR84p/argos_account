@@ -84,7 +84,7 @@ class TestApplyContamination(unittest.TestCase):
             )
             self.assertTrue(any("approved" in e for e in errs))
 
-    def test_apply_dry_run_never_writes_files(self):
+    def test_apply_writes_backup_and_audit_in_audit_dir(self):
         analysis = self._analysis_payload()
         decisions = self._decisions_payload(approved=True)
 
@@ -104,13 +104,14 @@ class TestApplyContamination(unittest.TestCase):
                 code = app.apply_contamination(
                     analysis_file=analysis_path,
                     decisions_file=decisions_path,
-                    dry_run=True,
                 )
 
             self.assertEqual(code, 0)
-            self.assertEqual(config_path.read_text(encoding="utf-8"), self._config_text())
-            self.assertEqual(list(tmp.glob("config.py.bak_*")), [])
-            self.assertFalse(audit_dir.exists())
+            self.assertIn("ISOFOR_CONTAMINATION = 0.005", config_path.read_text(encoding="utf-8"))
+            backups = list(audit_dir.glob("config.py.bak_*"))
+            self.assertEqual(len(backups), 1)
+            audits = list(audit_dir.glob("audit_*.json"))
+            self.assertEqual(len(audits), 1)
 
     def test_apply_real_writes_backup_audit_and_changes(self):
         analysis = self._analysis_payload()
@@ -132,7 +133,6 @@ class TestApplyContamination(unittest.TestCase):
                 code = app.apply_contamination(
                     analysis_file=analysis_path,
                     decisions_file=decisions_path,
-                    dry_run=False,
                 )
 
             self.assertEqual(code, 0)
@@ -140,12 +140,12 @@ class TestApplyContamination(unittest.TestCase):
             self.assertIn("ISOFOR_CONTAMINATION = 0.005  # keep comment", content)
             self.assertIn("EIF_CONTAMINATION = 0.0025", content)
 
-            backups = list(tmp.glob("config.py.bak_*"))
+            backups = list(audit_dir.glob("config.py.bak_*"))
             self.assertEqual(len(backups), 1)
 
             audits = list(audit_dir.glob("audit_*.json"))
             self.assertEqual(len(audits), 1)
-            audit_payload = json.loads(audits[0].read_text(encoding="utf-8"))
+            audit_payload = json.loads(audits[0].read_text(encoding="utf-8-sig"))
 
             self.assertTrue(any(x["model"] == "isoforest" for x in audit_payload["changes_applied"]))
             self.assertTrue(any(x["model"] == "eif" for x in audit_payload["changes_omitted"]))
@@ -181,7 +181,6 @@ class TestApplyContamination(unittest.TestCase):
                 code = app.apply_contamination(
                     analysis_file=analysis_path,
                     decisions_file=decisions_path,
-                    dry_run=False,
                 )
 
             self.assertEqual(code, 1)

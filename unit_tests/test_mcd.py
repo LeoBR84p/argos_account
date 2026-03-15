@@ -179,7 +179,7 @@ class TestMCD(unittest.TestCase):
                     drift_stats_all={"count": 500.0, "p95": 9.0},
                     drift_stats_anomalies={"count": 12.0, "p95": 15.0},
                 )
-            with open(meta_path, "r", encoding="utf-8") as fp:
+            with open(meta_path, "r", encoding="utf-8-sig") as fp:
                 meta = json.load(fp)
             self.assertEqual(meta["model_type"], "MCD")
             self.assertIn("location_robust", meta)

@@ -1,0 +1,588 @@
+{
+  "generated_at": "2026-03-15T18:29:15",
+  "timestamp": "20260315_165815",
+  "painel_score_path": "C:\\projetos\\contabil\\input\\processed\\painel_score.parquet",
+  "n_records_scored": 2509267,
+  "method": "ratio_of_percentiles_mad_detection",
+  "method_description": "Razao entre percentis consecutivos (95%-100%, resolucao 0.01%). Salto detectado onde ratio > median + k*MAD. Tres candidatos: k=7 (conservador), k=5 (central), k=3 (agressivo).",
+  "method_limitations": "Erro esperado de 16-100% em dados sinteticos. Ponto de partida para analise humana, nao determinacao automatica.",
+  "prefilter": {
+    "enabled": true,
+    "top_fraction": 0.1,
+    "full_models": [
+      "ecod",
+      "gmm",
+      "hbos",
+      "mcd",
+      "isoforest",
+      "eif"
+    ],
+    "candidate_models": [
+      "fastabod",
+      "lof",
+      "knn",
+      "kdeadaptive",
+      "benfordregression"
+    ],
+    "candidate_count": 495967,
+    "candidate_fraction": 0.19765413564997267,
+    "candidate_mode": "reduced",
+    "reason": "union_of_fast_models"
+  },
+  "models": {
+    "isoforest": {
+      "contamination_current": 0.0025,
+      "score_source": "decision_function(painel_score)",
+      "score_signal": "normalizado: maior = mais anomalo",
+      "scores_stats": {
+        "n": 2509267,
+        "min": -0.08403304106798515,
+        "max": 0.27948479994789166,
+        "p50": -0.019342509295980914,
+        "p95": 0.014891469055750258,
+        "p99": 0.10452501952745197,
+        "p99_5": 0.12223142674811016,
+        "p99_75": 0.1347713705557846,
+        "p99_9": 0.1576309149962712
+      },
+      "ratio_stats": {
+        "median": 1.0041042701449299,
+        "mad": 0.0014106071056372294,
+        "percentiles_analyzed": [
+          95.0,
+          99.99000000000255
+        ]
+      },
+      "candidates": {
+        "conservador": {
+          "contamination_suggested": 0.0014,
+          "k_mad": 7,
+          "threshold_ratio": 1.0139785198843905,
+          "elbow_percentile": 99.86
+        },
+        "central": {
+          "contamination_suggested": 0.0016,
+          "k_mad": 5,
+          "threshold_ratio": 1.011157305673116,
+          "elbow_percentile": 99.84
+        },
+        "agressivo": {
+          "contamination_suggested": 0.0355,
+          "k_mad": 3,
+          "threshold_ratio": 1.0083360914618416,
+          "elbow_percentile": 96.45
+        }
+      },
+      "copod_proxy": false,
+      "requires_retrain_if_changed": true
+    },
+    "eif": {
+      "contamination_current": 0.0025,
+      "score_source": "decision_function(painel_score)",
+      "score_signal": "normalizado: maior = mais anomalo",
+      "scores_stats": {
+        "n": 2509267,
+        "min": 0.5754202008247375,
+        "max": 0.7596783638000488,
+        "p50": 0.6280744075775146,
+        "p95": 0.6692325472831726,
+        "p99": 0.696158055067061,
+        "p99_5": 0.7288965582847595,
+        "p99_75": 0.7476401925086975,
+        "p99_9": 0.7536755204200745
+      },
+      "ratio_stats": {
+        "median": 1.0000760167852172,
+        "mad": 2.7162204223385444e-05,
+        "percentiles_analyzed": [
+          95.0,
+          99.99000000000255
+        ]
+      },
+      "candidates": {
+        "conservador": {
+          "contamination_suggested": 0.0121,
+          "k_mad": 7,
+          "threshold_ratio": 1.0002661522147809,
+          "elbow_percentile": 98.79
+        },
+        "central": {
+          "contamination_suggested": 0.0125,
+          "k_mad": 5,
+          "threshold_ratio": 1.000211827806334,
+          "elbow_percentile": 98.75
+        },
+        "agressivo": {
+          "contamination_suggested": 0.0132,
+          "k_mad": 3,
+          "threshold_ratio": 1.0001575033978873,
+          "elbow_percentile": 98.68
+        }
+      },
+      "copod_proxy": false,
+      "requires_retrain_if_changed": true
+    },
+    "lof": {
+      "contamination_current": 0.0025,
+      "score_source": "decision_function(painel_score)",
+      "score_signal": "normalizado: maior = mais anomalo",
+      "scores_stats": {
+        "n": 2509267,
+        "min": -123721622345.49863,
+        "max": 9883483.0,
+        "p50": -123721622345.49863,
+        "p95": 9883303.0,
+        "p99": 9883456.0,
+        "p99_5": 9883464.0,
+        "p99_75": 9883470.0,
+        "p99_9": 9883475.0
+      },
+      "ratio_stats": {
+        "median": 1.000000027653615,
+        "mad": 9.191417627008036e-09,
+        "percentiles_analyzed": [
+          95.0,
+          99.99000000000255
+        ]
+      },
+      "candidates": {
+        "conservador": {
+          "contamination_suggested": 0.0003,
+          "k_mad": 7,
+          "threshold_ratio": 1.0000000919935383,
+          "elbow_percentile": 99.97
+        },
+        "central": {
+          "contamination_suggested": 0.0355,
+          "k_mad": 5,
+          "threshold_ratio": 1.000000073610703,
+          "elbow_percentile": 96.45
+        },
+        "agressivo": {
+          "contamination_suggested": 0.0369,
+          "k_mad": 3,
+          "threshold_ratio": 1.0000000552278678,
+          "elbow_percentile": 96.31
+        }
+      },
+      "copod_proxy": false,
+      "requires_retrain_if_changed": true
+    },
+    "knn": {
+      "contamination_current": 0.0025,
+      "score_source": "decision_function(painel_score)",
+      "score_signal": "normalizado: maior = mais anomalo",
+      "scores_stats": {
+        "n": 2509267,
+        "min": 8.160768688131004,
+        "max": 3122.6285404267837,
+        "p50": 8.160768688131004,
+        "p95": 13.146694512836893,
+        "p99": 13.57272123431153,
+        "p99_5": 26.171822674864206,
+        "p99_75": 117.70337470495393,
+        "p99_9": 180.12996515165128
+      },
+      "ratio_stats": {
+        "median": 1.0000320684803488,
+        "mad": 3.148029921051787e-05,
+        "percentiles_analyzed": [
+          95.0,
+          99.99000000000255
+        ]
+      },
+      "candidates": {
+        "conservador": {
+          "contamination_suggested": 0.0279,
+          "k_mad": 7,
+          "threshold_ratio": 1.0002524305748224,
+          "elbow_percentile": 97.21
+        },
+        "central": {
+          "contamination_suggested": 0.0284,
+          "k_mad": 5,
+          "threshold_ratio": 1.0001894699764013,
+          "elbow_percentile": 97.16
+        },
+        "agressivo": {
+          "contamination_suggested": 0.0288,
+          "k_mad": 3,
+          "threshold_ratio": 1.0001265093779803,
+          "elbow_percentile": 97.12
+        }
+      },
+      "copod_proxy": false,
+      "requires_retrain_if_changed": true
+    },
+    "ecod": {
+      "contamination_current": 0.0025,
+      "score_source": "decision_function(painel_score)",
+      "score_signal": "normalizado: maior = mais anomalo",
+      "scores_stats": {
+        "n": 2509267,
+        "min": 3.067541666720516,
+        "max": 36.69721273618572,
+        "p50": 5.916598441877302,
+        "p95": 10.414309427584557,
+        "p99": 13.788733414130997,
+        "p99_5": 15.5081432947468,
+        "p99_75": 16.90168638086694,
+        "p99_9": 18.65295446779485
+      },
+      "ratio_stats": {
+        "median": 1.0007075546441027,
+        "mad": 0.00035223318669430626,
+        "percentiles_analyzed": [
+          95.0,
+          99.99000000000255
+        ]
+      },
+      "candidates": {
+        "conservador": {
+          "contamination_suggested": 0.004,
+          "k_mad": 7,
+          "threshold_ratio": 1.0031731869509628,
+          "elbow_percentile": 99.6
+        },
+        "central": {
+          "contamination_suggested": 0.0064,
+          "k_mad": 5,
+          "threshold_ratio": 1.0024687205775742,
+          "elbow_percentile": 99.36
+        },
+        "agressivo": {
+          "contamination_suggested": 0.0101,
+          "k_mad": 3,
+          "threshold_ratio": 1.0017642542041856,
+          "elbow_percentile": 98.99
+        }
+      },
+      "copod_proxy": false,
+      "requires_retrain_if_changed": true
+    },
+    "hbos": {
+      "contamination_current": 0.0025,
+      "score_source": "decision_function(painel_score)",
+      "score_signal": "normalizado: maior = mais anomalo",
+      "scores_stats": {
+        "n": 2509267,
+        "min": -14.232671442323586,
+        "max": 7.749633861062129,
+        "p50": -12.560347762986586,
+        "p95": -5.122020202710325,
+        "p99": -3.8463293658776303,
+        "p99_5": -3.8335097792420827,
+        "p99_75": -3.817005868591065,
+        "p99_9": 0.22146743336398475
+      },
+      "ratio_stats": {
+        "median": -0.9994142828797257,
+        "mad": 0.00022129998672670848,
+        "percentiles_analyzed": [
+          95.0,
+          99.99000000000255
+        ]
+      },
+      "candidates": {
+        "conservador": {
+          "contamination_suggested": 0.0033,
+          "k_mad": 7,
+          "threshold_ratio": -0.9978651829726387,
+          "elbow_percentile": 99.67
+        },
+        "central": {
+          "contamination_suggested": 0.0453,
+          "k_mad": 5,
+          "threshold_ratio": -0.9983077829460921,
+          "elbow_percentile": 95.47
+        },
+        "agressivo": {
+          "contamination_suggested": 0.0456,
+          "k_mad": 3,
+          "threshold_ratio": -0.9987503829195455,
+          "elbow_percentile": 95.44
+        }
+      },
+      "copod_proxy": false,
+      "requires_retrain_if_changed": true
+    },
+    "copod": {
+      "contamination_current": 0.0025,
+      "score_source": "decision_scores_ do treino (proxy)",
+      "score_signal": "normalizado: maior = mais anomalo",
+      "scores_stats": {
+        "n": 1000000,
+        "min": 2.925160560774139,
+        "max": 27.842243495830697,
+        "p50": 4.944852500616298,
+        "p95": 8.79198191411824,
+        "p99": 11.355857666827685,
+        "p99_5": 12.504596492376715,
+        "p99_75": 13.56796341662897,
+        "p99_9": 15.268355491924181
+      },
+      "ratio_stats": {
+        "median": 1.0006270269024236,
+        "mad": 0.0001778789124100566,
+        "percentiles_analyzed": [
+          95.0,
+          99.99000000000255
+        ]
+      },
+      "candidates": {
+        "conservador": {
+          "contamination_suggested": 0.0075,
+          "k_mad": 7,
+          "threshold_ratio": 1.001872179289294,
+          "elbow_percentile": 99.25
+        },
+        "central": {
+          "contamination_suggested": 0.0089,
+          "k_mad": 5,
+          "threshold_ratio": 1.0015164214644738,
+          "elbow_percentile": 99.11
+        },
+        "agressivo": {
+          "contamination_suggested": 0.0115,
+          "k_mad": 3,
+          "threshold_ratio": 1.0011606636396537,
+          "elbow_percentile": 98.85
+        }
+      },
+      "copod_proxy": true,
+      "requires_retrain_if_changed": true,
+      "copod_proxy_note": "COPOD recalcula ECDF; parquet por registro do painel_score nao e alinhavel com score de treino.",
+      "included_in_scores_parquet": false
+    },
+    "fastabod": {
+      "contamination_current": 0.0025,
+      "score_source": "decision_function(painel_score)",
+      "score_signal": "normalizado: maior = mais anomalo",
+      "scores_stats": {
+        "n": 2509267,
+        "min": -1.1462485509377995e+19,
+        "max": -1.4361837460602253e-27,
+        "p50": -1.1462485509377995e+19,
+        "p95": -15.652896898873118,
+        "p99": -0.0003486958106800402,
+        "p99_5": -1.5760650470997505e-10,
+        "p99_75": -9.833424634020435e-17,
+        "p99_9": -6.151921322167811e-19
+      },
+      "ratio_stats": {
+        "median": -0.9688200769877535,
+        "mad": 0.01281332921328937,
+        "percentiles_analyzed": [
+          95.0,
+          99.99000000000255
+        ]
+      },
+      "candidates": {
+        "conservador": {
+          "contamination_suggested": 0.0093,
+          "k_mad": 7,
+          "threshold_ratio": -0.8791267724947279,
+          "elbow_percentile": 99.07
+        },
+        "central": {
+          "contamination_suggested": 0.0096,
+          "k_mad": 5,
+          "threshold_ratio": -0.9047534309213067,
+          "elbow_percentile": 99.04
+        },
+        "agressivo": {
+          "contamination_suggested": 0.0101,
+          "k_mad": 3,
+          "threshold_ratio": -0.9303800893478854,
+          "elbow_percentile": 98.99
+        }
+      },
+      "copod_proxy": false,
+      "requires_retrain_if_changed": true
+    },
+    "mcd": {
+      "contamination_current": 0.0025,
+      "score_source": "decision_function(painel_score)",
+      "score_signal": "normalizado: maior = mais anomalo",
+      "scores_stats": {
+        "n": 2509267,
+        "min": 2.4820702616474035,
+        "max": 9990215118008.996,
+        "p50": 5.806573399036941,
+        "p95": 4173.477657357317,
+        "p99": 80623379.49739018,
+        "p99_5": 907511011.4200213,
+        "p99_75": 16071182541.906797,
+        "p99_9": 36160234778.988
+      },
+      "ratio_stats": {
+        "median": 1.0291492807894507,
+        "mad": 0.015503423444569897,
+        "percentiles_analyzed": [
+          95.0,
+          99.99000000000255
+        ]
+      },
+      "candidates": {
+        "conservador": {
+          "contamination_suggested": 0.0038,
+          "k_mad": 7,
+          "threshold_ratio": 1.13767324490144,
+          "elbow_percentile": 99.62
+        },
+        "central": {
+          "contamination_suggested": 0.0043,
+          "k_mad": 5,
+          "threshold_ratio": 1.1066663980123002,
+          "elbow_percentile": 99.57
+        },
+        "agressivo": {
+          "contamination_suggested": 0.0056,
+          "k_mad": 3,
+          "threshold_ratio": 1.0756595511231604,
+          "elbow_percentile": 99.44
+        }
+      },
+      "copod_proxy": false,
+      "requires_retrain_if_changed": true
+    },
+    "gmm": {
+      "contamination_current": 0.0025,
+      "score_source": "decision_function(painel_score)",
+      "score_signal": "normalizado: maior = mais anomalo",
+      "scores_stats": {
+        "n": 2509267,
+        "min": 1.754788875579834,
+        "max": 5383369.5,
+        "p50": 2.0531835556030273,
+        "p95": 5.043471240997287,
+        "p99": 81.68441009521484,
+        "p99_5": 509.92791748046784,
+        "p99_75": 8515.71280761718,
+        "p99_9": 19253.149890625005
+      },
+      "ratio_stats": {
+        "median": 1.001509886811825,
+        "mad": 0.0014497347611752698,
+        "percentiles_analyzed": [
+          95.0,
+          99.99000000000255
+        ]
+      },
+      "candidates": {
+        "conservador": {
+          "contamination_suggested": 0.0263,
+          "k_mad": 7,
+          "threshold_ratio": 1.011658030140052,
+          "elbow_percentile": 97.37
+        },
+        "central": {
+          "contamination_suggested": 0.0268,
+          "k_mad": 5,
+          "threshold_ratio": 1.0087585606177014,
+          "elbow_percentile": 97.32
+        },
+        "agressivo": {
+          "contamination_suggested": 0.0274,
+          "k_mad": 3,
+          "threshold_ratio": 1.0058590910953509,
+          "elbow_percentile": 97.26
+        }
+      },
+      "copod_proxy": false,
+      "requires_retrain_if_changed": true
+    },
+    "kdeadaptive": {
+      "contamination_current": 0.0025,
+      "score_source": "_build_score_groups(painel_score) com threshold neutro",
+      "score_signal": "normalizado: maior = mais anomalo",
+      "scores_stats": {
+        "n": 2509267,
+        "min": 1.3334312421435288,
+        "max": 29336886.062727775,
+        "p50": 1.3334312421435288,
+        "p95": 611.0668806818886,
+        "p99": 3292.6212544627583,
+        "p99_5": 4659.885806386467,
+        "p99_75": 4659.885806386467,
+        "p99_9": 13496.096690789853
+      },
+      "ratio_stats": {
+        "median": 1.0000343767404574,
+        "mad": 3.437674062123364e-05,
+        "percentiles_analyzed": [
+          95.0,
+          99.99000000000255
+        ]
+      },
+      "candidates": {
+        "conservador": {
+          "contamination_suggested": 0.0458,
+          "k_mad": 7,
+          "threshold_ratio": 1.000275013924806,
+          "elbow_percentile": 95.42
+        },
+        "central": {
+          "contamination_suggested": 0.0459,
+          "k_mad": 5,
+          "threshold_ratio": 1.0002062604435635,
+          "elbow_percentile": 95.41
+        },
+        "agressivo": {
+          "contamination_suggested": 0.0459,
+          "k_mad": 3,
+          "threshold_ratio": 1.000137506962321,
+          "elbow_percentile": 95.41
+        }
+      },
+      "copod_proxy": false,
+      "requires_retrain_if_changed": true
+    },
+    "benfordregression": {
+      "contamination_current": 0.0025,
+      "score_source": "_score_groups(painel_score) com threshold neutro",
+      "score_signal": "normalizado: maior = mais anomalo",
+      "scores_stats": {
+        "n": 2509267,
+        "min": 0.004201283464181015,
+        "max": 0.2080349829442992,
+        "p50": 0.004201283464181015,
+        "p95": 0.03927457265915276,
+        "p99": 0.06477867555253448,
+        "p99_5": 0.07776291003191083,
+        "p99_75": 0.09365405264603699,
+        "p99_9": 0.12062562164205197
+      },
+      "ratio_stats": {
+        "median": 1.0005845333097352,
+        "mad": 0.0005845358559120051,
+        "percentiles_analyzed": [
+          95.0,
+          99.99000000000255
+        ]
+      },
+      "candidates": {
+        "conservador": {
+          "contamination_suggested": 0.0323,
+          "k_mad": 7,
+          "threshold_ratio": 1.0046762843011192,
+          "elbow_percentile": 96.77
+        },
+        "central": {
+          "contamination_suggested": 0.0326,
+          "k_mad": 5,
+          "threshold_ratio": 1.0035072125892952,
+          "elbow_percentile": 96.74
+        },
+        "agressivo": {
+          "contamination_suggested": 0.036,
+          "k_mad": 3,
+          "threshold_ratio": 1.0023381408774712,
+          "elbow_percentile": 96.4
+        }
+      },
+      "copod_proxy": false,
+      "requires_retrain_if_changed": true
+    }
+  }
+}

@@ -4,6 +4,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any, cast
 from unittest.mock import patch
 
 import numpy as np
@@ -167,11 +168,18 @@ class TestAnalyzeContamination(unittest.TestCase):
 			},
 		}
 		errors = {name: "not collected" for name in ac.MODEL_PATHS if name not in all_scores}
-		analysis = ac._compute_elbow_analysis(all_scores=all_scores, errors=errors, timestamp="20260314_120000", n_records_scored=3)
+		analysis = ac._compute_elbow_analysis(
+			all_scores=all_scores,
+			errors=errors,
+			timestamp="20260314_120000",
+			n_records_scored=3,
+			prefilter_summary={"enabled": True, "candidate_count": 2, "candidate_fraction": 2 / 3},
+		)
 		copod = analysis["models"]["copod"]
 		self.assertTrue(bool(copod["copod_proxy"]))
 		self.assertFalse(bool(copod["included_in_scores_parquet"]))
 		self.assertIn("candidates", copod)
+		self.assertTrue(bool(analysis["prefilter"]["enabled"]))
 
 	def test_save_analysis_json_writes_file(self):
 		analysis = {"generated_at": "2026-03-14T12:00:00", "models": {}}
@@ -180,7 +188,7 @@ class TestAnalyzeContamination(unittest.TestCase):
 			with patch("analyze_contamination.OUTPUT_DIR", tmp):
 				out_path = ac._save_analysis_json(analysis, "20260314_120000")
 				self.assertTrue(out_path.exists())
-				with open(out_path, "r", encoding="utf-8") as fp:
+				with open(out_path, "r", encoding="utf-8-sig") as fp:
 					loaded = json.load(fp)
 				self.assertEqual(loaded["generated_at"], analysis["generated_at"])
 
@@ -202,14 +210,14 @@ class TestAnalyzeContamination(unittest.TestCase):
 
 		tpl = ac._build_decisions_template(
 			analysis,
-			analysis_file_path="analyze/elbow_analysis_20260314_120000.json",
+			analysis_file_path="analyze/contamination_elbow_analysis.json",
 		)
 		self.assertIn("_metadata", tpl)
 		self.assertIn("decisions", tpl)
 		self.assertEqual(tpl["_metadata"]["approved"], False)
 		self.assertEqual(
 			tpl["_metadata"]["analysis_file"],
-			"analyze/elbow_analysis_20260314_120000.json",
+			"analyze/contamination_elbow_analysis.json",
 		)
 
 		self.assertEqual(tpl["decisions"]["isoforest"]["candidate_used"], "central")
@@ -233,14 +241,14 @@ class TestAnalyzeContamination(unittest.TestCase):
 			with patch("analyze_contamination.OUTPUT_DIR", tmp):
 				out_path = ac._save_decisions_template(analysis, "20260314_120000")
 				self.assertTrue(out_path.exists())
-				with open(out_path, "r", encoding="utf-8") as fp:
+				with open(out_path, "r", encoding="utf-8-sig") as fp:
 					payload = json.load(fp)
 				self.assertIn("_metadata", payload)
 				self.assertIn("decisions", payload)
 				self.assertEqual(payload["_metadata"]["approved"], False)
 				self.assertEqual(
 					payload["_metadata"]["analysis_file"],
-					"analyze/elbow_analysis_20260314_120000.json",
+					"analyze/contamination_elbow_analysis.json",
 				)
 
 	def test_load_embedding_dict_accepts_utf8_bom(self):
@@ -314,6 +322,7 @@ class TestAnalyzeContamination(unittest.TestCase):
 			"model_matrix_unscaled": ac._prepare_model_matrix(score_df, emb, emb, robust_scaler=None),
 		}
 		pbar = _DummyPbar()
+		stage_map = {name: idx for idx, name in enumerate(ac._ordered_model_names(), start=5)}
 
 		def fake_collect_scores(model_name, score_df_arg, account_dict_arg, unit_dict_arg, precomputed=None, payload=None):
 			_ = score_df_arg, account_dict_arg, unit_dict_arg, precomputed
@@ -321,24 +330,63 @@ class TestAnalyzeContamination(unittest.TestCase):
 			if model_name == "gmm":
 				raise RuntimeError("boom")
 			return {
-				"scores": np.zeros((len(score_df),), dtype=np.float64),
+				"scores": np.zeros((len(score_df_arg),), dtype=np.float64),
 				"aligned": model_name != "copod",
 				"score_source": "mock",
 				"score_signal": "mock",
 			}
 
-		with patch.dict("os.environ", {"ANALYZE_CONTAMINATION_PARALLEL_WORKERS": "1"}, clear=False), patch.object(
+		with patch.dict(
+			"os.environ",
+			{
+				"ANALYZE_CONTAMINATION_PARALLEL_WORKERS": "1",
+				"ANALYZE_CONTAMINATION_PREFILTER_ENABLED": "0",
+			},
+			clear=False,
+		), patch.object(
 			ac,
 			"_collect_scores",
 			side_effect=fake_collect_scores,
-		), patch.object(ac, "_load_model_payload", return_value={"model": object()}):
-			all_scores, errors = ac._collect_scores_by_group(score_df, emb, emb, precomputed, pbar)
+		), patch.object(ac, "_load_model_payload", return_value={"model": object()}), patch.object(
+			ac,
+			"log_execution_event",
+		):
+			all_scores, errors, prefilter_summary = ac._collect_scores_by_group(
+				score_df,
+				emb,
+				emb,
+				precomputed,
+				pbar=cast(Any, pbar),
+				logger=object(),
+				model_stage_map=stage_map,
+			)
 
 		self.assertIn("ecod", all_scores)
 		self.assertIn("isoforest", all_scores)
 		self.assertIn("copod", all_scores)
 		self.assertIn("gmm", errors)
 		self.assertEqual(pbar.updated, len(ac.MODEL_PATHS))
+		self.assertFalse(bool(prefilter_summary["enabled"]))
+
+	def test_build_prefilter_mask_union_topk(self):
+		n_total = 10
+		collected = {
+			"ecod": {"scores": np.array([1, 2, 3, 4, 5, 6, 7, 8, 9, 10], dtype=np.float64)},
+			"gmm": {"scores": np.array([10, 9, 8, 7, 6, 5, 4, 3, 2, 1], dtype=np.float64)},
+		}
+		mask, idx = ac._build_prefilter_mask(collected, n_total=n_total, top_fraction=0.2)
+		self.assertEqual(mask.shape[0], n_total)
+		self.assertTrue(mask.dtype == np.bool_)
+		self.assertTrue(len(idx) >= 2)
+
+	def test_expand_candidate_scores_uses_floor_for_non_candidates(self):
+		scores = np.array([2.0, 4.0], dtype=np.float64)
+		candidate_idx = np.array([1, 3], dtype=np.int64)
+		expanded = ac._expand_candidate_scores(scores, n_total=5, candidate_indices=candidate_idx)
+		self.assertEqual(expanded.shape[0], 5)
+		self.assertEqual(expanded[1], 2.0)
+		self.assertEqual(expanded[3], 4.0)
+		self.assertTrue(np.all(expanded[[0, 2, 4]] < 2.0))
 
 
 if __name__ == "__main__":

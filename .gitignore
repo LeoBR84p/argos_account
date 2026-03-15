@@ -11,6 +11,10 @@ output/**
 .vscode/
 **/.vscode/
 
+# End to end test artifacts
+unit_tests/end2end/
+unit_tests/end2end/**
+
 # Model artifacts
 *.joblib
 **/*.joblib
@@ -18,3 +22,9 @@ output/**
 # Generated numpy arrays (TCN mmap cache)
 *.npy
 **/*.npy
+
+# Analyze contamination generated artifacts
+matrix_cache*.npz
+**/matrix_cache*.npz
+scores_raw_*.parquet
+**/scores_raw_*.parquet

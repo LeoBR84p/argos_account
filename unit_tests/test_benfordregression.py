@@ -308,7 +308,7 @@ class TestBenfordRegression(unittest.TestCase):
                     exceedance_rate_1d=0.2,
                     exceedance_rate_2d=0.1,
                 )
-                with open(meta_path, "r", encoding="utf-8") as fp:
+                with open(meta_path, "r", encoding="utf-8-sig") as fp:
                     meta = json.load(fp)
                 self.assertEqual(meta["model_type"], "BenfordRegression")
                 self.assertTrue(bool(meta["threshold_stability_warning"]))

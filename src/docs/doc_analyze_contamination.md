@@ -3,17 +3,20 @@
 ## 1. Identificacao
 - **Arquivo:** analyze_contamination.py
 - **Tipo:** Analise de candidatos de contamination por heuristica de cotovelos
-- **Execucao tipica:** 1 min 11 s - calculado pelo log/pipeline_log.jsonl (evento pipeline completo)
+- **Execucao tipica:** 91 min conforme último benchmark.
 
 ## 2. Objetivo
 Gerar recomendacoes assistidas (conservador/central/agressivo) de contamination para os detectores, sem alteracao automatica de config.
 
 ## 3. Metodologia
 1. Carrega painel_score e artefatos de todos os modelos.
-2. Gera scores normalizados no sentido "maior = mais anomalo".
-3. Computa razoes entre percentis sucessivos (95% a 99.99%).
-4. Detecta salto por regra median + k*MAD (k=7,5,3).
-5. Produz candidatos de contamination por modelo.
+2. Executa prefilter opcional em dois blocos:
+	- bloco full (modelos rapidos) no painel completo;
+	- bloco candidato (modelos lentos) apenas na mascara candidata.
+3. Gera scores normalizados no sentido "maior = mais anomalo".
+4. Computa razoes entre percentis sucessivos (95% a 99.99%).
+5. Detecta salto por regra median + k*MAD (k=7,5,3).
+6. Produz candidatos de contamination por modelo.
 
 ### 3.1 Grupos de modelos (A, B, C)
 O processamento de score e organizado em tres grupos para controlar concorrencia e custo computacional durante a coleta de sinais:
@@ -21,6 +24,24 @@ O processamento de score e organizado em tres grupos para controlar concorrencia
 - **Grupo A** (cap de paralelismo 3): `ecod`, `hbos`, `fastabod`, `mcd`, `gmm`.
 - **Grupo B** (cap de paralelismo 1): `isoforest`, `eif`, `lof`, `knn`.
 - **Grupo C** (cap de paralelismo 2): `copod`, `kdeadaptive`, `benfordregression`.
+
+### 3.1.1 Prefilter de candidatos (implementado)
+Objetivo: reduzir custo dos modelos mais lentos mantendo compatibilidade com o restante do pipeline.
+
+Constantes operacionais:
+- `PREFILTER_FULL_MODELS = [ecod, gmm, hbos, mcd, isoforest, eif]`
+- `PREFILTER_CANDIDATE_MODELS = [fastabod, lof, knn, kdeadaptive, benfordregression]`
+- `PREFILTER_TOP_FRACTION = 0.10`
+- guardrails de cobertura: minimo `5%` e maximo `35%` (fora disso, fallback para full)
+
+Detalhes:
+- A mascara candidata usa uniao dos top-k scores dos modelos full (`k = top_fraction * n_total` por modelo).
+- `copod` fica fora do bloco candidato por usar proxy de treino (`decision_scores_`) e nao score alinhado por registro.
+- Modelos candidatos sao expandidos de volta para `n_total` com piso seguro por modelo (nao usa `0.0` fixo).
+
+Flags de execucao:
+- `ANALYZE_CONTAMINATION_PREFILTER_ENABLED` (default `1`)
+- `ANALYZE_CONTAMINATION_PREFILTER_TOP_FRACTION` (default `0.10`)
 
 Racional da divisao:
 - balancear tempo total de execucao por grupo;
@@ -68,27 +89,32 @@ Observacoes importantes:
 | Arquivo | Formato | Conteudo |
 |---|---|---|
 | src/analyze/scores_raw_<timestamp>.parquet | Parquet zstd | colunas score_<modelo> alinhadas ao painel_score (exceto COPOD) |
-| src/analyze/elbow_analysis_<timestamp>.json | JSON | candidatos por modelo, estatisticas e metadados |
-| src/analyze/decisions_template_<timestamp>.json | JSON | template para set_contamination.py |
-| src/analyze/elbow_report_<timestamp>.html | HTML | relatorio visual dos cotovelos e histogramas |
+| src/analyze/contamination_elbow_analysis.json | JSON | candidatos por modelo, estatisticas e metadados |
+| src/analyze/contamination_decisions_template_<timestamp>.json | JSON | template para set_contamination.py |
+| src/analyze/contamination_elbow_report_<timestamp>.html | HTML | relatorio visual dos cotovelos/histogramas + resumo operacional do prefilter |
 
 ## 6. Pipeline tecnico
 1. Validar inputs.
 2. Carregar painel_score e embeddings.
 3. Carregar/construir matrizes precomputadas (cache NPY).
-4. Coletar scores por grupos de modelos (A, B, C).
+4. Coletar scores por grupos de modelos (A, B, C), com prefilter em dois blocos quando habilitado.
 5. Montar parquet de scores alinhados.
 6. Calcular analise de cotovelo por modelo.
 7. Salvar JSON de analise e template de decisao.
 8. Gerar HTML de apoio.
+
+Observacao operacional:
+- O progresso detalhado e registrado em 21 etapas numeradas no pipeline log.
 
 ## 7. Governanca
 - Nao altera config.py.
 - Mudancas so devem ser aplicadas por src/set_contamination.py com JSON aprovado.
 
 ## 8. Logging
-- process_step: analyze_contamination - pipeline completo.
-- log detalha sucesso/erro e traceback em falha.
+- Log estruturado por etapa (1/21 ate 21/21), incluindo cada modelo coletado.
+- Evento adicional de resumo: `prefilter - resumo` com cobertura de candidatos.
+- Evento final agregado permanece: `analyze_contamination - pipeline completo`.
+- Em falha, resultado inclui tipo de erro e traceback.
 
 ## 9. Testes disponiveis
 

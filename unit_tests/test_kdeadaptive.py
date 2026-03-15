@@ -161,7 +161,7 @@ class TestKDEAdaptive(unittest.TestCase):
                     drift_stats_all={"count": 10.0, "p95": 1.8},
                     drift_stats_anomalies={"count": 9.0, "p95": 2.6},
                 )
-                with open(meta_path, "r", encoding="utf-8") as fp:
+                with open(meta_path, "r", encoding="utf-8-sig") as fp:
                     meta = json.load(fp)
                 self.assertEqual(meta["model_type"], "KDEAdaptive")
                 self.assertTrue(bool(meta["threshold_stability_warning"]))

@@ -15,9 +15,10 @@ import models
 
 class TestModelsPackage(unittest.TestCase):
     def test_package_docstring_mentions_modules_and_artifacts(self):
-        self.assertIsInstance(models.__doc__, str)
-        self.assertIn("Model modules", models.__doc__)
-        self.assertIn("artifacts", models.__doc__)
+        doc = models.__doc__ or ""
+        self.assertIsInstance(doc, str)
+        self.assertIn("Model modules", doc)
+        self.assertIn("artifacts", doc)
 
     def test_package_path_points_to_models_directory(self):
         package_paths = [Path(path).resolve() for path in models.__path__]

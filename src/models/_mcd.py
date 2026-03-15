@@ -424,7 +424,7 @@ def _fit_mcd(X_train: np.ndarray) -> MCD:
 
 def _predict_mcd(
 	*,
-	model: MCD,
+	model: Any,
 	score_df: pd.DataFrame,
 	threshold_train_model: float,
 ) -> pd.DataFrame:
@@ -445,7 +445,7 @@ def _predict_mcd(
 	return out
 
 
-def _calibrate_threshold_test(model: MCD, test_df: pd.DataFrame) -> tuple[float, int, float]:
+def _calibrate_threshold_test(model: Any, test_df: pd.DataFrame) -> tuple[float, int, float]:
 	if len(test_df) == 0:
 		return 0.0, 0, 0.0
 
@@ -490,7 +490,7 @@ def _compute_degree_stats(values: np.ndarray) -> dict[str, float]:
 
 
 def _load_iqr_dictionary(path: Path) -> tuple[pd.DataFrame, pd.DataFrame]:
-	with open(path, "r", encoding="utf-8") as fp:
+	with open(path, "r", encoding="utf-8-sig") as fp:
 		payload = json.load(fp)
 
 	dict_pair_df = pd.DataFrame(payload.get("rows", []))
@@ -569,7 +569,7 @@ def _resolve_h_subset_size(
 	return h
 
 
-def _safe_covariance_det(model: MCD) -> float:
+def _safe_covariance_det(model: Any) -> float:
 	covariance = np.asarray(getattr(model, "covariance_", np.asarray([], dtype=np.float64)), dtype=np.float64)
 	if covariance.size == 0:
 		return 0.0
@@ -584,7 +584,7 @@ def _safe_covariance_det(model: MCD) -> float:
 
 def _persist_model(
 	*,
-	model: MCD,
+	model: Any,
 	feature_names: list[str],
 	training_meta: dict[str, Any],
 	threshold_train_model: float,
@@ -615,7 +615,7 @@ def _persist_model(
 			"log1p_var_median_3m": 0.0,
 		},
 	}
-	joblib.dump(payload, MODEL_PATH, compress=("lz4", 3))
+	joblib.dump(payload, MODEL_PATH, compress=("lz4", 3))  # type: ignore[arg-type]
 
 	location = np.asarray(getattr(model, "location_", np.zeros(len(feature_names), dtype=np.float64)), dtype=np.float64)
 	location_robust = location.tolist()
