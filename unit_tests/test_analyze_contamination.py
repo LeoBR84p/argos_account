@@ -35,6 +35,18 @@ class _DummyScaler:
 		return np.zeros_like(X, dtype=np.float64)
 
 
+class _DummyPbar:
+	def __init__(self):
+		self.updated = 0
+		self.last_postfix = ""
+
+	def update(self, n):
+		self.updated += int(n)
+
+	def set_postfix_str(self, text):
+		self.last_postfix = str(text)
+
+
 class TestAnalyzeContamination(unittest.TestCase):
 	def _build_score_df(self) -> pd.DataFrame:
 		return pd.DataFrame(
@@ -111,6 +123,16 @@ class TestAnalyzeContamination(unittest.TestCase):
 		out = ac._score_group_b("lof", payload, score_df, emb, emb)
 		self.assertTrue(scaler.called)
 		self.assertTrue(np.allclose(out, np.zeros((len(score_df),), dtype=np.float64)))
+
+	def test_score_group_a_hbos_legacy_active_features_mapping(self):
+		score_df = ac._prepare_reference_keys(self._build_score_df())
+		payload = {
+			"model": _DummyModel([0.7, 0.8, 0.9]),
+			"active_mask": [True, True, True, True],
+			"active_features": ["mont_mi_z", "log1p_var_median_3m", "dias_ultimo", "tipo_doc_hot"],
+		}
+		out = ac._score_group_a("hbos", payload, score_df)
+		self.assertTrue(np.allclose(out, np.array([0.7, 0.8, 0.9], dtype=np.float64)))
 
 	def test_score_copod_reads_decision_scores(self):
 		payload = {"model": SimpleNamespace(decision_scores_=np.array([0.4, 0.8, 1.2]))}
@@ -257,6 +279,66 @@ class TestAnalyzeContamination(unittest.TestCase):
 			self.assertEqual(loaded["model"], "ok")
 			self.assertEqual(load_mock.call_count, 2)
 			reg_mock.assert_called_once()
+
+	def test_load_or_build_precomputed_matrices_cache_miss_then_hit(self):
+		score_df = ac._prepare_reference_keys(self._build_score_df())
+		emb = self._embedding_dict()
+
+		with tempfile.TemporaryDirectory() as tmpdir:
+			tmp = Path(tmpdir)
+			with patch("analyze_contamination.OUTPUT_DIR", tmp):
+				precomputed_1, status_1 = ac._load_or_build_precomputed_matrices(score_df, emb, emb)
+				self.assertIn("cache miss", status_1)
+				self.assertEqual(precomputed_1["scalar_matrix"].shape[0], len(score_df))
+				self.assertEqual(precomputed_1["model_matrix_unscaled"].shape[0], len(score_df))
+
+				cache_files = list(tmp.glob("matrix_cache_*.npz"))
+				self.assertTrue(len(cache_files) >= 1)
+
+				precomputed_2, status_2 = ac._load_or_build_precomputed_matrices(score_df, emb, emb)
+				self.assertIn("cache hit", status_2)
+				self.assertTrue(np.array_equal(precomputed_1["scalar_matrix"], precomputed_2["scalar_matrix"]))
+
+	def test_resolve_parallel_workers_env(self):
+		with patch.dict("os.environ", {"ANALYZE_CONTAMINATION_PARALLEL_WORKERS": "3"}, clear=False):
+			self.assertEqual(ac._resolve_parallel_workers(), 3)
+
+		with patch.dict("os.environ", {"ANALYZE_CONTAMINATION_PARALLEL_WORKERS": "invalid"}, clear=False):
+			self.assertEqual(ac._resolve_parallel_workers(), 1)
+
+	def test_collect_scores_by_group_collects_results_and_errors(self):
+		score_df = ac._prepare_reference_keys(self._build_score_df())
+		emb = self._embedding_dict()
+		precomputed = {
+			"scalar_matrix": ac._prepare_scalar_matrix(score_df),
+			"model_matrix_unscaled": ac._prepare_model_matrix(score_df, emb, emb, robust_scaler=None),
+		}
+		pbar = _DummyPbar()
+
+		def fake_collect_scores(model_name, score_df_arg, account_dict_arg, unit_dict_arg, precomputed=None, payload=None):
+			_ = score_df_arg, account_dict_arg, unit_dict_arg, precomputed
+			self.assertIsNotNone(payload)
+			if model_name == "gmm":
+				raise RuntimeError("boom")
+			return {
+				"scores": np.zeros((len(score_df),), dtype=np.float64),
+				"aligned": model_name != "copod",
+				"score_source": "mock",
+				"score_signal": "mock",
+			}
+
+		with patch.dict("os.environ", {"ANALYZE_CONTAMINATION_PARALLEL_WORKERS": "1"}, clear=False), patch.object(
+			ac,
+			"_collect_scores",
+			side_effect=fake_collect_scores,
+		), patch.object(ac, "_load_model_payload", return_value={"model": object()}):
+			all_scores, errors = ac._collect_scores_by_group(score_df, emb, emb, precomputed, pbar)
+
+		self.assertIn("ecod", all_scores)
+		self.assertIn("isoforest", all_scores)
+		self.assertIn("copod", all_scores)
+		self.assertIn("gmm", errors)
+		self.assertEqual(pbar.updated, len(ac.MODEL_PATHS))
 
 
 if __name__ == "__main__":

@@ -1,12 +1,16 @@
 from __future__ import annotations
 
 from datetime import datetime
+from time import perf_counter
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any
 import base64
+import hashlib
 import importlib
 import io
 import json
+import os
 import traceback
 
 import joblib
@@ -84,6 +88,12 @@ GROUP_A_MODELS = {"ecod", "hbos", "fastabod", "mcd", "gmm"}
 GROUP_B_MODELS = {"isoforest", "eif", "lof", "knn"}
 GROUP_C_MODELS = {"copod", "kdeadaptive", "benfordregression"}
 
+MODEL_GROUP_ORDER: list[tuple[str, list[str], int]] = [
+	("A", sorted(GROUP_A_MODELS), 3),
+	("B", sorted(GROUP_B_MODELS), 1),
+	("C", sorted(GROUP_C_MODELS), 2),
+]
+
 SCALAR_FEATURES = [
 	"mont_mi_z",
 	"tipo_doc_hot",
@@ -108,6 +118,158 @@ CONTAMINATION_CURRENT = {
 	"kdeadaptive": KDEADAPTIVE_CONTAMINATION,
 	"benfordregression": BENFORDREGRESSION_CONTAMINATION,
 }
+
+
+def _cache_key_inputs() -> str:
+	parts: list[str] = [
+		str(PANEL_SCORE_PATH.resolve()),
+		str(DICT_ACCOUNT_AUTOENCODER_PATH.resolve()),
+		str(DICT_UNIT_AUTOENCODER_PATH.resolve()),
+		f"feature_abs_clip={FEATURE_ABS_CLIP}",
+		"matrix_cache_schema=v1",
+	]
+	for path in (PANEL_SCORE_PATH, DICT_ACCOUNT_AUTOENCODER_PATH, DICT_UNIT_AUTOENCODER_PATH):
+		st = path.stat()
+		parts.append(f"{path.name}:{st.st_size}:{st.st_mtime_ns}")
+	return "|".join(parts)
+
+
+def _matrix_cache_path() -> Path:
+	key = _cache_key_inputs().encode("utf-8")
+	digest = hashlib.sha256(key).hexdigest()[:16]
+	return OUTPUT_DIR / f"matrix_cache_{digest}.npz"
+
+
+def _load_or_build_precomputed_matrices(
+	score_df: pd.DataFrame,
+	account_dict: dict[str, Any],
+	unit_dict: dict[str, Any],
+) -> tuple[dict[str, np.ndarray], str]:
+	cache_disabled = os.getenv("ANALYZE_CONTAMINATION_DISABLE_CACHE", "0").strip().lower() in {"1", "true", "yes"}
+	cache_path = _matrix_cache_path()
+
+	if not cache_disabled and cache_path.exists():
+		try:
+			with np.load(cache_path, allow_pickle=False) as data:
+				scalar_matrix = np.asarray(data["scalar_matrix"], dtype=np.float32)
+				model_matrix_unscaled = np.asarray(data["model_matrix_unscaled"], dtype=np.float32)
+			if scalar_matrix.shape[0] == len(score_df) and model_matrix_unscaled.shape[0] == len(score_df):
+				return {
+					"scalar_matrix": scalar_matrix,
+					"model_matrix_unscaled": model_matrix_unscaled,
+				}, f"cache hit ({cache_path.name})"
+		except Exception:
+			pass
+
+	scalar_matrix = _prepare_scalar_matrix(score_df)
+	model_matrix_unscaled = _prepare_model_matrix(score_df, account_dict, unit_dict, robust_scaler=None)
+
+	if not cache_disabled:
+		tmp_path = cache_path.with_suffix(".tmp.npz")
+		np.savez(tmp_path, scalar_matrix=scalar_matrix, model_matrix_unscaled=model_matrix_unscaled)
+		os.replace(tmp_path, cache_path)
+		cache_msg = f"cache miss -> saved ({cache_path.name})"
+	else:
+		cache_msg = "cache disabled"
+
+	return {
+		"scalar_matrix": scalar_matrix,
+		"model_matrix_unscaled": model_matrix_unscaled,
+	}, cache_msg
+
+
+def _resolve_parallel_workers() -> int:
+	raw = os.getenv("ANALYZE_CONTAMINATION_PARALLEL_WORKERS", "auto").strip().lower()
+	if raw in {"", "auto"}:
+		cpu = os.cpu_count() or 1
+		return 2 if cpu >= 8 else 1
+	try:
+		value = int(raw)
+	except ValueError:
+		return 1
+	return max(1, min(value, 8))
+
+
+def _collect_scores_by_group(
+	score_df: pd.DataFrame,
+	account_dict: dict[str, Any],
+	unit_dict: dict[str, Any],
+	precomputed: dict[str, np.ndarray],
+	pbar: tqdm,
+) -> tuple[dict[str, dict[str, Any]], dict[str, str]]:
+	all_scores: dict[str, dict[str, Any]] = {}
+	errors: dict[str, str] = {}
+	base_workers = _resolve_parallel_workers()
+
+	for group_name, model_names, group_cap in MODEL_GROUP_ORDER:
+		loaded_payloads: dict[str, dict[str, Any]] = {}
+		for model_name in model_names:
+			try:
+				loaded_payloads[model_name] = _load_model_payload(MODEL_PATHS[model_name])
+			except Exception as exc:
+				errors[model_name] = f"{type(exc).__name__}: {exc}"
+				print(f"ERROR: {model_name} -> {errors[model_name]}")
+				traceback.print_exc()
+				pbar.set_postfix_str(f"grupo {group_name} | falha no load de {model_name}")
+				pbar.update(1)
+
+		ready_model_names = [m for m in model_names if m in loaded_payloads]
+		if not ready_model_names:
+			continue
+
+		workers = max(1, min(base_workers, group_cap, len(ready_model_names)))
+		if workers == 1:
+			for model_name in ready_model_names:
+				model_t0 = perf_counter()
+				try:
+					all_scores[model_name] = _collect_scores(
+						model_name,
+						score_df,
+						account_dict,
+						unit_dict,
+						precomputed=precomputed,
+						payload=loaded_payloads[model_name],
+					)
+					elapsed = perf_counter() - model_t0
+					print(f"OK: {model_name} ({elapsed:.2f}s)")
+					pbar.set_postfix_str(f"grupo {group_name} | {model_name} em {elapsed:.1f}s")
+				except Exception as exc:
+					errors[model_name] = f"{type(exc).__name__}: {exc}"
+					print(f"ERROR: {model_name} -> {errors[model_name]}")
+					traceback.print_exc()
+					pbar.set_postfix_str(f"grupo {group_name} | falha em {model_name}")
+				pbar.update(1)
+			continue
+
+		def _run_one(model_name: str) -> tuple[str, dict[str, Any], float]:
+			model_t0 = perf_counter()
+			data = _collect_scores(
+				model_name,
+				score_df,
+				account_dict,
+				unit_dict,
+				precomputed=precomputed,
+				payload=loaded_payloads[model_name],
+			)
+			return model_name, data, perf_counter() - model_t0
+
+		with ThreadPoolExecutor(max_workers=workers, thread_name_prefix=f"acont_{group_name}") as pool:
+			futures = {pool.submit(_run_one, model_name): model_name for model_name in ready_model_names}
+			for fut in as_completed(futures):
+				model_name = futures[fut]
+				try:
+					name, data, elapsed = fut.result()
+					all_scores[name] = data
+					print(f"OK: {name} ({elapsed:.2f}s)")
+					pbar.set_postfix_str(f"grupo {group_name} | {name} em {elapsed:.1f}s")
+				except Exception as exc:
+					errors[model_name] = f"{type(exc).__name__}: {exc}"
+					print(f"ERROR: {model_name} -> {errors[model_name]}")
+					traceback.print_exc()
+					pbar.set_postfix_str(f"grupo {group_name} | falha em {model_name}")
+				pbar.update(1)
+
+	return all_scores, errors
 
 
 def main() -> None:
@@ -195,15 +357,18 @@ def _extract_embedding_matrix(
 	fill_auto: bool,
 ) -> np.ndarray:
 	fallback_oov = np.asarray(category_to_vector[OOV_TOKEN], dtype=np.float32)
-	normalized = series.map(lambda raw: _normalize_category(raw, fill_auto=fill_auto)).astype(str)
-	mapped = normalized.map(category_to_vector)
-	values = mapped.to_numpy(dtype=object)
-	missing_mask = mapped.isna().to_numpy()
+	normalized = series.map(lambda raw: _normalize_category(raw, fill_auto=fill_auto)).astype(str).to_numpy(dtype=object)
+	unique_tokens, inverse_idx = np.unique(normalized, return_inverse=True)
 
-	rows = np.empty((len(series), embedding_dim), dtype=np.float32)
-	rows[missing_mask] = fallback_oov
-	if (~missing_mask).any():
-		rows[~missing_mask] = np.vstack(values[~missing_mask]).astype(np.float32, copy=False)
+	lookup = np.empty((len(unique_tokens), embedding_dim), dtype=np.float32)
+	for idx, token in enumerate(unique_tokens):
+		vec = category_to_vector.get(str(token))
+		if vec is None:
+			lookup[idx] = fallback_oov
+		else:
+			lookup[idx] = np.asarray(vec, dtype=np.float32)
+
+	rows = lookup[inverse_idx]
 	return rows
 
 
@@ -389,14 +554,45 @@ def _load_model_payload(path: Path) -> dict[str, Any]:
 
 def _score_group_a(model_name: str, payload: dict[str, Any], score_df: pd.DataFrame) -> np.ndarray:
 	model = payload["model"]
-	X = _prepare_scalar_matrix(score_df)
+	X = score_df if isinstance(score_df, np.ndarray) else _prepare_scalar_matrix(score_df)
 	if model_name in {"ecod", "hbos"}:
 		active_mask = payload.get("active_mask")
 		if active_mask is not None:
-			mask = np.asarray(active_mask, dtype=bool)
-			if mask.ndim != 1 or mask.shape[0] != X.shape[1]:
-				raise ValueError(f"Invalid active_mask for {model_name}: expected len={X.shape[1]}.")
-			X = X[:, mask]
+			mask = np.asarray(active_mask, dtype=bool).reshape(-1)
+			if mask.ndim != 1:
+				raise ValueError(f"Invalid active_mask for {model_name}: expected 1D mask.")
+			if mask.shape[0] == X.shape[1]:
+				X = X[:, mask]
+			else:
+				# Compatibility path for legacy payloads with a compact active feature list.
+				active_features = payload.get("active_features")
+				if not isinstance(active_features, list) or len(active_features) != mask.shape[0]:
+					raise ValueError(
+						f"Invalid active_mask for {model_name}: expected len={X.shape[1]} or valid active_features."
+					)
+				feature_to_idx = {
+					"mont_mi_z": 0,
+					"mont_mi_wz": 0,
+					"tipo_doc_hot": 1,
+					"sin_data": 2,
+					"cos_data": 3,
+					"dias_ultimo": 4,
+					"e_primeiro": 5,
+					"log1p_var_median_3m": 6,
+				}
+				selected_idx: list[int] = []
+				for feature_name, enabled in zip(active_features, mask):
+					if not enabled:
+						continue
+					idx = feature_to_idx.get(str(feature_name))
+					if idx is None:
+						raise ValueError(
+							f"Unknown active feature '{feature_name}' in payload for {model_name}."
+						)
+					selected_idx.append(int(idx))
+				if not selected_idx:
+					raise ValueError(f"Invalid active_mask for {model_name}: no active features after mapping.")
+				X = X[:, np.asarray(selected_idx, dtype=np.int64)]
 
 	scores_raw = model.decision_function(X)
 	scores = np.asarray(scores_raw, dtype=np.float64)
@@ -411,8 +607,20 @@ def _score_group_b(
 	unit_dict: dict[str, Any],
 ) -> np.ndarray:
 	model = payload["model"]
-	robust_scaler = payload.get("scaler") if model_name == "lof" else None
-	X = _prepare_model_matrix(score_df, account_dict, unit_dict, robust_scaler=robust_scaler)
+	if isinstance(score_df, np.ndarray):
+		if model_name == "lof":
+			robust_scaler = payload.get("scaler")
+			if robust_scaler is None:
+				raise KeyError("LOF payload missing scaler.")
+			X = score_df.copy()
+			scale_idx = SCALAR_FEATURES.index("log1p_var_median_3m")
+			X[:, scale_idx] = robust_scaler.transform(X[:, [scale_idx]]).reshape(-1)
+			np.clip(X, -FEATURE_ABS_CLIP, FEATURE_ABS_CLIP, out=X)
+		else:
+			X = score_df
+	else:
+		robust_scaler = payload.get("scaler") if model_name == "lof" else None
+		X = _prepare_model_matrix(score_df, account_dict, unit_dict, robust_scaler=robust_scaler)
 	scores_raw = np.asarray(model.decision_function(X), dtype=np.float64)
 
 	# Normalize polarity to "higher score = more anomalous".
@@ -449,12 +657,13 @@ def _score_kdeadaptive(payload: dict[str, Any], score_df: pd.DataFrame) -> np.nd
 	key_scores["no_conta_5d"] = key_scores["no_conta_5d"].astype(str)
 	key_scores["area_depto"] = key_scores["area_depto"].astype(str)
 
-	merged = score_df[["no_conta_5d", "area_depto"]].merge(
-		key_scores,
-		how="left",
-		on=["no_conta_5d", "area_depto"],
-	)
-	return pd.to_numeric(merged["score_raw"], errors="coerce").fillna(0.0).to_numpy(dtype=np.float64, copy=False)
+	ref_idx = pd.MultiIndex.from_frame(score_df[["no_conta_5d", "area_depto"]].astype(str))
+	group_idx = pd.MultiIndex.from_frame(key_scores[["no_conta_5d", "area_depto"]])
+	aligned = pd.to_numeric(
+		key_scores.set_index(group_idx)["score_raw"].reindex(ref_idx),
+		errors="coerce",
+	).fillna(0.0)
+	return aligned.to_numpy(dtype=np.float64, copy=False)
 
 
 def _score_benfordregression(payload: dict[str, Any], score_df: pd.DataFrame) -> np.ndarray:
@@ -494,12 +703,13 @@ def _score_benfordregression(payload: dict[str, Any], score_df: pd.DataFrame) ->
 	key_scores["no_conta_5d"] = key_scores["no_conta_5d"].astype(str)
 	key_scores["area_depto"] = key_scores["area_depto"].astype(str)
 
-	merged = score_df[["no_conta_5d", "area_depto"]].merge(
-		key_scores,
-		how="left",
-		on=["no_conta_5d", "area_depto"],
-	)
-	return pd.to_numeric(merged["atipico_degree"], errors="coerce").fillna(0.0).to_numpy(dtype=np.float64, copy=False)
+	ref_idx = pd.MultiIndex.from_frame(score_df[["no_conta_5d", "area_depto"]].astype(str))
+	group_idx = pd.MultiIndex.from_frame(key_scores[["no_conta_5d", "area_depto"]])
+	aligned = pd.to_numeric(
+		key_scores.set_index(group_idx)["atipico_degree"].reindex(ref_idx),
+		errors="coerce",
+	).fillna(0.0)
+	return aligned.to_numpy(dtype=np.float64, copy=False)
 
 
 def _collect_scores(
@@ -507,11 +717,15 @@ def _collect_scores(
 	score_df: pd.DataFrame,
 	account_dict: dict[str, Any],
 	unit_dict: dict[str, Any],
+	precomputed: dict[str, np.ndarray] | None = None,
+	payload: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-	payload = _load_model_payload(MODEL_PATHS[model_name])
+	payload_obj = payload if payload is not None else _load_model_payload(MODEL_PATHS[model_name])
 
 	if model_name in GROUP_A_MODELS:
-		arr = _score_group_a(model_name, payload, score_df)
+		scalar_matrix = precomputed.get("scalar_matrix") if precomputed else None
+		source = scalar_matrix if scalar_matrix is not None else score_df
+		arr = _score_group_a(model_name, payload_obj, source)
 		return {
 			"scores": arr,
 			"aligned": True,
@@ -520,7 +734,9 @@ def _collect_scores(
 		}
 
 	if model_name in GROUP_B_MODELS:
-		arr = _score_group_b(model_name, payload, score_df, account_dict, unit_dict)
+		model_matrix = precomputed.get("model_matrix_unscaled") if precomputed else None
+		source = model_matrix if model_matrix is not None else score_df
+		arr = _score_group_b(model_name, payload_obj, source, account_dict, unit_dict)
 		return {
 			"scores": arr,
 			"aligned": True,
@@ -529,7 +745,7 @@ def _collect_scores(
 		}
 
 	if model_name == "copod":
-		arr = _score_copod(payload)
+		arr = _score_copod(payload_obj)
 		return {
 			"scores": arr,
 			"aligned": False,
@@ -540,7 +756,7 @@ def _collect_scores(
 		}
 
 	if model_name == "kdeadaptive":
-		arr = _score_kdeadaptive(payload, score_df)
+		arr = _score_kdeadaptive(payload_obj, score_df)
 		return {
 			"scores": arr,
 			"aligned": True,
@@ -549,7 +765,7 @@ def _collect_scores(
 		}
 
 	if model_name == "benfordregression":
-		arr = _score_benfordregression(payload, score_df)
+		arr = _score_benfordregression(payload_obj, score_df)
 		return {
 			"scores": arr,
 			"aligned": True,
@@ -997,7 +1213,7 @@ def _generate_html_report(analysis: dict[str, Any], all_scores: dict[str, dict[s
 
 def _main_impl() -> None:
 	OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
-	total_steps = 9
+	total_steps = 8 + len(MODEL_PATHS)
 	with tqdm(total=total_steps, desc="Pipeline Analyze Contamination", unit="etapa") as pbar:
 		_validate_inputs()
 		pbar.set_postfix_str("inputs validados")
@@ -1015,18 +1231,19 @@ def _main_impl() -> None:
 		)
 		pbar.update(1)
 
-		all_scores: dict[str, dict[str, Any]] = {}
-		errors: dict[str, str] = {}
-		for model_name in MODEL_PATHS:
-			try:
-				all_scores[model_name] = _collect_scores(model_name, score_df, account_dict, unit_dict)
-				print(f"OK: {model_name}")
-			except Exception as exc:
-				errors[model_name] = f"{type(exc).__name__}: {exc}"
-				print(f"ERROR: {model_name} -> {errors[model_name]}")
-				traceback.print_exc()
-		pbar.set_postfix_str(f"modelos={len(MODEL_PATHS)}")
+		precompute_t0 = perf_counter()
+		precomputed, cache_status = _load_or_build_precomputed_matrices(score_df, account_dict, unit_dict)
+		precompute_sec = perf_counter() - precompute_t0
+		pbar.set_postfix_str(f"matrizes em {precompute_sec:.1f}s | {cache_status}")
 		pbar.update(1)
+
+		all_scores, errors = _collect_scores_by_group(
+			score_df=score_df,
+			account_dict=account_dict,
+			unit_dict=unit_dict,
+			precomputed=precomputed,
+			pbar=pbar,
+		)
 
 		scores_df = _build_scores_frame(score_df, all_scores)
 		scores_parquet_path = _save_scores_parquet(scores_df, TIMESTAMP)

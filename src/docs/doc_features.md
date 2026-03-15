@@ -128,6 +128,12 @@ sin_data = sin(2*pi*d/365)
 cos_data = cos(2*pi*d/365)
 ```
 
+**Justificativa tecnica (periodo 365 vs periodo 3):**
+sin_data e cos_data calculados sobre o dia do ano (periodo 365) sao superiores a codificacao por mes no trimestre (periodo 3) por tres razoes objetivas:
+1. Preservam granularidade diaria: cada dia tem coordenadas unicas, enquanto a codificacao trimestral atribui coordenadas identicas a todos os dias de janeiro, fevereiro e marco, independentemente do dia.
+2. Mantem a sazonalidade anual completa: janeiro e abril tem coordenadas distintas no dia do ano, mas coordenadas identicas na codificacao trimestral, o que faz o modelo perder a capacidade de distinguir 1T de 2T de 3T de 4T, informacao relevante para dados contabeis do BNDES com padroes orcamentarios e de repasse anuais.
+3. A codificacao trimestral tem um defeito estrutural com periodo 3: sin(2*pi*1/3) = sin(2*pi*2/3) ~ 0.866, fazendo com que mes 1 e mes 2 do trimestre tenham seno identico e difiram apenas no cosseno, reduzindo a efetividade da codificacao circular para um periodo tao curto.
+
 **Casos extremos:** datas invalidas viram NaT antes de calculo; valores ficam em [-1, 1].
 **Consumidas por:** modelos baseados em padrao temporal.
 
