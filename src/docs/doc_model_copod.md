@@ -1,0 +1,119 @@
+# doc_model_copod.md
+
+## 1. Identificacao
+- **Arquivo:** _copod.py
+- **Tipo:** Detector de anomalia por copula empirica (COPOD)
+- **Posicao no ensemble:** votante 8 de 16
+- **Execucao tipica:** 3 min - calculado pelo log/pipeline_log.jsonl da ultima execucao completa (inicio da etapa 1/9 ate fim da etapa 9/9) - AMD Ryzen 5 5600U (6 nucleos e 12 threads), 16 GB de memoria RAM DDR4 de 3200 MHz, placa de video integrada AMD Radeon Graphics e SSD de 238 GB, rodando sistema operacional de 64 bits
+
+## 2. Objetivo
+Detectar combinacoes raras no espaco escalar usando dependencia entre marginais via abordagem de copula do COPOD.
+
+## 3. Fundamentacao teorica
+COPOD usa estimativas empiricas de cauda com agregacao por dependencia entre variaveis. No projeto:
+- atipico_degree = decision_function(x)
+- threshold_train_model = model.threshold_
+- atipico = 1 quando atipico_degree > threshold_train_model
+
+**Referencias (ABNT):**
+- PYOD DEVELOPERS. pyod.models.copod.COPOD. PyOD Documentation, 2025. Disponivel em: <https://pyod.readthedocs.io/en/latest/pyod.models.html#pyod.models.copod.COPOD>. Acesso em: 15 mar. 2026.
+- LI, Zheng; ZHAO, Yue et al. COPOD: Copula-Based Outlier Detection. [VERIFICAR COM AUTOR].
+
+## 4. Adaptacoes para o contexto BNDES
+1. Uso de 7 features escalares (sem embeddings).
+2. Inclusao explicita de sin_data/cos_data/e_primeiro por racional de dependencia no codigo.
+3. Scoring full-batch para manter consistencia do decision_function.
+4. Calibracao adicional em painel_test com threshold_delta.
+
+## 5. Premissas adotadas
+1. Dependencia entre features melhora detecao de combinacoes raras.
+2. contamination inicial de 0,25%.
+3. Full-batch e obrigatorio para coerencia de score.
+
+## 6. Parametros configurados
+
+| Parametro | Valor | Localizacao em config.py | Justificativa |
+|---|---|---|---|
+| contamination | 0.0025 | COPOD_CONTAMINATION | taxa alvo inicial |
+| n_jobs | -1 | COPOD_N_JOBS | paralelismo |
+| training_rows_cap | 1000000 | COPOD_TRAINING_ROWS_CAP | custo controlado |
+| zero_variance_epsilon | 1e-12 | COPOD_ZERO_VARIANCE_EPSILON | estabilidade |
+| random_state | 79 | COPOD_RANDOM_STATE | reproducibilidade |
+
+### 6.1 Fluxo de calibracao de contamination na rodada
+1. Executar com 0,25%.
+2. Avaliar em src/analyze_contamination.py.
+3. Persistir em src/set_contamination.py.
+4. Reexecutar src/models/_copod.py.
+
+## 7. Dados de entrada
+
+| Dataset | Colunas utilizadas | Motivo |
+|---|---|---|
+| painel_train.parquet + painel_test.parquet | mont_mi_z/mont_mi_wz, tipo_doc_hot, sin_data, cos_data, dias_ultimo, e_primeiro, log1p_var_median_3m | Treino |
+| painel_score.parquet | mesmas + campos base | Inferencia |
+| dict_iqr.json | avg/median por grupo/fallback | Enriquecimento |
+
+## 8. Saidas produzidas
+
+### 8.1 Arquivos gerados
+
+| Arquivo | Formato | Conteudo |
+|---|---|---|
+| output/copod.parquet | Parquet zstd | Registros atipicos com degree |
+| output/copod.csv | CSV BRL | Saida operacional |
+| src/models/artifacts/copod.joblib | joblib lz4 | Modelo + features ativas |
+| src/models/artifacts/copod_meta.json | JSON | Thresholds, deltas, n_jobs efetivo e drift |
+
+### 8.2 Campos de output
+
+| Campo | Tipo | Descricao | Como interpretar |
+|---|---|---|---|
+| id | str | Identificador | Chave tecnica |
+| emp | str | Empresa | Contexto |
+| no_doc | str | Documento | Contexto |
+| tipo_doc | str | Tipo documental | Contexto |
+| no_conta_5d | str | Conta reduzida | Segmentacao |
+| area_depto | str | Area/depto | Segmentacao |
+| data_lancto | date | Data | Contexto temporal |
+| mont_mi | float | Valor monetario | Montante observado |
+| mont_mi_z | float | Valor padronizado | Magnitude relativa |
+| atipico | int8 | Flag | 1 = anomalo |
+| atipico_degree | float32 | Score COPOD | Maior = mais anomalo |
+| avg | float | Media referencia | Contextualizacao |
+| median | float | Mediana referencia | Contextualizacao robusta |
+
+### 8.3 Contribuicao ao ensemble
+- **Campo de voto:** atipico_copod
+- **Campo de grau:** atipico_degree_copod
+- **Direcao:** maior atipico_degree = maior anomalia.
+
+## 9. Especificacao tecnica
+
+### 9.1 Pipeline
+1. Carrega paineis e valida colunas.
+2. Prepara treino e aplica cap.
+3. Monta matriz escalar e remove variancia zero.
+4. Treina COPOD e calcula threshold_train_model.
+5. Calibra threshold_test_calibrated no painel_test.
+6. Pontua score full-batch (sem batch slicing).
+7. Enriquece com dict_iqr, filtra atipicos e persiste artefatos.
+
+### 9.2 Sinal e threshold
+- atipico_degree = decision_function(x)
+- atipico = 1 quando atipico_degree > threshold_train_model
+- threshold_delta_rel monitora estabilidade treino vs test.
+
+### 9.3 Features utilizadas
+- 7 escalares: mont_mi_z/mont_mi_wz, tipo_doc_hot, sin_data, cos_data, dias_ultimo, e_primeiro, log1p_var_median_3m.
+- Sem embeddings.
+
+## 10. Logging e drift
+- execution log em 9 etapas.
+- drift log com threshold_train_model, threshold_test_calibrated, threshold_delta_abs/rel, contamination, score_rows e anomaly_rows.
+
+## 11. Testes disponiveis
+
+| Arquivo de teste | Numero de testes | O que cobre |
+|---|---|---|
+| unit_tests/test_copod.py | 5 | features, exclusao de variancia zero, score full-batch, calibracao e metadados de threshold |
