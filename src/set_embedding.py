@@ -13,6 +13,9 @@ import shutil
 import socket
 import sys
 import tempfile
+import traceback
+
+from helpers import get_general_logger, log_execution_event
 
 
 __version__ = "1.0.0"
@@ -381,7 +384,29 @@ def _run_cli() -> int:
 
 
 def main() -> int:
-    return _run_cli()
+    logger = get_general_logger(__file__)
+    step_start = datetime.now()
+    result = "ok"
+    try:
+        exit_code = _run_cli()
+        if int(exit_code) != 0:
+            result = f"falha: exit_code={int(exit_code)}"
+        return exit_code
+    except Exception as exc:
+        result = f"erro: {type(exc).__name__}: {exc}"
+        raise
+    finally:
+        step_end = datetime.now()
+        if result.startswith("erro:"):
+            result = f"{result} | traceback={traceback.format_exc()}"
+        log_execution_event(
+            logger,
+            executed_file=__file__,
+            process_step="set_embedding - pipeline completo",
+            start_time=step_start,
+            end_time=step_end,
+            result=result,
+        )
 
 
 if __name__ == "__main__":

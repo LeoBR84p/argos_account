@@ -8,6 +8,8 @@ output/**
 # Virtual environment
 .venv/
 **/.venv/
+.vscode/
+**/.vscode/
 
 # Model artifacts
 *.joblib

@@ -30,11 +30,6 @@ DOC_AUTO = [ "00" , "12" , "15" , "16" , "17" , "19" , "1A" , "1C" , "1E" , "1F"
          "TR" , "TS" , "TU" , "TV" , "TW" , "TX" , "TY" , "TZ" , "UA" , "UB" , "UE" , 
          "VC" , "WA" , "WE" , "WI" , "WL" , "WN" , "ZA" , "ZP" , "ZR" , "ZS" , "ZV"]
 
-# embeddings
-MIN_OCCURRENCES = 30
-VECTOR_SIZE = 15
-RARE_CODE = "00V"
-
 # proporção do conjunto de teste em relação ao treino (para validação local)
 TEST_TO_TRAIN_RATIO = 0.2
 

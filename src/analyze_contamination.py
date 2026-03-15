@@ -21,6 +21,8 @@ import pyarrow.parquet as pq
 from scipy.ndimage import gaussian_filter1d
 from tqdm import tqdm
 
+from helpers import get_general_logger, log_execution_event
+
 from config import (
 	AUTO_TOKEN,
 	BENFORDREGRESSION_CONTAMINATION,
@@ -1060,4 +1062,23 @@ def _main_impl() -> None:
 
 
 if __name__ == "__main__":
-	main()
+	logger = get_general_logger(__file__)
+	step_start = datetime.now()
+	result = "ok"
+	try:
+		main()
+	except Exception as exc:
+		result = f"erro: {type(exc).__name__}: {exc}"
+		raise
+	finally:
+		step_end = datetime.now()
+		if result != "ok":
+			result = f"{result} | traceback={traceback.format_exc()}"
+		log_execution_event(
+			logger,
+			executed_file=__file__,
+			process_step="analyze_contamination - pipeline completo",
+			start_time=step_start,
+			end_time=step_end,
+			result=result,
+		)
