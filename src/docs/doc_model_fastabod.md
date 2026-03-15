@@ -1,9 +1,9 @@
-# doc_model_fastabod.md
+﻿# doc_model_fastabod.md
 
 ## 1. Identificacao
 - **Arquivo:** _fastabod.py
 - **Tipo:** Detector de anomalia angular (FastABOD - PyOD)
-- **Posicao no ensemble:** votante 9 de 16
+- **Posicao no ensemble:** votante 9 de 15 elegiveis (catalogo com 16 modelos; Benford padrao e check estrutural)
 - **Execucao tipica:** 48 min - calculado pelo log/pipeline_log.jsonl da ultima execucao completa (inicio da etapa 1/7 ate fim da etapa 7/7) - AMD Ryzen 5 5600U (6 nucleos e 12 threads), 16 GB de memoria RAM DDR4 de 3200 MHz, placa de video integrada AMD Radeon Graphics e SSD de 238 GB, rodando sistema operacional de 64 bits
 
 ## 2. Objetivo
@@ -20,6 +20,17 @@ No pipeline:
 **Referencias (ABNT):**
 - PYOD DEVELOPERS. pyod.models.abod.ABOD. PyOD Documentation, 2025. Disponivel em: <https://pyod.readthedocs.io/en/latest/pyod.models.html#pyod.models.abod.ABOD>. Acesso em: 15 mar. 2026.
 - KRIEGEL, Hans-Peter et al. Angle-Based Outlier Detection in High-dimensional Data. KDD 2008. [VERIFICAR COM AUTOR].
+
+### 3.1 Intuicao e Modelo Matematico (Didatico)
+ABOD nao olha apenas distancia; olha geometria angular da vizinhanca. Pontos centrais tendem a ter grande variabilidade de angulos entre vetores para vizinhos. Pontos outliers tendem a ter variabilidade angular menor (direcoes mais "alinhadas").
+
+No conceito original, calcula-se a variancia ponderada de angulos:
+$$
+ABOF(p)=Var\left(\frac{\langle x_i-p,\ x_j-p\rangle}{\|x_i-p\|^2\|x_j-p\|^2}\right)
+$$
+Valores menores de $ABOF$ indicam maior anomalia. FastABOD aproxima esse calculo usando apenas $k$ vizinhos, reduzindo custo.
+
+Intuicao: dois pontos podem ter distancia parecida ao centro, mas geometria angular diferente. ABOD explora essa diferenca.
 
 ## 4. Adaptacoes para o contexto BNDES
 1. Usa apenas 7 features escalares (sem embeddings) para reduzir custo angular.
@@ -62,6 +73,15 @@ No pipeline:
 | dict_iqr.json | avg/median por grupo/fallback | Enriquecimento |
 
 ## 8. Saidas produzidas
+
+### 8.0 Referencia de contrato de artefatos
+Este documento segue o contrato base de artefatos definido em:
+- src/docs/template_spec_doc_artifacts.md (governanca geral)
+- src/docs/template_doc_artifacts_schemas_operacionais.md (schema base de output/joblib-meta)
+- src/docs/template_doc_artifacts_transversais.md (dict_iqr, ruler, embeddings, benford, ik_meta)
+- src/docs/template_doc_artifacts_checklist.md (criterios de revisao)
+
+As secoes 8.1+ deste arquivo registram os deltas as-is do modelo sobre esse contrato base.
 
 ### 8.1 Arquivos gerados
 
@@ -124,3 +144,12 @@ No pipeline:
 | Arquivo de teste | Numero de testes | O que cobre |
 |---|---|---|
 | unit_tests/test_fastabod.py | 9 | sinal de score, threshold negativo, calibracao, batch scoring, contrato sem score_samples e metadados |
+
+### 11.1 Como monitorar o desempenho do modelo
+1. Executar os testes unitarios do modulo antes de promover nova versao de artefato.
+2. Comparar threshold e percentis de atipico_degree entre rodadas consecutivas para detectar degradacao.
+3. Monitorar variacao de volume de atipicos e drift_stats (quando disponivel) por periodo.
+4. Revisar casos top degree com apoio de avg/median e campos de explicabilidade (quando houver SHAP).
+
+
+

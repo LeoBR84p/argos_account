@@ -1,9 +1,9 @@
-# doc_model_benford.md
+﻿# doc_model_benford.md
 
 ## 1. Identificacao
 - **Arquivo:** _benford.py
 - **Tipo:** Analise estatistica de conformidade com Lei de Benford (nao votante do ensemble)
-- **Posicao no ensemble:** fora do ensemble binario
+- **Posicao no ensemble:** nao elegivel a pontuacao (check estrutural de Benford padrao; catalogo=16 modelos, elegiveis=15)
 - **Execucao tipica:** 2 min - calculado pelo log/pipeline_log.jsonl da ultima execucao completa (inicio da etapa 1/6 ate fim da etapa 6/6) - AMD Ryzen 5 5600U (6 nucleos e 12 threads), 16 GB de memoria RAM DDR4 de 3200 MHz, placa de video integrada AMD Radeon Graphics e SSD de 238 GB, rodando sistema operacional de 64 bits
 
 ## 2. Objetivo
@@ -15,6 +15,28 @@ Calcula frequencias observadas e esperadas para tres testes: 1o digito, 2o digit
 **Referencias (ABNT):**
 - BENFORD, F. The Law of Anomalous Numbers. Proceedings of the American Philosophical Society, v. 78, n. 4, p. 551-572, 1938.
 - NIGRINI, M. J. Benford's Law: Applications for Forensic Accounting, Auditing, and Fraud Detection. Hoboken: Wiley, 2012.
+
+### 3.1 Intuicao e Modelo Matematico (Didatico)
+Benford afirma que o primeiro digito significativo $d\in\{1,\dots,9\}$ segue:
+$$
+P(D_1=d)=\log_{10}\left(1+\frac{1}{d}\right)
+$$
+Ou seja, 1 aparece muito mais que 9 como primeiro digito em muitos conjuntos reais.
+
+Para medir aderencia em um grupo:
+1. calcular frequencias observadas $f^{real}$;
+2. comparar com frequencias esperadas $f^{esp}$;
+3. usar metricas de divergencia, como qui-quadrado e MAD.
+
+Qui-quadrado (forma usual):
+$$
+\chi^2 = n\sum_i\frac{(f^{real}_i-f^{esp}_i)^2}{f^{esp}_i}
+$$
+MAD:
+$$
+MAD=\frac{1}{k}\sum_i |f^{real}_i-f^{esp}_i|
+$$
+Intuicao: quanto maiores essas discrepancias, menos "natural" esta a distribuicao de digitos do grupo.
 
 ## 4. Adaptacoes para o contexto BNDES
 1. Recorte temporal START_TRAIN ate END_SCORE em dados brutos.
@@ -40,6 +62,15 @@ Calcula frequencias observadas e esperadas para tres testes: 1o digito, 2o digit
 | raw_ledger.parquet | emp, no_conta, data_lancto, mont_mi | extracao de digitos e agregacao de frequencias |
 
 ## 8. Saidas produzidas
+
+### 8.0 Referencia de contrato de artefatos
+Este documento segue o contrato base de artefatos definido em:
+- src/docs/template_spec_doc_artifacts.md (governanca geral)
+- src/docs/template_doc_artifacts_schemas_operacionais.md (schema base de output/joblib-meta)
+- src/docs/template_doc_artifacts_transversais.md (dict_iqr, ruler, embeddings, benford, ik_meta)
+- src/docs/template_doc_artifacts_checklist.md (criterios de revisao)
+
+As secoes 8.1+ deste arquivo registram os deltas as-is do modelo sobre esse contrato base.
 
 ### 8.1 Arquivos gerados
 
@@ -88,3 +119,12 @@ Calcula frequencias observadas e esperadas para tres testes: 1o digito, 2o digit
 | Arquivo de teste | Numero de testes | O que cobre |
 |---|---|---|
 | unit_tests/test_benford.py | 4 | extracao de digitos e classificacao MAD |
+
+### 11.1 Como monitorar o desempenho do modelo
+1. Executar os testes unitarios do modulo antes de promover nova versao de artefato.
+2. Comparar threshold e percentis de atipico_degree entre rodadas consecutivas para detectar degradacao.
+3. Monitorar variacao de volume de atipicos e drift_stats (quando disponivel) por periodo.
+4. Revisar casos top degree com apoio de avg/median e campos de explicabilidade (quando houver SHAP).
+
+
+

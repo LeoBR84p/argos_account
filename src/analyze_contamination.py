@@ -1213,7 +1213,7 @@ def _generate_html_report(analysis: dict[str, Any], all_scores: dict[str, dict[s
 
 def _main_impl() -> None:
 	OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
-	total_steps = 8 + len(MODEL_PATHS)
+	total_steps = 9 + len(MODEL_PATHS)
 	with tqdm(total=total_steps, desc="Pipeline Analyze Contamination", unit="etapa") as pbar:
 		_validate_inputs()
 		pbar.set_postfix_str("inputs validados")

@@ -17,6 +17,42 @@ Sugerir valor de IK_EMBEDDING_DIM com base em dois criterios: variancia explicad
 4. Determina elbow por criterio e consenso por entidade.
 5. Recomenda IK_EMBEDDING_DIM global via max(elbow_contas, elbow_areas).
 
+### 3.1 Racional do elbow (embedding)
+O objetivo do elbow aqui nao e apenas "compactar" o embedding, mas preservar qualidade estatistica e geometrica ao mesmo tempo.
+
+**Criterio 1 - Variancia explicada (SVD):**
+- para cada `k` candidato, calcula `cumvar(k)`;
+- tambem observa `delta(k)` (ganho marginal da componente k);
+- usa `singular_normalized` e segunda diferenca discreta para detectar o ponto de curvatura (cotovelo) na queda dos singulares;
+- `elbow_k_variance` e o `k` candidato mais proximo desse ponto de curvatura.
+
+Intuicao:
+- antes do cotovelo, cada nova componente ainda explica estrutura relevante;
+- depois do cotovelo, o ganho marginal cai e tende a carregar mais ruido que sinal.
+
+**Criterio 2 - Preservacao de vizinhanca (kNN overlap):**
+- compara vizinhos no espaco original IK vs espaco reduzido para cada `k`;
+- mede `overlap@10` (e tambem @5/@1 para diagnostico);
+- calcula `deltas_raw = diff(overlap@10)` entre ks consecutivos;
+- suaviza `deltas_raw` com media movel de 3 pontos;
+- `elbow_k_knn` e o `k` onde esse ganho suavizado e maximo.
+
+Intuicao:
+- o melhor ponto e onde a compressao ainda melhora significativamente a fidelidade local;
+- apos esse ponto, aumentar `k` traz pouco ganho de estrutura de vizinhanca.
+
+**Consenso por entidade (contas e areas):**
+- `elbow_consensus_entidade = max(elbow_k_variance, elbow_k_knn)`.
+
+Racional do `max`:
+- regra conservadora para evitar subdimensionamento;
+- garante que nenhum dos dois criterios (global ou local) fique "apertado".
+
+**Recomendacao global final:**
+- `IK_EMBEDDING_DIM = max(elbow_consensus_contas, elbow_consensus_areas)`.
+
+Isso protege o pior caso entre as duas granularidades de negocio (conta e area), reduzindo risco de perda estrutural em producao.
+
 ## 4. Entradas
 
 | Fonte | Conteudo |

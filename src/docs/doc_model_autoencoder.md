@@ -1,9 +1,9 @@
-# doc_model_autoencoder.md
+﻿# doc_model_autoencoder.md
 
 ## 1. Identificacao
 - **Arquivo:** _autoencoder.py
 - **Tipo:** Detector de anomalia por erro de reconstrucao (autoencoder denso)
-- **Posicao no ensemble:** votante 4 de 16
+- **Posicao no ensemble:** votante 4 de 15 elegiveis (catalogo com 16 modelos; Benford padrao e check estrutural)
 - **Execucao tipica:** 61 min - calculado pelo log/pipeline_log.jsonl da ultima execucao completa (inicio da etapa 1/13 ate fim da etapa 13/13) - AMD Ryzen 5 5600U (6 nucleos e 12 threads), 16 GB de memoria RAM DDR4 de 3200 MHz, placa de video integrada AMD Radeon Graphics e SSD de 238 GB, rodando sistema operacional de 64 bits
 
 ## 2. Objetivo
@@ -21,6 +21,24 @@ No pipeline:
 **Referencias (ABNT):**
 - GOODFELLOW, I.; BENGIO, Y.; COURVILLE, A. Deep Learning. Cambridge: MIT Press, 2016.
 - LUNDBERG, S. M.; LEE, S.-I. A Unified Approach to Interpreting Model Predictions. NeurIPS, 2017.
+
+### 3.1 Intuicao e Modelo Matematico (Didatico)
+Um autoencoder aprende uma compressao do comportamento normal. Se uma observacao nao pode ser bem reconstruida a partir desse "resumo latente", ela tende a ser anomala.
+
+Estrutura:
+1. Encoder: $z = f_\theta(x)$ (comprime entrada).
+2. Decoder: $\hat{x}=g_\phi(z)$ (reconstroi).
+
+Funcao de perda (MSE nas features escalares):
+$$
+\mathcal{L}(x,\hat{x})=\frac{1}{p}\sum_{j=1}^{p}(x_j-\hat{x}_j)^2
+$$
+No score:
+$$
+degree(x)=\mathcal{L}(x,\hat{x}),\qquad atipico(x)=\mathbb{1}[degree(x)>T]
+$$
+
+Intuicao: dados frequentes no treino sao comprimidos/reconstruidos com erro baixo; padroes raros geram erro alto. Embeddings de conta/area fornecem contexto para a reconstrucao.
 
 ## 4. Adaptacoes para o contexto BNDES
 1. Entrada hibrida: 7 escalares + embeddings treinados de conta e area.
@@ -58,6 +76,15 @@ No pipeline:
 | dict_iqr.json | avg/median por grupo/fallback | enriquecimento |
 
 ## 8. Saidas produzidas
+
+### 8.0 Referencia de contrato de artefatos
+Este documento segue o contrato base de artefatos definido em:
+- src/docs/template_spec_doc_artifacts.md (governanca geral)
+- src/docs/template_doc_artifacts_schemas_operacionais.md (schema base de output/joblib-meta)
+- src/docs/template_doc_artifacts_transversais.md (dict_iqr, ruler, embeddings, benford, ik_meta)
+- src/docs/template_doc_artifacts_checklist.md (criterios de revisao)
+
+As secoes 8.1+ deste arquivo registram os deltas as-is do modelo sobre esse contrato base.
 
 ### 8.1 Arquivos gerados
 
@@ -104,7 +131,7 @@ No pipeline:
 ### 9.1 Pipeline
 1. Carrega paineis e valida schema.
 2. Prepara chaves e normaliza categorias.
-3. Monta matriz escalar e indices categóricos.
+3. Monta matriz escalar e indices categÃ³ricos.
 4. Treina autoencoder com early stopping.
 5. Calibra threshold no painel_test.
 6. Pontua painel_score e gera mascaras atipicas.
@@ -127,3 +154,12 @@ No pipeline:
 | Arquivo de teste | Numero de testes | O que cobre |
 |---|---|---|
 | unit_tests/test_autoencoder.py | 10 | preparo de features, vocabulario, threshold, warm_start e erros de reconstrucao |
+
+### 11.1 Como monitorar o desempenho do modelo
+1. Executar os testes unitarios do modulo antes de promover nova versao de artefato.
+2. Comparar threshold e percentis de atipico_degree entre rodadas consecutivas para detectar degradacao.
+3. Monitorar variacao de volume de atipicos e drift_stats (quando disponivel) por periodo.
+4. Revisar casos top degree com apoio de avg/median e campos de explicabilidade (quando houver SHAP).
+
+
+

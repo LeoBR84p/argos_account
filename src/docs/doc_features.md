@@ -206,6 +206,67 @@ feature = sign(ratio)*log1p(abs(ratio))
 **Casos extremos:** mediana 0 gera NaN no denominador para evitar divisao invalida.
 **Consumida por:** detectores com foco em variacao relativa (ex.: isoforest).
 
+### 8.1 Exemplos numericos reais (snapshot operacional)
+Fonte dos exemplos:
+- `output/analise_202510-202512.csv` (amostra de registros reais do periodo de score).
+- `src/models/artifacts/ruler.json` (regua de padronizacao aprendida no treino).
+
+Regua usada no score (`ruler.json`):
+- `mean_train = 37604.429274954455`
+- `std_train = 31850339.3112527`
+
+Conjunto selecionado de registros:
+
+| Registro | no_doc | tipo_doc | no_conta_5d | data_lancto | mont_mi | dias_ultimo | e_primeiro | tipo_doc_hot |
+|---|---:|---|---|---|---:|---:|---:|---:|
+| R1 | 102637847 | RP | 22900 | 01/10/2025 | -236937353.07 | 0 | 0 | 1 |
+| R2 | 102637847 | RP | 22900 | 01/10/2025 | 236937353.07 | 1 | 0 | 1 |
+| R3 | 102659660 | FB | 23701 | 01/10/2025 | -236937353.07 | 1 | 0 | 0 |
+| R4 | 102647100 | D0 | 11802 | 13/10/2025 | 1935147.40 | (vazio) | 1 | 1 |
+
+Observacao: R4 aparece como primeiro evento do grupo (`e_primeiro=1`), por isso `dias_ultimo` fica vazio/NaN.
+
+#### 8.1.1 Calculo real de mont_mi_z (score)
+Formula aplicada no score:
+`mont_mi_z = (mont_mi - mean_train) / std_train`
+
+Resultados numericos para a amostra:
+- R1: `(-236937353.07 - 37604.4293) / 31850339.3113 = -7.4402647703`
+- R2: `( 236937353.07 - 37604.4293) / 31850339.3113 =  7.4379034498`
+- R3: `(-236937353.07 - 37604.4293) / 31850339.3113 = -7.4402647703`
+
+#### 8.1.2 Calculo real de tipo_doc_hot
+Regra: `tipo_doc_hot = 1` se `tipo_doc` pertence a `DOC_AUTO`; caso contrario `0`.
+
+Aplicacao na amostra:
+- R1 (`RP`) -> `1` (token presente em `DOC_AUTO`)
+- R3 (`FB`) -> `0` (token fora de `DOC_AUTO`)
+- R4 (`D0`) -> `1` (token presente em `DOC_AUTO`)
+
+#### 8.1.3 Calculo real de sin_data e cos_data
+Para `01/10/2025`, temos `day_of_year = 274`.
+
+`angle = 2*pi*274/365 = 4.71669253196495`
+
+Valores:
+- `sin_data = sin(angle) = -0.99999073973619`
+- `cos_data = cos(angle) =  0.00430353829624`
+
+Esses valores valem para R1, R2 e R3 (mesma `data_lancto`).
+
+#### 8.1.4 Calculo real de dias_ultimo e e_primeiro
+Regra por grupo `(area_depto, no_conta_5d)` ordenado por `(data_lancto, no_doc)`:
+- `dias_ultimo = data_atual - data_anterior_do_grupo`
+- `e_primeiro = 1` quando nao existe anterior no grupo.
+
+Aplicacao na amostra:
+- R1: `dias_ultimo=0`, `e_primeiro=0`.
+- R2: `dias_ultimo=1`, `e_primeiro=0`.
+- R4: sem anterior no grupo -> `e_primeiro=1` e `dias_ultimo=NaN`.
+
+Conclusao pratica:
+- a amostra mostra, com dados reais, os tres comportamentos esperados: repeticao no mesmo dia (`dias_ultimo=0`), intervalo positivo (`dias_ultimo>0`) e primeiro evento (`e_primeiro=1`).
+
 ## 9. Testes relacionados
 | Arquivo de teste | Cobertura principal |
 |---|---|

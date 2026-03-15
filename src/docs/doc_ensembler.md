@@ -1,4 +1,4 @@
-# doc_ensembler.md
+﻿# doc_ensembler.md
 
 ## 1. Identificacao
 - **Arquivo:** ensembler.py
@@ -21,7 +21,7 @@ Unificar outputs dos detectores em um unico dataset comparavel por registro, apl
 | Fonte | Conteudo |
 |---|---|
 | painel_score.parquet | base de registros para consolidacao |
-| output/*.parquet dos 15 detectores | flags atipico e atipico_degree por modelo |
+| output/*.parquet dos 15 detectores elegiveis (entre 16 modelos catalogados; Benford padrao nao pontua) | flags atipico e atipico_degree por modelo |
 
 ## 5. Saidas
 
@@ -31,8 +31,8 @@ Unificar outputs dos detectores em um unico dataset comparavel por registro, apl
 | output/analise_YYYYMM-YYYYMM.csv | CSV BRL | saida operacional consolidada |
 
 Campos principais gerados:
-- Flags: atipico_<modelo> para 15 detectores.
-- Graus: atipico_degree_<modelo> para 15 detectores.
+- Flags: atipico_<modelo> para 15 detectores elegiveis (catalogo total de 16 modelos).
+- Graus: atipico_degree_<modelo> para 15 detectores elegiveis (catalogo total de 16 modelos).
 - Normalizados opcionais: atipico_degree_<modelo>_pct.
 - SHAP denso: shap_<feature> (autoencoder).
 - SHAP temporal: shap_tcn_<feature>, shap_tcn_peak_timestep, shap_tcn_peak_contribution.
@@ -65,3 +65,4 @@ Campos principais gerados:
 | Arquivo de teste | Numero de testes (minimo observado) | O que cobre |
 |---|---|---|
 | unit_tests/test_ensembler.py | 20+ | selecao de chaves, merges por modelo, regra totally_atypical, percentis e integridade do output |
+

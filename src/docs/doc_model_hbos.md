@@ -1,9 +1,9 @@
-# doc_model_hbos.md
+﻿# doc_model_hbos.md
 
 ## 1. Identificacao
 - **Arquivo:** _hbos.py
 - **Tipo:** Detector de anomalia por histograma univariado (HBOS)
-- **Posicao no ensemble:** votante 7 de 16
+- **Posicao no ensemble:** votante 7 de 15 elegiveis (catalogo com 16 modelos; Benford padrao e check estrutural)
 - **Execucao tipica:** 3 min - calculado pelo log/pipeline_log.jsonl da ultima execucao completa (inicio da etapa 1/10 ate fim da etapa 10/10) - AMD Ryzen 5 5600U (6 nucleos e 12 threads), 16 GB de memoria RAM DDR4 de 3200 MHz, placa de video integrada AMD Radeon Graphics e SSD de 238 GB, rodando sistema operacional de 64 bits
 
 ## 2. Objetivo
@@ -18,6 +18,17 @@ HBOS constroi histogramas por feature e combina scores de raridade marginal. No 
 **Referencias (ABNT):**
 - PYOD DEVELOPERS. pyod.models.hbos.HBOS. PyOD Documentation, 2025. Disponivel em: <https://pyod.readthedocs.io/en/latest/pyod.models.html#pyod.models.hbos.HBOS>. Acesso em: 15 mar. 2026.
 - GOLDSTEIN, Markus; DENGEL, Andreas. Histogram-based Outlier Score (HBOS): A fast unsupervised anomaly detection algorithm. 2012. [VERIFICAR COM AUTOR].
+
+### 3.1 Intuicao e Modelo Matematico (Didatico)
+HBOS aproxima densidade total assumindo independencia entre features. Ele transforma cada variavel em um histograma e interpreta bins pouco povoados como raros.
+
+Para cada feature $j$, estima-se uma densidade por bin $\hat{f}_j(x_j)$. O score de anomalia combina os termos marginais, tipicamente em escala logaritmica:
+$$
+score(x)\propto -\sum_j \log\big(\hat{f}_j(x_j)+\epsilon\big)
+$$
+Logo, quanto menor a densidade marginal observada, maior o score final.
+
+Intuicao: e um modelo simples e muito rapido. Funciona bem quando a raridade de cada variavel, isoladamente, ja explica parte relevante da anomalia.
 
 ## 4. Adaptacoes para o contexto BNDES
 1. Usa 4 features escalares dedicadas ao HBOS (sem embeddings).
@@ -57,6 +68,15 @@ HBOS constroi histogramas por feature e combina scores de raridade marginal. No 
 | dict_iqr.json | avg/median por grupo/fallback | Enriquecimento |
 
 ## 8. Saidas produzidas
+
+### 8.0 Referencia de contrato de artefatos
+Este documento segue o contrato base de artefatos definido em:
+- src/docs/template_spec_doc_artifacts.md (governanca geral)
+- src/docs/template_doc_artifacts_schemas_operacionais.md (schema base de output/joblib-meta)
+- src/docs/template_doc_artifacts_transversais.md (dict_iqr, ruler, embeddings, benford, ik_meta)
+- src/docs/template_doc_artifacts_checklist.md (criterios de revisao)
+
+As secoes 8.1+ deste arquivo registram os deltas as-is do modelo sobre esse contrato base.
 
 ### 8.1 Arquivos gerados
 
@@ -121,3 +141,12 @@ HBOS constroi histogramas por feature e combina scores de raridade marginal. No 
 | Arquivo de teste | Numero de testes | O que cobre |
 |---|---|---|
 | unit_tests/test_hbos.py | 8 | matriz 4 features, clipping, bins, fallback, calibracao, score em lote e metadados obrigatorios |
+
+### 11.1 Como monitorar o desempenho do modelo
+1. Executar os testes unitarios do modulo antes de promover nova versao de artefato.
+2. Comparar threshold e percentis de atipico_degree entre rodadas consecutivas para detectar degradacao.
+3. Monitorar variacao de volume de atipicos e drift_stats (quando disponivel) por periodo.
+4. Revisar casos top degree com apoio de avg/median e campos de explicabilidade (quando houver SHAP).
+
+
+

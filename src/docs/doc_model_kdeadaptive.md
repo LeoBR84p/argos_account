@@ -1,9 +1,9 @@
-# doc_model_kdeadaptive.md
+﻿# doc_model_kdeadaptive.md
 
 ## 1. Identificacao
 - **Arquivo:** _kdeadaptive.py
 - **Tipo:** Detector de anomalia por densidade kernel adaptativa por grupo
-- **Posicao no ensemble:** votante 12 de 16
+- **Posicao no ensemble:** votante 12 de 15 elegiveis (catalogo com 16 modelos; Benford padrao e check estrutural)
 - **Execucao tipica:** 16 min - calculado pelo log/pipeline_log.jsonl da ultima execucao completa (inicio da etapa 1/9 ate fim da etapa 9/9) - AMD Ryzen 5 5600U (6 nucleos e 12 threads), 16 GB de memoria RAM DDR4 de 3200 MHz, placa de video integrada AMD Radeon Graphics e SSD de 238 GB, rodando sistema operacional de 64 bits
 
 ## 2. Objetivo
@@ -21,6 +21,24 @@ No pipeline:
 **Referencias (ABNT):**
 - SCIKIT-LEARN DEVELOPERS. sklearn.neighbors.KernelDensity. scikit-learn API Reference, 2025. Disponivel em: <https://scikit-learn.org/stable/modules/generated/sklearn.neighbors.KernelDensity.html>. Acesso em: 15 mar. 2026.
 - SILVERMAN, B. W. Density Estimation for Statistics and Data Analysis. London: Chapman and Hall, 1986.
+
+### 3.1 Intuicao e Modelo Matematico (Didatico)
+KDE estima densidade de forma nao parametrica: cada ponto de treino contribui com um "kernel" suave em torno de si. Regioes com poucos vizinhos acumulam baixa densidade e tendem a anomalia.
+
+Estimador classico:
+$$
+\hat{f}(x)=\frac{1}{nh^d}\sum_{i=1}^{n}K\left(\frac{x-x_i}{h}\right)
+$$
+onde $h$ e a largura de banda (bandwidth), $d$ a dimensao e $K$ o kernel.
+
+No modelo adaptativo do projeto:
+1. ajusta KDE por grupo (conta, area) quando ha suporte;
+2. usa KDE global em fallback para contas novas/raras;
+3. normaliza por threshold do proprio contexto:
+$$
+degree(x)=\frac{score\_raw(x)}{threshold\_used}
+$$
+Assim, degree > 1 significa exceder o limite de raridade daquele contexto.
 
 ## 4. Adaptacoes para o contexto BNDES
 1. Treino de KDE por chave (no_conta_5d, area_depto) com minimo de lancamentos.
@@ -65,6 +83,15 @@ No pipeline:
 | dict_iqr.json | avg/median por grupo/fallback | Enriquecimento |
 
 ## 8. Saidas produzidas
+
+### 8.0 Referencia de contrato de artefatos
+Este documento segue o contrato base de artefatos definido em:
+- src/docs/template_spec_doc_artifacts.md (governanca geral)
+- src/docs/template_doc_artifacts_schemas_operacionais.md (schema base de output/joblib-meta)
+- src/docs/template_doc_artifacts_transversais.md (dict_iqr, ruler, embeddings, benford, ik_meta)
+- src/docs/template_doc_artifacts_checklist.md (criterios de revisao)
+
+As secoes 8.1+ deste arquivo registram os deltas as-is do modelo sobre esse contrato base.
 
 ### 8.1 Arquivos gerados
 
@@ -129,3 +156,12 @@ No pipeline:
 | Arquivo de teste | Numero de testes | O que cobre |
 |---|---|---|
 | unit_tests/test_kdeadaptive.py | 7 | estabilidade numerica, fallback de conta nova, regra atipico_degree>1, integridade do merge e metadados obrigatorios |
+
+### 11.1 Como monitorar o desempenho do modelo
+1. Executar os testes unitarios do modulo antes de promover nova versao de artefato.
+2. Comparar threshold e percentis de atipico_degree entre rodadas consecutivas para detectar degradacao.
+3. Monitorar variacao de volume de atipicos e drift_stats (quando disponivel) por periodo.
+4. Revisar casos top degree com apoio de avg/median e campos de explicabilidade (quando houver SHAP).
+
+
+
