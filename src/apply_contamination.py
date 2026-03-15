@@ -1,0 +1,509 @@
+from __future__ import annotations
+
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+import getpass
+import hashlib
+import json
+import os
+import re
+import shutil
+import socket
+import sys
+import tempfile
+
+
+__version__ = "1.0.0"
+
+
+_THIS = Path(__file__).resolve()
+SRC_DIR = _THIS.parent
+PROJ_DIR = _THIS.parents[1]
+CONFIG_PATH = SRC_DIR / "config.py"
+ANALYSIS_DIR = PROJ_DIR / "contamination_analysis"
+AUDIT_DIR = PROJ_DIR / "contamination_audit"
+
+
+MODEL_TO_CONFIG_KEY: dict[str, str] = {
+    "isoforest": "ISOFOR_CONTAMINATION",
+    "eif": "EIF_CONTAMINATION",
+    "lof": "LOF_CONTAMINATION",
+    "knn": "KNN_CONTAMINATION",
+    "ecod": "ECOD_CONTAMINATION",
+    "hbos": "HBOS_CONTAMINATION",
+    "copod": "COPOD_CONTAMINATION",
+    "fastabod": "FABOD_CONTAMINATION",
+    "mcd": "MCD_CONTAMINATION",
+    "gmm": "GMM_CONTAMINATION",
+    "kdeadaptive": "KDEADAPTIVE_CONTAMINATION",
+    "benfordregression": "BENFORDREGRESSION_CONTAMINATION",
+}
+
+
+def _load_json(path: Path) -> dict[str, Any]:
+    with open(path, "r", encoding="utf-8") as fp:
+        payload = json.load(fp)
+    if not isinstance(payload, dict):
+        raise ValueError(f"JSON root must be object: {path}")
+    return payload
+
+
+def _is_number(value: Any) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def _sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _canonical_path(path: Path) -> str:
+    return str(path.resolve()).replace("\\", "/").lower()
+
+
+def _read_config_text() -> str:
+    return CONFIG_PATH.read_text(encoding="utf-8")
+
+
+def _parse_config_values(config_text: str) -> dict[str, float]:
+    values: dict[str, float] = {}
+    for key in MODEL_TO_CONFIG_KEY.values():
+        pattern = rf"^{re.escape(key)}\s*=\s*([0-9eE+\-.]+)\s*(?:#.*)?$"
+        match = re.search(pattern, config_text, flags=re.MULTILINE)
+        if match is None:
+            raise ValueError(f"Missing config key in config.py: {key}")
+        values[key] = float(match.group(1))
+    return values
+
+
+def update_config_value_in_string(content: str, key: str, new_value: float) -> str:
+    pattern = rf"^({re.escape(key)}\s*=\s*)([0-9eE+\-.]+)(\s*(?:#.*)?)$"
+    replacement = rf"\g<1>{float(new_value)!r}\g<3>"
+    new_content, n_subs = re.subn(pattern, replacement, content, flags=re.MULTILINE)
+
+    if n_subs == 0:
+        raise ValueError(f"Config key not found in config.py: {key}")
+    if n_subs > 1:
+        raise ValueError(f"Config key appears multiple times in config.py: {key}")
+    return new_content
+
+
+def _validate_all(
+    *,
+    analysis: dict[str, Any],
+    analysis_file: Path,
+    decisions_doc: dict[str, Any],
+    config_values: dict[str, float],
+) -> list[str]:
+    errors: list[str] = []
+
+    metadata = decisions_doc.get("_metadata")
+    if not isinstance(metadata, dict):
+        errors.append("decisions._metadata must exist and be an object")
+        metadata = {}
+
+    analyst = metadata.get("analyst")
+    if not isinstance(analyst, str) or not analyst.strip():
+        errors.append("_metadata.analyst must be a non-empty string")
+
+    justification = metadata.get("justification")
+    if not isinstance(justification, str) or not justification.strip():
+        errors.append("_metadata.justification must be a non-empty string")
+
+    if metadata.get("approved") is not True:
+        errors.append("_metadata.approved must be true to apply changes")
+
+    analysis_file_meta = metadata.get("analysis_file")
+    if not isinstance(analysis_file_meta, str) or not analysis_file_meta.strip():
+        errors.append("_metadata.analysis_file must be a non-empty string")
+    else:
+        if _canonical_path(Path(analysis_file_meta)) != _canonical_path(analysis_file):
+            errors.append("_metadata.analysis_file does not match the selected analysis file")
+
+    decisions = decisions_doc.get("decisions")
+    if decisions is None:
+        decisions = {}
+    if not isinstance(decisions, dict):
+        errors.append("decisions must be an object")
+        return errors
+
+    analysis_models = analysis.get("models", {})
+    if not isinstance(analysis_models, dict):
+        errors.append("analysis.models must be an object")
+        analysis_models = {}
+
+    for model_name, decision in decisions.items():
+        if model_name not in MODEL_TO_CONFIG_KEY:
+            errors.append(f"decisions.{model_name}: unknown model")
+            continue
+        if model_name not in analysis_models:
+            errors.append(f"decisions.{model_name}: model not found in analysis.models")
+        if not isinstance(decision, dict):
+            errors.append(f"decisions.{model_name}: must be an object")
+            continue
+
+        if "contamination_current" not in decision:
+            errors.append(f"decisions.{model_name}.contamination_current is required")
+            continue
+
+        curr_raw = decision.get("contamination_current")
+        if not _is_number(curr_raw):
+            errors.append(f"decisions.{model_name}.contamination_current must be numeric")
+            continue
+
+        curr = float(curr_raw)
+        key = MODEL_TO_CONFIG_KEY[model_name]
+        cfg_val = float(config_values[key])
+        if abs(curr - cfg_val) > 1e-9:
+            errors.append(
+                f"decisions.{model_name}.contamination_current ({curr}) does not match config {key} ({cfg_val})"
+            )
+
+        if "contamination_new" in decision and decision.get("contamination_new") is not None:
+            new_raw = decision.get("contamination_new")
+            if not _is_number(new_raw):
+                errors.append(f"decisions.{model_name}.contamination_new must be numeric when provided")
+            else:
+                new_val = float(new_raw)
+                if new_val < 0.0001 or new_val > 0.10:
+                    errors.append(f"decisions.{model_name}.contamination_new must be in [0.0001, 0.10]")
+
+        just = decision.get("justification")
+        if not isinstance(just, str) or not just.strip():
+            errors.append(f"decisions.{model_name}.justification must be a non-empty string")
+
+    return errors
+
+
+def _resolve_model_decisions(
+    *,
+    decisions_doc: dict[str, Any],
+    config_values: dict[str, float],
+) -> dict[str, dict[str, Any]]:
+    decisions = decisions_doc.get("decisions")
+    if not isinstance(decisions, dict):
+        decisions = {}
+
+    resolved: dict[str, dict[str, Any]] = {}
+    for model_name, key in MODEL_TO_CONFIG_KEY.items():
+        before = float(config_values[key])
+        decision = decisions.get(model_name)
+
+        if not isinstance(decision, dict):
+            resolved[model_name] = {
+                "model": model_name,
+                "config_key": key,
+                "before": before,
+                "after": before,
+                "candidate_used": "none",
+                "decision_justification": "omitted_from_decisions",
+                "omitted": True,
+                "contamination_new_missing": True,
+            }
+            continue
+
+        candidate_used = decision.get("candidate_used", "none")
+        if not isinstance(candidate_used, str):
+            candidate_used = str(candidate_used)
+
+        new_raw = decision.get("contamination_new")
+        missing_new = "contamination_new" not in decision or new_raw is None
+        after = before if missing_new else float(new_raw)
+
+        resolved[model_name] = {
+            "model": model_name,
+            "config_key": key,
+            "before": before,
+            "after": after,
+            "candidate_used": candidate_used,
+            "decision_justification": str(decision.get("justification", "")).strip(),
+            "omitted": False,
+            "contamination_new_missing": missing_new,
+        }
+
+    return resolved
+
+
+def _build_audit_record(
+    *,
+    timestamp: str,
+    dry_run: bool,
+    analysis_file: Path,
+    decisions_file: Path,
+    decisions_doc: dict[str, Any],
+    config_backup: str | None,
+    changes_applied: list[dict[str, Any]],
+    changes_skipped: list[str],
+    changes_omitted: list[dict[str, Any]],
+    config_before_text: str,
+    config_after_text: str,
+) -> dict[str, Any]:
+    metadata = decisions_doc.get("_metadata", {})
+    models_to_retrain = [item["model"] for item in changes_applied]
+    return {
+        "audit_schema_version": 1,
+        "applied_at": datetime.now().isoformat(timespec="seconds"),
+        "dry_run": bool(dry_run),
+        "analysis_file": str(analysis_file),
+        "decisions_file": str(decisions_file),
+        "analyst": str(metadata.get("analyst", "")),
+        "analyst_justification": str(metadata.get("justification", "")),
+        "execution_context": {
+            "hostname": socket.gethostname(),
+            "user": getpass.getuser(),
+            "cwd": os.getcwd(),
+            "python_version": sys.version,
+            "script_version": __version__,
+        },
+        "decisions_snapshot": decisions_doc,
+        "config_backup": config_backup,
+        "changes_applied": changes_applied,
+        "changes_skipped": changes_skipped,
+        "changes_omitted": changes_omitted,
+        "models_to_retrain": models_to_retrain,
+        "retrain_note": (
+            "Re-treinar todos os modelos alterados para que threshold_ reflita o novo contamination. "
+            "Usar o pipeline normal (features.py ou modulos individuais)."
+        ),
+        "hashes": {
+            "analysis_sha256": _sha256_bytes(analysis_file.read_bytes()),
+            "decisions_sha256": _sha256_bytes(decisions_file.read_bytes()),
+            "config_before_sha256": _sha256_bytes(config_before_text.encode("utf-8")),
+            "config_after_sha256": _sha256_bytes(config_after_text.encode("utf-8")),
+        },
+    }
+
+
+def _print_summary(
+    *,
+    changes_applied: list[dict[str, Any]],
+    changes_skipped: list[str],
+    changes_omitted: list[dict[str, Any]],
+    dry_run: bool,
+    backup_path: Path | None,
+    audit_path: Path | None,
+) -> None:
+    print("\n=== APPLY CONTAMINATION SUMMARY ===")
+    print(f"dry_run: {dry_run}")
+
+    print("\nDiff planned/applied:")
+    if changes_applied:
+        for item in changes_applied:
+            print(
+                f"  {item['model']}: {item['config_key']} {item['before']:.6f} -> {item['after']:.6f}"
+            )
+    else:
+        print("  (none)")
+
+    print("\nUnchanged (explicit decision):")
+    if changes_skipped:
+        for model in changes_skipped:
+            print(f"  {model}")
+    else:
+        print("  (none)")
+
+    print("\nOmitted or inherited current:")
+    if changes_omitted:
+        for item in changes_omitted:
+            print(f"  {item['model']}: {item['reason']}")
+    else:
+        print("  (none)")
+
+    if backup_path is not None:
+        print(f"\nBackup: {backup_path}")
+    if audit_path is not None:
+        print(f"Audit: {audit_path}")
+
+
+def _write_config_atomically(target_path: Path, content: str) -> None:
+    with tempfile.NamedTemporaryFile("w", encoding="utf-8", delete=False, dir=str(target_path.parent)) as tf:
+        tf.write(content)
+        temp_name = tf.name
+    try:
+        Path(temp_name).replace(target_path)
+    except Exception:
+        Path(temp_name).unlink(missing_ok=True)
+        raise
+
+
+def apply_contamination(
+    *,
+    analysis_file: Path,
+    decisions_file: Path,
+    dry_run: bool,
+) -> int:
+    if not analysis_file.exists():
+        print(f"ERRO: analysis file not found: {analysis_file}")
+        return 1
+    if not decisions_file.exists():
+        print(f"ERRO: decisions file not found: {decisions_file}")
+        return 1
+    if not CONFIG_PATH.exists():
+        print(f"ERRO: config file not found: {CONFIG_PATH}")
+        return 1
+
+    analysis = _load_json(analysis_file)
+    decisions_doc = _load_json(decisions_file)
+    config_before = _read_config_text()
+    config_values = _parse_config_values(config_before)
+
+    errors = _validate_all(
+        analysis=analysis,
+        analysis_file=analysis_file,
+        decisions_doc=decisions_doc,
+        config_values=config_values,
+    )
+    if errors:
+        for err in errors:
+            print(f"ERRO: {err}")
+        return 1
+
+    resolved = _resolve_model_decisions(decisions_doc=decisions_doc, config_values=config_values)
+
+    changes_applied: list[dict[str, Any]] = []
+    changes_skipped: list[str] = []
+    changes_omitted: list[dict[str, Any]] = []
+
+    config_after = config_before
+    for model_name in MODEL_TO_CONFIG_KEY:
+        row = resolved[model_name]
+        before = float(row["before"])
+        after = float(row["after"])
+
+        if abs(before - after) < 1e-9:
+            if bool(row["omitted"]):
+                changes_omitted.append(
+                    {
+                        "model": model_name,
+                        "reason": "model_omitted_from_decisions",
+                        "before": before,
+                        "after": after,
+                    }
+                )
+            elif bool(row["contamination_new_missing"]):
+                changes_omitted.append(
+                    {
+                        "model": model_name,
+                        "reason": "contamination_new_missing_inherited_current",
+                        "before": before,
+                        "after": after,
+                    }
+                )
+            else:
+                changes_skipped.append(model_name)
+            continue
+
+        config_after = update_config_value_in_string(config_after, row["config_key"], after)
+        changes_applied.append(
+            {
+                "model": model_name,
+                "config_key": row["config_key"],
+                "before": before,
+                "after": after,
+                "candidate_used": row["candidate_used"],
+                "decision_justification": row["decision_justification"],
+            }
+        )
+
+    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    backup_path = CONFIG_PATH.with_name(f"config.py.bak_{timestamp}")
+    audit_path = AUDIT_DIR / f"audit_{timestamp}.json"
+
+    audit_payload = _build_audit_record(
+        timestamp=timestamp,
+        dry_run=dry_run,
+        analysis_file=analysis_file,
+        decisions_file=decisions_file,
+        decisions_doc=decisions_doc,
+        config_backup=(str(backup_path) if not dry_run else None),
+        changes_applied=changes_applied,
+        changes_skipped=changes_skipped,
+        changes_omitted=changes_omitted,
+        config_before_text=config_before,
+        config_after_text=config_after,
+    )
+
+    if not dry_run:
+        shutil.copy2(CONFIG_PATH, backup_path)
+        _write_config_atomically(CONFIG_PATH, config_after)
+        AUDIT_DIR.mkdir(parents=True, exist_ok=True)
+        with open(audit_path, "w", encoding="utf-8") as fp:
+            json.dump(audit_payload, fp, indent=2, ensure_ascii=True)
+
+    _print_summary(
+        changes_applied=changes_applied,
+        changes_skipped=changes_skipped,
+        changes_omitted=changes_omitted,
+        dry_run=dry_run,
+        backup_path=(backup_path if not dry_run else None),
+        audit_path=(audit_path if not dry_run else None),
+    )
+    return 0
+
+
+def _prompt_yes_no(label: str, default: bool = False) -> bool:
+    suffix = "[Y/n]" if default else "[y/N]"
+    value = input(f"{label} {suffix}: ").strip().lower()
+    if not value:
+        return default
+    return value in {"y", "yes", "s", "sim"}
+
+
+def _choose_file(prompt: str, files: list[Path]) -> Path:
+    print(prompt)
+    for idx, path in enumerate(files, start=1):
+        print(f"  {idx}. {path}")
+    while True:
+        raw = input("Escolha o numero (ou digite caminho completo): ").strip()
+        if not raw:
+            continue
+        if raw.isdigit():
+            pos = int(raw)
+            if 1 <= pos <= len(files):
+                return files[pos - 1]
+            print("Indice invalido.")
+            continue
+        custom = Path(raw)
+        if custom.exists():
+            return custom
+        print("Arquivo nao encontrado.")
+
+
+def _run_interactive() -> int:
+    analysis_candidates = sorted(ANALYSIS_DIR.glob("elbow_analysis_*.json"), reverse=True)
+    if not analysis_candidates:
+        print(f"ERRO: no analysis files found in {ANALYSIS_DIR}")
+        return 1
+
+    decision_candidates = sorted(PROJ_DIR.glob("**/*decisions*.json"), reverse=True)
+    if not decision_candidates:
+        print("ERRO: no decisions JSON files found in workspace.")
+        return 1
+
+    print("Apply contamination calibration")
+    analysis_file = _choose_file("Selecione o arquivo de analise:", analysis_candidates)
+    decisions_file = _choose_file("Selecione o arquivo de decisao:", decision_candidates)
+    dry_run = _prompt_yes_no("Executar em modo dry-run?", default=True)
+
+    print("\nResumo da execucao:")
+    print(f"  analysis_file: {analysis_file}")
+    print(f"  decisions_file: {decisions_file}")
+    print(f"  dry_run: {dry_run}")
+
+    if not _prompt_yes_no("Confirmar execucao?", default=False):
+        print("Operacao cancelada.")
+        return 1
+
+    return apply_contamination(
+        analysis_file=analysis_file,
+        decisions_file=decisions_file,
+        dry_run=dry_run,
+    )
+
+
+def main() -> int:
+    return _run_interactive()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

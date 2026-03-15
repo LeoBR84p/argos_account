@@ -68,6 +68,58 @@ class TestConfig(unittest.TestCase):
         self.assertGreater(config.KDEADAPTIVE_THRESHOLD_STABILITY_ALERT, 0.0)
         self.assertFalse(hasattr(config, "KDEADAPTIVE_SCORE_BATCH_SIZE"))
 
+    def test_eif_config(self):
+        """Verifica parametros basicos do EIF com batch scoring e estabilidade de threshold."""
+        self.assertGreater(config.EIF_N_ESTIMATORS, 0)
+        self.assertGreater(config.EIF_MAX_SAMPLES, 0)
+        self.assertGreater(config.EIF_MAX_DEPTH, 0)
+        self.assertGreater(config.EIF_SCORE_BATCH_SIZE, 0)
+        self.assertGreater(config.EIF_TRAINING_ROWS_CAP, 0)
+        self.assertGreater(config.EIF_THRESHOLD_STABILITY_ALERT, 0.0)
+        self.assertEqual(config.ENSEMBLER_MIN_MODELS, 4)
+
+    def test_knn_config(self):
+        """Verifica parametros basicos do kNN e consenso fixo de 4 em 15 votantes."""
+        self.assertGreater(config.KNN_N_NEIGHBORS, 0)
+        self.assertGreater(config.KNN_SCORE_BATCH_SIZE, 0)
+        self.assertGreater(config.KNN_TRAINING_ROWS_CAP, 0)
+        self.assertGreater(config.KNN_LEAF_SIZE, 0)
+        self.assertIn(config.KNN_METHOD, {"largest", "mean", "median"})
+        self.assertEqual(config.KNN_ALGORITHM, "ball_tree")
+        self.assertEqual(config.ENSEMBLER_MIN_MODELS, 4)
+
+    def test_fabod_config(self):
+        """Verifica parametros basicos do FastABOD com treino capado e score em batches."""
+        self.assertGreater(config.FABOD_N_NEIGHBORS, 0)
+        self.assertGreater(config.FABOD_SCORE_BATCH_SIZE, 0)
+        self.assertGreater(config.FABOD_TRAINING_ROWS_CAP, 0)
+        self.assertGreater(config.FABOD_LEAF_SIZE, 0)
+        self.assertEqual(config.FABOD_METHOD, "fast")
+        self.assertEqual(config.FABOD_ALGORITHM, "ball_tree")
+        self.assertEqual(config.ENSEMBLER_MIN_MODELS, 4)
+
+    def test_mcd_config(self):
+        """Verifica parametros basicos do MCD com support_fraction configuravel e score em batches."""
+        self.assertGreater(config.MCD_SCORE_BATCH_SIZE, 0)
+        self.assertGreater(config.MCD_TRAINING_ROWS_CAP, 0)
+        self.assertGreater(config.MCD_THRESHOLD_STABILITY_ALERT, 0.0)
+        self.assertTrue(config.MCD_STORE_PRECISION)
+        self.assertIn(config.MCD_SUPPORT_FRACTION, {None, 0.75})
+        self.assertEqual(config.ENSEMBLER_MIN_MODELS, 4)
+
+    def test_gmm_config(self):
+        """Verifica parametros basicos do GMM com EM configurado para deploy conservador."""
+        self.assertEqual(config.GMM_N_COMPONENTS, 1)
+        self.assertEqual(config.GMM_COVARIANCE_TYPE, "full")
+        self.assertGreater(config.GMM_TOL, 0.0)
+        self.assertGreater(config.GMM_REG_COVAR, 0.0)
+        self.assertGreater(config.GMM_MAX_ITER, 0)
+        self.assertEqual(config.GMM_N_INIT, 1)
+        self.assertGreater(config.GMM_SCORE_BATCH_SIZE, 0)
+        self.assertGreater(config.GMM_TRAINING_ROWS_CAP, 0)
+        self.assertGreater(config.GMM_THRESHOLD_STABILITY_ALERT, 0.0)
+        self.assertEqual(config.ENSEMBLER_MIN_MODELS, 4)
+
 
 if __name__ == "__main__":
     __import__("helpers").run_logged_unittest_main(module_name=__name__, module_file=__file__)

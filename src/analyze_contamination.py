@@ -1,0 +1,1012 @@
+from __future__ import annotations
+
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+import base64
+import io
+import json
+import traceback
+
+import joblib
+import matplotlib
+
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+import numpy as np
+import pandas as pd
+import pyarrow as pa
+import pyarrow.parquet as pq
+from scipy.ndimage import gaussian_filter1d
+
+from config import (
+	AUTO_TOKEN,
+	BENFORDREGRESSION_CONTAMINATION,
+	COPOD_CONTAMINATION,
+	ECOD_CONTAMINATION,
+	EIF_CONTAMINATION,
+	FABOD_CONTAMINATION,
+	FEATURE_ABS_CLIP,
+	GMM_CONTAMINATION,
+	HBOS_CONTAMINATION,
+	ISOFOR_CONTAMINATION,
+	KDEADAPTIVE_CONTAMINATION,
+	KNN_CONTAMINATION,
+	LOF_CONTAMINATION,
+	MCD_CONTAMINATION,
+	OOV_TOKEN,
+)
+from paths import (
+	BENFORDREGRESSION_MODEL_PATH,
+	COPOD_MODEL_PATH,
+	DICT_ACCOUNT_AUTOENCODER_PATH,
+	DICT_UNIT_AUTOENCODER_PATH,
+	ECOD_MODEL_PATH,
+	EIF_MODEL_PATH,
+	FABOD_MODEL_PATH,
+	GMM_MODEL_PATH,
+	HBOS_MODEL_PATH,
+	ISOFOREST_MODEL_PATH,
+	KDEADAPTIVE_MODEL_PATH,
+	KNN_MODEL_PATH,
+	LOF_MODEL_PATH,
+	MCD_MODEL_PATH,
+	PANEL_SCORE_PATH,
+)
+
+
+OUTPUT_DIR = Path("contamination_analysis")
+TIMESTAMP = datetime.now().strftime("%Y%m%d_%H%M%S")
+
+MODEL_PATHS: dict[str, Path] = {
+	"isoforest": ISOFOREST_MODEL_PATH,
+	"eif": EIF_MODEL_PATH,
+	"lof": LOF_MODEL_PATH,
+	"knn": KNN_MODEL_PATH,
+	"ecod": ECOD_MODEL_PATH,
+	"hbos": HBOS_MODEL_PATH,
+	"copod": COPOD_MODEL_PATH,
+	"fastabod": FABOD_MODEL_PATH,
+	"mcd": MCD_MODEL_PATH,
+	"gmm": GMM_MODEL_PATH,
+	"kdeadaptive": KDEADAPTIVE_MODEL_PATH,
+	"benfordregression": BENFORDREGRESSION_MODEL_PATH,
+}
+
+GROUP_A_MODELS = {"ecod", "hbos", "fastabod", "mcd", "gmm"}
+GROUP_B_MODELS = {"isoforest", "eif", "lof", "knn"}
+GROUP_C_MODELS = {"copod", "kdeadaptive", "benfordregression"}
+
+SCALAR_FEATURES = [
+	"mont_mi_z",
+	"tipo_doc_hot",
+	"sin_data",
+	"cos_data",
+	"dias_ultimo",
+	"e_primeiro",
+	"log1p_var_median_3m",
+]
+
+CONTAMINATION_CURRENT = {
+	"isoforest": ISOFOR_CONTAMINATION,
+	"eif": EIF_CONTAMINATION,
+	"lof": LOF_CONTAMINATION,
+	"knn": KNN_CONTAMINATION,
+	"ecod": ECOD_CONTAMINATION,
+	"hbos": HBOS_CONTAMINATION,
+	"copod": COPOD_CONTAMINATION,
+	"fastabod": FABOD_CONTAMINATION,
+	"mcd": MCD_CONTAMINATION,
+	"gmm": GMM_CONTAMINATION,
+	"kdeadaptive": KDEADAPTIVE_CONTAMINATION,
+	"benfordregression": BENFORDREGRESSION_CONTAMINATION,
+}
+
+
+def _to_float32_feature(series: pd.Series, fill_value: float) -> np.ndarray:
+	values = pd.to_numeric(series, errors="coerce").to_numpy(dtype=np.float64, copy=False)
+	values = np.nan_to_num(values, nan=fill_value, posinf=fill_value, neginf=fill_value)
+	return values.astype(np.float32, copy=False)
+
+
+def _normalize_category(value: Any, fill_auto: bool) -> str:
+	if pd.isna(value):
+		return AUTO_TOKEN if fill_auto else OOV_TOKEN
+	text = str(value).strip()
+	if not text:
+		return AUTO_TOKEN if fill_auto else OOV_TOKEN
+	return text
+
+
+def _prepare_reference_keys(df: pd.DataFrame) -> pd.DataFrame:
+	out = df.copy()
+	out["no_conta_5d"] = out["no_conta_5d"].astype(str)
+	out["area_depto"] = out["area_depto"].map(lambda x: _normalize_category(x, fill_auto=True)).astype(str)
+	out["no_conta_1d"] = out["no_conta_5d"].str[0]
+	if "data_lancto" in out.columns:
+		out["data_lancto"] = pd.to_datetime(out["data_lancto"], errors="coerce")
+
+	if "id" not in out.columns:
+		out["id"] = out.index.astype(str)
+
+	return out
+
+
+def _prepare_scalar_matrix(df: pd.DataFrame) -> np.ndarray:
+	mont_z_col = "mont_mi_z" if "mont_mi_z" in df.columns else "mont_mi_wz"
+	matrix = np.column_stack(
+		[
+			_to_float32_feature(df[mont_z_col], 0.0),
+			_to_float32_feature(df["tipo_doc_hot"], 0.0),
+			_to_float32_feature(df["sin_data"], 0.0),
+			_to_float32_feature(df["cos_data"], 0.0),
+			_to_float32_feature(df["dias_ultimo"], -1.0),
+			_to_float32_feature(df["e_primeiro"], 0.0),
+			_to_float32_feature(df["log1p_var_median_3m"], 0.0),
+		]
+	).astype(np.float32, copy=False)
+	np.clip(matrix, -FEATURE_ABS_CLIP, FEATURE_ABS_CLIP, out=matrix)
+	return matrix
+
+
+def _load_embedding_dict(path: Path) -> dict[str, Any]:
+	with open(path, "r", encoding="utf-8") as fp:
+		payload = json.load(fp)
+
+	if "category_to_vector" not in payload:
+		raise KeyError(f"Invalid embedding dictionary format in {path}: missing 'category_to_vector'.")
+
+	raw = payload["category_to_vector"]
+	vectors: dict[str, list[float]] = {}
+	for token, vec in raw.items():
+		vectors[str(token)] = [float(x) for x in vec]
+
+	if OOV_TOKEN not in vectors:
+		raise KeyError(f"Required token '{OOV_TOKEN}' is missing in {path}.")
+	if AUTO_TOKEN not in vectors:
+		vectors[AUTO_TOKEN] = list(vectors[OOV_TOKEN])
+
+	emb_dim = int(len(vectors[OOV_TOKEN]))
+	for token, vec in vectors.items():
+		if len(vec) != emb_dim:
+			raise ValueError(f"Embedding dim mismatch in {path} for token '{token}'.")
+
+	return {
+		"embedding_dim": emb_dim,
+		"category_to_vector": vectors,
+	}
+
+
+def _extract_embedding_matrix(
+	series: pd.Series,
+	category_to_vector: dict[str, list[float]],
+	embedding_dim: int,
+	fill_auto: bool,
+) -> np.ndarray:
+	fallback_oov = np.asarray(category_to_vector[OOV_TOKEN], dtype=np.float32)
+	normalized = series.map(lambda raw: _normalize_category(raw, fill_auto=fill_auto)).astype(str)
+	mapped = normalized.map(category_to_vector)
+	values = mapped.to_numpy(dtype=object)
+	missing_mask = mapped.isna().to_numpy()
+
+	rows = np.empty((len(series), embedding_dim), dtype=np.float32)
+	rows[missing_mask] = fallback_oov
+	if (~missing_mask).any():
+		rows[~missing_mask] = np.vstack(values[~missing_mask]).astype(np.float32, copy=False)
+	return rows
+
+
+def _prepare_model_matrix(
+	df: pd.DataFrame,
+	account_dict: dict[str, Any],
+	unit_dict: dict[str, Any],
+	robust_scaler: Any | None = None,
+) -> np.ndarray:
+	mont_z_col = "mont_mi_z" if "mont_mi_z" in df.columns else "mont_mi_wz"
+	base = np.column_stack(
+		[
+			_to_float32_feature(df[mont_z_col], 0.0),
+			_to_float32_feature(df["tipo_doc_hot"], 0.0),
+			_to_float32_feature(df["sin_data"], 0.0),
+			_to_float32_feature(df["cos_data"], 0.0),
+			_to_float32_feature(df["dias_ultimo"], -1.0),
+			_to_float32_feature(df["e_primeiro"], 0.0),
+			_to_float32_feature(df["log1p_var_median_3m"], 0.0),
+		]
+	)
+	if robust_scaler is not None:
+		scale_idx = SCALAR_FEATURES.index("log1p_var_median_3m")
+		base[:, scale_idx] = robust_scaler.transform(base[:, [scale_idx]]).reshape(-1)
+
+	account_dim = int(account_dict["embedding_dim"])
+	unit_dim = int(unit_dict["embedding_dim"])
+	account_embeddings = _extract_embedding_matrix(
+		df["no_conta_5d"],
+		account_dict["category_to_vector"],
+		account_dim,
+		fill_auto=False,
+	)
+	unit_embeddings = _extract_embedding_matrix(
+		df["area_depto"],
+		unit_dict["category_to_vector"],
+		unit_dim,
+		fill_auto=True,
+	)
+
+	matrix = np.concatenate([base, account_embeddings, unit_embeddings], axis=1).astype(np.float32, copy=False)
+	matrix = np.nan_to_num(matrix, nan=0.0, posinf=0.0, neginf=0.0)
+	np.clip(matrix, -FEATURE_ABS_CLIP, FEATURE_ABS_CLIP, out=matrix)
+	return matrix
+
+
+def compute_elbow_candidates(scores: np.ndarray, k_values: tuple[int, int, int] = (7, 5, 3)) -> dict[str, Any]:
+	arr = np.asarray(scores, dtype=np.float64)
+	arr = arr[np.isfinite(arr)]
+	if arr.size == 0:
+		return {
+			"candidates": {
+				"conservador": {"contamination_suggested": None, "k_mad": 7, "threshold_ratio": None, "elbow_percentile": None},
+				"central": {"contamination_suggested": None, "k_mad": 5, "threshold_ratio": None, "elbow_percentile": None},
+				"agressivo": {"contamination_suggested": None, "k_mad": 3, "threshold_ratio": None, "elbow_percentile": None},
+			},
+			"ratio_stats": {
+				"median": None,
+				"mad": None,
+				"percentiles_analyzed": [95.0, 99.99],
+			},
+			"scores_stats": {
+				"n": 0,
+				"min": None,
+				"max": None,
+				"p50": None,
+				"p95": None,
+				"p99": None,
+				"p99_5": None,
+				"p99_75": None,
+				"p99_9": None,
+			},
+		}
+
+	scores_desc = np.sort(arr)[::-1]
+	percentiles = np.arange(95.0, 100.0, 0.01)
+	scores_at_pct = np.percentile(scores_desc, percentiles)
+
+	ratios = scores_at_pct[1:] / (np.abs(scores_at_pct[:-1]) + 1e-10)
+	ratios = np.nan_to_num(ratios, nan=1.0, posinf=1.0, neginf=1.0)
+	sigma = max(len(ratios) * 0.01, 1.0)
+	ratios_smooth = gaussian_filter1d(ratios, sigma=sigma)
+
+	median_r = float(np.median(ratios_smooth))
+	mad_r = float(np.median(np.abs(ratios_smooth - median_r)))
+
+	labels = {7: "conservador", 5: "central", 3: "agressivo"}
+	candidates: dict[str, dict[str, Any]] = {}
+	effective_mad = max(mad_r, 1e-10)
+
+	for k in k_values:
+		threshold_r = float(median_r + float(k) * effective_mad)
+		jump_mask = ratios_smooth > threshold_r
+		if jump_mask.any() and mad_r > 1e-12:
+			first_jump = int(np.where(jump_mask)[0][0])
+			elbow_pct = float(percentiles[first_jump + 1])
+			contamination = round((100.0 - elbow_pct) / 100.0, 6)
+			contamination = max(min(contamination, 0.10), 0.0001)
+			elbow_percentile = float(100.0 - contamination * 100.0)
+		else:
+			contamination = None
+			elbow_percentile = None
+
+		candidates[labels[k]] = {
+			"contamination_suggested": contamination,
+			"k_mad": int(k),
+			"threshold_ratio": threshold_r,
+			"elbow_percentile": elbow_percentile,
+		}
+
+	return {
+		"candidates": candidates,
+		"ratio_stats": {
+			"median": median_r,
+			"mad": mad_r,
+			"percentiles_analyzed": [float(percentiles[0]), float(percentiles[-1])],
+		},
+		"scores_stats": {
+			"n": int(scores_desc.size),
+			"min": float(np.min(scores_desc)),
+			"max": float(np.max(scores_desc)),
+			"p50": float(np.percentile(scores_desc, 50)),
+			"p95": float(np.percentile(scores_desc, 95)),
+			"p99": float(np.percentile(scores_desc, 99)),
+			"p99_5": float(np.percentile(scores_desc, 99.5)),
+			"p99_75": float(np.percentile(scores_desc, 99.75)),
+			"p99_9": float(np.percentile(scores_desc, 99.9)),
+		},
+	}
+
+
+def _validate_inputs() -> None:
+	missing: list[str] = []
+	if not PANEL_SCORE_PATH.exists():
+		missing.append(str(PANEL_SCORE_PATH))
+	if not DICT_ACCOUNT_AUTOENCODER_PATH.exists():
+		missing.append(str(DICT_ACCOUNT_AUTOENCODER_PATH))
+	if not DICT_UNIT_AUTOENCODER_PATH.exists():
+		missing.append(str(DICT_UNIT_AUTOENCODER_PATH))
+	for model_name, model_path in MODEL_PATHS.items():
+		if not model_path.exists():
+			missing.append(f"{model_name}: {model_path}")
+
+	if missing:
+		formatted = "\n".join(f"- {item}" for item in missing)
+		raise FileNotFoundError(f"Missing required files:\n{formatted}")
+
+
+def _load_panel(path: Path) -> pd.DataFrame:
+	table = pq.read_table(path)
+	return table.to_pandas(types_mapper=pd.ArrowDtype)
+
+
+def _score_group_a(model_name: str, payload: dict[str, Any], score_df: pd.DataFrame) -> np.ndarray:
+	model = payload["model"]
+	X = _prepare_scalar_matrix(score_df)
+	if model_name in {"ecod", "hbos"}:
+		active_mask = payload.get("active_mask")
+		if active_mask is not None:
+			mask = np.asarray(active_mask, dtype=bool)
+			if mask.ndim != 1 or mask.shape[0] != X.shape[1]:
+				raise ValueError(f"Invalid active_mask for {model_name}: expected len={X.shape[1]}.")
+			X = X[:, mask]
+
+	scores_raw = model.decision_function(X)
+	scores = np.asarray(scores_raw, dtype=np.float64)
+	return scores
+
+
+def _score_group_b(
+	model_name: str,
+	payload: dict[str, Any],
+	score_df: pd.DataFrame,
+	account_dict: dict[str, Any],
+	unit_dict: dict[str, Any],
+) -> np.ndarray:
+	model = payload["model"]
+	robust_scaler = payload.get("scaler") if model_name == "lof" else None
+	X = _prepare_model_matrix(score_df, account_dict, unit_dict, robust_scaler=robust_scaler)
+	scores_raw = np.asarray(model.decision_function(X), dtype=np.float64)
+
+	# Normalize polarity to "higher score = more anomalous".
+	if model_name in {"isoforest", "eif"}:
+		return -scores_raw
+	return scores_raw
+
+
+def _score_copod(payload: dict[str, Any]) -> np.ndarray:
+	model = payload["model"]
+	decision_scores = getattr(model, "decision_scores_", None)
+	if decision_scores is None:
+		raise AttributeError("COPOD payload has no decision_scores_ in model.")
+	return np.asarray(decision_scores, dtype=np.float64)
+
+
+def _score_kdeadaptive(payload: dict[str, Any], score_df: pd.DataFrame) -> np.ndarray:
+	from _kdeadaptive import _build_score_groups
+
+	kde_models = payload["kde_models"]
+	global_kde = payload["global_kde"]
+
+	groups_df = _build_score_groups(
+		score_df,
+		kde_models=kde_models,
+		global_kde=global_kde,
+		threshold=1.0,
+		threshold_global=1.0,
+	)
+	if len(groups_df) == 0:
+		return np.zeros((len(score_df),), dtype=np.float64)
+
+	key_scores = groups_df[["no_conta_5d", "area_depto", "score_raw"]].copy()
+	key_scores["no_conta_5d"] = key_scores["no_conta_5d"].astype(str)
+	key_scores["area_depto"] = key_scores["area_depto"].astype(str)
+
+	merged = score_df[["no_conta_5d", "area_depto"]].merge(
+		key_scores,
+		how="left",
+		on=["no_conta_5d", "area_depto"],
+	)
+	return pd.to_numeric(merged["score_raw"], errors="coerce").fillna(0.0).to_numpy(dtype=np.float64, copy=False)
+
+
+def _score_benfordregression(payload: dict[str, Any], score_df: pd.DataFrame) -> np.ndarray:
+	from _benfordregression import _build_regression_dataset, _score_groups
+
+	periods_map_raw = payload["periods_map"]
+	periods_map: dict[tuple[str, str], int] = {}
+	for key, val in periods_map_raw.items():
+		if "|" in key:
+			lhs, rhs = key.split("|", 1)
+			periods_map[(str(lhs), str(rhs))] = int(val)
+
+	score_groups_dataset = _build_regression_dataset(
+		score_df,
+		area_encoder=payload["area_encoder"],
+		no_conta_1d_map=payload["no_conta_1d_map"],
+		periods_map=periods_map,
+		min_lancamentos=0,
+		aggregate_monthly=False,
+	)
+
+	groups_df = _score_groups(
+		score_groups_dataset=score_groups_dataset,
+		model_1d=payload["model_1d"],
+		model_1d_name=payload["model_1d_selected"],
+		model_2d=payload["model_2d"],
+		model_2d_name=payload["model_2d_selected"],
+		threshold_1d=1.0,
+		threshold_2d=1.0,
+		fallback_dict=payload["fallback_dict"],
+	)
+
+	if len(groups_df) == 0:
+		return np.zeros((len(score_df),), dtype=np.float64)
+
+	key_scores = groups_df[["no_conta_5d", "area_depto", "atipico_degree"]].copy()
+	key_scores["no_conta_5d"] = key_scores["no_conta_5d"].astype(str)
+	key_scores["area_depto"] = key_scores["area_depto"].astype(str)
+
+	merged = score_df[["no_conta_5d", "area_depto"]].merge(
+		key_scores,
+		how="left",
+		on=["no_conta_5d", "area_depto"],
+	)
+	return pd.to_numeric(merged["atipico_degree"], errors="coerce").fillna(0.0).to_numpy(dtype=np.float64, copy=False)
+
+
+def _collect_scores(
+	model_name: str,
+	score_df: pd.DataFrame,
+	account_dict: dict[str, Any],
+	unit_dict: dict[str, Any],
+) -> dict[str, Any]:
+	payload = joblib.load(MODEL_PATHS[model_name])
+
+	if model_name in GROUP_A_MODELS:
+		arr = _score_group_a(model_name, payload, score_df)
+		return {
+			"scores": arr,
+			"aligned": True,
+			"score_source": "decision_function(painel_score)",
+			"score_signal": "normalizado: maior = mais anomalo",
+		}
+
+	if model_name in GROUP_B_MODELS:
+		arr = _score_group_b(model_name, payload, score_df, account_dict, unit_dict)
+		return {
+			"scores": arr,
+			"aligned": True,
+			"score_source": "decision_function(painel_score)",
+			"score_signal": "normalizado: maior = mais anomalo",
+		}
+
+	if model_name == "copod":
+		arr = _score_copod(payload)
+		return {
+			"scores": arr,
+			"aligned": False,
+			"score_source": "decision_scores_ do treino (proxy)",
+			"score_signal": "normalizado: maior = mais anomalo",
+			"copod_proxy": True,
+			"copod_proxy_note": "COPOD recalcula ECDF; parquet por registro do painel_score nao e alinhavel com score de treino.",
+		}
+
+	if model_name == "kdeadaptive":
+		arr = _score_kdeadaptive(payload, score_df)
+		return {
+			"scores": arr,
+			"aligned": True,
+			"score_source": "_build_score_groups(painel_score) com threshold neutro",
+			"score_signal": "normalizado: maior = mais anomalo",
+		}
+
+	if model_name == "benfordregression":
+		arr = _score_benfordregression(payload, score_df)
+		return {
+			"scores": arr,
+			"aligned": True,
+			"score_source": "_score_groups(painel_score) com threshold neutro",
+			"score_signal": "normalizado: maior = mais anomalo",
+		}
+
+	raise ValueError(f"Unknown model: {model_name}")
+
+
+def _build_scores_frame(score_df: pd.DataFrame, all_scores: dict[str, dict[str, Any]]) -> pd.DataFrame:
+	out = score_df[["id", "no_conta_5d", "area_depto"]].copy()
+	n_rows = len(out)
+
+	for model_name, data in all_scores.items():
+		if not data.get("aligned", False):
+			continue
+
+		scores = np.asarray(data.get("scores", np.array([], dtype=np.float64)), dtype=np.float64)
+		if scores.shape[0] != n_rows:
+			raise ValueError(
+				f"Aligned score length mismatch for {model_name}: got {scores.shape[0]}, expected {n_rows}."
+			)
+
+		out[f"score_{model_name}"] = scores.astype(np.float32, copy=False)
+
+	return out
+
+
+def _save_scores_parquet(scores_df: pd.DataFrame, timestamp: str) -> Path:
+	output_path = OUTPUT_DIR / f"scores_raw_{timestamp}.parquet"
+	table = pa.Table.from_pandas(scores_df, preserve_index=False)
+	pq.write_table(table, output_path, compression="zstd")
+	return output_path
+
+
+def _compute_elbow_analysis(
+	all_scores: dict[str, dict[str, Any]],
+	errors: dict[str, str],
+	timestamp: str,
+	n_records_scored: int,
+) -> dict[str, Any]:
+	analysis: dict[str, Any] = {
+		"generated_at": datetime.now().isoformat(timespec="seconds"),
+		"timestamp": timestamp,
+		"painel_score_path": str(PANEL_SCORE_PATH),
+		"n_records_scored": int(n_records_scored),
+		"method": "ratio_of_percentiles_mad_detection",
+		"method_description": (
+			"Razao entre percentis consecutivos (95%-100%, resolucao 0.01%). "
+			"Salto detectado onde ratio > median + k*MAD. "
+			"Tres candidatos: k=7 (conservador), k=5 (central), k=3 (agressivo)."
+		),
+		"method_limitations": (
+			"Erro esperado de 16-100% em dados sinteticos. "
+			"Ponto de partida para analise humana, nao determinacao automatica."
+		),
+		"models": {},
+	}
+
+	for model_name in MODEL_PATHS:
+		if model_name in errors:
+			analysis["models"][model_name] = {
+				"contamination_current": float(CONTAMINATION_CURRENT[model_name]),
+				"error": errors[model_name],
+				"requires_retrain_if_changed": True,
+			}
+			continue
+
+		model_info = all_scores.get(model_name)
+		if model_info is None:
+			analysis["models"][model_name] = {
+				"contamination_current": float(CONTAMINATION_CURRENT[model_name]),
+				"error": "model not processed",
+				"requires_retrain_if_changed": True,
+			}
+			continue
+
+		scores = np.asarray(model_info.get("scores", np.array([], dtype=np.float64)), dtype=np.float64)
+		elbow = compute_elbow_candidates(scores)
+		analysis["models"][model_name] = {
+			"contamination_current": float(CONTAMINATION_CURRENT[model_name]),
+			"score_source": model_info.get("score_source", "unknown"),
+			"score_signal": model_info.get("score_signal", "normalizado: maior = mais anomalo"),
+			"scores_stats": elbow["scores_stats"],
+			"ratio_stats": elbow["ratio_stats"],
+			"candidates": elbow["candidates"],
+			"copod_proxy": bool(model_info.get("copod_proxy", False)),
+			"requires_retrain_if_changed": True,
+		}
+		if model_name == "copod":
+			analysis["models"][model_name]["copod_proxy_note"] = model_info.get(
+				"copod_proxy_note",
+				"COPOD proxy analysis from training decision scores.",
+			)
+			analysis["models"][model_name]["included_in_scores_parquet"] = False
+
+	return analysis
+
+
+def _save_analysis_json(analysis: dict[str, Any], timestamp: str) -> Path:
+	output_path = OUTPUT_DIR / f"elbow_analysis_{timestamp}.json"
+	with open(output_path, "w", encoding="utf-8") as fp:
+		json.dump(analysis, fp, indent=2, ensure_ascii=True)
+	return output_path
+
+
+def _build_decisions_template(analysis: dict[str, Any], analysis_file_path: str) -> dict[str, Any]:
+	template: dict[str, Any] = {
+		"_metadata": {
+			"analysis_file": str(analysis_file_path),
+			"analyst": "<PREENCHER>",
+			"decision_date": datetime.now().strftime("%Y-%m-%d"),
+			"justification": "<PREENCHER>",
+			"approved": False,
+		},
+		"decisions": {},
+	}
+
+	models_info = analysis.get("models", {})
+	if not isinstance(models_info, dict):
+		return template
+
+	for model_name in MODEL_PATHS:
+		model_data = models_info.get(model_name, {})
+		if not isinstance(model_data, dict):
+			model_data = {}
+
+		c_current = float(CONTAMINATION_CURRENT[model_name])
+		candidates = model_data.get("candidates", {})
+		central_block = candidates.get("central", {}) if isinstance(candidates, dict) else {}
+		c_central = central_block.get("contamination_suggested") if isinstance(central_block, dict) else None
+
+		if c_central is None:
+			c_new = None
+			candidate_used = "none"
+		else:
+			c_new = float(c_central)
+			candidate_used = "central"
+
+		template["decisions"][model_name] = {
+			"contamination_current": c_current,
+			"contamination_new": c_new,
+			"candidate_used": candidate_used,
+			"justification": "<PREENCHER>",
+		}
+
+	return template
+
+
+def _save_decisions_template(analysis: dict[str, Any], timestamp: str) -> Path:
+	analysis_path_rel = Path("contamination_analysis") / f"elbow_analysis_{timestamp}.json"
+	template = _build_decisions_template(analysis, analysis_file_path=analysis_path_rel.as_posix())
+	output_path = OUTPUT_DIR / f"decisions_template_{timestamp}.json"
+	with open(output_path, "w", encoding="utf-8") as fp:
+		json.dump(template, fp, indent=2, ensure_ascii=True)
+	return output_path
+
+
+def _scores_for_hist_plot(scores: np.ndarray) -> tuple[np.ndarray, float]:
+	arr = np.asarray(scores, dtype=np.float64)
+	arr = arr[np.isfinite(arr)]
+	if arr.size == 0:
+		return np.array([1.0], dtype=np.float64), 0.0
+
+	min_v = float(np.min(arr))
+	shift = 0.0
+	if min_v <= 0.0:
+		shift = abs(min_v) + 1e-6
+	return arr + shift, shift
+
+
+def _plot_model_panel(
+	model_name: str,
+	scores: np.ndarray,
+	contamination_current: float,
+	model_analysis: dict[str, Any],
+) -> str:
+	arr = np.asarray(scores, dtype=np.float64)
+	arr = arr[np.isfinite(arr)]
+	if arr.size == 0:
+		fig, ax = plt.subplots(figsize=(12, 2))
+		ax.text(0.5, 0.5, f"{model_name}: no valid score data", ha="center", va="center")
+		ax.axis("off")
+		buf = io.BytesIO()
+		fig.savefig(buf, format="png", dpi=130, bbox_inches="tight")
+		plt.close(fig)
+		return base64.b64encode(buf.getvalue()).decode("ascii")
+
+	scores_desc = np.sort(arr)[::-1]
+	percentiles = np.arange(95.0, 100.0, 0.01)
+	scores_at_pct = np.percentile(scores_desc, percentiles)
+	ratios = scores_at_pct[1:] / (np.abs(scores_at_pct[:-1]) + 1e-10)
+	ratios = np.nan_to_num(ratios, nan=1.0, posinf=1.0, neginf=1.0)
+	sigma = max(len(ratios) * 0.01, 1.0)
+	ratios_smooth = gaussian_filter1d(ratios, sigma=sigma)
+
+	ratio_stats = model_analysis.get("ratio_stats", {})
+	median_r = ratio_stats.get("median")
+	mad_r = ratio_stats.get("mad")
+
+	candidates = model_analysis.get("candidates", {})
+	current_threshold = float(np.percentile(scores_desc, 100.0 * (1.0 - float(contamination_current))))
+
+	fig = plt.figure(figsize=(14, 11))
+	gs = fig.add_gridspec(3, 1, height_ratios=[1.0, 1.0, 1.0], hspace=0.35)
+
+	ax1 = fig.add_subplot(gs[0, 0])
+	hist_scores, shift = _scores_for_hist_plot(scores_desc)
+	thr_plot = current_threshold + shift
+	ax1.hist(hist_scores, bins=80, color="#1f77b4", alpha=0.85)
+	ax1.axvline(thr_plot, color="#d62728", linestyle="--", linewidth=2.0, label="threshold atual")
+	ax1.set_xscale("log")
+	ax1.set_title(f"{model_name} - Histograma de scores (escala log no eixo X)")
+	xlabel = "score normalizado"
+	if shift > 0.0:
+		xlabel += f" (shift +{shift:.6g} para log)"
+	ax1.set_xlabel(xlabel)
+	ax1.set_ylabel("frequencia")
+	ax1.legend(loc="best")
+
+	ax2 = fig.add_subplot(gs[1, 0])
+	ax2.plot(percentiles, scores_at_pct, color="#2ca02c", linewidth=1.6, label="percentil vs score")
+	color_map = {
+		"conservador": "#9467bd",
+		"central": "#ff7f0e",
+		"agressivo": "#8c564b",
+	}
+	for label, cand in candidates.items():
+		elbow_pct = cand.get("elbow_percentile")
+		if elbow_pct is None:
+			continue
+		ax2.axvline(float(elbow_pct), color=color_map.get(label, "#444444"), linestyle="--", linewidth=1.4)
+		ax2.text(float(elbow_pct), np.max(scores_at_pct), label, rotation=90, va="top", fontsize=8)
+
+	ax2.set_title("Curva percentil vs score (95%-100%)")
+	ax2.set_xlabel("percentil")
+	ax2.set_ylabel("score")
+	ax2.grid(alpha=0.25)
+
+	ax3 = fig.add_subplot(gs[2, 0])
+	ax3.plot(percentiles[1:], ratios_smooth, color="#17becf", linewidth=1.5, label="ratio suavizado")
+	if median_r is not None and mad_r is not None:
+		for k, name, color in [(7, "conservador", "#9467bd"), (5, "central", "#ff7f0e"), (3, "agressivo", "#8c564b")]:
+			thr = float(median_r) + float(k) * max(float(mad_r), 1e-10)
+			ax3.axhline(thr, color=color, linestyle="--", linewidth=1.0, label=f"{name} (k={k})")
+
+	ax3.set_title("Curva de razoes entre percentis")
+	ax3.set_xlabel("percentil")
+	ax3.set_ylabel("ratio")
+	ax3.grid(alpha=0.25)
+	ax3.legend(loc="best", ncol=2, fontsize=8)
+
+	buf = io.BytesIO()
+	fig.savefig(buf, format="png", dpi=130, bbox_inches="tight")
+	plt.close(fig)
+	return base64.b64encode(buf.getvalue()).decode("ascii")
+
+
+def _build_top_percentiles_table(scores: np.ndarray, top_n: int = 20) -> str:
+	arr = np.asarray(scores, dtype=np.float64)
+	arr = arr[np.isfinite(arr)]
+	if arr.size == 0:
+		return "<p>No data.</p>"
+
+	scores_desc = np.sort(arr)[::-1]
+	percentiles = np.arange(95.0, 100.0, 0.01)
+	scores_at_pct = np.percentile(scores_desc, percentiles)
+	ratios = scores_at_pct[1:] / (np.abs(scores_at_pct[:-1]) + 1e-10)
+	ratios = np.nan_to_num(ratios, nan=1.0, posinf=1.0, neginf=1.0)
+
+	idxs = np.arange(max(1, len(percentiles) - top_n), len(percentiles))
+	rows: list[str] = []
+	rows.append("<table><thead><tr><th>percentile</th><th>score</th><th>ratio_prev</th></tr></thead><tbody>")
+	for idx in idxs:
+		pct = float(percentiles[idx])
+		score_v = float(scores_at_pct[idx])
+		ratio_v = float(ratios[idx - 1]) if idx > 0 else float("nan")
+		rows.append(
+			"<tr>"
+			f"<td>{pct:.2f}</td>"
+			f"<td>{score_v:.8g}</td>"
+			f"<td>{ratio_v:.8g}</td>"
+			"</tr>"
+		)
+	rows.append("</tbody></table>")
+	return "".join(rows)
+
+
+def _generate_html_report(analysis: dict[str, Any], all_scores: dict[str, dict[str, Any]], timestamp: str) -> Path:
+	output_path = OUTPUT_DIR / f"elbow_report_{timestamp}.html"
+	model_rows: list[str] = []
+
+	for model_name in MODEL_PATHS:
+		model_info = analysis["models"].get(model_name, {})
+		cand = model_info.get("candidates", {})
+
+		def _fmt_candidate(label: str) -> str:
+			value = cand.get(label, {}).get("contamination_suggested")
+			if value is None:
+				return "n/a"
+			return f"{float(value):.6f}"
+
+		err = model_info.get("error")
+		if err:
+			model_rows.append(
+				"<tr>"
+				f"<td>{model_name}</td>"
+				f"<td>{float(model_info.get('contamination_current', np.nan)):.6f}</td>"
+				"<td colspan='3'>erro</td>"
+				f"<td>{str(err)}</td>"
+				"</tr>"
+			)
+		else:
+			model_rows.append(
+				"<tr>"
+				f"<td>{model_name}</td>"
+				f"<td>{float(model_info.get('contamination_current', np.nan)):.6f}</td>"
+				f"<td>{_fmt_candidate('conservador')}</td>"
+				f"<td>{_fmt_candidate('central')}</td>"
+				f"<td>{_fmt_candidate('agressivo')}</td>"
+				"<td>ok</td>"
+				"</tr>"
+			)
+
+	panels: list[str] = []
+	for model_name in MODEL_PATHS:
+		model_info = analysis["models"].get(model_name, {})
+		if "error" in model_info:
+			panels.append(
+				"<section class='panel'>"
+				f"<h3>{model_name}</h3>"
+				f"<p><strong>Erro:</strong> {model_info['error']}</p>"
+				"</section>"
+			)
+			continue
+
+		score_info = all_scores.get(model_name)
+		if score_info is None:
+			panels.append(
+				"<section class='panel'>"
+				f"<h3>{model_name}</h3>"
+				"<p>Sem dados de score.</p>"
+				"</section>"
+			)
+			continue
+
+		score_array = np.asarray(score_info["scores"], dtype=np.float64)
+		image_b64 = _plot_model_panel(
+			model_name=model_name,
+			scores=score_array,
+			contamination_current=float(model_info.get("contamination_current", 0.0025)),
+			model_analysis=model_info,
+		)
+		top_table = _build_top_percentiles_table(score_array, top_n=20)
+
+		note_html = ""
+		if model_name == "copod":
+			note_html = (
+				"<p class='note'><strong>COPOD proxy:</strong> "
+				"score baseado em decision_scores_ de treino. "
+				"Nao ha coluna por registro no parquet de scores (opcao A).</p>"
+			)
+
+		panels.append(
+			"<section class='panel'>"
+			f"<h3>{model_name}</h3>"
+			f"<p><strong>Fonte:</strong> {model_info.get('score_source', 'n/a')}</p>"
+			f"<p><strong>Sinal:</strong> {model_info.get('score_signal', 'n/a')}</p>"
+			f"{note_html}"
+			f"<img alt='panel-{model_name}' src='data:image/png;base64,{image_b64}' />"
+			"<h4>Top-20 percentis</h4>"
+			f"{top_table}"
+			"</section>"
+		)
+
+	html = f"""
+<!DOCTYPE html>
+<html lang=\"pt-BR\">
+<head>
+  <meta charset=\"UTF-8\" />
+  <meta name=\"viewport\" content=\"width=device-width, initial-scale=1.0\" />
+  <title>Contamination Calibration Report - {timestamp}</title>
+  <style>
+	body {{ font-family: 'Segoe UI', Tahoma, sans-serif; margin: 20px; color: #222; background: #f8f9fb; }}
+	h1, h2, h3, h4 {{ margin: 0.2rem 0 0.6rem; }}
+	.meta {{ padding: 12px; background: #eef3fb; border: 1px solid #d5e1f3; border-radius: 8px; }}
+	table {{ border-collapse: collapse; width: 100%; margin: 8px 0 18px; background: #fff; }}
+	th, td {{ border: 1px solid #d7dce5; padding: 6px 8px; text-align: left; font-size: 13px; }}
+	th {{ background: #f0f3f8; }}
+	.panel {{ margin: 24px 0; padding: 14px; border: 1px solid #d7dce5; border-radius: 10px; background: #fff; }}
+	img {{ width: 100%; max-width: 1200px; border: 1px solid #d7dce5; border-radius: 8px; }}
+	.note {{ color: #7d4b12; background: #fff4e5; border: 1px solid #ffd7a6; padding: 8px; border-radius: 6px; }}
+	@media (max-width: 900px) {{
+	  body {{ margin: 10px; }}
+	  th, td {{ font-size: 12px; }}
+	}}
+  </style>
+</head>
+<body>
+  <h1>Contamination Calibration - Elbow Analysis</h1>
+  <div class=\"meta\">
+	<p><strong>Generated at:</strong> {analysis['generated_at']}</p>
+	<p><strong>Painel score path:</strong> {analysis['painel_score_path']}</p>
+	<p><strong>Records scored:</strong> {analysis['n_records_scored']}</p>
+	<p><strong>Method:</strong> {analysis['method']}</p>
+	<p><strong>Description:</strong> {analysis['method_description']}</p>
+	<p><strong>Limitations:</strong> {analysis['method_limitations']}</p>
+  </div>
+
+  <h2>Executive Summary</h2>
+  <table>
+	<thead>
+	  <tr>
+		<th>Model</th>
+		<th>Current</th>
+		<th>Conservador</th>
+		<th>Central</th>
+		<th>Agressivo</th>
+		<th>Status</th>
+	  </tr>
+	</thead>
+	<tbody>
+	  {''.join(model_rows)}
+	</tbody>
+  </table>
+
+  <h2>Model Panels</h2>
+  {''.join(panels)}
+
+  <h2>Methodological Notes</h2>
+  <ul>
+	<li>Metodo heuristico para suporte a decisao humana; nao e calibracao automatica.</li>
+	<li>Quando nao ha salto robusto, candidatos podem retornar n/a.</li>
+	<li>COPOD usa proxy de treino e e reportado sem coluna por registro no parquet.</li>
+  </ul>
+</body>
+</html>
+"""
+
+	with open(output_path, "w", encoding="utf-8") as fp:
+		fp.write(html)
+	return output_path
+
+
+def main() -> None:
+	OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+
+	print("[1/8] Validating required files...")
+	_validate_inputs()
+
+	print("[2/8] Loading painel_score...")
+	score_df = _load_panel(PANEL_SCORE_PATH)
+	score_df = _prepare_reference_keys(score_df)
+
+	print("[3/8] Loading embedding dictionaries...")
+	account_dict = _load_embedding_dict(DICT_ACCOUNT_AUTOENCODER_PATH)
+	unit_dict = _load_embedding_dict(DICT_UNIT_AUTOENCODER_PATH)
+
+	print("[4/8] Collecting normalized scores per model...")
+	all_scores: dict[str, dict[str, Any]] = {}
+	errors: dict[str, str] = {}
+	for model_name in MODEL_PATHS:
+		try:
+			all_scores[model_name] = _collect_scores(model_name, score_df, account_dict, unit_dict)
+			print(f"  OK: {model_name}")
+		except Exception as exc:
+			errors[model_name] = f"{type(exc).__name__}: {exc}"
+			print(f"  ERROR: {model_name} -> {errors[model_name]}")
+			traceback.print_exc()
+
+	print("[5/8] Saving aligned raw scores parquet...")
+	scores_df = _build_scores_frame(score_df, all_scores)
+	scores_parquet_path = _save_scores_parquet(scores_df, TIMESTAMP)
+
+	print("[6/8] Computing elbow analysis...")
+	analysis = _compute_elbow_analysis(
+		all_scores=all_scores,
+		errors=errors,
+		timestamp=TIMESTAMP,
+		n_records_scored=len(score_df),
+	)
+
+	print("[7/8] Saving analysis JSON...")
+	analysis_json_path = _save_analysis_json(analysis, TIMESTAMP)
+
+	print("[8/9] Saving decisions template...")
+	decisions_template_path = _save_decisions_template(analysis, TIMESTAMP)
+
+	print("[9/9] Generating HTML report...")
+	html_report_path = _generate_html_report(analysis, all_scores, TIMESTAMP)
+
+	print("\nArtifacts generated:")
+	print(f"  - {scores_parquet_path}")
+	print(f"  - {analysis_json_path}")
+	print(f"  - {decisions_template_path}")
+	print(f"  - {html_report_path}")
+
+
+if __name__ == "__main__":
+	main()

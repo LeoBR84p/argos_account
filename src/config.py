@@ -65,6 +65,76 @@ ISOFOR_FEATURE_COLUMNS = [
     "area_depto",
 ]
 
+# EIF (Extended Isolation Forest)
+EIF_N_ESTIMATORS = 200
+EIF_MAX_SAMPLES = 256
+
+# Isolation Kernel Embeddings (IK) - Configuração
+IK_EMBEDDING_DIM = 15  # valor default, será atualizado pelo pipeline
+IK_N_ESTIMATORS = 200
+IK_PSI = 0.0025
+IK_RANDOM_STATE = 42
+IK_MIN_LANCAMENTOS = 30
+OOV_TOKEN = "<OOV>"
+AUTO_TOKEN = "<AUTO>"
+EIF_MAX_DEPTH = 8
+EIF_CONTAMINATION = 0.0025
+EIF_SCORE_BATCH_SIZE = 250_000
+EIF_TRAINING_ROWS_CAP = 1_000_000
+EIF_RANDOM_STATE = 97
+EIF_THRESHOLD_STABILITY_ALERT = 0.10
+
+# kNN (k-Nearest Neighbors)
+KNN_N_NEIGHBORS = 20
+KNN_CONTAMINATION = 0.0025
+KNN_METHOD = "largest"
+KNN_ALGORITHM = "ball_tree"
+KNN_N_JOBS = -1
+KNN_LEAF_SIZE = 30
+KNN_SCORE_BATCH_SIZE = 250_000
+KNN_TRAINING_ROWS_CAP = 200_000
+KNN_RANDOM_STATE = 103
+KNN_THRESHOLD_STABILITY_ALERT = 0.10
+
+# FastABOD (Fast Angle-Based Outlier Detection)
+FABOD_CONTAMINATION = 0.0025
+FABOD_N_NEIGHBORS = 10
+FABOD_METHOD = "fast"
+FABOD_ALGORITHM = "ball_tree"
+FABOD_N_JOBS = -1
+FABOD_LEAF_SIZE = 30
+FABOD_SCORE_BATCH_SIZE = 250_000
+FABOD_TRAINING_ROWS_CAP = 20_000
+FABOD_RANDOM_STATE = 107
+FABOD_THRESHOLD_STABILITY_ALERT = 0.10
+# FABOD usa apenas 7 features escalares: o sinal angular degrada no espaco com embeddings.
+
+# MCD (Minimum Covariance Determinant)
+MCD_CONTAMINATION = 0.0025
+MCD_SUPPORT_FRACTION = None  # alternativa para maior contaminacao: 0.75 (requer retreino)
+MCD_STORE_PRECISION = True
+MCD_SCORE_BATCH_SIZE = 250_000
+MCD_TRAINING_ROWS_CAP = 100_000
+MCD_RANDOM_STATE = 113
+MCD_THRESHOLD_STABILITY_ALERT = 0.10
+# MCD usa apenas 7 features escalares (sem embeddings): queda de SNR em alta dimensao
+# e violacao da premissa gaussiana multivariada para embeddings densos.
+
+# GMM (Gaussian Mixture Model)
+GMM_N_COMPONENTS = 1
+GMM_COVARIANCE_TYPE = "full"
+GMM_TOL = 1e-3
+GMM_REG_COVAR = 1e-6
+GMM_MAX_ITER = 100
+GMM_N_INIT = 1
+GMM_CONTAMINATION = 0.0025
+GMM_SCORE_BATCH_SIZE = 250_000
+GMM_TRAINING_ROWS_CAP = 100_000
+GMM_RANDOM_STATE = 117
+GMM_THRESHOLD_STABILITY_ALERT = 0.10
+# GMM usa apenas 7 features escalares (sem embeddings): mesma justificativa do MCD.
+# BIC/AIC sao persistidos no meta para calibrao futura de k apos backtest.
+
 # local outlier factor
 LOF_N_NEIGHBORS = 20
 LOF_CONTAMINATION = 0.0025
@@ -143,8 +213,10 @@ KDEADAPTIVE_THRESHOLD_STABILITY_ALERT = 0.10
 # KDEADAPTIVE_SCORE_BATCH_SIZE: nao aplicavel. Scoring por grupos agregados.
 
 # ensemble de modelos
+# 4 de 15 votantes (inclui GMM como 15o detector); elevar somente apos backtest
 ENSEMBLER_MIN_MODELS = 4
 TOTALLY_ATYPICAL = True
+ENSEMBLER_ENABLE_DEGREE_PERCENTILES = True  # camada analitica; nao altera voto binario
 
 # shared tokens and numeric guards
 OOV_TOKEN = "OOV"

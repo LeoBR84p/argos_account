@@ -78,11 +78,46 @@ BENFORDREGRESSION_META_PATH = MODELS_DIR / "benfordregression_meta.json"
 BENFORDREGRESSION_OUTPUT_CSV_PATH = OUTPUT_DIR / "benfordregression.csv"
 BENFORDREGRESSION_OUTPUT_PARQUET_PATH = OUTPUT_DIR / "benfordregression.parquet"
 
+# Isolation Kernel Embeddings (IK) artifacts
+DICT_ACCOUNT_IK_PATH = MODELS_DIR / "dict_account_ik.json"
+DICT_UNIT_IK_PATH = MODELS_DIR / "dict_unit_ik.json"  # não será gerado, mas reservado para interface
+IK_META_PATH = MODELS_DIR / "ik_meta.json"
+
 # KDEAdaptive artifacts
 KDEADAPTIVE_MODEL_PATH = MODELS_DIR / "kdeadaptive.joblib"
 KDEADAPTIVE_META_PATH = MODELS_DIR / "kdeadaptive_meta.json"
 KDEADAPTIVE_OUTPUT_CSV_PATH = OUTPUT_DIR / "kdeadaptive.csv"
 KDEADAPTIVE_OUTPUT_PARQUET_PATH = OUTPUT_DIR / "kdeadaptive.parquet"
+
+# EIF artifacts
+EIF_MODEL_PATH = MODELS_DIR / "eif.joblib"
+EIF_META_PATH = MODELS_DIR / "eif_meta.json"
+EIF_OUTPUT_CSV_PATH = OUTPUT_DIR / "eif.csv"
+EIF_OUTPUT_PARQUET_PATH = OUTPUT_DIR / "eif.parquet"
+
+# kNN artifacts
+KNN_MODEL_PATH = MODELS_DIR / "knn.joblib"
+KNN_META_PATH = MODELS_DIR / "knn_meta.json"
+KNN_OUTPUT_CSV_PATH = OUTPUT_DIR / "knn.csv"
+KNN_OUTPUT_PARQUET_PATH = OUTPUT_DIR / "knn.parquet"
+
+# FastABOD artifacts
+FABOD_MODEL_PATH = MODELS_DIR / "fastabod.joblib"
+FABOD_META_PATH = MODELS_DIR / "fastabod_meta.json"
+FABOD_OUTPUT_CSV_PATH = OUTPUT_DIR / "fastabod.csv"
+FABOD_OUTPUT_PARQUET_PATH = OUTPUT_DIR / "fastabod.parquet"
+
+# MCD artifacts
+MCD_MODEL_PATH = MODELS_DIR / "mcd.joblib"
+MCD_META_PATH = MODELS_DIR / "mcd_meta.json"
+MCD_OUTPUT_CSV_PATH = OUTPUT_DIR / "mcd.csv"
+MCD_OUTPUT_PARQUET_PATH = OUTPUT_DIR / "mcd.parquet"
+
+# GMM artifacts
+GMM_MODEL_PATH = MODELS_DIR / "gmm.joblib"
+GMM_META_PATH = MODELS_DIR / "gmm_meta.json"
+GMM_OUTPUT_CSV_PATH = OUTPUT_DIR / "gmm.csv"
+GMM_OUTPUT_PARQUET_PATH = OUTPUT_DIR / "gmm.parquet"
 
 # Benford artifacts
 BENFORD_OUTPUT_CSV_PATH = OUTPUT_DIR / "benford.csv"

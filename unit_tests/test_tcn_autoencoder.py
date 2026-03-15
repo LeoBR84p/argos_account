@@ -108,8 +108,11 @@ class TestTcnAutoencoder(unittest.TestCase):
     def test_compute_shap_values_temporal(self):
         """Verifica que SHAP temporal retorna agregacao por feature e pico por timestep."""
 
-        class DummyModel:
+        class DummyModel(tcn.TcnAutoencoder):
             scalar_dim = 2
+
+            def __init__(self):
+                pass
 
             def eval(self):
                 return self

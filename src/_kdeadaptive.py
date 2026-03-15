@@ -72,6 +72,7 @@ OUTPUT_COLUMNS = [
 LOAD_COLUMNS = sorted(
 	set(
 		OUTPUT_COLUMNS
+		+ KDE_FEATURE_COLUMNS
 		+ [
 			"mont_mi_w",
 			"mont_mi_wz",

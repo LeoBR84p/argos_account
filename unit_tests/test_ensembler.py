@@ -45,7 +45,12 @@ class TestEnsembler(unittest.TestCase):
         copod = self.base.iloc[[0, 2]]
         benfordregression = self.base.iloc[[0, 1]]
         kdeadaptive = self.base.iloc[[1, 2]]
-        out = ensembler._select_qualified_keys(iqr, iso, lof, ae, tcn, ecod, hbos, copod, benfordregression, kdeadaptive, min_models=4)
+        eif = self.base.iloc[[0, 2]]
+        knn = self.base.iloc[[0, 1]]
+        fastabod = self.base.iloc[[0, 2]]
+        mcd = self.base.iloc[[1, 2]]
+        gmm = self.base.iloc[[0, 1]]
+        out = ensembler._select_qualified_keys(iqr, iso, lof, ae, tcn, ecod, hbos, copod, benfordregression, kdeadaptive, eif, knn, fastabod, mcd, gmm, min_models=4)
         self.assertEqual(len(out), 3)
         self.assertEqual(set(out["no_doc"].tolist()), {"D1", "D2", "D3"})
 
@@ -223,6 +228,11 @@ class TestEnsembler(unittest.TestCase):
         copod_df = pd.DataFrame({"id": ["1"], "atipico": [1], "atipico_degree": [0.7]})
         benfordregression_df = pd.DataFrame({"id": ["1"], "atipico": [1], "atipico_degree": [0.95]})
         kdeadaptive_df = pd.DataFrame({"id": ["1"], "atipico": [1], "atipico_degree": [1.25]})
+        eif_df = pd.DataFrame({"id": ["1"], "atipico": [1], "atipico_degree": [1.05]})
+        knn_df = pd.DataFrame({"id": ["1"], "atipico": [1], "atipico_degree": [1.10]})
+        fastabod_df = pd.DataFrame({"id": ["1"], "atipico": [1], "atipico_degree": [-0.001]})
+        mcd_df = pd.DataFrame({"id": ["1"], "atipico": [1], "atipico_degree": [2.25]})
+        gmm_df = pd.DataFrame({"id": ["1"], "atipico": [1], "atipico_degree": [3.25]})
         mapping = ensembler._build_tcn_shap_mapping(tcn_df)
         out = ensembler._assemble_output(
             scoped_score_df=scoped_score_df,
@@ -236,6 +246,11 @@ class TestEnsembler(unittest.TestCase):
             copod_df=copod_df,
             benfordregression_df=benfordregression_df,
             kdeadaptive_df=kdeadaptive_df,
+            eif_df=eif_df,
+            knn_df=knn_df,
+            fastabod_df=fastabod_df,
+            mcd_df=mcd_df,
+            gmm_df=gmm_df,
             shap_columns=["shap_mont_mi_z"],
             tcn_shap_mapping=mapping,
         )
@@ -247,6 +262,11 @@ class TestEnsembler(unittest.TestCase):
         self.assertEqual(_as_int(row["atipico_copod"]), 1)
         self.assertEqual(_as_int(row["atipico_benfordregression"]), 1)
         self.assertEqual(_as_int(row["atipico_kdeadaptive"]), 1)
+        self.assertEqual(_as_int(row["atipico_eif"]), 1)
+        self.assertEqual(_as_int(row["atipico_knn"]), 1)
+        self.assertEqual(_as_int(row["atipico_fastabod"]), 1)
+        self.assertEqual(_as_int(row["atipico_mcd"]), 1)
+        self.assertEqual(_as_int(row["atipico_gmm"]), 1)
         self.assertEqual(_as_int(row["shap_tcn_peak_timestep"]), 3)
         self.assertAlmostEqual(_as_float(row["shap_tcn_mont_mi_z"]), 0.15, places=4)
 
@@ -273,6 +293,62 @@ class TestEnsembler(unittest.TestCase):
         out = ensembler._build_kdeadaptive_features(pd.DataFrame({"id": ["1"], "atipico_degree": [1.7]}))
         self.assertEqual(_as_int(out.loc[0, "atipico_kdeadaptive"]), 1)
         self.assertAlmostEqual(_as_float(out.loc[0, "atipico_degree_kdeadaptive"]), 1.7, places=4)
+
+    def test_build_eif_features(self):
+        """Verifica construcao de features do EIF para casos vazio e valido."""
+        empty = ensembler._build_eif_features(pd.DataFrame())
+        self.assertIn("atipico_eif", empty.columns)
+        out = ensembler._build_eif_features(pd.DataFrame({"id": ["1"], "atipico_degree": [1.6]}))
+        self.assertEqual(_as_int(out.loc[0, "atipico_eif"]), 1)
+        self.assertAlmostEqual(_as_float(out.loc[0, "atipico_degree_eif"]), 1.6, places=4)
+
+    def test_build_knn_features(self):
+        """Verifica construcao de features do kNN para casos vazio e valido."""
+        empty = ensembler._build_knn_features(pd.DataFrame())
+        self.assertIn("atipico_knn", empty.columns)
+        out = ensembler._build_knn_features(pd.DataFrame({"id": ["1"], "atipico_degree": [1.9]}))
+        self.assertEqual(_as_int(out.loc[0, "atipico_knn"]), 1)
+        self.assertAlmostEqual(_as_float(out.loc[0, "atipico_degree_knn"]), 1.9, places=4)
+
+    def test_build_fastabod_features(self):
+        """Verifica construcao de features do FastABOD para casos vazio e valido."""
+        empty = ensembler._build_fastabod_features(pd.DataFrame())
+        self.assertIn("atipico_fastabod", empty.columns)
+        out = ensembler._build_fastabod_features(pd.DataFrame({"id": ["1"], "atipico_degree": [-0.001]}))
+        self.assertEqual(_as_int(out.loc[0, "atipico_fastabod"]), 1)
+        self.assertAlmostEqual(_as_float(out.loc[0, "atipico_degree_fastabod"]), -0.001, places=6)
+
+    def test_build_mcd_features(self):
+        """Verifica construcao de features do MCD para casos vazio e valido."""
+        empty = ensembler._build_mcd_features(pd.DataFrame())
+        self.assertIn("atipico_mcd", empty.columns)
+        out = ensembler._build_mcd_features(pd.DataFrame({"id": ["1"], "atipico_degree": [2.5]}))
+        self.assertEqual(_as_int(out.loc[0, "atipico_mcd"]), 1)
+        self.assertAlmostEqual(_as_float(out.loc[0, "atipico_degree_mcd"]), 2.5, places=6)
+
+    def test_build_gmm_features(self):
+        """Verifica construcao de features do GMM para casos vazio e valido."""
+        empty = ensembler._build_gmm_features(pd.DataFrame())
+        self.assertIn("atipico_gmm", empty.columns)
+        out = ensembler._build_gmm_features(pd.DataFrame({"id": ["1"], "atipico_degree": [3.5]}))
+        self.assertEqual(_as_int(out.loc[0, "atipico_gmm"]), 1)
+        self.assertAlmostEqual(_as_float(out.loc[0, "atipico_degree_gmm"]), 3.5, places=6)
+
+    def test_add_degree_percentiles(self):
+        """Verifica normalizacao percentil por modelo apenas para registros atipicos daquele modelo."""
+        df = pd.DataFrame(
+            {
+                "id": ["1", "2", "3", "4"],
+                "atipico_knn": [1, 1, 0, 1],
+                "atipico_degree_knn": [10.0, 20.0, 999.0, 30.0],
+            }
+        )
+        out = ensembler._add_degree_percentiles(df)
+        self.assertIn("atipico_degree_knn_pct", out.columns)
+        self.assertAlmostEqual(_as_float(out.loc[out["id"] == "1", "atipico_degree_knn_pct"].iloc[0]), 1.0 / 3.0, places=6)
+        self.assertAlmostEqual(_as_float(out.loc[out["id"] == "2", "atipico_degree_knn_pct"].iloc[0]), 2.0 / 3.0, places=6)
+        self.assertAlmostEqual(_as_float(out.loc[out["id"] == "4", "atipico_degree_knn_pct"].iloc[0]), 1.0, places=6)
+        self.assertEqual(_as_float(out.loc[out["id"] == "3", "atipico_degree_knn_pct"].iloc[0]), 0.0)
 
     def test_format_brl_number(self):
         """Verifica formatacao BRL para positivos, negativos, zero e NaN."""

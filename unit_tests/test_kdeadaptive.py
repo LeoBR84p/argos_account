@@ -17,6 +17,11 @@ import _kdeadaptive as kde
 
 
 class TestKDEAdaptive(unittest.TestCase):
+    def test_load_columns_include_kde_features(self):
+        """Verifica que _read_panel nao descarta features obrigatorias do KDE."""
+        for col in kde.KDE_FEATURE_COLUMNS:
+            self.assertIn(col, kde.LOAD_COLUMNS)
+
     def test_score_adaptive_kde_returns_finite_values(self):
         """Verifica estabilidade numerica do score adaptativo (sem nan/-inf) para entradas normais."""
         X_train = np.array([[0.0, 0.0], [1.0, 1.0], [0.5, 0.5]], dtype=np.float64)

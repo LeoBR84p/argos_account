@@ -1,0 +1,132 @@
+{
+  "model_type": "EIF",
+  "implementation": "EIFTree - Python/NumPy puro, sem pacote eif externo",
+  "algorithm_reference": "Hariri et al. 2019 - Extended Isolation Forest",
+  "created_at": "2026-03-14T22:10:06",
+  "input_files": {
+    "train": "C:\\projetos\\contabil\\input\\processed\\painel_train.parquet",
+    "test": "C:\\projetos\\contabil\\input\\processed\\painel_test.parquet",
+    "score": "C:\\projetos\\contabil\\input\\processed\\painel_score.parquet",
+    "dict_iqr": "C:\\projetos\\contabil\\src\\models\\dict_iqr.json",
+    "dict_account": "C:\\projetos\\contabil\\src\\models\\dict_account_autoencoder.json",
+    "dict_unit": "C:\\projetos\\contabil\\src\\models\\dict_unit_autoencoder.json"
+  },
+  "output_files": {
+    "model": "C:\\projetos\\contabil\\src\\models\\eif.joblib",
+    "meta": "C:\\projetos\\contabil\\src\\models\\eif_meta.json",
+    "csv": "C:\\projetos\\contabil\\output\\eif.csv",
+    "parquet": "C:\\projetos\\contabil\\output\\eif.parquet"
+  },
+  "parameters": {
+    "n_estimators": 200,
+    "max_samples": 256,
+    "max_depth": 8,
+    "contamination": 0.0025,
+    "score_batch_size": 250000,
+    "training_rows_cap": 1000000,
+    "random_state": 97,
+    "max_samples_resolved": 256
+  },
+  "configured_features": [
+    "mont_mi_z",
+    "tipo_doc_hot",
+    "sin_data",
+    "cos_data",
+    "dias_ultimo",
+    "e_primeiro",
+    "log1p_var_median_3m",
+    "no_conta_5d",
+    "area_depto"
+  ],
+  "feature_names": [
+    "mont_mi_z",
+    "tipo_doc_hot",
+    "sin_data",
+    "cos_data",
+    "dias_ultimo",
+    "e_primeiro",
+    "log1p_var_median_3m",
+    "no_conta_5d_emb_0",
+    "no_conta_5d_emb_1",
+    "no_conta_5d_emb_2",
+    "no_conta_5d_emb_3",
+    "no_conta_5d_emb_4",
+    "no_conta_5d_emb_5",
+    "no_conta_5d_emb_6",
+    "no_conta_5d_emb_7",
+    "no_conta_5d_emb_8",
+    "no_conta_5d_emb_9",
+    "area_depto_emb_0",
+    "area_depto_emb_1",
+    "area_depto_emb_2",
+    "area_depto_emb_3",
+    "area_depto_emb_4",
+    "area_depto_emb_5",
+    "area_depto_emb_6",
+    "area_depto_emb_7",
+    "area_depto_emb_8",
+    "area_depto_emb_9"
+  ],
+  "scalar_features": [
+    "mont_mi_z",
+    "tipo_doc_hot",
+    "sin_data",
+    "cos_data",
+    "dias_ultimo",
+    "e_primeiro",
+    "log1p_var_median_3m"
+  ],
+  "category_features": [
+    "no_conta_5d",
+    "area_depto"
+  ],
+  "embedding_sizes": {
+    "no_conta_5d": 10,
+    "area_depto": 10
+  },
+  "embedding_source": {
+    "account_dim": 10,
+    "unit_dim": 10,
+    "account_categories": 233,
+    "unit_categories": 158,
+    "oov_token": "OOV",
+    "auto_token": "AUTO"
+  },
+  "threshold_degree": 0.7032058835029602,
+  "threshold_decision": -0.7032058835029602,
+  "threshold_test_calibrated_decision": -0.7035079002380371,
+  "threshold_test_calibrated_degree": 0.7035079002380371,
+  "threshold_test_calibrated": 0.7035079002380371,
+  "threshold_delta_abs": 0.0003020167350769043,
+  "threshold_delta_rel": 0.00042948550653819,
+  "threshold_stability_warning": false,
+  "anomaly_rate_train": 0.002496,
+  "anomaly_rate_test": 0.00249962009673914,
+  "n_test_calibrated": 3487730,
+  "training_rows": 17438658,
+  "training_rows_fit": 1000000,
+  "score_rows": 2509267,
+  "anomaly_rows": 16456,
+  "drift_stats_all": {
+    "count": 2509267.0,
+    "mean": 0.43683530435237466,
+    "std": 0.060994227922897395,
+    "p50": 0.42421284317970276,
+    "p90": 0.5192054510116577,
+    "p95": 0.5550216317176812,
+    "p99": 0.6578783822059626,
+    "max": 0.7612389326095581
+  },
+  "drift_stats_anomalies": {
+    "count": 16456.0,
+    "mean": 0.7284441228139209,
+    "std": 0.01653267155331393,
+    "p50": 0.7213284373283386,
+    "p90": 0.7539179921150208,
+    "p95": 0.7553389072418213,
+    "p99": 0.7584583163261414,
+    "max": 0.7612389326095581
+  },
+  "score_definition": "atipico_degree = -decision_function(x); maior = mais anomalo",
+  "complementarity_note": "EIF usa hiperplanos aleatorios; IF usa cortes axis-aligned. Correlacao Spearman com IF em dados diagonais: ~0.83"
+}

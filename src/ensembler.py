@@ -7,18 +7,23 @@ from typing import Any
 import pandas as pd
 import pyarrow.parquet as pq
 
-from config import END_SCORE, ENSEMBLER_MIN_MODELS, START_SCORE, TOTALLY_ATYPICAL
+from config import END_SCORE, ENSEMBLER_ENABLE_DEGREE_PERCENTILES, ENSEMBLER_MIN_MODELS, START_SCORE, TOTALLY_ATYPICAL
 from helpers import get_general_logger, log_execution_event
 from paths import (
 	AUTOENCODER_OUTPUT_PARQUET_PATH,
 	BENFORDREGRESSION_OUTPUT_PARQUET_PATH,
 	COPOD_OUTPUT_PARQUET_PATH,
+	EIF_OUTPUT_PARQUET_PATH,
 	ECOD_OUTPUT_PARQUET_PATH,
+	FABOD_OUTPUT_PARQUET_PATH,
+	GMM_OUTPUT_PARQUET_PATH,
 	HBOS_OUTPUT_PARQUET_PATH,
 	IQR_OUTPUT_PARQUET_PATH,
 	ISOFOREST_OUTPUT_PARQUET_PATH,
 	KDEADAPTIVE_OUTPUT_PARQUET_PATH,
+	KNN_OUTPUT_PARQUET_PATH,
 	LOF_OUTPUT_PARQUET_PATH,
+	MCD_OUTPUT_PARQUET_PATH,
 	OUTPUT_DIR,
 	PANEL_SCORE_PATH,
 	TCN_AUTOENCODER_OUTPUT_PARQUET_PATH,
@@ -48,6 +53,11 @@ FLAG_COLUMNS = [
 	"atipico_copod",
 	"atipico_benfordregression",
 	"atipico_kdeadaptive",
+	"atipico_eif",
+	"atipico_knn",
+	"atipico_fastabod",
+	"atipico_mcd",
+	"atipico_gmm",
 	"signal",
 ]
 DEGREE_COLUMNS = [
@@ -61,7 +71,30 @@ DEGREE_COLUMNS = [
 	"atipico_degree_copod",
 	"atipico_degree_benfordregression",
 	"atipico_degree_kdeadaptive",
+	"atipico_degree_eif",
+	"atipico_degree_knn",
+	"atipico_degree_fastabod",
+	"atipico_degree_mcd",
+	"atipico_degree_gmm",
 ]
+DEGREE_FLAG_PAIRS = [
+	("atipico_iqr", "atipico_degree_iqr"),
+	("atipico_isoforest", "atipico_degree_isoforest"),
+	("atipico_lof", "atipico_degree_lof"),
+	("atipico_autoencoder", "atipico_degree_autoencoder"),
+	("atipico_tcnautoencoder", "atipico_degree_tcnautoencoder"),
+	("atipico_ecod", "atipico_degree_ecod"),
+	("atipico_hbos", "atipico_degree_hbos"),
+	("atipico_copod", "atipico_degree_copod"),
+	("atipico_benfordregression", "atipico_degree_benfordregression"),
+	("atipico_kdeadaptive", "atipico_degree_kdeadaptive"),
+	("atipico_eif", "atipico_degree_eif"),
+	("atipico_knn", "atipico_degree_knn"),
+	("atipico_fastabod", "atipico_degree_fastabod"),
+	("atipico_mcd", "atipico_degree_mcd"),
+	("atipico_gmm", "atipico_degree_gmm"),
+]
+DEGREE_NORM_COLUMNS = [f"{degree}_pct" for _, degree in DEGREE_FLAG_PAIRS]
 IQR_BOUND_COLUMNS = ["upper_bound", "lower_bound"]
 
 
@@ -96,6 +129,11 @@ def main() -> None:
 	copod_df = pd.read_parquet(COPOD_OUTPUT_PARQUET_PATH, engine="pyarrow")
 	benfordregression_df = pd.read_parquet(BENFORDREGRESSION_OUTPUT_PARQUET_PATH, engine="pyarrow")
 	kdeadaptive_df = pd.read_parquet(KDEADAPTIVE_OUTPUT_PARQUET_PATH, engine="pyarrow")
+	eif_df = pd.read_parquet(EIF_OUTPUT_PARQUET_PATH, engine="pyarrow")
+	knn_df = pd.read_parquet(KNN_OUTPUT_PARQUET_PATH, engine="pyarrow")
+	fastabod_df = pd.read_parquet(FABOD_OUTPUT_PARQUET_PATH, engine="pyarrow")
+	mcd_df = pd.read_parquet(MCD_OUTPUT_PARQUET_PATH, engine="pyarrow")
+	gmm_df = pd.read_parquet(GMM_OUTPUT_PARQUET_PATH, engine="pyarrow")
 	_log_step(
 		1,
 		"carregar outputs dos modelos",
@@ -110,7 +148,12 @@ def main() -> None:
 			f"hbos={len(hbos_df)}; "
 			f"copod={len(copod_df)}; "
 			f"benfordregression={len(benfordregression_df)}; "
-			f"kdeadaptive={len(kdeadaptive_df)}"
+			f"kdeadaptive={len(kdeadaptive_df)}; "
+			f"eif={len(eif_df)}; "
+			f"knn={len(knn_df)}; "
+			f"fastabod={len(fastabod_df)}; "
+			f"mcd={len(mcd_df)}; "
+			f"gmm={len(gmm_df)}"
 		),
 	)
 
@@ -130,6 +173,11 @@ def main() -> None:
 	copod_df = _prepare_model_frame(copod_df)
 	benfordregression_df = _prepare_model_frame(benfordregression_df)
 	kdeadaptive_df = _prepare_model_frame(kdeadaptive_df)
+	eif_df = _prepare_model_frame(eif_df)
+	knn_df = _prepare_model_frame(knn_df)
+	fastabod_df = _prepare_model_frame(fastabod_df)
+	mcd_df = _prepare_model_frame(mcd_df)
+	gmm_df = _prepare_model_frame(gmm_df)
 	score_df = _prepare_score_frame(score_df)
 	total_score_unique_cases = int(score_df.loc[:, ["emp", "no_doc", "data_lancto"]].drop_duplicates().shape[0])
 	_log_step(3, "normalizar chaves e datas", step_start, "normalizacao_ok")
@@ -146,6 +194,11 @@ def main() -> None:
 		copod_df,
 		benfordregression_df,
 		kdeadaptive_df,
+		eif_df,
+		knn_df,
+		fastabod_df,
+		mcd_df,
+		gmm_df,
 		ENSEMBLER_MIN_MODELS,
 	)
 	_log_step(
@@ -170,6 +223,11 @@ def main() -> None:
 	copod_scoped = _filter_by_keys(copod_df, qualified_keys)
 	benfordregression_scoped = _filter_by_keys(benfordregression_df, qualified_keys)
 	kdeadaptive_scoped = _filter_by_keys(kdeadaptive_df, qualified_keys)
+	eif_scoped = _filter_by_keys(eif_df, qualified_keys)
+	knn_scoped = _filter_by_keys(knn_df, qualified_keys)
+	fastabod_scoped = _filter_by_keys(fastabod_df, qualified_keys)
+	mcd_scoped = _filter_by_keys(mcd_df, qualified_keys)
+	gmm_scoped = _filter_by_keys(gmm_df, qualified_keys)
 
 	shap_columns = sorted([col for col in autoencoder_scoped.columns if col.startswith("shap_")])
 	tcn_shap_mapping = _build_tcn_shap_mapping(tcn_autoencoder_scoped)
@@ -185,6 +243,11 @@ def main() -> None:
 		copod_df=copod_scoped,
 		benfordregression_df=benfordregression_scoped,
 		kdeadaptive_df=kdeadaptive_scoped,
+		eif_df=eif_scoped,
+		knn_df=knn_scoped,
+		fastabod_df=fastabod_scoped,
+		mcd_df=mcd_scoped,
+		gmm_df=gmm_scoped,
 		shap_columns=shap_columns,
 		tcn_shap_mapping=tcn_shap_mapping,
 	)
@@ -271,6 +334,11 @@ def _validate_inputs() -> None:
 		COPOD_OUTPUT_PARQUET_PATH,
 		BENFORDREGRESSION_OUTPUT_PARQUET_PATH,
 		KDEADAPTIVE_OUTPUT_PARQUET_PATH,
+		EIF_OUTPUT_PARQUET_PATH,
+		KNN_OUTPUT_PARQUET_PATH,
+		FABOD_OUTPUT_PARQUET_PATH,
+		MCD_OUTPUT_PARQUET_PATH,
+		GMM_OUTPUT_PARQUET_PATH,
 	]
 	missing = [str(path) for path in required_paths if not path.exists()]
 	if missing:
@@ -323,6 +391,11 @@ def _select_qualified_keys(
 	copod_df: pd.DataFrame | None,
 	benfordregression_df: pd.DataFrame | None,
 	kdeadaptive_df: pd.DataFrame | None,
+	eif_df: pd.DataFrame | None,
+	knn_df: pd.DataFrame | None,
+	fastabod_df: pd.DataFrame | None,
+	mcd_df: pd.DataFrame | None,
+	gmm_df: pd.DataFrame | None,
 	min_models: int,
 ) -> pd.DataFrame:
 	key_sources = []
@@ -337,6 +410,11 @@ def _select_qualified_keys(
 		("copod", copod_df if copod_df is not None else pd.DataFrame()),
 		("benfordregression", benfordregression_df if benfordregression_df is not None else pd.DataFrame()),
 		("kdeadaptive", kdeadaptive_df if kdeadaptive_df is not None else pd.DataFrame()),
+		("eif", eif_df if eif_df is not None else pd.DataFrame()),
+		("knn", knn_df if knn_df is not None else pd.DataFrame()),
+		("fastabod", fastabod_df if fastabod_df is not None else pd.DataFrame()),
+		("mcd", mcd_df if mcd_df is not None else pd.DataFrame()),
+		("gmm", gmm_df if gmm_df is not None else pd.DataFrame()),
 	]:
 		model_keys = model_df.loc[:, KEY_COLUMNS].drop_duplicates().copy()
 		model_keys["model"] = model_name
@@ -374,12 +452,17 @@ def _assemble_output(
 	copod_df: pd.DataFrame,
 	benfordregression_df: pd.DataFrame,
 	kdeadaptive_df: pd.DataFrame,
+	eif_df: pd.DataFrame,
+	knn_df: pd.DataFrame,
+	fastabod_df: pd.DataFrame,
+	mcd_df: pd.DataFrame,
+	gmm_df: pd.DataFrame,
 	tcn_shap_mapping: dict[str, str],
 ) -> pd.DataFrame:
 	output_df = scoped_score_df.loc[:, [col for col in BASE_COLUMNS + SCORE_EXTRA_COLUMNS if col in scoped_score_df.columns]].copy()
 
 	output_df["signal"] = output_df["id"].isin(
-		_collect_signal_ids(iqr_df, isoforest_df, lof_df, autoencoder_df, tcn_autoencoder_df, ecod_df, hbos_df, copod_df, benfordregression_df, kdeadaptive_df)
+		_collect_signal_ids(iqr_df, isoforest_df, lof_df, autoencoder_df, tcn_autoencoder_df, ecod_df, hbos_df, copod_df, benfordregression_df, kdeadaptive_df, eif_df, knn_df, fastabod_df, mcd_df, gmm_df)
 	).astype("int8")
 
 	iqr_features = _build_iqr_features(iqr_df)
@@ -392,6 +475,11 @@ def _assemble_output(
 	copod_features = _build_copod_features(copod_df)
 	benfordregression_features = _build_benfordregression_features(benfordregression_df)
 	kdeadaptive_features = _build_kdeadaptive_features(kdeadaptive_df)
+	eif_features = _build_eif_features(eif_df)
+	knn_features = _build_knn_features(knn_df)
+	fastabod_features = _build_fastabod_features(fastabod_df)
+	mcd_features = _build_mcd_features(mcd_df)
+	gmm_features = _build_gmm_features(gmm_df)
 	avg_median = _build_avg_median_reference(
 		iqr_df,
 		isoforest_df,
@@ -403,6 +491,11 @@ def _assemble_output(
 		copod_df,
 		benfordregression_df,
 		kdeadaptive_df,
+		eif_df,
+		knn_df,
+		fastabod_df,
+		mcd_df,
+		gmm_df,
 	)
 
 	output_df = output_df.merge(iqr_features, on="id", how="left")
@@ -415,6 +508,11 @@ def _assemble_output(
 	output_df = output_df.merge(copod_features, on="id", how="left")
 	output_df = output_df.merge(benfordregression_features, on="id", how="left")
 	output_df = output_df.merge(kdeadaptive_features, on="id", how="left")
+	output_df = output_df.merge(eif_features, on="id", how="left")
+	output_df = output_df.merge(knn_features, on="id", how="left")
+	output_df = output_df.merge(fastabod_features, on="id", how="left")
+	output_df = output_df.merge(mcd_features, on="id", how="left")
+	output_df = output_df.merge(gmm_features, on="id", how="left")
 	output_df = output_df.merge(avg_median, on="id", how="left")
 
 	tcn_output_columns = list(tcn_shap_mapping.values())
@@ -422,6 +520,9 @@ def _assemble_output(
 	for col in fill_zero_columns:
 		if col in output_df.columns:
 			output_df[col] = pd.to_numeric(output_df[col], errors="coerce").fillna(0)
+
+	if ENSEMBLER_ENABLE_DEGREE_PERCENTILES:
+		output_df = _add_degree_percentiles(output_df)
 
 	for col in [
 		"atipico_iqr",
@@ -434,6 +535,11 @@ def _assemble_output(
 		"atipico_copod",
 		"atipico_benfordregression",
 		"atipico_kdeadaptive",
+		"atipico_eif",
+		"atipico_knn",
+		"atipico_fastabod",
+		"atipico_mcd",
+		"atipico_gmm",
 		"signal",
 	]:
 		if col in output_df.columns:
@@ -462,6 +568,11 @@ def _assemble_output(
 		"atipico_copod",
 		"atipico_benfordregression",
 		"atipico_kdeadaptive",
+		"atipico_eif",
+		"atipico_knn",
+		"atipico_fastabod",
+		"atipico_mcd",
+		"atipico_gmm",
 		"atipico_degree_iqr",
 		"atipico_degree_isoforest",
 		"atipico_degree_lof",
@@ -472,12 +583,17 @@ def _assemble_output(
 		"atipico_degree_copod",
 		"atipico_degree_benfordregression",
 		"atipico_degree_kdeadaptive",
+		"atipico_degree_eif",
+		"atipico_degree_knn",
+		"atipico_degree_fastabod",
+		"atipico_degree_mcd",
+		"atipico_degree_gmm",
 		"upper_bound",
 		"lower_bound",
 		"avg",
 		"median",
 		"signal",
-	] + shap_columns + tcn_output_columns
+	] + DEGREE_NORM_COLUMNS + shap_columns + tcn_output_columns
 
 	for col in required_columns:
 		if col not in output_df.columns:
@@ -510,6 +626,25 @@ def _collect_signal_ids(*frames: pd.DataFrame) -> set[str]:
 		if "id" in frame.columns and len(frame) > 0:
 			ids.update(frame["id"].astype(str).tolist())
 	return ids
+
+
+def _add_degree_percentiles(df: pd.DataFrame) -> pd.DataFrame:
+	out = df.copy()
+	for flag_col, degree_col in DEGREE_FLAG_PAIRS:
+		norm_col = f"{degree_col}_pct"
+		out[norm_col] = 0.0
+		if flag_col not in out.columns or degree_col not in out.columns:
+			continue
+		active_mask = pd.to_numeric(out[flag_col], errors="coerce").fillna(0).astype("int8") == 1
+		if int(active_mask.sum()) == 0:
+			continue
+		active_values = pd.to_numeric(out.loc[active_mask, degree_col], errors="coerce")
+		valid_values = active_values.dropna()
+		if len(valid_values) == 0:
+			continue
+		percentiles = valid_values.rank(method="average", pct=True).astype("float64")
+		out.loc[percentiles.index, norm_col] = percentiles.to_numpy(dtype="float64", copy=False)
+	return out
 
 
 def _build_iqr_features(df: pd.DataFrame) -> pd.DataFrame:
@@ -650,6 +785,61 @@ def _build_kdeadaptive_features(df: pd.DataFrame) -> pd.DataFrame:
 	return _collapse_by_id(out)
 
 
+def _build_eif_features(df: pd.DataFrame) -> pd.DataFrame:
+	if "atipico" in df.columns:
+		df = df.loc[pd.to_numeric(df["atipico"], errors="coerce") == 1].copy()
+	if len(df) == 0:
+		return pd.DataFrame(columns=["id", "atipico_eif", "atipico_degree_eif"])
+	out = pd.DataFrame({"id": df["id"].astype(str)})
+	out["atipico_eif"] = 1
+	out["atipico_degree_eif"] = pd.to_numeric(df.get("atipico_degree", 0), errors="coerce")
+	return _collapse_by_id(out)
+
+
+def _build_knn_features(df: pd.DataFrame) -> pd.DataFrame:
+	if "atipico" in df.columns:
+		df = df.loc[pd.to_numeric(df["atipico"], errors="coerce") == 1].copy()
+	if len(df) == 0:
+		return pd.DataFrame(columns=["id", "atipico_knn", "atipico_degree_knn"])
+	out = pd.DataFrame({"id": df["id"].astype(str)})
+	out["atipico_knn"] = 1
+	out["atipico_degree_knn"] = pd.to_numeric(df.get("atipico_degree", 0), errors="coerce")
+	return _collapse_by_id(out)
+
+
+def _build_fastabod_features(df: pd.DataFrame) -> pd.DataFrame:
+	if "atipico" in df.columns:
+		df = df.loc[pd.to_numeric(df["atipico"], errors="coerce") == 1].copy()
+	if len(df) == 0:
+		return pd.DataFrame(columns=["id", "atipico_fastabod", "atipico_degree_fastabod"])
+	out = pd.DataFrame({"id": df["id"].astype(str)})
+	out["atipico_fastabod"] = 1
+	out["atipico_degree_fastabod"] = pd.to_numeric(df.get("atipico_degree", 0), errors="coerce")
+	return _collapse_by_id(out)
+
+
+def _build_mcd_features(df: pd.DataFrame) -> pd.DataFrame:
+	if "atipico" in df.columns:
+		df = df.loc[pd.to_numeric(df["atipico"], errors="coerce") == 1].copy()
+	if len(df) == 0:
+		return pd.DataFrame(columns=["id", "atipico_mcd", "atipico_degree_mcd"])
+	out = pd.DataFrame({"id": df["id"].astype(str)})
+	out["atipico_mcd"] = 1
+	out["atipico_degree_mcd"] = pd.to_numeric(df.get("atipico_degree", 0), errors="coerce")
+	return _collapse_by_id(out)
+
+
+def _build_gmm_features(df: pd.DataFrame) -> pd.DataFrame:
+	if "atipico" in df.columns:
+		df = df.loc[pd.to_numeric(df["atipico"], errors="coerce") == 1].copy()
+	if len(df) == 0:
+		return pd.DataFrame(columns=["id", "atipico_gmm", "atipico_degree_gmm"])
+	out = pd.DataFrame({"id": df["id"].astype(str)})
+	out["atipico_gmm"] = 1
+	out["atipico_degree_gmm"] = pd.to_numeric(df.get("atipico_degree", 0), errors="coerce")
+	return _collapse_by_id(out)
+
+
 def _build_avg_median_reference(
 	iqr_df: pd.DataFrame,
 	isoforest_df: pd.DataFrame,
@@ -661,6 +851,11 @@ def _build_avg_median_reference(
 	copod_df: pd.DataFrame | None = None,
 	benfordregression_df: pd.DataFrame | None = None,
 	kdeadaptive_df: pd.DataFrame | None = None,
+	eif_df: pd.DataFrame | None = None,
+	knn_df: pd.DataFrame | None = None,
+	fastabod_df: pd.DataFrame | None = None,
+	mcd_df: pd.DataFrame | None = None,
+	gmm_df: pd.DataFrame | None = None,
 ) -> pd.DataFrame:
 	def _extract_refs(frame: pd.DataFrame, source: str) -> pd.DataFrame:
 		existing = [col for col in ["id", "avg", "median"] if col in frame.columns]
@@ -681,6 +876,11 @@ def _build_avg_median_reference(
 		_extract_refs(copod_df if copod_df is not None else pd.DataFrame(), "copod"),
 		_extract_refs(benfordregression_df if benfordregression_df is not None else pd.DataFrame(), "benfordregression"),
 		_extract_refs(kdeadaptive_df if kdeadaptive_df is not None else pd.DataFrame(), "kdeadaptive"),
+		_extract_refs(eif_df if eif_df is not None else pd.DataFrame(), "eif"),
+		_extract_refs(knn_df if knn_df is not None else pd.DataFrame(), "knn"),
+		_extract_refs(fastabod_df if fastabod_df is not None else pd.DataFrame(), "fastabod"),
+		_extract_refs(mcd_df if mcd_df is not None else pd.DataFrame(), "mcd"),
+		_extract_refs(gmm_df if gmm_df is not None else pd.DataFrame(), "gmm"),
 	]
 	refs = [ref for ref in refs if len(ref) > 0]
 	if not refs:
@@ -736,6 +936,11 @@ def _save_csv_brl(df: pd.DataFrame, path: Path) -> None:
 		"atipico_copod",
 		"atipico_benfordregression",
 		"atipico_kdeadaptive",
+		"atipico_eif",
+		"atipico_knn",
+		"atipico_fastabod",
+		"atipico_mcd",
+		"atipico_gmm",
 		"signal",
 		"shap_tcn_peak_timestep",
 	]
