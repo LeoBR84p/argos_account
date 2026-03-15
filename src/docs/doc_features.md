@@ -1,0 +1,206 @@
+# doc_features.md
+
+## 1. Identificacao
+- **Arquivo:** features.py
+- **Tipo:** Pipeline de engenharia de features
+- **Tempo de execucao (benchmark):** 34 min - calculado pelo log/pipeline_log.jsonl da ultima execucao completa (inicio da etapa 1/5 ate fim da etapa 5/5) - AMD Ryzen 5 5600U (6 nucleos e 12 threads), 16 GB de memoria RAM DDR4 de 3200 MHz, placa de video integrada AMD Radeon Graphics e SSD de 238 GB, rodando sistema operacional de 64 bits
+
+## 2. Objetivo
+Gerar os paineis de treino/teste/score com transformacoes numericas e categoricas padronizadas para os detectores do ensemble.
+
+## 3. Posicao no pipeline completo
+
+ingestion.py -> features.py -> models/_*.py -> ensembler.py
+
+Dependencias anteriores: input/lanc_contabeis_sap.parquet disponivel.
+
+## 4. Dados de entrada
+
+| Arquivo | Motivo |
+|---|---|
+| input/lanc_contabeis_sap.parquet | Base consolidada para construir paineis e dicionarios de referencia |
+
+## 5. Saidas produzidas
+
+| Arquivo | Conteudo |
+|---|---|
+| input/processed/painel_train.parquet | Painel de treino com mont_mi_w/mont_mi_wz e features finais |
+| input/processed/painel_test.parquet | Holdout local estratificado por no_conta_1d |
+| input/processed/painel_score.parquet | Painel de score com mont_mi_z e mesmas features de inferencia |
+| src/models/artifacts/dict_iqr.json | Limites IQR por (no_conta_5d, area_depto, sign) + fallback por no_conta_1d |
+| src/models/artifacts/ruler.json | Regua de padronizacao (mean/std do treino winsorizado) |
+
+## 6. Funcionamento
+1. Carrega base parquet de entrada.
+2. Construi lookup de dias_ultimo/e_primeiro por (area_depto, no_conta_5d).
+3. Construi lookup log1p_var_median_3m por janela movel de 92 dias no mesmo agrupamento.
+4. Build train/test:
+   - filtra START_TRAIN..END_TRAIN
+   - aplica winsorizacao por primeiro digito de conta
+   - salva dict_iqr.json
+   - faz split estratificado por no_conta_1d com TEST_TO_TRAIN_RATIO
+   - gera mont_mi_wz e salva ruler.json
+5. Build score:
+   - filtra START_SCORE..END_SCORE
+   - usa mont_mi bruto e padroniza com ruler do treino para gerar mont_mi_z
+6. Aplica features finais (sin_data, cos_data, tipo_doc_hot, area_depto normalizado) e grava paineis parquet.
+7. Loga cada etapa no pipeline_log.jsonl.
+
+## 7. Parametros relevantes
+- START_TRAIN, END_TRAIN, START_SCORE, END_SCORE.
+- IQR_MULTIPLIER.
+- DOC_AUTO.
+- TEST_TO_TRAIN_RATIO.
+
+## 7.1 Padrao de serializacao e compressao
+- Parquet: compressao zstd para painel_train, painel_test e painel_score.
+- CSV: nao aplicavel neste script.
+- joblib: nao aplicavel neste script.
+
+## 8. Calculo das features — formulas e exemplos numericos
+
+### mont_mi_w
+**O que representa:** versao winsorizada de mont_mi para reduzir impacto de extremos no treino.
+
+**Formula:**
+```text
+mont_mi_w = clip(mont_mi, q01_grupo, q99_grupo)
+grupo = primeiro digito de no_conta_5d
+```
+
+**Exemplo simbolico:**
+```text
+se mont_mi = V, q01_grupo = L e q99_grupo = U,
+mont_mi_w = min(max(V, L), U)
+```
+
+**Casos extremos:** NaN permanece NaN e e removido antes do split de treino.
+**Consumida por:** varios modelos no treino (direta ou indiretamente via mont_mi_wz e referencias).
+
+### mont_mi_wz
+**O que representa:** padronizacao z-score de mont_mi_w com regua do treino.
+
+**Formula:**
+```text
+mont_mi_wz = (mont_mi_w - mean_train) / std_train
+```
+
+**Exemplo simbolico:**
+```text
+se mont_mi_w = W, mean_train = mu e std_train = sigma,
+mont_mi_wz = (W - mu) / sigma
+```
+
+**Casos extremos:** se std_train invalido ou zero, codigo fixa std_train = 1.0.
+**Consumida por:** treino de modelos quando mont_mi_z nao existe no painel de treino.
+
+### mont_mi_z
+**O que representa:** padronizacao de mont_mi bruto no score usando regua aprendida no treino.
+
+**Formula:**
+```text
+mont_mi_z = (mont_mi - mean_train) / std_train
+```
+
+**Exemplo simbolico:**
+```text
+se mont_mi = V, mean_train = mu e std_train = sigma,
+mont_mi_z = (V - mu) / sigma
+```
+
+**Casos extremos:** std_train invalido gera ValueError.
+**Consumida por:** modelos de score (ex.: isoforest, iqr usa mont_mi bruto + limites).
+
+### sin_data e cos_data
+**O que representam:** codificacao ciclica do dia do ano para sazonalidade.
+
+**Formula:**
+```text
+angle = 2*pi*day_of_year/365
+sin_data = sin(angle)
+cos_data = cos(angle)
+```
+
+**Exemplo simbolico:**
+```text
+para day_of_year = d:
+sin_data = sin(2*pi*d/365)
+cos_data = cos(2*pi*d/365)
+```
+
+**Casos extremos:** datas invalidas viram NaT antes de calculo; valores ficam em [-1, 1].
+**Consumidas por:** modelos baseados em padrao temporal.
+
+### tipo_doc_hot
+**O que representa:** flag binaria de tipo_doc pertencente a DOC_AUTO.
+
+**Formula:**
+```text
+tipo_doc_hot = 1 se upper(strip(tipo_doc)) em DOC_AUTO, senao 0
+```
+
+**Exemplo simbolico:**
+```text
+tipo_doc = t
+tipo_doc_hot = I(t em DOC_AUTO)
+```
+
+**Casos extremos:** strings vazias/nao mapeadas viram 0.
+**Consumida por:** varios modelos (incluindo isoforest).
+
+### dias_ultimo
+**O que representa:** diferenca em dias para o lancamento anterior do mesmo (area_depto, no_conta_5d).
+
+**Formula:**
+```text
+dias_ultimo = data_lancto_atual - data_lancto_anterior_do_grupo
+```
+
+**Exemplo simbolico:**
+```text
+se data_atual = D_t e anterior = D_{t-1},
+dias_ultimo = (D_t - D_{t-1}).days
+```
+
+**Casos extremos:** primeiro registro do grupo fica NaN.
+**Consumida por:** modelos com sensibilidade a ritmo/frequencia.
+
+### e_primeiro
+**O que representa:** indicador de primeiro evento no grupo (area_depto, no_conta_5d).
+
+**Formula:**
+```text
+e_primeiro = 1 se nao existe data anterior no grupo; senao 0
+```
+
+**Exemplo simbolico:**
+```text
+e_primeiro = I(prev_date is NaN)
+```
+
+**Casos extremos:** sempre inteiro nullable no lookup, convertido conforme consumo.
+**Consumida por:** modelos com feature de inicio de historico.
+
+### log1p_var_median_3m
+**O que representa:** variacao assinada entre valor atual e mediana movel de 92 dias no grupo.
+
+**Formula:**
+```text
+ratio = mont_mi / rolling_median_92d
+log1p_var_median_3m = sign(ratio) * log1p(abs(ratio))
+```
+
+**Exemplo simbolico:**
+```text
+se mont_mi = V e mediana_92d = M,
+ratio = V/M
+feature = sign(ratio)*log1p(abs(ratio))
+```
+
+**Casos extremos:** mediana 0 gera NaN no denominador para evitar divisao invalida.
+**Consumida por:** detectores com foco em variacao relativa (ex.: isoforest).
+
+## 9. Testes relacionados
+| Arquivo de teste | Cobertura principal |
+|---|---|
+| unit_tests/test_features.py | Normalizacao, codificacao ciclica, split, winsorizacao, lookups e serializacao de artefatos |

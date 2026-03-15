@@ -40,6 +40,7 @@ Este roteiro cobre:
 5. Listar artefatos gerados e onde são consumidos.
 6. Marcar lacunas com [VERIFICAR COM AUTOR], sem preencher com hipótese.
 7. Em doc_features, deixar explícito quando o exemplo for simbólico.
+8. Para modelos com parâmetro de contamination: documentar que a execução inicial usa valor padrão 0,25% (0.0025) e que a calibração posterior ocorre via analyze_contamination.py e set_contamination.py com decisão baseada em elbow.
 
 ### 4.3 Checklist de revisão obrigatória (go/no-go)
 1. O1: Todos os campos do template presentes.
@@ -134,6 +135,7 @@ Validação final antes de encerrar:
 4. Conferir se todos os campos do template foram preenchidos.
 5. Conferir se os tempos informados vieram do log de execução benchmark e não de estimativa ad hoc.
 6. Registrar no documento de benchmark: máquina, recursos e configurações relevantes (ex: N_JOBS, caps e batch sizes do config.py).
+7. Para modelos com contamination, conferir se o doc registra explicitamente o fluxo: default 0,25% -> analyze_contamination.py -> set_contamination.py (elbow).
 
 ## 8. Critérios de aceite da rodada
 1. 100% dos critérios obrigatórios O1-O6 atendidos.

@@ -118,6 +118,11 @@ Scripts de pipeline, orquestração e utilitários:
 
 [Incluir TODOS os parâmetros do config.py prefixados com o nome do modelo]
 
+**Regra obrigatória para modelos com contamination:**
+- Registrar no documento que o valor padrão de execução inicial é **0,25% (0.0025)**.
+- Registrar que a calibração posterior deve seguir o fluxo: `analyze_contamination.py` -> `set_contamination.py`.
+- Informar que o novo valor é definido por análise de elbow e então reaplicado ao modelo.
+
 ## 7. Dados de entrada
 
 | Dataset | Colunas utilizadas | Motivo |
@@ -227,6 +232,12 @@ atipico_degree = −score(x)      # negado: maior = mais anômalo (convenção d
 - **Fonte:** [model.threshold_ / quantil observacional / regra de negócio]
 - **Calibração no painel_test:** [como threshold_test_calibrated é calculado]
 - **Alerta de estabilidade:** [threshold_delta_rel > X% gera warning]
+
+### 9.4.1 Fluxo de calibração de contamination (quando aplicável)
+- **Valor inicial de execução:** 0,25% (0.0025), conforme config.py.
+- **Análise posterior:** executar `analyze_contamination.py` para avaliar curvas e ponto de elbow.
+- **Aplicação do novo valor:** executar `set_contamination.py` para persistir o ajuste.
+- **Reprocessamento:** reexecutar o modelo com o novo contamination e atualizar artefatos/output.
 
 ### 9.5 Features utilizadas
 [Tabela: feature, tipo, fill_value, justificativa de inclusão]
