@@ -1,4 +1,4 @@
-import json
+﻿import json
 import sys
 import tempfile
 import types
@@ -44,9 +44,7 @@ SRC = ROOT / "src"
 if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
 
-import _copod as copod
-
-
+from models import _copod as copod
 class TestCopod(unittest.TestCase):
     def test_prepare_scalar_matrix_uses_7_features(self):
         """Verifica conjunto de features configurado para COPOD e fallback de mont_mi_wz."""
@@ -131,7 +129,7 @@ class TestCopod(unittest.TestCase):
             tmp = Path(tmpdir)
             model_path = tmp / "copod.joblib"
             meta_path = tmp / "copod_meta.json"
-            with patch("_copod.MODELS_DIR", tmp), patch("_copod.MODEL_PATH", model_path), patch("_copod.MODEL_META_PATH", meta_path):
+            with patch("models._copod.MODELS_DIR", tmp), patch("models._copod.MODEL_PATH", model_path), patch("models._copod.MODEL_META_PATH", meta_path):
                 copod._persist_model(
                     model=cast(Any, DummyCOPOD(contamination=0.2, n_jobs=-1)),
                     feature_names=copod.COPOD_FEATURE_COLUMNS,
@@ -193,3 +191,6 @@ class TestCopod(unittest.TestCase):
 
 if __name__ == "__main__":
     __import__("helpers").run_logged_unittest_main(module_name=__name__, module_file=__file__)
+
+
+

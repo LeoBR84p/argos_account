@@ -1,6 +1,7 @@
-import json
+﻿import json
 import sys
 import tempfile
+import types
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -13,9 +14,17 @@ SRC = ROOT / "src"
 if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
 
-import _fastabod as fastabod
+# Fake pyod modules for isolated unit tests
+fake_pyod = types.ModuleType("pyod")
+fake_pyod_models = types.ModuleType("pyod.models")
+fake_pyod_models.__path__ = []
+fake_pyod_models_abod = types.ModuleType("pyod.models.abod")
+setattr(fake_pyod_models_abod, "ABOD", object)
+sys.modules.setdefault("pyod", fake_pyod)
+sys.modules.setdefault("pyod.models", fake_pyod_models)
+sys.modules.setdefault("pyod.models.abod", fake_pyod_models_abod)
 
-
+from models import _fastabod as fastabod
 class _DummyABOD:
     def __init__(self, threshold: float, decisions: list[float]):
         self.threshold_ = float(threshold)
@@ -102,7 +111,7 @@ class TestFastABOD(unittest.TestCase):
             def decision_function(self, X):
                 return -np.abs(np.asarray(X, dtype=np.float64)).sum(axis=1) / 1000.0
 
-        with patch("_fastabod.FABOD_SCORE_BATCH_SIZE", 50):
+        with patch("models._fastabod.FABOD_SCORE_BATCH_SIZE", 50):
             out_batch = fastabod._predict_fabod(
                 model=Model(),
                 score_df=score_df,
@@ -132,7 +141,7 @@ class TestFastABOD(unittest.TestCase):
 
     def test_no_score_samples_in_module(self):
         """Verifica contrato: modulo usa apenas decision_function e nao score_samples."""
-        module_text = (SRC / "_fastabod.py").read_text(encoding="utf-8")
+        module_text = (SRC / "models" / "_fastabod.py").read_text(encoding="utf-8")
         self.assertNotIn("score_samples(", module_text)
 
     def test_persist_model_meta_required_fields(self):
@@ -142,7 +151,7 @@ class TestFastABOD(unittest.TestCase):
             model_path = tmp / "fastabod.joblib"
             meta_path = tmp / "fastabod_meta.json"
             model = _DummyABOD(threshold=-0.0007, decisions=[-0.004, -0.002, -0.0006])
-            with patch("_fastabod.MODELS_DIR", tmp), patch("_fastabod.MODEL_PATH", model_path), patch("_fastabod.MODEL_META_PATH", meta_path):
+            with patch("models._fastabod.MODELS_DIR", tmp), patch("models._fastabod.MODEL_PATH", model_path), patch("models._fastabod.MODEL_META_PATH", meta_path):
                 fastabod._persist_model(
                     model=model,
                     feature_names=["f1", "f2", "f3", "f4", "f5", "f6", "f7"],
@@ -176,7 +185,7 @@ class TestFastABOD(unittest.TestCase):
         X_train = rng.normal(size=(20_000, 7)).astype(np.float32)
         X_score = rng.normal(size=(1_000_000, 7)).astype(np.float32)
         model = fastabod._fit_fabod(X_train)
-        with patch("_fastabod.FABOD_SCORE_BATCH_SIZE", 250_000):
+        with patch("models._fastabod.FABOD_SCORE_BATCH_SIZE", 250_000):
             degrees = []
             for start in range(0, len(X_score), fastabod.FABOD_SCORE_BATCH_SIZE):
                 stop = min(start + fastabod.FABOD_SCORE_BATCH_SIZE, len(X_score))
@@ -187,3 +196,6 @@ class TestFastABOD(unittest.TestCase):
 
 if __name__ == "__main__":
     __import__("helpers").run_logged_unittest_main(module_name=__name__, module_file=__file__)
+
+
+

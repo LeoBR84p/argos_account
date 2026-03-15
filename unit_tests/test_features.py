@@ -1,4 +1,4 @@
-import json
+﻿import json
 import math
 import sys
 import unittest
@@ -16,9 +16,7 @@ if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
 
 import features
-import _benford
-
-
+from models import _benford
 def _as_float(value: Any) -> float:
     return float(pd.to_numeric(value, errors="coerce"))
 
@@ -119,9 +117,9 @@ class TestFeatures(unittest.TestCase):
     def test_evaluate_mad(self):
         """Verifica classificacao de MAD em OK, Aceitavel, Atencao e Atipico."""
         self.assertEqual(_benford._evaluate_mad(0.005, 1), "OK")
-        self.assertEqual(_benford._evaluate_mad(0.010, 1), "Aceitável")
-        self.assertEqual(_benford._evaluate_mad(0.014, 1), "Atenção")
-        self.assertEqual(_benford._evaluate_mad(0.030, 1), "Atípico")
+        self.assertEqual(_benford._evaluate_mad(0.010, 1), "Aceit\u00e1vel")
+        self.assertEqual(_benford._evaluate_mad(0.014, 1), "Aten\u00e7\u00e3o")
+        self.assertEqual(_benford._evaluate_mad(0.030, 1), "At\u00edpico")
 
     def test_save_standardization_ruler(self):
         """Verifica persistencia da regua com payload JSON esperado sem IO real."""
@@ -162,3 +160,6 @@ class TestFeatures(unittest.TestCase):
 
 if __name__ == "__main__":
     __import__("helpers").run_logged_unittest_main(module_name=__name__, module_file=__file__)
+
+
+

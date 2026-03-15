@@ -1,4 +1,4 @@
-import sys
+﻿import sys
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -12,9 +12,7 @@ SRC = ROOT / "src"
 if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
 
-import _isoforest as isoforest
-
-
+from models import _isoforest as isoforest
 class TestIsoforest(unittest.TestCase):
     def test_normalize_category(self):
         """Verifica mapeamento de categoria nula e vazia para AUTO/OOV."""
@@ -50,10 +48,10 @@ class TestIsoforest(unittest.TestCase):
     def test_downsample_training_frame(self):
         """Verifica fallback de downsampling quando colunas de estratificacao nao estao disponiveis."""
         df = pd.DataFrame({"x": range(10)})
-        with patch("_isoforest.ISOFOR_TRAINING_ROWS_CAP", 10):
+        with patch("models._isoforest.ISOFOR_TRAINING_ROWS_CAP", 10):
             same = isoforest._downsample_training_frame(df)
             self.assertEqual(len(same), 10)
-        with patch("_isoforest.ISOFOR_TRAINING_ROWS_CAP", 5):
+        with patch("models._isoforest.ISOFOR_TRAINING_ROWS_CAP", 5):
             sampled = isoforest._downsample_training_frame(df)
             self.assertEqual(len(sampled), 5)
 
@@ -65,7 +63,7 @@ class TestIsoforest(unittest.TestCase):
                 "no_conta_5d": ["10000"] * 8 + ["20000"] * 2,
             }
         )
-        with patch("_isoforest.ISOFOR_TRAINING_ROWS_CAP", 5):
+        with patch("models._isoforest.ISOFOR_TRAINING_ROWS_CAP", 5):
             sampled = isoforest._downsample_training_frame(df)
         self.assertEqual(len(sampled), 5)
         strata = (
@@ -103,3 +101,6 @@ class TestIsoforest(unittest.TestCase):
 
 if __name__ == "__main__":
     __import__("helpers").run_logged_unittest_main(module_name=__name__, module_file=__file__)
+
+
+

@@ -4,6 +4,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 import base64
+import importlib
 import io
 import json
 import traceback
@@ -18,6 +19,7 @@ import pandas as pd
 import pyarrow as pa
 import pyarrow.parquet as pq
 from scipy.ndimage import gaussian_filter1d
+from tqdm import tqdm
 
 from config import (
 	AUTO_TOKEN,
@@ -55,7 +57,10 @@ from paths import (
 )
 
 
-OUTPUT_DIR = Path("contamination_analysis")
+_THIS = Path(__file__).resolve()
+SRC_DIR = _THIS.parent
+
+OUTPUT_DIR = SRC_DIR / "analyze"
 TIMESTAMP = datetime.now().strftime("%Y%m%d_%H%M%S")
 
 MODEL_PATHS: dict[str, Path] = {
@@ -101,6 +106,10 @@ CONTAMINATION_CURRENT = {
 	"kdeadaptive": KDEADAPTIVE_CONTAMINATION,
 	"benfordregression": BENFORDREGRESSION_CONTAMINATION,
 }
+
+
+def main() -> None:
+	_main_impl()
 
 
 def _to_float32_feature(series: pd.Series, fill_value: float) -> np.ndarray:
@@ -150,7 +159,7 @@ def _prepare_scalar_matrix(df: pd.DataFrame) -> np.ndarray:
 
 
 def _load_embedding_dict(path: Path) -> dict[str, Any]:
-	with open(path, "r", encoding="utf-8") as fp:
+	with open(path, "r", encoding="utf-8-sig") as fp:
 		payload = json.load(fp)
 
 	if "category_to_vector" not in payload:
@@ -346,6 +355,36 @@ def _load_panel(path: Path) -> pd.DataFrame:
 	return table.to_pandas(types_mapper=pd.ArrowDtype)
 
 
+def _register_legacy_main_symbols() -> None:
+	# Backward compatibility for payloads serialized when EIF classes were in __main__.
+	import __main__ as main_mod
+
+	eif_mod = importlib.import_module("models._eif")
+	legacy_symbols = {
+		"EIFTree": getattr(eif_mod, "EIFTree", None),
+		"ExtendedIsolationForest": getattr(eif_mod, "ExtendedIsolationForest", None),
+	}
+	for name, symbol in legacy_symbols.items():
+		if symbol is not None and not hasattr(main_mod, name):
+			setattr(main_mod, name, symbol)
+
+
+def _load_model_payload(path: Path) -> dict[str, Any]:
+	# Workaround for intermittent lz4 finalizer warning on Python 3.14.
+	with open(path, "rb") as fp:
+		blob = fp.read()
+	buffer = io.BytesIO(blob)
+	try:
+		return joblib.load(buffer)
+	except AttributeError as exc:
+		# Legacy models may reference custom classes as __main__.ClassName.
+		if "__main__" not in str(exc):
+			raise
+		_register_legacy_main_symbols()
+		buffer.seek(0)
+		return joblib.load(buffer)
+
+
 def _score_group_a(model_name: str, payload: dict[str, Any], score_df: pd.DataFrame) -> np.ndarray:
 	model = payload["model"]
 	X = _prepare_scalar_matrix(score_df)
@@ -389,7 +428,7 @@ def _score_copod(payload: dict[str, Any]) -> np.ndarray:
 
 
 def _score_kdeadaptive(payload: dict[str, Any], score_df: pd.DataFrame) -> np.ndarray:
-	from _kdeadaptive import _build_score_groups
+	from models._kdeadaptive import _build_score_groups
 
 	kde_models = payload["kde_models"]
 	global_kde = payload["global_kde"]
@@ -417,7 +456,7 @@ def _score_kdeadaptive(payload: dict[str, Any], score_df: pd.DataFrame) -> np.nd
 
 
 def _score_benfordregression(payload: dict[str, Any], score_df: pd.DataFrame) -> np.ndarray:
-	from _benfordregression import _build_regression_dataset, _score_groups
+	from models._benfordregression import _build_regression_dataset, _score_groups
 
 	periods_map_raw = payload["periods_map"]
 	periods_map: dict[tuple[str, str], int] = {}
@@ -467,7 +506,7 @@ def _collect_scores(
 	account_dict: dict[str, Any],
 	unit_dict: dict[str, Any],
 ) -> dict[str, Any]:
-	payload = joblib.load(MODEL_PATHS[model_name])
+	payload = _load_model_payload(MODEL_PATHS[model_name])
 
 	if model_name in GROUP_A_MODELS:
 		arr = _score_group_a(model_name, payload, score_df)
@@ -660,7 +699,7 @@ def _build_decisions_template(analysis: dict[str, Any], analysis_file_path: str)
 
 
 def _save_decisions_template(analysis: dict[str, Any], timestamp: str) -> Path:
-	analysis_path_rel = Path("contamination_analysis") / f"elbow_analysis_{timestamp}.json"
+	analysis_path_rel = Path("analyze") / f"elbow_analysis_{timestamp}.json"
 	template = _build_decisions_template(analysis, analysis_file_path=analysis_path_rel.as_posix())
 	output_path = OUTPUT_DIR / f"decisions_template_{timestamp}.json"
 	with open(output_path, "w", encoding="utf-8") as fp:
@@ -954,52 +993,64 @@ def _generate_html_report(analysis: dict[str, Any], all_scores: dict[str, dict[s
 	return output_path
 
 
-def main() -> None:
+def _main_impl() -> None:
 	OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+	total_steps = 9
+	with tqdm(total=total_steps, desc="Pipeline Analyze Contamination", unit="etapa") as pbar:
+		_validate_inputs()
+		pbar.set_postfix_str("inputs validados")
+		pbar.update(1)
 
-	print("[1/8] Validating required files...")
-	_validate_inputs()
+		score_df = _load_panel(PANEL_SCORE_PATH)
+		score_df = _prepare_reference_keys(score_df)
+		pbar.set_postfix_str(f"painel_score={len(score_df):,}")
+		pbar.update(1)
 
-	print("[2/8] Loading painel_score...")
-	score_df = _load_panel(PANEL_SCORE_PATH)
-	score_df = _prepare_reference_keys(score_df)
+		account_dict = _load_embedding_dict(DICT_ACCOUNT_AUTOENCODER_PATH)
+		unit_dict = _load_embedding_dict(DICT_UNIT_AUTOENCODER_PATH)
+		pbar.set_postfix_str(
+			f"embeddings conta={account_dict['embedding_dim']}, area={unit_dict['embedding_dim']}"
+		)
+		pbar.update(1)
 
-	print("[3/8] Loading embedding dictionaries...")
-	account_dict = _load_embedding_dict(DICT_ACCOUNT_AUTOENCODER_PATH)
-	unit_dict = _load_embedding_dict(DICT_UNIT_AUTOENCODER_PATH)
+		all_scores: dict[str, dict[str, Any]] = {}
+		errors: dict[str, str] = {}
+		for model_name in MODEL_PATHS:
+			try:
+				all_scores[model_name] = _collect_scores(model_name, score_df, account_dict, unit_dict)
+				print(f"OK: {model_name}")
+			except Exception as exc:
+				errors[model_name] = f"{type(exc).__name__}: {exc}"
+				print(f"ERROR: {model_name} -> {errors[model_name]}")
+				traceback.print_exc()
+		pbar.set_postfix_str(f"modelos={len(MODEL_PATHS)}")
+		pbar.update(1)
 
-	print("[4/8] Collecting normalized scores per model...")
-	all_scores: dict[str, dict[str, Any]] = {}
-	errors: dict[str, str] = {}
-	for model_name in MODEL_PATHS:
-		try:
-			all_scores[model_name] = _collect_scores(model_name, score_df, account_dict, unit_dict)
-			print(f"  OK: {model_name}")
-		except Exception as exc:
-			errors[model_name] = f"{type(exc).__name__}: {exc}"
-			print(f"  ERROR: {model_name} -> {errors[model_name]}")
-			traceback.print_exc()
+		scores_df = _build_scores_frame(score_df, all_scores)
+		scores_parquet_path = _save_scores_parquet(scores_df, TIMESTAMP)
+		pbar.set_postfix_str(f"scores_cols={scores_df.shape[1]}")
+		pbar.update(1)
 
-	print("[5/8] Saving aligned raw scores parquet...")
-	scores_df = _build_scores_frame(score_df, all_scores)
-	scores_parquet_path = _save_scores_parquet(scores_df, TIMESTAMP)
+		analysis = _compute_elbow_analysis(
+			all_scores=all_scores,
+			errors=errors,
+			timestamp=TIMESTAMP,
+			n_records_scored=len(score_df),
+		)
+		pbar.set_postfix_str("elbow computado")
+		pbar.update(1)
 
-	print("[6/8] Computing elbow analysis...")
-	analysis = _compute_elbow_analysis(
-		all_scores=all_scores,
-		errors=errors,
-		timestamp=TIMESTAMP,
-		n_records_scored=len(score_df),
-	)
+		analysis_json_path = _save_analysis_json(analysis, TIMESTAMP)
+		pbar.set_postfix_str("json salvo")
+		pbar.update(1)
 
-	print("[7/8] Saving analysis JSON...")
-	analysis_json_path = _save_analysis_json(analysis, TIMESTAMP)
+		decisions_template_path = _save_decisions_template(analysis, TIMESTAMP)
+		pbar.set_postfix_str("template salvo")
+		pbar.update(1)
 
-	print("[8/9] Saving decisions template...")
-	decisions_template_path = _save_decisions_template(analysis, TIMESTAMP)
-
-	print("[9/9] Generating HTML report...")
-	html_report_path = _generate_html_report(analysis, all_scores, TIMESTAMP)
+		html_report_path = _generate_html_report(analysis, all_scores, TIMESTAMP)
+		pbar.set_postfix_str("html salvo")
+		pbar.update(1)
 
 	print("\nArtifacts generated:")
 	print(f"  - {scores_parquet_path}")

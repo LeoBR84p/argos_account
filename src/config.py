@@ -70,7 +70,7 @@ EIF_N_ESTIMATORS = 200
 EIF_MAX_SAMPLES = 256
 
 # Isolation Kernel Embeddings (IK) - Configuração
-IK_EMBEDDING_DIM = 15  # valor default, será atualizado pelo pipeline
+IK_EMBEDDING_DIM = 10  # valor default, será atualizado pelo pipeline
 IK_N_ESTIMATORS = 200
 IK_PSI = 0.0025
 IK_RANDOM_STATE = 42

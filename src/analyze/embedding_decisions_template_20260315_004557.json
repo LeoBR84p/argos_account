@@ -1,0 +1,11 @@
+{
+  "_metadata": {
+    "analysis_file": "embedding_size_analysis/embedding_size_analysis_20260315_004557.json",
+    "analyst": "LEOBR",
+    "decision_date": "12-03-2026",
+    "justification": "Analise do cotovelo e metricas de consenso indicam que 10 dimensoes de embedding sao adequadas para o modelo IK, equilibrando complexidade e desempenho.",
+    "approved": true
+  },
+  "ik_embedding_dim": 10,
+  "justification": "Elbow contas=10, areas=7. Regra global=max -> 10. Metricas em contas no consenso: cumvar=0.69, overlap@10=0.76."
+}

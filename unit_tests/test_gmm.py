@@ -1,4 +1,4 @@
-import json
+﻿import json
 import sys
 import tempfile
 import unittest
@@ -13,9 +13,15 @@ SRC = ROOT / "src"
 if str(SRC) not in sys.path:
 	sys.path.insert(0, str(SRC))
 
-import _gmm as gmm
+# Ensure parent package entry is valid for submodule imports.
+if "pyod" in sys.modules and not hasattr(sys.modules["pyod"], "__path__"):
+	del sys.modules["pyod"]
+if "pyod.models" in sys.modules and not hasattr(sys.modules["pyod.models"], "__path__"):
+	del sys.modules["pyod.models"]
+if "pyod.models.gmm" in sys.modules and not hasattr(sys.modules["pyod.models.gmm"], "GMM"):
+	del sys.modules["pyod.models.gmm"]
 
-
+from models import _gmm as gmm
 class _DummyDetector:
 	def __init__(self, *, converged: bool):
 		self.converged_ = bool(converged)
@@ -122,7 +128,7 @@ class TestGMM(unittest.TestCase):
 		model = gmm._fit_gmm(X_train)
 		score_df = self._build_minimal_score_df().loc[np.arange(3).repeat(100)].reset_index(drop=True)
 
-		with patch("_gmm.GMM_SCORE_BATCH_SIZE", 50):
+		with patch("models._gmm.GMM_SCORE_BATCH_SIZE", 50):
 			out_batch = gmm._predict_gmm(
 				model=model,
 				score_df=score_df,
@@ -154,7 +160,7 @@ class TestGMM(unittest.TestCase):
 
 	def test_no_score_samples_in_module(self):
 		"""Verifica contrato: modulo usa apenas decision_function e nao score_samples."""
-		module_text = (SRC / "_gmm.py").read_text(encoding="utf-8")
+		module_text = (SRC / "models" / "_gmm.py").read_text(encoding="utf-8")
 		self.assertNotIn("score_samples(", module_text)
 
 	def test_weights_length_and_sum(self):
@@ -197,7 +203,7 @@ class TestGMM(unittest.TestCase):
 				n_iter=2,
 				lower_bound=-10.25,
 			)
-			with patch("_gmm.MODELS_DIR", tmp), patch("_gmm.MODEL_PATH", model_path), patch("_gmm.MODEL_META_PATH", meta_path):
+			with patch("models._gmm.MODELS_DIR", tmp), patch("models._gmm.MODEL_PATH", model_path), patch("models._gmm.MODEL_META_PATH", meta_path):
 				gmm._persist_model(
 					model=model,
 					feature_names=["f1", "f2", "f3", "f4", "f5", "f6", "f7"],
@@ -246,7 +252,7 @@ class TestGMM(unittest.TestCase):
 		X_train = rng.normal(size=(20_000, 7)).astype(np.float32)
 		X_score = rng.normal(size=(1_000_000, 7)).astype(np.float32)
 		model = gmm._fit_gmm(X_train)
-		with patch("_gmm.GMM_SCORE_BATCH_SIZE", 250_000):
+		with patch("models._gmm.GMM_SCORE_BATCH_SIZE", 250_000):
 			degrees = []
 			for start in range(0, len(X_score), gmm.GMM_SCORE_BATCH_SIZE):
 				stop = min(start + gmm.GMM_SCORE_BATCH_SIZE, len(X_score))
@@ -259,3 +265,5 @@ class TestGMM(unittest.TestCase):
 
 if __name__ == "__main__":
 	__import__("helpers").run_logged_unittest_main(module_name=__name__, module_file=__file__)
+
+

@@ -1,4 +1,4 @@
-import json
+﻿import json
 import sys
 import unittest
 from pathlib import Path
@@ -12,9 +12,7 @@ SRC = ROOT / "src"
 if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
 
-import _iqr as iqr
-
-
+from models import _iqr as iqr
 class TestIqr(unittest.TestCase):
     def test_validate_required_columns(self):
         """Verifica erro de validacao quando colunas obrigatorias estao ausentes."""
@@ -35,7 +33,7 @@ class TestIqr(unittest.TestCase):
             "rows": [{"no_conta_5d": "12345", "area_depto": "A", "sign": "positive", "iqr": 1, "lower_bound": 0, "upper_bound": 2, "avg": 1, "median": 1}],
             "rows_no_conta_1d": [{"no_conta_1d": "1", "sign": "positive", "iqr": 1, "lower_bound": 0, "upper_bound": 2, "avg": 1, "median": 1}],
         }
-        with patch("_iqr.open", mock_open(read_data=json.dumps(payload))):
+        with patch("models._iqr.open", mock_open(read_data=json.dumps(payload))):
             d5, d1 = iqr._load_iqr_dictionary(Path("x.json"))
         self.assertEqual(len(d5), 1)
         self.assertEqual(len(d1), 1)
@@ -70,3 +68,6 @@ class TestIqr(unittest.TestCase):
 
 if __name__ == "__main__":
     __import__("helpers").run_logged_unittest_main(module_name=__name__, module_file=__file__)
+
+
+

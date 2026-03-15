@@ -1,6 +1,7 @@
-import json
+﻿import json
 import sys
 import tempfile
+import types
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -13,9 +14,17 @@ SRC = ROOT / "src"
 if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
 
-import _mcd as mcd
+# Fake pyod modules for isolated unit tests
+fake_pyod = types.ModuleType("pyod")
+fake_pyod_models = types.ModuleType("pyod.models")
+fake_pyod_models.__path__ = []
+fake_pyod_models_mcd = types.ModuleType("pyod.models.mcd")
+setattr(fake_pyod_models_mcd, "MCD", object)
+sys.modules.setdefault("pyod", fake_pyod)
+sys.modules.setdefault("pyod.models", fake_pyod_models)
+sys.modules.setdefault("pyod.models.mcd", fake_pyod_models_mcd)
 
-
+from models import _mcd as mcd
 class _DummyMCD:
     def __init__(self, threshold: float, decisions: list[float], location: list[float], covariance: np.ndarray):
         self.threshold_ = float(threshold)
@@ -101,7 +110,7 @@ class TestMCD(unittest.TestCase):
                 Xn = np.asarray(X, dtype=np.float64)
                 return np.sum(Xn * Xn, axis=1)
 
-        with patch("_mcd.MCD_SCORE_BATCH_SIZE", 50):
+        with patch("models._mcd.MCD_SCORE_BATCH_SIZE", 50):
             out_batch = mcd._predict_mcd(
                 model=Model(),
                 score_df=score_df,
@@ -131,7 +140,7 @@ class TestMCD(unittest.TestCase):
 
     def test_no_score_samples_in_module(self):
         """Verifica contrato: modulo usa apenas decision_function e nao score_samples."""
-        module_text = (SRC / "_mcd.py").read_text(encoding="utf-8")
+        module_text = (SRC / "models" / "_mcd.py").read_text(encoding="utf-8")
         self.assertNotIn("score_samples(", module_text)
 
     def test_resolve_h_subset_size_none_support_fraction(self):
@@ -152,7 +161,7 @@ class TestMCD(unittest.TestCase):
                 location=[0.1, 0.2, -0.1, 0.0, 0.3, -0.2, 0.4],
                 covariance=covariance,
             )
-            with patch("_mcd.MODELS_DIR", tmp), patch("_mcd.MODEL_PATH", model_path), patch("_mcd.MODEL_META_PATH", meta_path):
+            with patch("models._mcd.MODELS_DIR", tmp), patch("models._mcd.MODEL_PATH", model_path), patch("models._mcd.MODEL_META_PATH", meta_path):
                 mcd._persist_model(
                     model=model,
                     feature_names=["f1", "f2", "f3", "f4", "f5", "f6", "f7"],
@@ -196,7 +205,7 @@ class TestMCD(unittest.TestCase):
         X_train = rng.normal(size=(20_000, 7)).astype(np.float32)
         X_score = rng.normal(size=(1_000_000, 7)).astype(np.float32)
         model = mcd._fit_mcd(X_train)
-        with patch("_mcd.MCD_SCORE_BATCH_SIZE", 250_000):
+        with patch("models._mcd.MCD_SCORE_BATCH_SIZE", 250_000):
             degrees = []
             for start in range(0, len(X_score), mcd.MCD_SCORE_BATCH_SIZE):
                 stop = min(start + mcd.MCD_SCORE_BATCH_SIZE, len(X_score))
@@ -208,3 +217,6 @@ class TestMCD(unittest.TestCase):
 
 if __name__ == "__main__":
     __import__("helpers").run_logged_unittest_main(module_name=__name__, module_file=__file__)
+
+
+

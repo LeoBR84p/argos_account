@@ -1,4 +1,4 @@
-import json
+﻿import json
 import sys
 import tempfile
 import unittest
@@ -13,9 +13,7 @@ SRC = ROOT / "src"
 if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
 
-import _benfordregression as br
-
-
+from models import _benfordregression as br
 class TestBenfordRegression(unittest.TestCase):
     def test_universal_vectors_sum_to_one(self):
         """Verifica vetores universais auditaveis com soma 1.0."""
@@ -264,7 +262,7 @@ class TestBenfordRegression(unittest.TestCase):
             tmp = Path(tmpdir)
             model_path = tmp / "benfordregression.joblib"
             meta_path = tmp / "benfordregression_meta.json"
-            with patch("_benfordregression.MODELS_DIR", tmp), patch("_benfordregression.MODEL_PATH", model_path), patch("_benfordregression.MODEL_META_PATH", meta_path):
+            with patch("models._benfordregression.MODELS_DIR", tmp), patch("models._benfordregression.MODEL_PATH", model_path), patch("models._benfordregression.MODEL_META_PATH", meta_path):
                 br._persist_model(
                     model_1d=None,
                     model_2d=None,
@@ -329,3 +327,6 @@ class TestBenfordRegression(unittest.TestCase):
 
 if __name__ == "__main__":
     __import__("helpers").run_logged_unittest_main(module_name=__name__, module_file=__file__)
+
+
+

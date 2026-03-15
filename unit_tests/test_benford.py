@@ -1,4 +1,4 @@
-import sys
+﻿import sys
 import unittest
 from pathlib import Path
 
@@ -7,9 +7,7 @@ SRC = ROOT / "src"
 if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
 
-import _benford as benford
-
-
+from models import _benford as benford
 class TestBenford(unittest.TestCase):
     def test_get_first_digit(self):
         """Verifica extracao do primeiro digito significativo com zero e nulo."""
@@ -32,10 +30,13 @@ class TestBenford(unittest.TestCase):
     def test_evaluate_mad(self):
         """Verifica classificacao MAD em faixas de conformidade Benford."""
         self.assertEqual(benford._evaluate_mad(0.005, 1), "OK")
-        self.assertEqual(benford._evaluate_mad(0.010, 1), "Aceitável")
-        self.assertEqual(benford._evaluate_mad(0.014, 1), "Atenção")
-        self.assertEqual(benford._evaluate_mad(0.5, 1), "Atípico")
+        self.assertEqual(benford._evaluate_mad(0.010, 1), "Aceit\u00e1vel")
+        self.assertEqual(benford._evaluate_mad(0.014, 1), "Aten\u00e7\u00e3o")
+        self.assertEqual(benford._evaluate_mad(0.5, 1), "At\u00edpico")
 
 
 if __name__ == "__main__":
     __import__("helpers").run_logged_unittest_main(module_name=__name__, module_file=__file__)
+
+
+

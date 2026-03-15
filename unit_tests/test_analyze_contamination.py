@@ -1,4 +1,4 @@
-import json
+﻿import json
 import sys
 import tempfile
 import unittest
@@ -180,14 +180,14 @@ class TestAnalyzeContamination(unittest.TestCase):
 
 		tpl = ac._build_decisions_template(
 			analysis,
-			analysis_file_path="contamination_analysis/elbow_analysis_20260314_120000.json",
+			analysis_file_path="analyze/elbow_analysis_20260314_120000.json",
 		)
 		self.assertIn("_metadata", tpl)
 		self.assertIn("decisions", tpl)
 		self.assertEqual(tpl["_metadata"]["approved"], False)
 		self.assertEqual(
 			tpl["_metadata"]["analysis_file"],
-			"contamination_analysis/elbow_analysis_20260314_120000.json",
+			"analyze/elbow_analysis_20260314_120000.json",
 		)
 
 		self.assertEqual(tpl["decisions"]["isoforest"]["candidate_used"], "central")
@@ -218,9 +218,49 @@ class TestAnalyzeContamination(unittest.TestCase):
 				self.assertEqual(payload["_metadata"]["approved"], False)
 				self.assertEqual(
 					payload["_metadata"]["analysis_file"],
-					"contamination_analysis/elbow_analysis_20260314_120000.json",
+					"analyze/elbow_analysis_20260314_120000.json",
 				)
+
+	def test_load_embedding_dict_accepts_utf8_bom(self):
+		payload = {
+			"category_to_vector": {
+				ac.OOV_TOKEN: [0.0, 0.0],
+				"10000": [1.0, 0.0],
+			}
+		}
+		with tempfile.TemporaryDirectory() as tmpdir:
+			path = Path(tmpdir) / "dict_bom.json"
+			with open(path, "w", encoding="utf-8-sig") as fp:
+				json.dump(payload, fp, ensure_ascii=True)
+
+			loaded = ac._load_embedding_dict(path)
+			self.assertEqual(loaded["embedding_dim"], 2)
+			self.assertIn(ac.AUTO_TOKEN, loaded["category_to_vector"])
+			self.assertIn(ac.OOV_TOKEN, loaded["category_to_vector"])
+
+	def test_load_model_payload_retries_legacy_main_symbol_error(self):
+		with tempfile.TemporaryDirectory() as tmpdir:
+			path = Path(tmpdir) / "model.joblib"
+			path.write_bytes(b"dummy")
+
+			with patch.object(
+				ac,
+				"_register_legacy_main_symbols",
+			) as reg_mock, patch.object(ac.joblib, "load") as load_mock:
+				load_mock.side_effect = [
+					AttributeError("module '__main__' has no attribute 'ExtendedIsolationForest'"),
+					{"model": "ok"},
+				]
+
+				loaded = ac._load_model_payload(path)
+
+			self.assertEqual(loaded["model"], "ok")
+			self.assertEqual(load_mock.call_count, 2)
+			reg_mock.assert_called_once()
 
 
 if __name__ == "__main__":
 	__import__("helpers").run_logged_unittest_main(module_name=__name__, module_file=__file__)
+
+
+

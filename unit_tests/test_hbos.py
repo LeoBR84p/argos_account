@@ -1,4 +1,4 @@
-import json
+﻿import json
 import sys
 import tempfile
 import types
@@ -49,9 +49,7 @@ SRC = ROOT / "src"
 if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
 
-import _hbos as hbos
-
-
+from models import _hbos as hbos
 class TestHbos(unittest.TestCase):
     def test_prepare_scalar_matrix_uses_4_features(self):
         """Verifica conjunto de features configurado para HBOS e fallback de mont_mi_wz."""
@@ -133,7 +131,7 @@ class TestHbos(unittest.TestCase):
             def fit(self, X: np.ndarray):
                 return self
 
-        with patch("_hbos.HBOS", AutoUnsupportedHBOS):
+        with patch("models._hbos.HBOS", AutoUnsupportedHBOS):
             model, strategy, pyod_version = hbos._fit_hbos(np.array([[1.0], [2.0]], dtype=np.float32))
         self.assertEqual(strategy, "fallback_int")
         self.assertTrue(hasattr(model, "threshold_"))
@@ -151,7 +149,7 @@ class TestHbos(unittest.TestCase):
                 "tipo_doc_hot": [0.0, 1.0, 1.0],
             }
         )
-        with patch("_hbos.HBOS_SCORE_BATCH_SIZE", 2):
+        with patch("models._hbos.HBOS_SCORE_BATCH_SIZE", 2):
             out, threshold = hbos._predict_hbos(cast(Any, model), score_df, hbos.HBOS_FEATURE_COLUMNS)
         self.assertAlmostEqual(threshold, model.threshold_, places=4)
         self.assertEqual(out["atipico"].tolist(), [0, 0, 1])
@@ -177,7 +175,7 @@ class TestHbos(unittest.TestCase):
             tmp = Path(tmpdir)
             model_path = tmp / "hbos.joblib"
             meta_path = tmp / "hbos_meta.json"
-            with patch("_hbos.MODELS_DIR", tmp), patch("_hbos.MODEL_PATH", model_path), patch("_hbos.MODEL_META_PATH", meta_path):
+            with patch("models._hbos.MODELS_DIR", tmp), patch("models._hbos.MODEL_PATH", model_path), patch("models._hbos.MODEL_META_PATH", meta_path):
                 hbos._persist_model(
                     model=cast(Any, DummyHBOS(contamination=0.2)),
                     feature_names=hbos.HBOS_FEATURE_COLUMNS,
@@ -231,3 +229,6 @@ class TestHbos(unittest.TestCase):
 
 if __name__ == "__main__":
     __import__("helpers").run_logged_unittest_main(module_name=__name__, module_file=__file__)
+
+
+

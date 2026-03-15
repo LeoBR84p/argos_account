@@ -1,4 +1,4 @@
-import json
+﻿import json
 import sys
 import tempfile
 import unittest
@@ -13,9 +13,7 @@ SRC = ROOT / "src"
 if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
 
-import _kdeadaptive as kde
-
-
+from models import _kdeadaptive as kde
 class TestKDEAdaptive(unittest.TestCase):
     def test_load_columns_include_kde_features(self):
         """Verifica que _read_panel nao descarta features obrigatorias do KDE."""
@@ -138,7 +136,7 @@ class TestKDEAdaptive(unittest.TestCase):
             tmp = Path(tmpdir)
             model_path = tmp / "kdeadaptive.joblib"
             meta_path = tmp / "kdeadaptive_meta.json"
-            with patch("_kdeadaptive.MODELS_DIR", tmp), patch("_kdeadaptive.MODEL_PATH", model_path), patch("_kdeadaptive.MODEL_META_PATH", meta_path):
+            with patch("models._kdeadaptive.MODELS_DIR", tmp), patch("models._kdeadaptive.MODEL_PATH", model_path), patch("models._kdeadaptive.MODEL_META_PATH", meta_path):
                 kde._persist_model(
                     kde_models={"12345|ADM": {"n_train": 10}},
                     global_kde={"n_train": 50},
@@ -174,3 +172,6 @@ class TestKDEAdaptive(unittest.TestCase):
 
 if __name__ == "__main__":
     __import__("helpers").run_logged_unittest_main(module_name=__name__, module_file=__file__)
+
+
+

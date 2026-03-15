@@ -1,4 +1,4 @@
-import sys
+﻿import sys
 import unittest
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -13,9 +13,7 @@ if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
 
 sys.modules.setdefault("shap", MagicMock())
-import _tcnautoencoder as tcn
-
-
+from models import _tcnautoencoder as tcn
 class TestTcnAutoencoder(unittest.TestCase):
     def test_normalize_category(self):
         """Verifica mapeamento de categoria nula e vazia para AUTO/OOV no TCN."""
@@ -112,7 +110,7 @@ class TestTcnAutoencoder(unittest.TestCase):
             scalar_dim = 2
 
             def __init__(self):
-                pass
+                tcn.nn.Module.__init__(self)
 
             def eval(self):
                 return self
@@ -155,3 +153,6 @@ class TestTcnAutoencoder(unittest.TestCase):
 
 if __name__ == "__main__":
     __import__("helpers").run_logged_unittest_main(module_name=__name__, module_file=__file__)
+
+
+

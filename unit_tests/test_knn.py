@@ -1,6 +1,7 @@
-import json
+﻿import json
 import sys
 import tempfile
+import types
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -13,9 +14,17 @@ SRC = ROOT / "src"
 if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
 
-import _knn as knn
+# Fake pyod modules for isolated unit tests
+fake_pyod = types.ModuleType("pyod")
+fake_pyod_models = types.ModuleType("pyod.models")
+fake_pyod_models.__path__ = []
+fake_pyod_models_knn = types.ModuleType("pyod.models.knn")
+setattr(fake_pyod_models_knn, "KNN", object)
+sys.modules.setdefault("pyod", fake_pyod)
+sys.modules.setdefault("pyod.models", fake_pyod_models)
+sys.modules.setdefault("pyod.models.knn", fake_pyod_models_knn)
 
-
+from models import _knn as knn
 class _DummyKNN:
     def __init__(self, threshold: float, decisions: list[float]):
         self.threshold_ = float(threshold)
@@ -126,7 +135,7 @@ class TestKNN(unittest.TestCase):
                 # deterministico por linha: soma absoluta das features
                 return np.abs(np.asarray(X, dtype=np.float64)).sum(axis=1)
 
-        with patch("_knn.KNN_SCORE_BATCH_SIZE", 50):
+        with patch("models._knn.KNN_SCORE_BATCH_SIZE", 50):
             out_batch = knn._predict_knn(
                 model=Model(),
                 score_df=score_df,
@@ -141,7 +150,7 @@ class TestKNN(unittest.TestCase):
 
     def test_no_score_samples_in_module(self):
         """Verifica contrato: modulo usa decision_function e nao score_samples."""
-        module_text = (SRC / "_knn.py").read_text(encoding="utf-8")
+        module_text = (SRC / "models" / "_knn.py").read_text(encoding="utf-8")
         self.assertNotIn("score_samples(", module_text)
 
     def test_threshold_stability_warning_bool(self):
@@ -160,7 +169,7 @@ class TestKNN(unittest.TestCase):
             model_path = tmp / "knn.joblib"
             meta_path = tmp / "knn_meta.json"
             model = _DummyKNN(threshold=0.5, decisions=[0.1, 0.2, 0.8, 0.9])
-            with patch("_knn.MODELS_DIR", tmp), patch("_knn.MODEL_PATH", model_path), patch("_knn.MODEL_META_PATH", meta_path):
+            with patch("models._knn.MODELS_DIR", tmp), patch("models._knn.MODEL_PATH", model_path), patch("models._knn.MODEL_META_PATH", meta_path):
                 knn._persist_model(
                     model=model,
                     feature_names=[f"f{i}" for i in range(27)],
@@ -187,9 +196,13 @@ class TestKNN(unittest.TestCase):
             self.assertIn("signal_note", meta)
             self.assertIn("complementarity_note", meta)
             self.assertIn("embedding_dicts_required", meta)
+            self.assertEqual(meta["embedding_dicts_required"], ["dict_account_ik.json", "dict_unit_ik.json"])
             self.assertEqual(int(meta["n_test_calibrated"]), 400)
             self.assertTrue(bool(meta["threshold_stability_warning"]))
 
 
 if __name__ == "__main__":
     __import__("helpers").run_logged_unittest_main(module_name=__name__, module_file=__file__)
+
+
+

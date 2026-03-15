@@ -1,4 +1,4 @@
-import sys
+﻿import sys
 import unittest
 from pathlib import Path
 from typing import Any, cast
@@ -15,9 +15,7 @@ if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
 
 sys.modules.setdefault("shap", MagicMock())
-import _autoencoder as autoencoder
-
-
+from models import _autoencoder as autoencoder
 class _DummyAE:
     def __init__(self):
         self.loaded = False
@@ -118,12 +116,12 @@ class TestAutoencoder(unittest.TestCase):
         info = autoencoder._maybe_warm_start(cast(Any, model), Path("x.pt"), strict_warm_start=False, warm_start=False, device=torch.device("cpu"))
         self.assertFalse(info["warm_start_used"])
 
-        with patch("pathlib.Path.exists", return_value=True), patch("_autoencoder.torch.load", return_value={"state_dict": {"w": 1}}):
+        with patch("pathlib.Path.exists", return_value=True), patch("models._autoencoder.torch.load", return_value={"state_dict": {"w": 1}}):
             info2 = autoencoder._maybe_warm_start(cast(Any, model), Path("x.pt"), strict_warm_start=False, warm_start=True, device=torch.device("cpu"))
         self.assertTrue(info2["warm_start_used"])
 
         bad_model = _DummyAE()
-        with patch("pathlib.Path.exists", return_value=True), patch("_autoencoder.torch.load", return_value={"state_dict": "bad"}):
+        with patch("pathlib.Path.exists", return_value=True), patch("models._autoencoder.torch.load", return_value={"state_dict": "bad"}):
             with self.assertRaises(RuntimeError):
                 autoencoder._maybe_warm_start(cast(Any, bad_model), Path("x.pt"), strict_warm_start=True, warm_start=True, device=torch.device("cpu"))
 
@@ -140,3 +138,6 @@ class TestAutoencoder(unittest.TestCase):
 
 if __name__ == "__main__":
     __import__("helpers").run_logged_unittest_main(module_name=__name__, module_file=__file__)
+
+
+

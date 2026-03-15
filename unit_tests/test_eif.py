@@ -1,4 +1,4 @@
-import json
+﻿import json
 import sys
 import tempfile
 import unittest
@@ -13,9 +13,7 @@ SRC = ROOT / "src"
 if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
 
-import _eif as eif
-
-
+from models import _eif as eif
 class TestEIF(unittest.TestCase):
     def test_c_factor_non_negative(self):
         """Verifica fator c(n) em casos limite e n regular."""
@@ -58,7 +56,7 @@ class TestEIF(unittest.TestCase):
         X_new = np.random.default_rng(12).normal(size=(16, 4)).astype(np.float32)
         c_cache = np.array([eif._c_factor(i) for i in range(256)], dtype=np.float64)
 
-        with patch("_eif._c_factor", side_effect=RuntimeError("_c_factor nao deve ser chamado em path_lengths_vectorized")):
+        with patch("models._eif._c_factor", side_effect=RuntimeError("_c_factor nao deve ser chamado em path_lengths_vectorized")):
             out = tree.path_lengths_vectorized(X_new, c_cache)
 
         self.assertEqual(out.shape, (16,))
@@ -154,7 +152,7 @@ class TestEIF(unittest.TestCase):
                 random_state=13,
             )
             model.fit(np.random.default_rng(13).normal(size=(64, 27)).astype(np.float32))
-            with patch("_eif.MODELS_DIR", tmp), patch("_eif.MODEL_PATH", model_path), patch("_eif.MODEL_META_PATH", meta_path):
+            with patch("models._eif.MODELS_DIR", tmp), patch("models._eif.MODEL_PATH", model_path), patch("models._eif.MODEL_META_PATH", meta_path):
                 eif._persist_model(
                     model=model,
                     feature_names=[f"f{i}" for i in range(27)],
@@ -193,3 +191,6 @@ class TestEIF(unittest.TestCase):
 
 if __name__ == "__main__":
     __import__("helpers").run_logged_unittest_main(module_name=__name__, module_file=__file__)
+
+
+

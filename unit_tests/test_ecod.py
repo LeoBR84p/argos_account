@@ -1,4 +1,4 @@
-import json
+﻿import json
 import sys
 import tempfile
 import types
@@ -41,9 +41,7 @@ SRC = ROOT / "src"
 if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
 
-import _ecod as ecod
-
-
+from models import _ecod as ecod
 class TestEcod(unittest.TestCase):
     def test_prepare_scalar_matrix_uses_fallback_column(self):
         """Verifica fallback de mont_mi_wz quando mont_mi_z nao esta disponivel."""
@@ -114,7 +112,7 @@ class TestEcod(unittest.TestCase):
                 "log1p_var_median_3m": [0.0, 0.0, 0.0],
             }
         )
-        with patch("_ecod.ECOD_SCORE_BATCH_SIZE", 2):
+        with patch("models._ecod.ECOD_SCORE_BATCH_SIZE", 2):
             out, threshold = ecod._predict_ecod(model, score_df, ["mont_mi_z", "tipo_doc_hot"])
         self.assertAlmostEqual(threshold, model.threshold_, places=4)
         self.assertEqual(out["atipico"].tolist(), [0, 0, 1])
@@ -127,7 +125,7 @@ class TestEcod(unittest.TestCase):
                 "no_conta_5d": ["10000"] * 8 + ["20000"] * 2,
             }
         )
-        with patch("_ecod.ECOD_TRAINING_ROWS_CAP", 5):
+        with patch("models._ecod.ECOD_TRAINING_ROWS_CAP", 5):
             sampled = ecod._downsample_training_frame(df)
         self.assertEqual(len(sampled), 5)
         strata = (
@@ -154,7 +152,7 @@ class TestEcod(unittest.TestCase):
             tmp = Path(tmpdir)
             model_path = tmp / "ecod.joblib"
             meta_path = tmp / "ecod_meta.json"
-            with patch("_ecod.MODELS_DIR", tmp), patch("_ecod.MODEL_PATH", model_path), patch("_ecod.MODEL_META_PATH", meta_path):
+            with patch("models._ecod.MODELS_DIR", tmp), patch("models._ecod.MODEL_PATH", model_path), patch("models._ecod.MODEL_META_PATH", meta_path):
                 ecod._persist_model(
                     model=DummyECOD(contamination=0.2),
                     feature_names=["a", "b"],
@@ -194,3 +192,5 @@ class TestEcod(unittest.TestCase):
 
 if __name__ == "__main__":
     __import__("helpers").run_logged_unittest_main(module_name=__name__, module_file=__file__)
+
+
