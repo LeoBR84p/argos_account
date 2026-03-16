@@ -43,6 +43,15 @@ MODEL_TO_CONFIG_KEY: dict[str, str] = {
     "benfordregression": "BENFORDREGRESSION_CONTAMINATION",
 }
 
+EXTRA_CONFIG_KEYS_BY_MODEL: dict[str, dict[str, str]] = {
+    "kdeadaptive": {
+        "size_buckets_enabled_new": "KDEADAPTIVE_SIZE_BUCKETS_ENABLED",
+        "size_bucket_q1_new": "KDEADAPTIVE_SIZE_BUCKET_Q1",
+        "size_bucket_q2_new": "KDEADAPTIVE_SIZE_BUCKET_Q2",
+        "size_bucket_min_groups_new": "KDEADAPTIVE_SIZE_BUCKET_MIN_GROUPS",
+    }
+}
+
 
 def _load_json(path: Path) -> dict[str, Any]:
     # Accept UTF-8 files with or without BOM.
@@ -101,6 +110,24 @@ def _parse_config_values(config_text: str) -> dict[str, float]:
 def update_config_value_in_string(content: str, key: str, new_value: float) -> str:
     pattern = rf"^({re.escape(key)}\s*=\s*)([0-9eE+\-.]+)(\s*(?:#.*)?)$"
     replacement = rf"\g<1>{float(new_value)!r}\g<3>"
+    new_content, n_subs = re.subn(pattern, replacement, content, flags=re.MULTILINE)
+
+    if n_subs == 0:
+        raise ValueError(f"Config key not found in config.py: {key}")
+    if n_subs > 1:
+        raise ValueError(f"Config key appears multiple times in config.py: {key}")
+    return new_content
+
+
+def update_config_literal_in_string(content: str, key: str, new_value: Any) -> str:
+    pattern = rf"^({re.escape(key)}\s*=\s*)([^\n#]+?)(\s*(?:#.*)?)$"
+    if isinstance(new_value, bool):
+        literal = "True" if new_value else "False"
+    elif isinstance(new_value, int) and not isinstance(new_value, bool):
+        literal = str(int(new_value))
+    else:
+        literal = repr(float(new_value))
+    replacement = rf"\g<1>{literal}\g<3>"
     new_content, n_subs = re.subn(pattern, replacement, content, flags=re.MULTILINE)
 
     if n_subs == 0:
@@ -195,6 +222,29 @@ def _validate_all(
         if not isinstance(just, str) or not just.strip():
             errors.append(f"decisions.{model_name}.justification must be a non-empty string")
 
+        if model_name == "kdeadaptive":
+            q1 = decision.get("size_bucket_q1_new")
+            q2 = decision.get("size_bucket_q2_new")
+            min_groups = decision.get("size_bucket_min_groups_new")
+            enabled = decision.get("size_buckets_enabled_new")
+
+            if q1 is not None:
+                if not _is_number(q1) or not (0.05 <= float(q1) <= 0.90):
+                    errors.append("decisions.kdeadaptive.size_bucket_q1_new must be numeric in [0.05, 0.90]")
+            if q2 is not None:
+                if not _is_number(q2) or not (0.10 <= float(q2) <= 0.99):
+                    errors.append("decisions.kdeadaptive.size_bucket_q2_new must be numeric in [0.10, 0.99]")
+            if q1 is not None and q2 is not None and _is_number(q1) and _is_number(q2):
+                if float(q2) <= float(q1):
+                    errors.append("decisions.kdeadaptive.size_bucket_q2_new must be greater than size_bucket_q1_new")
+
+            if min_groups is not None:
+                if not _is_number(min_groups) or int(float(min_groups)) < 1:
+                    errors.append("decisions.kdeadaptive.size_bucket_min_groups_new must be integer >= 1")
+
+            if enabled is not None and not isinstance(enabled, bool):
+                errors.append("decisions.kdeadaptive.size_buckets_enabled_new must be boolean")
+
     return errors
 
 
@@ -239,6 +289,22 @@ def _resolve_model_decisions(
             else:
                 after = float(new_raw)
 
+        extra_updates: dict[str, Any] = {}
+        for decision_key, config_key in EXTRA_CONFIG_KEYS_BY_MODEL.get(model_name, {}).items():
+            if decision_key not in decision:
+                continue
+            raw = decision.get(decision_key)
+            if raw is None:
+                continue
+            if decision_key == "size_buckets_enabled_new" and isinstance(raw, bool):
+                extra_updates[config_key] = bool(raw)
+                continue
+            if decision_key == "size_bucket_min_groups_new" and _is_number(raw):
+                extra_updates[config_key] = int(float(raw))
+                continue
+            if _is_number(raw):
+                extra_updates[config_key] = float(raw)
+
         resolved[model_name] = {
             "model": model_name,
             "config_key": key,
@@ -248,6 +314,7 @@ def _resolve_model_decisions(
             "decision_justification": str(decision.get("justification", "")).strip(),
             "omitted": False,
             "contamination_new_missing": missing_new,
+            "extra_updates": extra_updates,
         }
 
     return resolved
@@ -409,8 +476,12 @@ def apply_contamination(
         row = resolved[model_name]
         before = float(row["before"])
         after = float(row["after"])
+        extra_updates = row.get("extra_updates", {}) if isinstance(row, dict) else {}
 
-        if abs(before - after) < 1e-9:
+        changed_main = abs(before - after) >= 1e-9
+        changed_extra = bool(extra_updates)
+
+        if not changed_main and not changed_extra:
             if bool(row["omitted"]):
                 changes_omitted.append(
                     {
@@ -433,7 +504,10 @@ def apply_contamination(
                 changes_skipped.append(model_name)
             continue
 
-        config_after = update_config_value_in_string(config_after, row["config_key"], after)
+        if changed_main:
+            config_after = update_config_value_in_string(config_after, row["config_key"], after)
+        for cfg_key, cfg_value in extra_updates.items():
+            config_after = update_config_literal_in_string(config_after, str(cfg_key), cfg_value)
         changes_applied.append(
             {
                 "model": model_name,
@@ -442,6 +516,7 @@ def apply_contamination(
                 "after": after,
                 "candidate_used": row["candidate_used"],
                 "decision_justification": row["decision_justification"],
+                "extra_updates": extra_updates,
             }
         )
 

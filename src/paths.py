@@ -11,7 +11,9 @@ MODELS_ARTIFACTS_DIR = MODELS_DIR / "artifacts"
 INPUT_DIR = PROJ_DIR / "input"
 PROCESSED_DIR = INPUT_DIR / "processed"
 OUTPUT_DIR = PROJ_DIR / "output"
+ANALYZE_DIR = SRC_DIR / "analyze"
 LOG_DIR = PROJ_DIR / "log"
+AWS_KEY_PATH = PROJ_DIR / "aws.key"
 
 # Shared input files
 RAW_LEDGER_PATH = INPUT_DIR / "lanc_contabeis_sap.parquet"

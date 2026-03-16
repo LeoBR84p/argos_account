@@ -29,6 +29,10 @@ from config import (
 	KDEADAPTIVE_MIN_LANCAMENTOS,
 	KDEADAPTIVE_RANDOM_STATE,
 	KDEADAPTIVE_SCORE_CHUNK_SIZE,
+	KDEADAPTIVE_SIZE_BUCKET_MIN_GROUPS,
+	KDEADAPTIVE_SIZE_BUCKET_Q1,
+	KDEADAPTIVE_SIZE_BUCKET_Q2,
+	KDEADAPTIVE_SIZE_BUCKETS_ENABLED,
 	KDEADAPTIVE_SCALE_EPSILON,
 	KDEADAPTIVE_THRESHOLD_STABILITY_ALERT,
 	KDEADAPTIVE_TRAIN_CAP_PER_ACCOUNT,
@@ -57,6 +61,12 @@ OUTPUT_CSV_PATH = KDEADAPTIVE_OUTPUT_CSV_PATH
 OUTPUT_PARQUET_PATH = KDEADAPTIVE_OUTPUT_PARQUET_PATH
 
 KDE_FEATURE_COLUMNS = ["mont_mi_z", "log1p_var_median_3m", "dias_ultimo", "sin_data", "cos_data"]
+
+SIZE_BUCKET_SMALL = "small"
+SIZE_BUCKET_MEDIUM = "medium"
+SIZE_BUCKET_LARGE = "large"
+SIZE_BUCKETS = [SIZE_BUCKET_SMALL, SIZE_BUCKET_MEDIUM, SIZE_BUCKET_LARGE]
+SIZE_BUCKET_MIN_GROUPS = int(KDEADAPTIVE_SIZE_BUCKET_MIN_GROUPS)
 
 OUTPUT_COLUMNS = [
 	"id",
@@ -154,6 +164,7 @@ def main() -> None:
 
 		threshold = _quantile_threshold(individual_scores if np.isfinite(individual_scores).any() else all_scores, KDEADAPTIVE_CONTAMINATION)
 		threshold_global = _quantile_threshold(global_scores if np.isfinite(global_scores).any() else all_scores, KDEADAPTIVE_CONTAMINATION)
+		thresholds_by_size = _compute_thresholds_by_size(train_groups_scored, KDEADAPTIVE_CONTAMINATION)
 		_log_step(
 			5,
 			"calcular thresholds",
@@ -161,13 +172,21 @@ def main() -> None:
 			(
 				f"threshold={threshold:.6f}; "
 				f"threshold_global={threshold_global:.6f}; "
+				f"size_thresholds_enabled={bool(thresholds_by_size.get('enabled', False))}; "
 				f"train_groups={len(train_groups_scored)}"
 			),
 		)
 		pbar.update(1)
 
 		step_start = datetime.now()
-		test_groups_scored = _build_score_groups(test_df, kde_models=kde_models, global_kde=global_kde, threshold=1.0, threshold_global=1.0)
+		test_groups_scored = _build_score_groups(
+			test_df,
+			kde_models=kde_models,
+			global_kde=global_kde,
+			threshold=threshold,
+			threshold_global=threshold_global,
+			thresholds_by_size=thresholds_by_size,
+		)
 		threshold_test_calibrated = _quantile_threshold(
 			pd.to_numeric(test_groups_scored["score_raw"], errors="coerce").to_numpy(dtype=np.float64, copy=False),
 			KDEADAPTIVE_CONTAMINATION,
@@ -195,6 +214,7 @@ def main() -> None:
 			global_kde=global_kde,
 			threshold=threshold,
 			threshold_global=threshold_global,
+			thresholds_by_size=thresholds_by_size,
 		)
 		score_groups = int(len(score_groups_df))
 		score_groups_fallback = int(score_groups_df["is_fallback"].sum()) if score_groups > 0 else 0
@@ -259,6 +279,9 @@ def main() -> None:
 			extra={
 				"threshold": threshold,
 				"threshold_global": threshold_global,
+				"thresholds_by_size_enabled": bool(thresholds_by_size.get("enabled", False)),
+				"thresholds_by_size": thresholds_by_size.get("thresholds", {}),
+				"size_bucket_cuts": thresholds_by_size.get("cuts", {}),
 				"threshold_test_calibrated": threshold_test_calibrated,
 				"score_rows": int(len(score_df)),
 				"anomaly_rows": anomaly_rows_before_filter,
@@ -273,6 +296,7 @@ def main() -> None:
 			feature_names=KDE_FEATURE_COLUMNS,
 			threshold=threshold,
 			threshold_global=threshold_global,
+			thresholds_by_size=thresholds_by_size,
 			threshold_test_calibrated=threshold_test_calibrated,
 			threshold_delta_abs=threshold_delta_abs,
 			threshold_delta_rel=threshold_delta_rel,
@@ -585,6 +609,7 @@ def _build_score_groups(
 	global_kde: dict[str, Any],
 	threshold: float,
 	threshold_global: float,
+	thresholds_by_size: dict[str, Any] | None = None,
 ) -> pd.DataFrame:
 	rows: list[dict[str, Any]] = []
 	for (no_conta_5d, area_depto), grp in df.groupby(["no_conta_5d", "area_depto"], sort=False):
@@ -595,8 +620,13 @@ def _build_score_groups(
 		is_new_account = bool(key not in kde_models)
 		is_fallback = is_new_account
 		kde_entry = kde_models.get(key, global_kde)
+		n_train = int(kde_entry.get("n_train", 0)) if isinstance(kde_entry, dict) else 0
+		size_bucket = _size_bucket_for_n_train(n_train, thresholds_by_size)
 		raw_score = _score_group(X_score, kde_entry)
-		threshold_used = float(threshold_global if is_fallback else threshold)
+		if is_fallback:
+			threshold_used = float(threshold_global)
+		else:
+			threshold_used = float(_threshold_for_size_bucket(size_bucket, threshold, thresholds_by_size))
 		atipico_degree = float(raw_score / max(threshold_used, 1e-12))
 		atipico = int(atipico_degree > 1.0)
 		rows.append(
@@ -606,11 +636,102 @@ def _build_score_groups(
 				"atipico": atipico,
 				"atipico_degree": atipico_degree,
 				"score_raw": float(raw_score),
+				"n_train": int(n_train),
+				"size_bucket": str(size_bucket),
+				"threshold_used": float(threshold_used),
 				"is_fallback": bool(is_fallback),
 				"is_new_account": bool(is_new_account),
 			}
 		)
 	return pd.DataFrame(rows)
+
+
+def _size_bucket_for_n_train(n_train: int, thresholds_by_size: dict[str, Any] | None) -> str:
+	if not isinstance(thresholds_by_size, dict) or not bool(thresholds_by_size.get("enabled", False)):
+		return SIZE_BUCKET_MEDIUM
+
+	cuts = thresholds_by_size.get("cuts", {})
+	if not isinstance(cuts, dict):
+		return SIZE_BUCKET_MEDIUM
+
+	small_max = int(cuts.get("small_max", 0) or 0)
+	medium_max = int(cuts.get("medium_max", 0) or 0)
+	if n_train <= small_max:
+		return SIZE_BUCKET_SMALL
+	if n_train <= medium_max:
+		return SIZE_BUCKET_MEDIUM
+	return SIZE_BUCKET_LARGE
+
+
+def _threshold_for_size_bucket(size_bucket: str, threshold_default: float, thresholds_by_size: dict[str, Any] | None) -> float:
+	if not isinstance(thresholds_by_size, dict) or not bool(thresholds_by_size.get("enabled", False)):
+		return float(threshold_default)
+
+	thresholds = thresholds_by_size.get("thresholds", {})
+	if not isinstance(thresholds, dict):
+		return float(threshold_default)
+
+	try:
+		raw_value = thresholds.get(size_bucket)
+		if raw_value is None:
+			return float(threshold_default)
+		value = float(raw_value)
+		if np.isfinite(value) and value > 0.0:
+			return value
+	except (TypeError, ValueError):
+		pass
+	return float(threshold_default)
+
+
+def _compute_thresholds_by_size(train_groups_scored: pd.DataFrame, contamination: float) -> dict[str, Any]:
+	work = train_groups_scored.copy()
+	work = work.loc[~work["is_fallback"], ["score_raw", "n_train"]].copy()
+	work["score_raw"] = pd.to_numeric(work["score_raw"], errors="coerce")
+	work["n_train"] = pd.to_numeric(work["n_train"], errors="coerce").fillna(0).astype(int)
+	work = work.dropna(subset=["score_raw"])
+
+	if work.empty:
+		return {
+			"enabled": False,
+			"reason": "no_individual_groups",
+			"cuts": {"small_max": 0, "medium_max": 0},
+			"thresholds": {},
+			"counts": {},
+		}
+
+	q1 = min(max(float(KDEADAPTIVE_SIZE_BUCKET_Q1), 0.05), 0.90)
+	q2 = min(max(float(KDEADAPTIVE_SIZE_BUCKET_Q2), q1 + 0.01), 0.99)
+	small_max = int(np.quantile(work["n_train"].to_numpy(dtype=np.float64), q1))
+	medium_max = int(np.quantile(work["n_train"].to_numpy(dtype=np.float64), q2))
+	work["size_bucket"] = SIZE_BUCKET_LARGE
+	work.loc[work["n_train"] <= small_max, "size_bucket"] = SIZE_BUCKET_SMALL
+	work.loc[(work["n_train"] > small_max) & (work["n_train"] <= medium_max), "size_bucket"] = SIZE_BUCKET_MEDIUM
+
+	thresholds: dict[str, float] = {}
+	counts: dict[str, int] = {}
+	for bucket in SIZE_BUCKETS:
+		arr = work.loc[work["size_bucket"] == bucket, "score_raw"].to_numpy(dtype=np.float64, copy=False)
+		arr = arr[np.isfinite(arr)]
+		counts[bucket] = int(arr.size)
+
+	base_threshold = _quantile_threshold(work["score_raw"].to_numpy(dtype=np.float64, copy=False), contamination)
+	for bucket in SIZE_BUCKETS:
+		arr = work.loc[work["size_bucket"] == bucket, "score_raw"].to_numpy(dtype=np.float64, copy=False)
+		arr = arr[np.isfinite(arr)]
+		if arr.size >= SIZE_BUCKET_MIN_GROUPS:
+			thresholds[bucket] = float(_quantile_threshold(arr, contamination))
+		else:
+			thresholds[bucket] = float(base_threshold)
+
+	return {
+		"enabled": bool(KDEADAPTIVE_SIZE_BUCKETS_ENABLED),
+		"reason": "quantile_by_n_train_bucket",
+		"quantiles": {"q1": float(q1), "q2": float(q2)},
+		"min_groups_per_bucket": int(SIZE_BUCKET_MIN_GROUPS),
+		"cuts": {"small_max": int(small_max), "medium_max": int(medium_max)},
+		"thresholds": thresholds,
+		"counts": counts,
+	}
 
 
 def _compute_n_train_distribution(values: np.ndarray) -> dict[str, float]:
@@ -729,6 +850,7 @@ def _persist_model(
 	feature_names: list[str],
 	threshold: float,
 	threshold_global: float,
+	thresholds_by_size: dict[str, Any],
 	threshold_test_calibrated: float,
 	threshold_delta_abs: float,
 	threshold_delta_rel: float,
@@ -755,6 +877,7 @@ def _persist_model(
 			"feature_names": feature_names,
 			"threshold": threshold,
 			"threshold_global": threshold_global,
+			"thresholds_by_size": thresholds_by_size,
 		},
 		MODEL_PATH,
 		compress="lz4",  # type: ignore[arg-type]
@@ -784,6 +907,10 @@ def _persist_model(
 			"h_clip_min": KDEADAPTIVE_H_CLIP_MIN,
 			"h_clip_max": KDEADAPTIVE_H_CLIP_MAX,
 			"h_global_min": KDEADAPTIVE_H_GLOBAL_MIN,
+			"size_buckets_enabled": KDEADAPTIVE_SIZE_BUCKETS_ENABLED,
+			"size_bucket_q1": KDEADAPTIVE_SIZE_BUCKET_Q1,
+			"size_bucket_q2": KDEADAPTIVE_SIZE_BUCKET_Q2,
+			"size_bucket_min_groups": KDEADAPTIVE_SIZE_BUCKET_MIN_GROUPS,
 		},
 		"feature_names": feature_names,
 		"n_kde_models_trained": int(n_kde_models_trained),
@@ -792,6 +919,7 @@ def _persist_model(
 		"n_train_distribution": n_train_distribution,
 		"threshold": float(threshold),
 		"threshold_global": float(threshold_global),
+		"thresholds_by_size": thresholds_by_size,
 		"threshold_test_calibrated": float(threshold_test_calibrated),
 		"threshold_delta_abs": float(threshold_delta_abs),
 		"threshold_delta_rel": float(threshold_delta_rel),
@@ -806,7 +934,7 @@ def _persist_model(
 		"drift_stats_all": drift_stats_all,
 		"drift_stats_anomalies": drift_stats_anomalies,
 		"scoring_granularity": "por_conta_depto_score_completo",
-		"score_definition": "mean(-log_density_adaptativa) / threshold",
+		"score_definition": "mean(-log_density_adaptativa) / threshold_por_faixa_n_train",
 		"bandwidth_strategy": "pilot_kde_scott + local_bandwidth_alpha_0.5",
 		"normalization": "StandardScaler por conta+depto, scale=1 para variance=0",
 		"freq_postprocessing": "nao_aplicavel_kde_nao_usa_predicao_de_frequencias",

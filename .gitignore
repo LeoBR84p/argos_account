@@ -28,3 +28,6 @@ matrix_cache*.npz
 **/matrix_cache*.npz
 scores_raw_*.parquet
 **/scores_raw_*.parquet
+
+# AWS key file
+aws.key

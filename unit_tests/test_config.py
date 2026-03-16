@@ -66,6 +66,10 @@ class TestConfig(unittest.TestCase):
         self.assertGreater(config.KDEADAPTIVE_SCALE_EPSILON, 0.0)
         self.assertGreater(config.KDEADAPTIVE_SCORE_CHUNK_SIZE, 0)
         self.assertGreater(config.KDEADAPTIVE_THRESHOLD_STABILITY_ALERT, 0.0)
+        self.assertIsInstance(config.KDEADAPTIVE_SIZE_BUCKETS_ENABLED, bool)
+        self.assertGreater(float(config.KDEADAPTIVE_SIZE_BUCKET_Q1), 0.0)
+        self.assertGreater(float(config.KDEADAPTIVE_SIZE_BUCKET_Q2), float(config.KDEADAPTIVE_SIZE_BUCKET_Q1))
+        self.assertGreaterEqual(int(config.KDEADAPTIVE_SIZE_BUCKET_MIN_GROUPS), 1)
         self.assertFalse(hasattr(config, "KDEADAPTIVE_SCORE_BATCH_SIZE"))
 
     def test_eif_config(self):

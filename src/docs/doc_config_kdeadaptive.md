@@ -20,8 +20,14 @@ Parametros do detector KDE adaptativo por grupo (no_conta_5d, area_depto), inclu
 | KDEADAPTIVE_SCORE_CHUNK_SIZE | 2048 | chunk interno por grupo | controla memoria no score | equilibrio custo/memoria | Decisao de dominio |
 | KDEADAPTIVE_RANDOM_STATE | 89 | reproducibilidade de amostras | muda amostragem sob cap | rastreabilidade | scikit-learn randomness |
 | KDEADAPTIVE_THRESHOLD_STABILITY_ALERT | 0.10 | alerta de estabilidade | maior -> menos alertas | governanca operacional | Decisao de dominio |
+| KDEADAPTIVE_SIZE_BUCKETS_ENABLED | True | habilita thresholds por faixa de n_train | True -> atipico_degree normalizado por faixa | grupos muito pequenos/medios/grandes tem escalas de score distintas | Decisao de dominio |
+| KDEADAPTIVE_SIZE_BUCKET_Q1 | 0.3333333333 | quantil de corte small/medium para n_train | menor -> mais grupos em medium/large | cortes devem manter massa estatistica por faixa | Decisao de dominio |
+| KDEADAPTIVE_SIZE_BUCKET_Q2 | 0.6666666667 | quantil de corte medium/large para n_train | maior -> mais grupos em small/medium | deve ser estritamente maior que Q1 | Decisao de dominio |
+| KDEADAPTIVE_SIZE_BUCKET_MIN_GROUPS | 20 | minimo de grupos para threshold proprio por faixa | maior -> mais fallback para threshold global | evita threshold instavel em faixa rarefeita | Decisao de dominio |
 
 ### Como modificar com seguranca
 1. Alteracoes em contamination, caps e parametros de bandwidth exigem retreino completo em src/models/_kdeadaptive.py.
 2. Alteracoes em chunk/eps alteram comportamento numerico e devem ser validadas por backtest.
-3. Fluxo contamination: 0,25% -> src/analyze_contamination.py -> src/set_contamination.py -> reexecucao.
+3. Se thresholds por faixa estiverem habilitados, o score final vira score_raw / threshold_da_faixa(n_train) e atipico = 1 quando atipico_degree > 1.
+4. Quando uma faixa nao atinge KDEADAPTIVE_SIZE_BUCKET_MIN_GROUPS, o threshold da faixa herda o threshold global para manter estabilidade.
+5. Fluxo contamination: 0,25% -> src/analyze_contamination.py -> src/set_contamination.py -> reexecucao.

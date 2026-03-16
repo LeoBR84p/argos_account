@@ -23,7 +23,9 @@ from helpers import get_tests_logger, log_test_event
 
 # Strict 1:1 test file list for project Python modules.
 ONE_TO_ONE_TEST_FILES = [
+    "test_analyze_ia.py",
     "test_analyze_contamination.py",
+    "test_analyze_contamination_single.py",
     "test_analyze_embedding.py",
     "test_autoencoder.py",
     "test_benford.py",
@@ -46,6 +48,7 @@ ONE_TO_ONE_TEST_FILES = [
     "test_lof.py",
     "test_mcd.py",
     "test_models_package.py",
+    "test_outcome_reader.py",
     "test_paths.py",
     "test_set_contamination.py",
     "test_set_embedding.py",
@@ -55,7 +58,9 @@ ONE_TO_ONE_TEST_FILES = [
 
 # Smoke selection: one representative test method per 1:1 file.
 SMOKE_TEST_BY_FILE = {
+    "test_analyze_ia.py": "test_resolve_output_paths_without_timestamp",
     "test_analyze_contamination.py": "test_prepare_reference_keys_normalizes_and_adds_columns",
+    "test_analyze_contamination_single.py": "test_resolve_model_argument_accepts_name_and_index",
     "test_analyze_embedding.py": "test_compute_entity_profiles_shapes_and_exclusions",
     "test_autoencoder.py": "test_normalize_category",
     "test_benford.py": "test_get_first_digit",
@@ -78,6 +83,7 @@ SMOKE_TEST_BY_FILE = {
     "test_lof.py": "test_normalize_category",
     "test_mcd.py": "test_predict_mcd_rule_and_degree_signal",
     "test_models_package.py": "test_package_docstring_mentions_modules_and_artifacts",
+    "test_outcome_reader.py": "test_sorted_models_by_source_file",
     "test_paths.py": "test_paths",
     "test_set_contamination.py": "test_update_config_value_preserves_inline_comment",
     "test_set_embedding.py": "test_update_preserves_inline_comment",

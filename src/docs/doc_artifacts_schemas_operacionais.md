@@ -81,6 +81,16 @@ Campos relevantes observados:
 - score_groups, score_groups_fallback
 - drift_stats_all, drift_stats_anomalies
 
+### 4.5 Exemplo real: kdeadaptive_meta.json
+Campos relevantes observados:
+- threshold, threshold_global
+- thresholds_by_size.enabled
+- thresholds_by_size.cuts (q1/q2, cut_n_train_small_max, cut_n_train_medium_max)
+- thresholds_by_size.thresholds (small, medium, large)
+- thresholds_by_size.bucket_counts e fallback_counts
+- threshold_test_calibrated, threshold_delta_abs, threshold_delta_rel, threshold_stability_warning
+- n_train_distribution, score_groups, score_groups_fallback
+
 ### 4.4 Exemplo real: autoencoder_meta.json e tcnautoencoder_meta.json
 Campos relevantes observados:
 - config completo de treino
@@ -93,6 +103,8 @@ A regra de classificacao e dependente do modelo e deve ser lida no doc_model cor
 1. formula do degree
 2. direcao (maior/menor = mais anomalo)
 3. threshold aplicado
+
+Para KDEAdaptive com size buckets habilitado, o threshold aplicado por grupo pode variar pela faixa de n_train; a direcao continua maior = mais anomalo pois atipico_degree = score_raw / threshold_da_faixa.
 
 ## 6. Regra de documentacao para secao 8 dos modelos
 - herdar contrato base deste arquivo;

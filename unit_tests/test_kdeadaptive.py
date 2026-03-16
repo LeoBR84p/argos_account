@@ -143,6 +143,13 @@ class TestKDEAdaptive(unittest.TestCase):
                     feature_names=kde.KDE_FEATURE_COLUMNS,
                     threshold=1.2,
                     threshold_global=1.4,
+                    thresholds_by_size={
+                        "enabled": True,
+                        "cuts": {"q1": 0.33, "q2": 0.66, "cut_n_train_small_max": 12, "cut_n_train_medium_max": 30},
+                        "thresholds": {"small": 1.1, "medium": 1.2, "large": 1.3},
+                        "bucket_counts": {"small": 20, "medium": 20, "large": 20},
+                        "fallback_counts": {"small": 0, "medium": 0, "large": 0},
+                    },
                     threshold_test_calibrated=1.35,
                     threshold_delta_abs=0.15,
                     threshold_delta_rel=0.125,
@@ -168,6 +175,8 @@ class TestKDEAdaptive(unittest.TestCase):
                 self.assertEqual(meta["freq_postprocessing"], "nao_aplicavel_kde_nao_usa_predicao_de_frequencias")
                 self.assertEqual(int(meta["n_kde_models_trained"]) + int(meta["n_kde_models_fallback"]), int(meta["score_groups"]))
                 self.assertEqual(int(meta["score_groups_individual"]), 7)
+                self.assertTrue(bool(meta["thresholds_by_size"]["enabled"]))
+                self.assertIn("size_bucket_q1", meta["parameters"])
 
 
 if __name__ == "__main__":

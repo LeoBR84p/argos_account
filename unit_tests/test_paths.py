@@ -15,6 +15,8 @@ class TestPaths(unittest.TestCase):
         """Verifica que caminhos principais estao definidos como objetos Path."""
         self.assertIsInstance(paths.SRC_DIR, Path)
         self.assertIsInstance(paths.PROJ_DIR, Path)
+        self.assertIsInstance(paths.ANALYZE_DIR, Path)
+        self.assertIsInstance(paths.AWS_KEY_PATH, Path)
         self.assertIsInstance(paths.PANEL_TRAIN_PATH, Path)
         self.assertIsInstance(paths.GENERAL_LOG_PATH, Path)
         self.assertIsInstance(paths.DRIFT_MONITOR_LOG_PATH, Path)

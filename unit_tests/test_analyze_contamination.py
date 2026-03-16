@@ -101,6 +101,9 @@ class TestAnalyzeContamination(unittest.TestCase):
 		nonempty = ac.compute_elbow_candidates(np.array([0.1, 0.2, 0.3, 10.0, 20.0], dtype=np.float64))
 		self.assertEqual(nonempty["scores_stats"]["n"], 5)
 		self.assertIn("central", nonempty["candidates"])
+		self.assertIsNotNone(nonempty["candidates"]["conservador"]["contamination_suggested"])
+		self.assertIsNotNone(nonempty["candidates"]["central"]["contamination_suggested"])
+		self.assertIsNotNone(nonempty["candidates"]["agressivo"]["contamination_suggested"])
 
 	def test_score_group_b_negates_isoforest_and_eif(self):
 		score_df = ac._prepare_reference_keys(self._build_score_df())

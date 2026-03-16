@@ -878,6 +878,10 @@ def compute_elbow_candidates(scores: np.ndarray, k_values: tuple[int, int, int] 
 	labels = {7: "conservador", 5: "central", 3: "agressivo"}
 	candidates: dict[str, dict[str, Any]] = {}
 	effective_mad = max(mad_r, 1e-10)
+	fallback_idx = int(np.argmax(ratios_smooth)) if ratios_smooth.size else 0
+	fallback_elbow_pct = float(percentiles[min(fallback_idx + 1, len(percentiles) - 1)])
+	fallback_base = round((100.0 - fallback_elbow_pct) / 100.0, 6)
+	fallback_base = max(min(fallback_base, 0.10), 0.0001)
 
 	for k in k_values:
 		threshold_r = float(median_r + float(k) * effective_mad)
@@ -888,15 +892,21 @@ def compute_elbow_candidates(scores: np.ndarray, k_values: tuple[int, int, int] 
 			contamination = round((100.0 - elbow_pct) / 100.0, 6)
 			contamination = max(min(contamination, 0.10), 0.0001)
 			elbow_percentile = float(100.0 - contamination * 100.0)
+			fallback_used = False
 		else:
-			contamination = None
-			elbow_percentile = None
+			scale = {"conservador": 0.75, "central": 1.00, "agressivo": 1.25}
+			label = labels[k]
+			contamination = round(fallback_base * scale.get(label, 1.0), 6)
+			contamination = max(min(contamination, 0.10), 0.0001)
+			elbow_percentile = float(100.0 - contamination * 100.0)
+			fallback_used = True
 
 		candidates[labels[k]] = {
 			"contamination_suggested": contamination,
 			"k_mad": int(k),
 			"threshold_ratio": threshold_r,
 			"elbow_percentile": elbow_percentile,
+			"fallback_used": fallback_used,
 		}
 
 	return {
@@ -1062,6 +1072,7 @@ def _score_kdeadaptive(payload: dict[str, Any], score_df: pd.DataFrame) -> np.nd
 
 	kde_models = payload["kde_models"]
 	global_kde = payload["global_kde"]
+	thresholds_by_size = payload.get("thresholds_by_size")
 
 	groups_df = _build_score_groups(
 		score_df,
@@ -1069,18 +1080,23 @@ def _score_kdeadaptive(payload: dict[str, Any], score_df: pd.DataFrame) -> np.nd
 		global_kde=global_kde,
 		threshold=1.0,
 		threshold_global=1.0,
+		thresholds_by_size=thresholds_by_size,
 	)
 	if len(groups_df) == 0:
 		return np.zeros((len(score_df),), dtype=np.float64)
 
-	key_scores = groups_df[["no_conta_5d", "area_depto", "score_raw"]].copy()
+	value_col = "score_raw"
+	if isinstance(thresholds_by_size, dict) and bool(thresholds_by_size.get("enabled", False)):
+		value_col = "atipico_degree"
+
+	key_scores = groups_df[["no_conta_5d", "area_depto", value_col]].copy()
 	key_scores["no_conta_5d"] = key_scores["no_conta_5d"].astype(str)
 	key_scores["area_depto"] = key_scores["area_depto"].astype(str)
 
 	ref_idx = pd.MultiIndex.from_frame(score_df[["no_conta_5d", "area_depto"]].astype(str))
 	group_idx = pd.MultiIndex.from_frame(key_scores[["no_conta_5d", "area_depto"]])
 	aligned = pd.to_numeric(
-		key_scores.set_index(group_idx)["score_raw"].reindex(ref_idx),
+		key_scores.set_index(group_idx)[value_col].reindex(ref_idx),
 		errors="coerce",
 	).fillna(0.0)
 	return aligned.to_numpy(dtype=np.float64, copy=False)
@@ -1177,10 +1193,16 @@ def _collect_scores(
 
 	if model_name == "kdeadaptive":
 		arr = _score_kdeadaptive(payload_obj, score_df)
+		has_size_thresholds = isinstance(payload_obj.get("thresholds_by_size"), dict) and bool(
+			payload_obj.get("thresholds_by_size", {}).get("enabled", False)
+		)
+		score_source = "_build_score_groups(painel_score) com threshold neutro"
+		if has_size_thresholds:
+			score_source = "_build_score_groups(painel_score) com normalizacao por threshold de faixa n_train"
 		return {
 			"scores": arr,
 			"aligned": True,
-			"score_source": "_build_score_groups(painel_score) com threshold neutro",
+			"score_source": score_source,
 			"score_signal": "normalizado: maior = mais anomalo",
 		}
 

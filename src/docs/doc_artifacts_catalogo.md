@@ -48,6 +48,8 @@ Mapear os artifacts existentes no projeto, com produtor, consumidor e status ope
 - kdeadaptive.joblib, kdeadaptive_meta.json
 - benfordregression.joblib, benfordregression_meta.json
 
+Observacao operacional (kdeadaptive): o payload joblib inclui threshold, threshold_global e thresholds_by_size; o meta inclui cortes/contagens por faixa e flags de estabilidade de threshold.
+
 ### 4.2 Artifacts transversais
 - dict_iqr.json
 - ruler.json

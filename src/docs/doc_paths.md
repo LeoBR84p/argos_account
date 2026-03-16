@@ -13,7 +13,9 @@ Documentar as constantes de caminhos de src/paths.py e seu papel no fluxo de dad
 | INPUT_DIR | input/ | Dados de entrada |
 | PROCESSED_DIR | input/processed/ | Painéis processados para treino/teste/score |
 | OUTPUT_DIR | output/ | Saídas tabulares por modelo e ensemble |
+| ANALYZE_DIR | src/analyze/ | Artefatos analíticos complementares (ex.: analyze_ia) |
 | LOG_DIR | log/ | Logs JSONL de execução, drift e testes |
+| AWS_KEY_PATH | aws.key | Chave de autenticação da integração Bedrock no root do projeto |
 
 ## 3. Paths por categoria
 
@@ -64,6 +66,7 @@ Documentar as constantes de caminhos de src/paths.py e seu papel no fluxo de dad
 | GMM_OUTPUT_PARQUET_PATH / GMM_OUTPUT_CSV_PATH | output/gmm.parquet, gmm.csv | src/models/_gmm.py | src/ensembler.py, análise humana |
 | BENFORD_OUTPUT_PARQUET_PATH / BENFORD_OUTPUT_CSV_PATH | output/benford.parquet, benford.csv | src/models/_benford.py | Análise humana |
 | OUTPUT_DIR / analise_[periodo].parquet e .csv | output/analise_[START_SCORE]-[END_SCORE].parquet, .csv | src/ensembler.py | Camada analítica final |
+| ANALYZE_DIR / analyze_ia_report_[periodo].{html,csv,parquet} | src/analyze/analyze_ia_report_[periodo].html, .csv, .parquet | src/analyze_ia.py | Revisão analítica com explicabilidade via IA |
 
 ### Dicts de embedding e calibração
 | Constante | Arquivo | Gerado por | Consumido por |
