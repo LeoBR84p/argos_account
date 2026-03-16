@@ -193,7 +193,7 @@ BENFORDREGRESSION_THRESHOLD_STABILITY_ALERT = 0.10
 # BENFORDREGRESSION_SCORE_BATCH_SIZE: nao aplicavel. Scoring por grupos agregados.
 
 # KDE Adaptativo
-KDEADAPTIVE_CONTAMINATION = 0.0025
+KDEADAPTIVE_CONTAMINATION = 0.0025 # analise por elbow não foi benéfica para definir esse parâmetro; valor escolhido para manter a consistência com o benchmark inicial.
 KDEADAPTIVE_MIN_LANCAMENTOS = 30
 KDEADAPTIVE_TRAIN_CAP_PER_ACCOUNT = 200
 KDEADAPTIVE_GLOBAL_TRAIN_CAP = 10_000

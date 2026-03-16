@@ -489,15 +489,29 @@ def _score_adaptive_kde(
 	n_features = int(X_train_scaled.shape[1])
 	log_norm_const = -0.5 * float(n_features) * np.log(2.0 * np.pi)
 	log_n = np.log(float(n_train))
-	log_h = np.log(np.asarray(h_local, dtype=np.float64).reshape(1, -1))
-	inv_h = (1.0 / np.asarray(h_local, dtype=np.float64)).reshape(1, -1, 1)
+	h_local_arr = np.asarray(h_local, dtype=np.float64).reshape(-1)
+	if h_local_arr.shape[0] != n_train:
+		raise ValueError("Tamanho de h_local incompatível com n_train")
+	log_h = np.log(h_local_arr.reshape(1, -1))
+	inv_h_sq = (1.0 / (h_local_arr * h_local_arr)).reshape(1, -1)
+
+	# Limit memory pressure: avoid large temporary matrices that can freeze the system.
+	bytes_per_float64 = 8
+	target_working_bytes = 256 * 1024 * 1024
+	chunk_cap_by_memory = max(1, target_working_bytes // max(n_train * bytes_per_float64 * 4, 1))
+	chunk_step = max(1, min(int(chunk_size), int(chunk_cap_by_memory)))
+
+	x_train_sq_norm = np.sum(X_train_scaled * X_train_scaled, axis=1, dtype=np.float64).reshape(1, -1)
 
 	out = np.empty((X_new_scaled.shape[0],), dtype=np.float64)
-	for start_idx in range(0, X_new_scaled.shape[0], int(chunk_size)):
-		end_idx = min(start_idx + int(chunk_size), X_new_scaled.shape[0])
+	for start_idx in range(0, X_new_scaled.shape[0], chunk_step):
+		end_idx = min(start_idx + chunk_step, X_new_scaled.shape[0])
 		chunk = X_new_scaled[start_idx:end_idx, :].astype(np.float64, copy=False)
-		diff = (chunk[:, None, :] - X_train_scaled[None, :, :]) * inv_h
-		sq_dist = np.sum(diff * diff, axis=2)
+		chunk_sq_norm = np.sum(chunk * chunk, axis=1, dtype=np.float64).reshape(-1, 1)
+		dot = chunk @ X_train_scaled.T
+		sq_dist_base = chunk_sq_norm + x_train_sq_norm - (2.0 * dot)
+		sq_dist_base = np.maximum(sq_dist_base, 0.0)
+		sq_dist = sq_dist_base * inv_h_sq
 		log_kernel = -0.5 * sq_dist + log_norm_const - float(n_features) * log_h
 		log_contrib = log_kernel - log_n
 		max_contrib = np.max(log_contrib, axis=1, keepdims=True)
@@ -552,11 +566,15 @@ def _train_kde_models(train_full: pd.DataFrame) -> tuple[dict[str, dict[str, Any
 	kde_models: dict[str, dict[str, Any]] = {}
 	n_train_values: list[int] = []
 	train_groups_fallback = 0
+	work = train_full.reset_index(drop=True)
+	X_all_raw, valid_all = _extract_kde_features(work, KDE_FEATURE_COLUMNS)
 
-	for (no_conta_5d, area_depto), grp in train_full.groupby(["no_conta_5d", "area_depto"], sort=False):
-		X_raw, valid_mask = _extract_kde_features(grp, KDE_FEATURE_COLUMNS)
-		grp_valid = grp.loc[valid_mask].copy()
-		X_valid = X_raw[valid_mask, :]
+	for (no_conta_5d, area_depto), grp in work.groupby(["no_conta_5d", "area_depto"], sort=False):
+		grp_idx = grp.index.to_numpy(dtype=np.int64, copy=False)
+		grp_valid_mask = valid_all[grp_idx]
+		grp_valid_idx = grp_idx[grp_valid_mask]
+		grp_valid = work.iloc[grp_valid_idx].copy()
+		X_valid = X_all_raw[grp_valid_idx, :]
 		if len(grp_valid) < int(KDEADAPTIVE_MIN_LANCAMENTOS):
 			train_groups_fallback += 1
 			continue
@@ -612,9 +630,13 @@ def _build_score_groups(
 	thresholds_by_size: dict[str, Any] | None = None,
 ) -> pd.DataFrame:
 	rows: list[dict[str, Any]] = []
-	for (no_conta_5d, area_depto), grp in df.groupby(["no_conta_5d", "area_depto"], sort=False):
-		X_raw, valid_mask = _extract_kde_features(grp, KDE_FEATURE_COLUMNS)
-		X_score = X_raw[valid_mask, :] if np.any(valid_mask) else X_raw
+	work = df.reset_index(drop=True)
+	X_all_raw, valid_all = _extract_kde_features(work, KDE_FEATURE_COLUMNS)
+	for (no_conta_5d, area_depto), grp in work.groupby(["no_conta_5d", "area_depto"], sort=False):
+		grp_idx = grp.index.to_numpy(dtype=np.int64, copy=False)
+		X_grp_raw = X_all_raw[grp_idx, :]
+		grp_valid_mask = valid_all[grp_idx]
+		X_score = X_grp_raw[grp_valid_mask, :] if np.any(grp_valid_mask) else X_grp_raw
 
 		key = f"{str(no_conta_5d)}|{str(area_depto)}"
 		is_new_account = bool(key not in kde_models)
@@ -960,12 +982,33 @@ def _save_csv_brl(df: pd.DataFrame, path: Path) -> None:
 	csv_df["data_lancto"] = pd.to_datetime(csv_df["data_lancto"], errors="coerce").dt.strftime("%d/%m/%Y")
 	for col in ["mont_mi", "mont_mi_z", "atipico_degree", "avg", "median"]:
 		if col in csv_df.columns:
-			csv_df[col] = pd.to_numeric(csv_df[col], errors="coerce").apply(_format_brl_number)
+			csv_df[col] = _format_brl_series(csv_df[col])
 	if "atipico" in csv_df.columns:
 		csv_df["atipico"] = pd.to_numeric(csv_df["atipico"], errors="coerce").fillna(0).astype(np.int8)
 	if "is_new_account" in csv_df.columns:
 		csv_df["is_new_account"] = csv_df["is_new_account"].astype(np.int8)
 	csv_df.to_csv(path, sep=";", encoding="utf-8", index=False)
+
+
+def _format_brl_series(series: pd.Series) -> pd.Series:
+	arr = pd.to_numeric(series, errors="coerce").to_numpy(dtype=np.float64, copy=False)
+	out = np.full(arr.shape, "", dtype=object)
+	finite_mask = np.isfinite(arr)
+	if not np.any(finite_mask):
+		return pd.Series(out, index=series.index, dtype=object)
+
+	vals = arr[finite_mask]
+	scaled = np.rint(np.abs(vals) * 100.0).astype(np.int64)
+	int_part = scaled // 100
+	dec_part = scaled % 100
+
+	int_str = pd.Series(int_part, dtype="int64").astype(str).str.replace(r"(?<=\d)(?=(\d{3})+$)", ".", regex=True)
+	dec_str = pd.Series(dec_part, dtype="int64").astype(str).str.zfill(2)
+	sign_str = pd.Series(np.where((vals < 0.0) & (scaled != 0), "-", ""), dtype=object)
+	formatted = (sign_str + int_str + "," + dec_str).to_numpy(dtype=object, copy=False)
+
+	out[np.flatnonzero(finite_mask)] = formatted
+	return pd.Series(out, index=series.index, dtype=object)
 
 
 def _format_brl_number(value: Any) -> str:

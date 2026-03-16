@@ -278,11 +278,7 @@ def main() -> None:
 	)
 
 	step_start = datetime.now()
-	consolidated = consolidated.sort_values(
-		by=["emp", "data_lancto", "area_depto", "no_doc", "no_conta_5d", "mont_mi"],
-		ascending=True,
-		kind="stable",
-	).reset_index(drop=True)
+	consolidated = _sort_consolidated_output(consolidated)
 	unique_cases = int(consolidated.loc[:, ["emp", "no_doc", "data_lancto"]].drop_duplicates().shape[0])
 	comparison_pct = (float(unique_cases) / float(total_score_unique_cases) * 100.0) if total_score_unique_cases > 0 else 0.0
 	OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
@@ -548,6 +544,7 @@ def _assemble_output(
 		output_df["shap_tcn_peak_timestep"] = pd.to_numeric(output_df["shap_tcn_peak_timestep"], errors="coerce").fillna(0).astype("int32")
 
 	required_columns = [
+		"id",
 		"emp",
 		"no_doc",
 		"tipo_doc",
@@ -597,9 +594,10 @@ def _assemble_output(
 
 	for col in required_columns:
 		if col not in output_df.columns:
-			output_df[col] = 0
+			output_df[col] = "" if col == "id" else 0
 
 	output_df["data_lancto"] = pd.to_datetime(output_df["data_lancto"], errors="coerce").dt.normalize()
+	output_df["id"] = output_df["id"].astype(str)
 	return output_df.loc[:, required_columns].copy()
 
 
@@ -608,17 +606,46 @@ def _apply_totally_atypical_rule(df: pd.DataFrame, *, enabled: bool) -> tuple[pd
 		return df, 0
 
 	group_cols = ["emp", "no_doc", "data_lancto"]
-	signal_by_group = (
-		df.groupby(group_cols, as_index=False, dropna=False)["signal"]
-		.min()
-		.rename("group_all_signal_1")
-		.reset_index()
-	)
+	signal_by_group = df.groupby(group_cols, as_index=False, dropna=False).agg(group_all_signal_1=("signal", "min"))
 	valid_groups = signal_by_group.loc[signal_by_group["group_all_signal_1"] == 1, group_cols]
 	groups_before = int(signal_by_group.shape[0])
 	groups_after = int(valid_groups.shape[0])
 	filtered = df.merge(valid_groups, on=group_cols, how="inner")
 	return filtered, max(groups_before - groups_after, 0)
+
+
+def _sort_consolidated_output(df: pd.DataFrame) -> pd.DataFrame:
+	if len(df) == 0:
+		return df.copy()
+
+	out = df.copy()
+	group_cols = ["emp", "no_doc", "data_lancto"]
+	model_flag_cols = [flag_col for flag_col, _ in DEGREE_FLAG_PAIRS if flag_col in out.columns]
+
+	if model_flag_cols:
+		for col in model_flag_cols:
+			out[col] = pd.to_numeric(out[col], errors="coerce").fillna(0).astype("int8")
+		case_votes = (
+			out.groupby(group_cols, dropna=False)[model_flag_cols]
+			.max()
+			.sum(axis=1)
+			.rename("__case_model_votes")
+			.reset_index()
+		)
+		out = out.merge(case_votes, on=group_cols, how="left", validate="many_to_one")
+	else:
+		out["__case_model_votes"] = 0
+
+	if "id" in out.columns:
+		out["__id_sort"] = out["id"].astype(str)
+	else:
+		out["__id_sort"] = out.index.astype(str)
+	out = out.sort_values(
+		by=["__case_model_votes", "data_lancto", "__id_sort"],
+		ascending=[False, True, True],
+		kind="stable",
+	).drop(columns=["__case_model_votes", "__id_sort"], errors="ignore")
+	return out.reset_index(drop=True)
 
 
 def _collect_signal_ids(*frames: pd.DataFrame) -> set[str]:
@@ -952,7 +979,7 @@ def _save_csv_brl(df: pd.DataFrame, path: Path) -> None:
 	float_cols = [
 		col
 		for col in csv_df.columns
-		if col not in integer_cols + ["emp", "no_doc", "tipo_doc", "no_conta_5d", "area_depto", "data_lancto"]
+		if col not in integer_cols + ["id", "emp", "no_doc", "tipo_doc", "no_conta_5d", "area_depto", "data_lancto"]
 	]
 	high_precision_cols = {
 		col

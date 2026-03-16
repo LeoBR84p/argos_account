@@ -1,0 +1,74 @@
+{
+  "generated_at": "2026-03-16T00:32:44",
+  "timestamp": "20260316_003211",
+  "analysis_mode": "single_model",
+  "selected_model": "kdeadaptive",
+  "painel_score_path": "C:\\projetos\\contabil\\input\\processed\\painel_score.parquet",
+  "n_records_scored": 2509267,
+  "method": "ratio_of_percentiles_mad_detection",
+  "method_description": "Razao entre percentis consecutivos (95%-100%, resolucao 0.01%). Salto detectado onde ratio > median + k*MAD. Tres candidatos: k=7 (conservador), k=5 (central), k=3 (agressivo).",
+  "method_limitations": "Erro esperado de 16-100% em dados sinteticos. Ponto de partida para analise humana, nao determinacao automatica.",
+  "prefilter": {
+    "enabled": false,
+    "top_fraction": 1.0,
+    "full_models": [
+      "kdeadaptive"
+    ],
+    "candidate_models": [],
+    "candidate_count": 2509267,
+    "candidate_fraction": 1.0,
+    "candidate_mode": "full",
+    "reason": "single_model_no_prefilter"
+  },
+  "models": {
+    "kdeadaptive": {
+      "contamination_current": 0.0025,
+      "score_source": "_build_score_groups(painel_score) com normalizacao por threshold de faixa n_train",
+      "score_signal": "normalizado: maior = mais anomalo",
+      "scores_stats": {
+        "n": 2509267,
+        "min": 0.0038298359664026738,
+        "max": 3764147.8278532336,
+        "p50": 0.06339747728496198,
+        "p95": 1.312325544349139,
+        "p99": 3.1731889113545213,
+        "p99_5": 7.336377126930229,
+        "p99_75": 7.336377126930229,
+        "p99_9": 127.73793866947017
+      },
+      "ratio_stats": {
+        "median": 0.9999999999684857,
+        "mad": 4.4686254696557626e-11,
+        "percentiles_analyzed": [
+          95.0,
+          99.99000000000255
+        ]
+      },
+      "candidates": {
+        "conservador": {
+          "contamination_suggested": 0.0341,
+          "k_mad": 7,
+          "threshold_ratio": 1.0000000006684857,
+          "elbow_percentile": 96.59,
+          "fallback_used": false
+        },
+        "central": {
+          "contamination_suggested": 0.0341,
+          "k_mad": 5,
+          "threshold_ratio": 1.0000000004684857,
+          "elbow_percentile": 96.59,
+          "fallback_used": false
+        },
+        "agressivo": {
+          "contamination_suggested": 0.0341,
+          "k_mad": 3,
+          "threshold_ratio": 1.0000000002684857,
+          "elbow_percentile": 96.59,
+          "fallback_used": false
+        }
+      },
+      "copod_proxy": false,
+      "requires_retrain_if_changed": true
+    }
+  }
+}

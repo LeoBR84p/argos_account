@@ -4,6 +4,7 @@ import argparse
 import json
 import os
 import re
+import sys
 from dataclasses import dataclass
 from datetime import datetime
 from html import escape
@@ -12,6 +13,11 @@ from typing import Any
 
 import boto3
 import pandas as pd
+from botocore.exceptions import ProxyConnectionError
+import proxy as proxy_helper
+from tqdm import tqdm
+
+from helpers import get_general_logger, log_execution_event
 
 from paths import ANALYZE_DIR, AWS_KEY_PATH, OUTPUT_DIR, PANEL_SCORE_PATH, RAW_LEDGER_PATH
 
@@ -31,141 +37,232 @@ class LLMOutput:
 
 
 def main() -> None:
+    logger = get_general_logger(__file__)
+    total_steps = 7
+
+    def _log_step(step_idx: int, step_name: str, step_start: datetime, result: str) -> None:
+        log_execution_event(
+            logger,
+            executed_file=__file__,
+            process_step=f"{step_idx}/{total_steps} - {step_name}",
+            start_time=step_start,
+            end_time=datetime.now(),
+            result=result,
+        )
+
     args = parse_args()
 
-    csv_path = _resolve_input_csv_path(args.csv)
-    if not csv_path.exists():
-        raise FileNotFoundError(f"CSV nao encontrado: {csv_path}")
+    with tqdm(total=total_steps, desc="Pipeline Analyze IA", unit="etapa") as pbar:
+        step_start = datetime.now()
+        csv_path = _resolve_input_csv_path(args.csv)
+        if not csv_path.exists():
+            raise FileNotFoundError(f"CSV nao encontrado: {csv_path}")
 
-    parquet_path = _make_input_parquet_path(csv_path, args.parquet)
-    if not parquet_path.exists():
-        raise FileNotFoundError(f"Parquet nao encontrado: {parquet_path}")
+        parquet_path = _make_input_parquet_path(csv_path, args.parquet)
+        if not parquet_path.exists():
+            raise FileNotFoundError(f"Parquet nao encontrado: {parquet_path}")
 
-    output_html, output_csv, output_parquet = _resolve_output_paths(csv_path, args.output_stem)
+        output_html, output_csv, output_parquet = _resolve_output_paths(csv_path, args.output_stem)
+        _log_step(1, "resolver caminhos", step_start, f"csv={csv_path.name}; parquet={parquet_path.name}")
+        pbar.update(1)
 
-    input_df = _load_input_csv(csv_path)
-    analysis_df = _load_analysis_parquet(parquet_path)
+        step_start = datetime.now()
+        input_df = _load_input_csv(csv_path)
+        analysis_df = _load_analysis_parquet(parquet_path)
+        _log_step(2, "carregar csv e parquet", step_start, f"csv_rows={len(input_df)}; parquet_rows={len(analysis_df)}")
+        pbar.update(1)
 
-    matched = analysis_df.merge(
-        input_df[["csv_row", "emp_key", "no_doc_key", "data_lancto_key"]],
-        on=["emp_key", "no_doc_key", "data_lancto_key"],
-        how="inner",
-    )
+        step_start = datetime.now()
+        matched = analysis_df.merge(
+            input_df[["csv_row", "emp_key", "no_doc_key", "data_lancto_key"]],
+            on=["emp_key", "no_doc_key", "data_lancto_key"],
+            how="inner",
+        )
+        if args.limit is not None and args.limit > 0:
+            matched = matched.head(args.limit).copy()
+        _log_step(3, "filtrar registros alvo", step_start, f"matched_rows={len(matched)}")
+        pbar.update(1)
 
-    if args.limit is not None and args.limit > 0:
-        matched = matched.head(args.limit).copy()
+        if matched.empty:
+            step_start = datetime.now()
+            html = _render_html([], csv_path.name, parquet_path.name)
+            _save_outputs(
+                html=html,
+                rows=[],
+                html_path=output_html,
+                csv_path=output_csv,
+                parquet_path=output_parquet,
+            )
+            _log_step(4, "persistir saida vazia", step_start, "sem_registros")
+            pbar.update(4)
+            print(f"Nenhum registro encontrado para as chaves do CSV.")
+            print(f"HTML: {output_html}")
+            print(f"CSV: {output_csv}")
+            print(f"Parquet: {output_parquet}")
+            return
 
-    if matched.empty:
-        html = _render_html([], csv_path.name, parquet_path.name)
+        step_start = datetime.now()
+        target_keys = matched[["emp_key", "no_doc_key", "data_lancto_key"]].drop_duplicates().copy()
+        painel_subset = _load_painel_score_subset(target_keys)
+        matched = _attach_ids(matched, painel_subset)
+
+        ledger_subset = _load_ledger_by_ids(matched["id"])
+        enriched = matched.merge(ledger_subset, on="id", how="left", suffixes=("", "_ledger"))
+        if "mont_mi_ledger" in enriched.columns:
+            enriched["mont_mi_original"] = enriched["mont_mi_ledger"]
+        else:
+            enriched["mont_mi_original"] = enriched["mont_mi"]
+        _log_step(4, "enriquecer com ids e ledger", step_start, f"enriched_rows={len(enriched)}")
+        pbar.update(1)
+
+        step_start = datetime.now()
+        bedrock_client = None
+        if not args.dry_run:
+            _ensure_proxy_configured_for_bedrock()
+            token_file = Path(args.aws_token_file) if args.aws_token_file else AWS_KEY_PATH
+            _prepare_token(token_file)
+            bedrock_client = _build_bedrock_client(args.region)
+            mode_result = f"llm_on; model_id={args.model_id}; region={args.region}"
+        else:
+            mode_result = "dry_run"
+        _log_step(5, "preparar acesso llm", step_start, mode_result)
+        pbar.update(1)
+
+        step_start = datetime.now()
+        rows: list[dict[str, Any]] = []
+        llm_ok_count = 0
+        llm_error_count = 0
+        first_non_proxy_error_logged = False
+        group_cols = ["emp", "no_doc", "data_lancto"]
+        grouped_records = list(enriched.groupby(group_cols, dropna=False, sort=False))
+        total_groups = len(grouped_records)
+
+        for (emp_key, no_doc_key, data_key), group_df in tqdm(
+            grouped_records,
+            total=total_groups,
+            desc="Gerando explicacoes IA (por grupo)",
+            unit="grupo",
+        ):
+            group_items: list[dict[str, Any]] = []
+            models_union: set[str] = set()
+            data_lancto_fmt = ""
+
+            for row_dict in group_df.to_dict(orient="records"):
+                row_s = pd.Series(row_dict)
+                modelos = _extract_signaled_models(row_s)
+                models_union.update(modelos)
+
+                data_lancto_ts = pd.to_datetime(pd.Series([row_s.get("data_lancto")]), errors="coerce").iloc[0]
+                if not data_lancto_fmt and pd.notna(data_lancto_ts):
+                    data_lancto_fmt = data_lancto_ts.strftime("%d/%m/%Y")
+
+                group_items.append(
+                    {
+                        "area_depto": row_s.get("area_depto"),
+                        "id": row_s.get("id"),
+                        "no_conta": row_s.get("no_conta"),
+                        "conta_contr": row_s.get("conta_contr"),
+                        "mont_mi": _safe_float(row_s.get("mont_mi_original")),
+                        "n_modelos_sinalizado": len(modelos),
+                        "modelos_detectaram": modelos,
+                        "media": _safe_float(row_s.get("avg")),
+                        "mediana": _safe_float(row_s.get("median")),
+                        "lower_bound": _safe_float(row_s.get("lower_bound")),
+                        "upper_bound": _safe_float(row_s.get("upper_bound")),
+                        "features_context": _extract_feature_context(row_s),
+                    }
+                )
+
+            llm_payload = {
+                "emp": emp_key,
+                "no_doc": no_doc_key,
+                "data_lancto": data_lancto_fmt,
+                "n_registros_grupo": int(len(group_items)),
+                "n_modelos_sinalizado": int(len(models_union)),
+                "modelos_detectaram": sorted(models_union),
+                "registros_grupo": group_items,
+            }
+
+            if args.dry_run:
+                llm = LLMOutput(
+                    motivo="DRY-RUN: sem chamada LLM. Validacao estrutural concluida.",
+                    confianca=None,
+                    bruto="",
+                )
+                llm_ok_count += 1
+            else:
+                llm = _call_llm_reason(
+                    bedrock_client,
+                    model_id=args.model_id,
+                    record_payload=llm_payload,
+                )
+                if llm.bruto.startswith("LLM_ERROR:"):
+                    llm_error_count += 1
+                    if not first_non_proxy_error_logged:
+                        print("Aviso: falha nao-proxy na LLM detectada; mantendo envio 1 a 1 por grupo.")
+                        print(f"Detalhe da falha LLM: {llm.bruto[:500]}")
+                        first_non_proxy_error_logged = True
+                else:
+                    llm_ok_count += 1
+
+            for row_dict in group_df.to_dict(orient="records"):
+                row_s = pd.Series(row_dict)
+                modelos = _extract_signaled_models(row_s)
+                row_data_lancto_fmt = ""
+                row_data_lancto_ts = pd.to_datetime(pd.Series([row_s.get("data_lancto")]), errors="coerce").iloc[0]
+                if pd.notna(row_data_lancto_ts):
+                    row_data_lancto_fmt = row_data_lancto_ts.strftime("%d/%m/%Y")
+
+                rows.append(
+                    {
+                        "csv_row": int(pd.to_numeric(pd.Series([row_s.get("csv_row")]), errors="coerce").fillna(0).iloc[0]),
+                        "emp": row_s.get("emp"),
+                        "no_doc": row_s.get("no_doc"),
+                        "data_lancto_fmt": row_data_lancto_fmt,
+                        "area_depto": row_s.get("area_depto"),
+                        "id": row_s.get("id", ""),
+                        "no_conta": row_s.get("no_conta", ""),
+                        "conta_contr": row_s.get("conta_contr", ""),
+                        "mont_mi_original": _safe_float(row_s.get("mont_mi_original")),
+                        "mont_mi_original_fmt": _format_brl(row_s.get("mont_mi_original"), decimals=2),
+                        "n_modelos_sinalizado": len(modelos),
+                        "modelos_detectaram": modelos,
+                        "avg": _safe_float(row_s.get("avg")),
+                        "median": _safe_float(row_s.get("median")),
+                        "lower_bound": _safe_float(row_s.get("lower_bound")),
+                        "upper_bound": _safe_float(row_s.get("upper_bound")),
+                        "avg_fmt": _format_brl(row_s.get("avg"), decimals=2),
+                        "median_fmt": _format_brl(row_s.get("median"), decimals=2),
+                        "lower_bound_fmt": _format_brl(row_s.get("lower_bound"), decimals=2),
+                        "upper_bound_fmt": _format_brl(row_s.get("upper_bound"), decimals=2),
+                        "features_context": _extract_feature_context(row_s),
+                        "motivo_atipicidade": llm.motivo,
+                        "confianca_ia": llm.confianca,
+                        "llm_bruto": llm.bruto,
+                    }
+                )
+        _log_step(
+            6,
+            "gerar explicacoes llm",
+            step_start,
+            (
+                f"rows_processadas={len(rows)}; grupos_processados={total_groups}; "
+                f"envios_llm_ok={llm_ok_count}; envios_llm_fallback_non_proxy={llm_error_count}"
+            ),
+        )
+        pbar.update(1)
+
+        step_start = datetime.now()
+        html = _render_html(rows, csv_path.name, parquet_path.name)
         _save_outputs(
             html=html,
-            rows=[],
+            rows=rows,
             html_path=output_html,
             csv_path=output_csv,
             parquet_path=output_parquet,
         )
-        print(f"Nenhum registro encontrado para as chaves do CSV.")
-        print(f"HTML: {output_html}")
-        print(f"CSV: {output_csv}")
-        print(f"Parquet: {output_parquet}")
-        return
-
-    target_keys = matched[["emp_key", "no_doc_key", "data_lancto_key"]].drop_duplicates().copy()
-    painel_subset = _load_painel_score_subset(target_keys)
-    matched = _attach_ids(matched, painel_subset)
-
-    ledger_subset = _load_ledger_by_ids(matched["id"])
-    enriched = matched.merge(ledger_subset, on="id", how="left", suffixes=("", "_ledger"))
-
-    if "mont_mi_ledger" in enriched.columns:
-        enriched["mont_mi_original"] = enriched["mont_mi_ledger"]
-    else:
-        enriched["mont_mi_original"] = enriched["mont_mi"]
-
-    bedrock_client = None
-    if not args.dry_run:
-        token_file = Path(args.aws_token_file) if args.aws_token_file else AWS_KEY_PATH
-        _prepare_token(token_file)
-        bedrock_client = _build_bedrock_client(args.region)
-
-    rows: list[dict[str, Any]] = []
-    for row_dict in enriched.to_dict(orient="records"):
-        row_s = pd.Series(row_dict)
-        modelos = _extract_signaled_models(row_s)
-
-        data_lancto_fmt = ""
-        data_lancto_ts = pd.to_datetime(pd.Series([row_s.get("data_lancto")]), errors="coerce").iloc[0]
-        if pd.notna(data_lancto_ts):
-            data_lancto_fmt = data_lancto_ts.strftime("%d/%m/%Y")
-
-        llm_payload = {
-            "emp": row_s.get("emp"),
-            "no_doc": row_s.get("no_doc"),
-            "data_lancto": data_lancto_fmt,
-            "unidade": row_s.get("area_depto"),
-            "id": row_s.get("id"),
-            "no_conta": row_s.get("no_conta"),
-            "conta_contr": row_s.get("conta_contr"),
-            "mont_mi": _safe_float(row_s.get("mont_mi_original")),
-            "n_modelos_sinalizado": len(modelos),
-            "modelos_detectaram": modelos,
-            "media": _safe_float(row_s.get("avg")),
-            "mediana": _safe_float(row_s.get("median")),
-            "lower_bound": _safe_float(row_s.get("lower_bound")),
-            "upper_bound": _safe_float(row_s.get("upper_bound")),
-            "features_context": _extract_feature_context(row_s),
-        }
-
-        if args.dry_run:
-            llm = LLMOutput(
-                motivo="DRY-RUN: sem chamada LLM. Validacao estrutural concluida.",
-                confianca=None,
-                bruto="",
-            )
-        else:
-            llm = _call_llm_reason(
-                bedrock_client,
-                model_id=args.model_id,
-                record_payload=llm_payload,
-            )
-
-        rows.append(
-            {
-                "csv_row": int(pd.to_numeric(pd.Series([row_s.get("csv_row")]), errors="coerce").fillna(0).iloc[0]),
-                "emp": row_s.get("emp"),
-                "no_doc": row_s.get("no_doc"),
-                "data_lancto_fmt": data_lancto_fmt,
-                "area_depto": row_s.get("area_depto"),
-                "id": row_s.get("id", ""),
-                "no_conta": row_s.get("no_conta", ""),
-                "conta_contr": row_s.get("conta_contr", ""),
-                "mont_mi_original": _safe_float(row_s.get("mont_mi_original")),
-                "mont_mi_original_fmt": _format_brl(row_s.get("mont_mi_original"), decimals=2),
-                "n_modelos_sinalizado": len(modelos),
-                "modelos_detectaram": modelos,
-                "avg": _safe_float(row_s.get("avg")),
-                "median": _safe_float(row_s.get("median")),
-                "lower_bound": _safe_float(row_s.get("lower_bound")),
-                "upper_bound": _safe_float(row_s.get("upper_bound")),
-                "avg_fmt": _format_brl(row_s.get("avg"), decimals=2),
-                "median_fmt": _format_brl(row_s.get("median"), decimals=2),
-                "lower_bound_fmt": _format_brl(row_s.get("lower_bound"), decimals=2),
-                "upper_bound_fmt": _format_brl(row_s.get("upper_bound"), decimals=2),
-                "features_context": llm_payload["features_context"],
-                "motivo_atipicidade": llm.motivo,
-                "confianca_ia": llm.confianca,
-                "llm_bruto": llm.bruto,
-            }
-        )
-
-    html = _render_html(rows, csv_path.name, parquet_path.name)
-    _save_outputs(
-        html=html,
-        rows=rows,
-        html_path=output_html,
-        csv_path=output_csv,
-        parquet_path=output_parquet,
-    )
+        _log_step(7, "persistir saidas", step_start, f"rows={len(rows)}; html={output_html.name}")
+        pbar.update(1)
 
     print(f"HTML: {output_html}")
     print(f"CSV: {output_csv}")
@@ -552,13 +649,29 @@ def _call_llm_reason(bedrock_client: Any, *, model_id: str, record_payload: dict
         }
     ]
 
-    response = bedrock_client.converse(
-        modelId=model_id,
-        messages=messages,
-        inferenceConfig={"temperature": 0.1, "topP": 0.9, "maxTokens": 500},
-    )
-    raw_text = _extract_text_from_bedrock_response(response)
-    return _parse_llm_json(raw_text)
+    try:
+        response = bedrock_client.converse(
+            modelId=model_id,
+            messages=messages,
+            inferenceConfig={"temperature": 0.1, "topP": 0.9, "maxTokens": 500},
+        )
+        raw_text = _extract_text_from_bedrock_response(response)
+        return _parse_llm_json(raw_text)
+    except ProxyConnectionError as exc:
+        raise RuntimeError(
+            "Falha de conexao com proxy durante chamada LLM. "
+            "Verifique credenciais/formato de usuario do proxy e conectividade de tunel HTTPS. "
+            f"Detalhe: {exc}"
+        ) from exc
+    except Exception as exc:
+        err_name = type(exc).__name__
+        err_text = str(exc).strip()
+        motivo = (
+            "LLM indisponivel (falha de conexao/rede). "
+            "Analise manteve campos deterministas; motivo IA em fallback."
+        )
+        bruto = f"LLM_ERROR: {err_name}: {err_text}"[:2000]
+        return LLMOutput(motivo=motivo, confianca=None, bruto=bruto)
 
 
 def _prepare_token(token_file: Path | None) -> None:
@@ -579,6 +692,39 @@ def _prepare_token(token_file: Path | None) -> None:
 
 def _build_bedrock_client(region: str) -> Any:
     return boto3.client("bedrock-runtime", region_name=region)
+
+
+def _ensure_proxy_configured_for_bedrock() -> None:
+    proxy_keys = ["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy", "ALL_PROXY", "all_proxy"]
+    proxy_values = [str(os.getenv(key, "")).strip() for key in proxy_keys]
+    proxy_values = [value for value in proxy_values if value]
+
+    def _looks_loopback_proxy(url: str) -> bool:
+        value = url.lower()
+        return "127.0.0.1" in value or "localhost" in value or "0.0.0.0" in value
+
+    has_non_loopback_proxy = any(not _looks_loopback_proxy(value) for value in proxy_values)
+    if has_non_loopback_proxy:
+        return
+
+    if proxy_values:
+        print("Proxy atual aponta para loopback/localhost; solicitando configuracao valida para Bedrock.")
+
+    env_user = os.getenv("PROXY_USER", "").strip()
+    env_pass = os.getenv("PROXY_PASSWORD", "").strip()
+    if env_user and env_pass:
+        proxy_url = proxy_helper.configure_proxy(user_id=env_user, password=env_pass)
+        print(f"Proxy configurado automaticamente via PROXY_USER/PROXY_PASSWORD: {proxy_helper._mask_proxy_url(proxy_url)}")
+        return
+
+    if not sys.stdin.isatty():
+        raise RuntimeError(
+            "Proxy nao configurado e execucao nao-interativa detectada. "
+            "Defina HTTP_PROXY/HTTPS_PROXY ou PROXY_USER/PROXY_PASSWORD."
+        )
+
+    print("Proxy nao detectado. Iniciando configuracao interativa via proxy.py...")
+    proxy_helper.configure_proxy_interactive()
 
 
 def _make_input_parquet_path(csv_path: Path, explicit_parquet: str | None) -> Path:
@@ -688,6 +834,7 @@ def _to_export_dataframe(records_out: list[dict[str, Any]]) -> pd.DataFrame:
                 "modelos_detectaram",
                 "motivo_atipicidade",
                 "confianca_ia",
+                "llm_bruto",
                 "features_context_json",
             ]
         )
@@ -711,6 +858,7 @@ def _to_export_dataframe(records_out: list[dict[str, Any]]) -> pd.DataFrame:
     out["modelos_detectaram"] = df["modelos_detectaram"].apply(lambda x: ", ".join(x) if isinstance(x, list) else "")
     out["motivo_atipicidade"] = df["motivo_atipicidade"].astype("string")
     out["confianca_ia"] = pd.to_numeric(df["confianca_ia"], errors="coerce")
+    out["llm_bruto"] = df["llm_bruto"].astype("string")
     out["features_context_json"] = df["features_context"].apply(lambda d: json.dumps(d, ensure_ascii=False, default=str))
     return out
 

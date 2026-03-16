@@ -1,4 +1,5 @@
 ﻿import sys
+import tempfile
 import unittest
 from pathlib import Path
 from typing import Any
@@ -86,6 +87,22 @@ class TestEnsembler(unittest.TestCase):
         df2 = pd.DataFrame({"id": ["2", "3"]})
         out = ensembler._collect_signal_ids(df1, df2, pd.DataFrame(columns=["id"]), pd.DataFrame())
         self.assertEqual(out, {"1", "2", "3"})
+
+    def test_sort_consolidated_output_by_case_model_votes_then_date_id(self):
+        """Verifica ordenacao por votos de modelos por caso (desc), depois data e id (asc)."""
+        df = pd.DataFrame(
+            {
+                "id": ["2", "1", "4", "3"],
+                "emp": ["E1", "E1", "E2", "E2"],
+                "no_doc": ["D1", "D1", "D2", "D2"],
+                "data_lancto": pd.to_datetime(["2024-01-02", "2024-01-01", "2024-01-01", "2024-01-01"]),
+                "atipico_iqr": [1, 1, 1, 1],
+                "atipico_isoforest": [1, 1, 0, 0],
+                "atipico_lof": [0, 0, 1, 1],
+            }
+        )
+        out = ensembler._sort_consolidated_output(df)
+        self.assertEqual(out["id"].tolist(), ["1", "3", "4", "2"])
 
     def test_build_iqr_features(self):
         """Verifica construcao de features IQR para casos vazio e valido."""
@@ -357,6 +374,30 @@ class TestEnsembler(unittest.TestCase):
         self.assertEqual(ensembler._format_brl_number(0), "0,00")
         self.assertEqual(ensembler._format_brl_number(0.1234567, decimals=6), "0,123457")
         self.assertEqual(ensembler._format_brl_number(float("nan")), "")
+
+    def test_save_csv_brl_preserves_id_as_categorical(self):
+        """Verifica que id permanece textual (ex.: com zeros a esquerda) e nao recebe formatacao numerica BRL."""
+        df = pd.DataFrame(
+            {
+                "id": ["000123"],
+                "emp": ["E1"],
+                "no_doc": ["D1"],
+                "tipo_doc": ["NF"],
+                "no_conta_5d": ["12345"],
+                "area_depto": ["FIN"],
+                "data_lancto": [pd.Timestamp("2024-01-01")],
+                "mont_mi": [1234.5],
+                "signal": [1],
+            }
+        )
+        with tempfile.TemporaryDirectory() as tmpdir:
+            csv_path = Path(tmpdir) / "out.csv"
+            ensembler._save_csv_brl(df, csv_path)
+            csv_text = csv_path.read_text(encoding="utf-8")
+
+        self.assertIn("id;", csv_text)
+        self.assertIn("000123;", csv_text)
+        self.assertNotIn("123,00", csv_text)
 
 
 if __name__ == "__main__":
