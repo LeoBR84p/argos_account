@@ -95,6 +95,9 @@ def read_sqlite(
 
     db_path = Path(INPUT_DIR) / db_name
 
+    if not db_path.exists():
+        raise FileNotFoundError(f"SQLite nao encontrado: {db_path}")
+
     conn = sqlite3.connect(db_path)
 
     def regexp(pattern, string, occurence):
@@ -107,6 +110,19 @@ def read_sqlite(
             return 'None'
 
     conn.create_function("REGEXP", 3, regexp)
+
+    # Valida a fonte para falhar com mensagem explicita quando o SQLite estiver vazio
+    # ou sem a view esperada.
+    obj_exists = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE name = ? AND type IN ('table', 'view') LIMIT 1",
+        ("lanctos_with_area_and_nature",),
+    ).fetchone()
+    if obj_exists is None:
+        conn.close()
+        raise RuntimeError(
+            "Fonte SQLite invalida: tabela/view 'lanctos_with_area_and_nature' nao encontrada. "
+            f"Verifique o arquivo de entrada: {db_path}"
+        )
 
     # Descobre as colunas disponíveis sem trazer dados para memória
     all_cols = pd.read_sql_query("SELECT * FROM lanctos_with_area_and_nature LIMIT 0", conn).columns.tolist()

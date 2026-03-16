@@ -21,7 +21,7 @@ from helpers import get_general_logger, log_execution_event
 
 from paths import ANALYZE_DIR, AWS_KEY_PATH, OUTPUT_DIR, PANEL_SCORE_PATH, RAW_LEDGER_PATH
 
-DEFAULT_MODEL_ID = "qwen.qwen3-next-80b-a3b"
+DEFAULT_MODEL_ID = "mistral.mistral-large-3-675b-instruct"
 DEFAULT_REGION = "sa-east-1"
 
 THIS_FILE = Path(__file__).resolve()
@@ -105,6 +105,7 @@ def main() -> None:
         target_keys = matched[["emp_key", "no_doc_key", "data_lancto_key"]].drop_duplicates().copy()
         painel_subset = _load_painel_score_subset(target_keys)
         matched = _attach_ids(matched, painel_subset)
+        matched["id"] = matched["id"].apply(_canonical_doc_number)
 
         ledger_subset = _load_ledger_by_ids(matched["id"])
         enriched = matched.merge(ledger_subset, on="id", how="left", suffixes=("", "_ledger"))
@@ -117,12 +118,14 @@ def main() -> None:
 
         step_start = datetime.now()
         bedrock_client = None
+        inference_profile_id = (args.inference_profile_id or os.getenv("AWS_BEDROCK_INFERENCE_PROFILE_ID", "").strip()) or None
         if not args.dry_run:
             _ensure_proxy_configured_for_bedrock()
             token_file = Path(args.aws_token_file) if args.aws_token_file else AWS_KEY_PATH
             _prepare_token(token_file)
             bedrock_client = _build_bedrock_client(args.region)
-            mode_result = f"llm_on; model_id={args.model_id}; region={args.region}"
+            invoke_target = inference_profile_id or args.model_id
+            mode_result = f"llm_on; invoke_target={invoke_target}; region={args.region}"
         else:
             mode_result = "dry_run"
         _log_step(5, "preparar acesso llm", step_start, mode_result)
@@ -156,22 +159,16 @@ def main() -> None:
                 if not data_lancto_fmt and pd.notna(data_lancto_ts):
                     data_lancto_fmt = data_lancto_ts.strftime("%d/%m/%Y")
 
-                group_items.append(
-                    {
-                        "area_depto": row_s.get("area_depto"),
-                        "id": row_s.get("id"),
-                        "no_conta": row_s.get("no_conta"),
-                        "conta_contr": row_s.get("conta_contr"),
-                        "mont_mi": _safe_float(row_s.get("mont_mi_original")),
-                        "n_modelos_sinalizado": len(modelos),
-                        "modelos_detectaram": modelos,
-                        "media": _safe_float(row_s.get("avg")),
-                        "mediana": _safe_float(row_s.get("median")),
-                        "lower_bound": _safe_float(row_s.get("lower_bound")),
-                        "upper_bound": _safe_float(row_s.get("upper_bound")),
-                        "features_context": _extract_feature_context(row_s),
-                    }
-                )
+                item_payload = {
+                    "area_depto": row_s.get("area_depto"),
+                    "id": _canonical_doc_number(row_s.get("id")),
+                    "no_conta": _canonical_doc_number(row_s.get("no_conta")),
+                    "conta_contr": _canonical_doc_number(row_s.get("conta_contr")),
+                    "mont_mi": _round_2(row_s.get("mont_mi_original")),
+                    "n_modelos_sinalizado": len(modelos),
+                    "features_context": _extract_feature_context(row_s),
+                }
+                group_items.append(_prune_empty_dict(item_payload))
 
             llm_payload = {
                 "emp": emp_key,
@@ -182,6 +179,7 @@ def main() -> None:
                 "modelos_detectaram": sorted(models_union),
                 "registros_grupo": group_items,
             }
+            llm_payload = _prune_empty_dict(llm_payload)
 
             if args.dry_run:
                 llm = LLMOutput(
@@ -194,6 +192,7 @@ def main() -> None:
                 llm = _call_llm_reason(
                     bedrock_client,
                     model_id=args.model_id,
+                    inference_profile_id=inference_profile_id,
                     record_payload=llm_payload,
                 )
                 if llm.bruto.startswith("LLM_ERROR:"):
@@ -207,7 +206,6 @@ def main() -> None:
 
             for row_dict in group_df.to_dict(orient="records"):
                 row_s = pd.Series(row_dict)
-                modelos = _extract_signaled_models(row_s)
                 row_data_lancto_fmt = ""
                 row_data_lancto_ts = pd.to_datetime(pd.Series([row_s.get("data_lancto")]), errors="coerce").iloc[0]
                 if pd.notna(row_data_lancto_ts):
@@ -220,13 +218,13 @@ def main() -> None:
                         "no_doc": row_s.get("no_doc"),
                         "data_lancto_fmt": row_data_lancto_fmt,
                         "area_depto": row_s.get("area_depto"),
-                        "id": row_s.get("id", ""),
-                        "no_conta": row_s.get("no_conta", ""),
-                        "conta_contr": row_s.get("conta_contr", ""),
+                        "id": _canonical_doc_number(row_s.get("id", "")),
+                        "no_conta": _canonical_doc_number(row_s.get("no_conta", "")),
+                        "conta_contr": _canonical_doc_number(row_s.get("conta_contr", "")),
                         "mont_mi_original": _safe_float(row_s.get("mont_mi_original")),
                         "mont_mi_original_fmt": _format_brl(row_s.get("mont_mi_original"), decimals=2),
-                        "n_modelos_sinalizado": len(modelos),
-                        "modelos_detectaram": modelos,
+                        "n_modelos_sinalizado": len(models_union),
+                        "modelos_detectaram": sorted(models_union),
                         "avg": _safe_float(row_s.get("avg")),
                         "median": _safe_float(row_s.get("median")),
                         "lower_bound": _safe_float(row_s.get("lower_bound")),
@@ -288,7 +286,24 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--parquet", default=None, help="Caminho opcional para analise_[period].parquet")
     parser.add_argument("--output-stem", default=None, help="Prefixo opcional para os arquivos de saida")
     parser.add_argument("--model-id", default=DEFAULT_MODEL_ID, help=f"Model ID Bedrock (padrao: {DEFAULT_MODEL_ID})")
-    parser.add_argument("--region", default=DEFAULT_REGION, help=f"Regiao AWS (padrao: {DEFAULT_REGION})")
+    parser.add_argument(
+        "--inference-profile-id",
+        default=None,
+        help=(
+            "ID ou ARN de Inference Profile Bedrock. "
+            "Necessario para modelos sem on-demand throughput (ex.: Claude Sonnet 4.6). "
+            "Nao necessario para Mistral Large 3. "
+            "Se omitido, usa AWS_BEDROCK_INFERENCE_PROFILE_ID quando definido."
+        ),
+    )
+    parser.add_argument(
+        "--region",
+        default=DEFAULT_REGION,
+        help=(
+            f"Regiao AWS (padrao: {DEFAULT_REGION}). "
+            "Para Mistral Large 3, use regiao com In-Region habilitado (ex.: sa-east-1)."
+        ),
+    )
     parser.add_argument(
         "--aws-token-file",
         default=None,
@@ -350,6 +365,67 @@ def _parse_brl_number(value: Any) -> float | None:
         return float(cleaned)
     except ValueError:
         return None
+
+
+def _canonical_doc_number(value: Any) -> str:
+    if value is None:
+        return ""
+    text = str(value).strip()
+    if not text:
+        return ""
+    if re.fullmatch(r"[-+]?\d+(\.0+)?", text):
+        text = re.sub(r"\.0+$", "", text)
+    return text
+
+
+def _round_2(value: Any) -> float | int | None:
+    num = _safe_float(value)
+    if num is None:
+        return None
+    rounded = round(num, 2)
+    if abs(rounded) < 1e-12:
+        return None
+    if float(rounded).is_integer():
+        return int(rounded)
+    return float(rounded)
+
+
+def _normalize_prompt_value(value: Any) -> Any:
+    if value is None:
+        return None
+
+    if isinstance(value, str):
+        stripped = value.strip()
+        if not stripped:
+            return None
+        num = _parse_brl_number(stripped)
+        if num is not None:
+            return _round_2(num)
+        return stripped
+
+    if isinstance(value, (int, float)):
+        return _round_2(value)
+
+    return value
+
+
+def _prune_empty_dict(payload: dict[str, Any]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for key, value in payload.items():
+        if value is None:
+            continue
+        if isinstance(value, str) and not value.strip():
+            continue
+        if isinstance(value, list) and not value:
+            continue
+        if isinstance(value, dict):
+            cleaned = _prune_empty_dict(value)
+            if not cleaned:
+                continue
+            out[key] = cleaned
+            continue
+        out[key] = value
+    return out
 
 
 def _format_brl(value: Any, decimals: int = 2) -> str:
@@ -422,7 +498,9 @@ def _load_painel_score_subset(target_keys: pd.DataFrame) -> pd.DataFrame:
     painel["data_lancto_key"] = _norm_date_any(painel["data_lancto"])
 
     key_df = target_keys[["emp_key", "no_doc_key", "data_lancto_key"]].drop_duplicates()
-    return painel.merge(key_df, on=["emp_key", "no_doc_key", "data_lancto_key"], how="inner")
+    out = painel.merge(key_df, on=["emp_key", "no_doc_key", "data_lancto_key"], how="inner")
+    out["id"] = out["id"].apply(_canonical_doc_number)
+    return out
 
 
 def _attach_ids(analysis_df: pd.DataFrame, painel_df: pd.DataFrame) -> pd.DataFrame:
@@ -462,16 +540,21 @@ def _attach_ids(analysis_df: pd.DataFrame, painel_df: pd.DataFrame) -> pd.DataFr
         pick_idx = int(deltas.fillna(float("inf")).idxmin())
         ids.append(cand.loc[pick_idx, "id"])
 
-    working["id"] = ids
+    working["id"] = pd.Series(ids).apply(_canonical_doc_number)
     return working
 
 
 def _load_ledger_by_ids(ids: pd.Series) -> pd.DataFrame:
-    valid_ids = pd.Series(ids.dropna().unique())
+    valid_ids = pd.Series(ids.dropna().unique()).apply(_canonical_doc_number)
+    valid_ids = valid_ids[valid_ids != ""]
     if valid_ids.empty:
         return pd.DataFrame(columns=["id", "no_conta", "conta_contr", "mont_mi"])
 
     ledger = pd.read_parquet(RAW_LEDGER_PATH, columns=["id", "no_conta", "conta_contr", "mont_mi"], engine="pyarrow")
+    ledger = ledger.copy()
+    ledger["id"] = ledger["id"].apply(_canonical_doc_number)
+    ledger["no_conta"] = ledger["no_conta"].apply(_canonical_doc_number)
+    ledger["conta_contr"] = ledger["conta_contr"].apply(_canonical_doc_number)
     ledger = ledger[ledger["id"].isin(valid_ids)].copy()
     return ledger.drop_duplicates(subset=["id"], keep="first")
 
@@ -492,6 +575,7 @@ def _extract_signaled_models(row: pd.Series) -> list[str]:
 
 
 def _extract_feature_context(row: pd.Series) -> dict[str, Any]:
+    categorical_always_keep = {"e_primeiro", "tipo_doc_hot"}
     blacklist = {
         "csv_row",
         "emp",
@@ -513,10 +597,29 @@ def _extract_feature_context(row: pd.Series) -> dict[str, Any]:
             continue
         if col.startswith("atipico_"):
             continue
+
         value = row[col]
+
+        # Keep key categorical flags even when value is zero.
+        if col in categorical_always_keep:
+            if pd.isna(value):
+                out[col] = 0
+                continue
+
+            normalized_keep = _normalize_prompt_value(value)
+            if normalized_keep is None:
+                num = _parse_brl_number(value)
+                out[col] = int(num) if num is not None else 0
+            else:
+                out[col] = normalized_keep
+            continue
+
         if pd.isna(value):
             continue
-        out[col] = value
+        normalized = _normalize_prompt_value(value)
+        if normalized is None:
+            continue
+        out[col] = normalized
     return out
 
 
@@ -529,47 +632,51 @@ def _safe_float(value: Any) -> float | None:
 
 def _models_context_for_prompt() -> str:
     return (
-        "Modelos utilizados (nomes iguais aos enviados em modelos_detectaram):\n"
-        "- iqr: regra robusta de dispersao por intervalo interquartil; procura valores muito fora da faixa esperada.\n"
-        "- isoforest: isolamento por particoes aleatorias; procura pontos raros e facilmente isolaveis no espaco de features.\n"
-        "- lof: densidade local comparada a vizinhos; procura amostras com densidade local anormal.\n"
-        "- autoencoder: reconstrucao neural de padroes usuais; procura alto erro de reconstrucao em comportamento incomum.\n"
-        "- tcnautoencoder: autoencoder temporal convolucional; procura desvios na dinamica/estrutura temporal dos sinais.\n"
-        "- ecod: caudas extremas por distribuicao empirica; procura observacoes em regioes de baixa probabilidade.\n"
-        "- hbos: histogramas por feature; procura bins raros e combinacoes improvaveis entre variaveis.\n"
-        "- copod: deteccao por copulas empiricas e caudas; procura dependencia atipica entre variaveis e extremos multivariados.\n"
-        "- benfordregression: aderencia de frequencias de digitos com regressao; procura padroes numericos inconsistentes com Benford esperado no contexto.\n"
-        "- kdeadaptive: densidade por KDE adaptativo; procura regioes de baixa densidade com threshold calibrado.\n"
-        "- eif: isolation forest estendido (hiperplanos); procura anomalias multivariadas com fronteiras de isolamento mais flexiveis.\n"
-        "- knn: distancia a vizinhos mais proximos; procura pontos distantes de sua vizinhanca natural.\n"
-        "- fastabod: variacao angular entre vizinhos; procura inconsistencias de perspectiva local/geomentria angular.\n"
-        "- mcd: covariancia robusta (minimum covariance determinant); procura alta distancia de Mahalanobis robusta.\n"
-        "- gmm: mistura gaussiana; procura baixa verossimilhanca sob componentes gaussianos ajustados.\n"
+        "Modelos detectores (nomes iguais aos enviados em modelos_detectaram):\n"
+        "- iqr: desvio por faixa interquartil.\n"
+        "- isoforest/eif: isolamento de pontos raros.\n"
+        "- lof/knn: anomalia por vizinhanca e densidade local.\n"
+        "- hbos/ecod/copod/kdeadaptive: baixa densidade, caudas e dependencia incomum.\n"
+        "- gmm: baixa verossimilhanca no padrao gaussiano.\n"
+        "- autoencoder/tcnautoencoder: erro de reconstrucao (padrao geral e temporal).\n"
+        "- benfordregression: padrao numerico inconsistente com Benford.\n"
+        "- fastabod: geometria local angular atipica.\n"
+        "- mcd: distancia robusta de Mahalanobis.\n"
     )
 
 
 def _features_context_for_prompt() -> str:
     return (
-        "Campos e features informados no caso (com significado):\n"
-        "- emp: empresa/codigo da entidade contabilem que o lancamento ocorreu.\n"
-        "- no_doc: numero do documento contabil analisado.\n"
-        "- data_lancto: data do lancamento no formato dd/mm/aaaa.\n"
-        "- unidade: unidade organizacional (area_depto).\n"
-        "- id: identificador tecnico do registro no dataset bruto.\n"
-        "- no_conta: conta contabil detalhada do registro.\n"
-        "- conta_contr: conta de contrapartida associada ao lancamento.\n"
-        "- mont_mi: valor monetario do lancamento para analise.\n"
-        "- n_modelos_sinalizado: quantidade de modelos que marcaram o caso como atipico.\n"
-        "- modelos_detectaram: lista nominal dos modelos que sinalizaram atipicidade.\n"
-        "- media: media historica/esperada no contexto comparativo do caso.\n"
-        "- mediana: mediana historica/esperada no contexto comparativo do caso.\n"
-        "- lower_bound: limite inferior de referencia para faixa esperada.\n"
-        "- upper_bound: limite superior de referencia para faixa esperada.\n"
-        "- features_context: dicionario com features deterministicas adicionais do pipeline (por exemplo, sinais, escalas, variaveis de frequencia e temporalidade).\n"
-        "Interpretacao de features_context:\n"
-        "- as chaves podem variar por registro e por modelo, entao use apenas as presentes no caso;\n"
-        "- nao assuma semantica para chaves ausentes;\n"
-        "- trate os valores como calculos deterministas ja validados no pipeline.\n"
+        "Campos relevantes do caso:\n"
+        "- emp, no_doc, data_lancto, area_depto, id, no_conta, conta_contr, mont_mi.\n"
+        "- n_modelos_sinalizado, modelos_detectaram.\n"
+        "- media, mediana, lower_bound, upper_bound.\n"
+        "- features_context (somente chaves presentes).\n"
+        "Semantica adicional obrigatoria:\n"
+        "- area_depto=AUTO: lancamentos automatizados por sistemas.\n"
+        "- tipo_doc_hot: 0=manual, 1=automatico.\n"
+        "Uso de features_context:\n"
+        "- use apenas chaves presentes;\n"
+        "- nao assuma significado para chaves ausentes;\n"
+        "- valores sao deterministas do pipeline.\n"
+    )
+
+
+def _analysis_heuristics_for_prompt() -> str:
+    return (
+        "Heuristicas de interpretacao (usar somente com evidencia):\n"
+        "1) Inconsistencia manual x automatico:\n"
+        "- area_depto=AUTO com tipo_doc_hot=0 indica incoerencia operacional;\n"
+        "- reforcar com shap_tipo_doc_hot ou shap_tcn_tipo_doc_hot relevantes.\n"
+        "2) Recencia incomum:\n"
+        "- dias_ultimo alto com shap_dias_ultimo ou shap_tcn_dias_ultimo altos indica longa ausencia de ocorrencia.\n"
+        "3) Valor fora do padrao historico:\n"
+        "- mont_mi fora de lower_bound/upper_bound ou distante de media/mediana;\n"
+        "- reforcar com shap_log1p_var_median_3m, shap_mont_mi_z, shap_tcn_log1p_var_median_3m ou shap_tcn_mont_mi_z.\n"
+        "4) Novo padrao:\n"
+        "- e_primeiro=1 com shap_e_primeiro ou shap_tcn_e_primeiro relevantes indica novo tipo de lancamento.\n"
+        "5) Nivel de analise:\n"
+        "- priorize motivo no nivel do grupo no_doc (contexto completo), citando ids quando necessario.\n"
     )
 
 
@@ -581,13 +688,15 @@ def prompts_aws(record: dict[str, Any]) -> tuple[str, str]:
     )
 
     prompt_user = (
-        "Contexto do projeto:\n"
+        "Contexto:\n"
         "- Projeto de identificacao de registros atipicos por modelos estatisticos e de aprendizagem de maquina.\n"
         "- As informacoes numericas e cadastrais abaixo foram calculadas em Python e devem ser tratadas como fonte da verdade.\n"
-        "- Sua tarefa e inferir APENAS o motivo de atipicidade, com foco causal e objetivo, sem alucinacao.\n\n"
+        "- Objetivo: inferir apenas o motivo de atipicidade do grupo (documento contabil com seus registros).\n\n"
         + _models_context_for_prompt()
         + "\n"
         + _features_context_for_prompt()
+        + "\n"
+        + _analysis_heuristics_for_prompt()
         + "\n"
         "Regras:\n"
         "1) Nao invente campos, regras ou valores.\n"
@@ -640,7 +749,13 @@ def _parse_llm_json(raw_text: str) -> LLMOutput:
         return LLMOutput(motivo=text[:2000], confianca=None, bruto=text)
 
 
-def _call_llm_reason(bedrock_client: Any, *, model_id: str, record_payload: dict[str, Any]) -> LLMOutput:
+def _call_llm_reason(
+    bedrock_client: Any,
+    *,
+    model_id: str,
+    record_payload: dict[str, Any],
+    inference_profile_id: str | None = None,
+) -> LLMOutput:
     prompt_system, prompt_user = prompts_aws(record_payload)
     messages = [
         {
@@ -648,10 +763,11 @@ def _call_llm_reason(bedrock_client: Any, *, model_id: str, record_payload: dict
             "content": [{"text": prompt_system + "\n\n" + prompt_user}],
         }
     ]
+    invoke_target = (inference_profile_id or "").strip() or model_id
 
     try:
         response = bedrock_client.converse(
-            modelId=model_id,
+            modelId=invoke_target,
             messages=messages,
             inferenceConfig={"temperature": 0.1, "topP": 0.9, "maxTokens": 500},
         )
@@ -666,6 +782,19 @@ def _call_llm_reason(bedrock_client: Any, *, model_id: str, record_payload: dict
     except Exception as exc:
         err_name = type(exc).__name__
         err_text = str(exc).strip()
+
+        low = err_text.lower()
+        if "inference profile" in low and "on-demand throughput" in low:
+            motivo = (
+                "LLM indisponivel para on-demand neste modelo. "
+                "Configure um Inference Profile Bedrock e tente novamente."
+            )
+            guidance = (
+                " Use --inference-profile-id <ID/ARN> ou defina AWS_BEDROCK_INFERENCE_PROFILE_ID."
+            )
+            bruto = f"LLM_ERROR: {err_name}: {err_text}{guidance}"[:2000]
+            return LLMOutput(motivo=motivo, confianca=None, bruto=bruto)
+
         motivo = (
             "LLM indisponivel (falha de conexao/rede). "
             "Analise manteve campos deterministas; motivo IA em fallback."
@@ -747,67 +876,92 @@ def _resolve_output_paths(csv_path: Path, output_stem: str | None) -> tuple[Path
 
 
 def _render_html(rows: list[dict[str, Any]], csv_name: str, parquet_name: str) -> str:
-    cards: list[str] = []
-    for row in rows:
-        modelos_text = ", ".join(row["modelos_detectaram"]) if row["modelos_detectaram"] else "(nenhum)"
-        conf_text = "" if row["confianca_ia"] is None else f"{row['confianca_ia']:.1f}%"
-        features = row.get("features_context", {})
-        features_html = "<br>".join(
-            f"<span class='k'>{escape(str(k))}</span>: <span class='v'>{escape(str(v))}</span>"
-            for k, v in features.items()
-        )
-        if not features_html:
-            features_html = "(sem features adicionais)"
+        cards: list[str] = []
+        grouped: dict[tuple[str, str, str], list[dict[str, Any]]] = {}
+        for row in rows:
+                key = (str(row.get("emp", "")), str(row.get("no_doc", "")), str(row.get("data_lancto_fmt", "")))
+                grouped.setdefault(key, []).append(row)
 
-        cards.append(
-            "<section class='card'>"
-            f"<div class='l1'>[{row['csv_row']}] emp: {escape(str(row['emp']))} | no_doc: {escape(str(row['no_doc']))} | "
-            f"data_lancto: {escape(str(row['data_lancto_fmt']))} | Unidade: {escape(str(row.get('area_depto', '')))}</div>"
-            f"<div class='l2'>id: {escape(str(row.get('id', '')))} | no_conta: {escape(str(row.get('no_conta', '')))} | "
-            f"conta_contr: {escape(str(row.get('conta_contr', '')))} | mont_mi: {escape(str(row.get('mont_mi_original_fmt', '')))} | "
-            f"n modelos sinalizado: {int(row.get('n_modelos_sinalizado', 0))}</div>"
-            "<div class='ctx-title'>Contexto</div>"
-            f"<div class='l3'>media: {escape(str(row.get('avg_fmt', '')))} | mediana: {escape(str(row.get('median_fmt', '')))} | "
-            f"lower_bound: {escape(str(row.get('lower_bound_fmt', '')))} | upper_bound: {escape(str(row.get('upper_bound_fmt', '')))}</div>"
-            "<div class='ctx-title'>Nome dos modelos que detectaram</div>"
-            f"<div class='l4'>{escape(modelos_text)}</div>"
-            "<div class='ctx-title'>Features e parametros (deterministico)</div>"
-            f"<div class='l5'>{features_html}</div>"
-            "<div class='ctx-title'>Motivo de atipicidade (LLM)</div>"
-            f"<div class='l6'>{escape(str(row.get('motivo_atipicidade', '')))}</div>"
-            f"<div class='l7'>Grau de confianca da IA: {escape(conf_text)}</div>"
-            "</section>"
-        )
+        for idx, ((emp, no_doc, data_lancto), group_rows) in enumerate(grouped.items(), start=1):
+                unidade = str(group_rows[0].get("area_depto", ""))
+                motivo = str(group_rows[0].get("motivo_atipicidade", ""))
+                confianca = group_rows[0].get("confianca_ia")
+                conf_text = "" if confianca is None else f"{float(confianca):.1f}%"
 
-    generated_at = datetime.now().strftime("%d/%m/%Y %H:%M:%S")
-    body = "\n".join(cards)
+                modelos_set: set[str] = set()
+                for item in group_rows:
+                        for model in item.get("modelos_detectaram", []):
+                                modelos_set.add(str(model))
+                modelos_text = ", ".join(sorted(modelos_set)) if modelos_set else "(nenhum)"
 
-    return f"""<!DOCTYPE html>
+                table_rows: list[str] = []
+                for item in group_rows:
+                        features = item.get("features_context", {}) if isinstance(item.get("features_context", {}), dict) else {}
+                        features_html = "<br>".join(
+                                f"<span class='k'>{escape(str(k))}</span>: <span class='v'>{escape(str(v))}</span>"
+                                for k, v in features.items()
+                        )
+                        if not features_html:
+                                features_html = "-"
+
+                        table_rows.append(
+                                "<tr>"
+                                f"<td>{escape(_canonical_doc_number(item.get('id', '')))}</td>"
+                                f"<td>{escape(_canonical_doc_number(item.get('no_conta', '')))}</td>"
+                                f"<td>{escape(_canonical_doc_number(item.get('conta_contr', '')))}</td>"
+                                f"<td>{escape(str(item.get('mont_mi_original_fmt', '')))}</td>"
+                                f"<td>{int(item.get('n_modelos_sinalizado', 0) or 0)}</td>"
+                                f"<td>{features_html}</td>"
+                                "</tr>"
+                        )
+
+                cards.append(
+                        "<section class='card'>"
+                        f"<div class='l1'>[{idx}] emp: {escape(emp)} | no_doc: {escape(no_doc)} | data_lancto: {escape(data_lancto)} | Unidade: {escape(unidade)} | Registros: {len(group_rows)}</div>"
+                        "<div class='ctx-title'>Modelos que detectaram (grupo no_doc)</div>"
+                        f"<div class='l4'>{escape(modelos_text)}</div>"
+                        "<table class='tbl'>"
+                        "<thead><tr><th>id</th><th>no_conta</th><th>conta_contr</th><th>mont_mi</th><th>n modelos</th><th>features</th></tr></thead>"
+                        f"<tbody>{''.join(table_rows)}</tbody>"
+                        "</table>"
+                        "<div class='ctx-title'>Motivo de atipicidade (LLM)</div>"
+                        f"<div class='l6'>{escape(motivo)}</div>"
+                        f"<div class='l7'>Grau de confianca da IA: {escape(conf_text)}</div>"
+                        "</section>"
+                )
+
+        generated_at = datetime.now().strftime("%d/%m/%Y %H:%M:%S")
+        body = "\n".join(cards)
+
+        return f"""<!DOCTYPE html>
 <html lang=\"pt-BR\">
 <head>
-  <meta charset=\"utf-8\" />
-  <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\" />
-  <title>Relatorio Analyze IA</title>
-  <style>
-    :root {{ --bg:#f5f1ea; --ink:#1f2328; --card:#ffffff; --line:#d9cdbf; --accent:#874f1d; --muted:#5f6a76; }}
-    * {{ box-sizing: border-box; }}
-    body {{ margin:0; font-family: Georgia, 'Times New Roman', serif; color:var(--ink); background:radial-gradient(circle at 20% 0%, #e9dccf 0%, transparent 35%), radial-gradient(circle at 100% 10%, #efe3d7 0%, transparent 40%), var(--bg); padding:24px; }}
-    .wrap {{ max-width:1200px; margin:0 auto; }}
-    h1 {{ margin:0 0 8px 0; color:#44240a; }}
-    .meta {{ color:var(--muted); margin-bottom:16px; }}
-    .card {{ background:var(--card); border:1px solid var(--line); border-radius:12px; padding:14px 16px; margin:0 0 14px 0; box-shadow:0 10px 28px rgba(44,22,2,.08); }}
-    .ctx-title {{ margin:10px 0 4px 0; color:var(--accent); font-weight:700; }}
-    .l1,.l2,.l3,.l4,.l5,.l6,.l7 {{ line-height:1.45; }}
-    .k {{ color:#4b2d12; font-weight:700; }}
-    @media (max-width:800px) {{ body {{ padding:14px; }} .card {{ padding:12px; }} }}
-  </style>
+    <meta charset=\"utf-8\" />
+    <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\" />
+    <title>Relatorio Analyze IA</title>
+    <style>
+        :root {{ --bg:#f5f1ea; --ink:#1f2328; --card:#ffffff; --line:#d9cdbf; --accent:#874f1d; --muted:#5f6a76; }}
+        * {{ box-sizing: border-box; }}
+        body {{ margin:0; font-family: Georgia, 'Times New Roman', serif; color:var(--ink); background:radial-gradient(circle at 20% 0%, #e9dccf 0%, transparent 35%), radial-gradient(circle at 100% 10%, #efe3d7 0%, transparent 40%), var(--bg); padding:24px; }}
+        .wrap {{ max-width:1200px; margin:0 auto; }}
+        h1 {{ margin:0 0 8px 0; color:#44240a; }}
+        .meta {{ color:var(--muted); margin-bottom:16px; }}
+        .card {{ background:var(--card); border:1px solid var(--line); border-radius:12px; padding:14px 16px; margin:0 0 14px 0; box-shadow:0 10px 28px rgba(44,22,2,.08); }}
+        .ctx-title {{ margin:10px 0 6px 0; color:var(--accent); font-weight:700; }}
+        .l1,.l4,.l6,.l7 {{ line-height:1.45; }}
+        .k {{ color:#4b2d12; font-weight:700; }}
+        .tbl {{ width:100%; border-collapse:collapse; margin:8px 0 10px 0; font-size:14px; }}
+        .tbl th,.tbl td {{ border:1px solid var(--line); padding:7px 8px; vertical-align:top; text-align:left; }}
+        .tbl th {{ background:#f7eee4; color:#4b2d12; }}
+        @media (max-width:800px) {{ body {{ padding:14px; }} .card {{ padding:12px; }} }}
+    </style>
 </head>
 <body>
-  <div class=\"wrap\">
-    <h1>Analyze IA - Motivos de Atipicidade</h1>
-    <div class=\"meta\">Gerado em: {escape(generated_at)} | CSV: {escape(csv_name)} | Parquet: {escape(parquet_name)} | Registros: {len(rows)}</div>
-    {body}
-  </div>
+    <div class=\"wrap\">
+        <h1>Analyze IA - Motivos de Atipicidade</h1>
+        <div class=\"meta\">Gerado em: {escape(generated_at)} | CSV: {escape(csv_name)} | Parquet: {escape(parquet_name)} | Registros: {len(rows)} | Grupos no_doc: {len(grouped)}</div>
+        {body}
+    </div>
 </body>
 </html>
 """

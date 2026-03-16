@@ -12,6 +12,7 @@ if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
 
 import analyze_ia
+import pandas as pd
 
 
 class TestAnalyzeIA(unittest.TestCase):
@@ -108,6 +109,23 @@ class TestAnalyzeIA(unittest.TestCase):
                 record_payload={"emp": "E1", "no_doc": "D1"},
             )
 
+    def test_call_llm_reason_guides_when_inference_profile_is_required(self):
+        class ValidationClient:
+            def converse(self, **kwargs):
+                raise RuntimeError(
+                    "ValidationException: Invocation of model ID anthropic.claude-sonnet-4-6 "
+                    "with on-demand throughput isn't supported. Retry with inference profile."
+                )
+
+        out = analyze_ia._call_llm_reason(
+            ValidationClient(),
+            model_id="anthropic.claude-sonnet-4-6",
+            record_payload={"emp": "E1", "no_doc": "D1"},
+        )
+        self.assertIn("Inference Profile", out.motivo)
+        self.assertIn("--inference-profile-id", out.bruto)
+        self.assertIsNone(out.confianca)
+
     def test_ensure_proxy_configured_ignores_loopback_and_prompts(self):
         with patch.dict(
             os.environ,
@@ -134,6 +152,54 @@ class TestAnalyzeIA(unittest.TestCase):
             with patch("analyze_ia.proxy_helper.configure_proxy_interactive") as mocked_interactive:
                 analyze_ia._ensure_proxy_configured_for_bedrock()
                 self.assertFalse(mocked_interactive.called)
+
+    def test_prompts_include_compact_model_context(self):
+        prompt_system, prompt_user = analyze_ia.prompts_aws({"emp": "E1", "no_doc": "D1"})
+        self.assertIn("responda em JSON estrito", prompt_system)
+        self.assertIn("Modelos detectores", prompt_user)
+        self.assertIn("isoforest/eif", prompt_user)
+        self.assertIn("autoencoder/tcnautoencoder", prompt_user)
+
+    def test_prompts_include_semantics_and_heuristics(self):
+        _, prompt_user = analyze_ia.prompts_aws({"emp": "E1", "no_doc": "D1"})
+        self.assertIn("area_depto=AUTO: lancamentos automatizados por sistemas", prompt_user)
+        self.assertIn("tipo_doc_hot: 0=manual, 1=automatico", prompt_user)
+        self.assertIn("Inconsistencia manual x automatico", prompt_user)
+        self.assertIn("Recencia incomum", prompt_user)
+        self.assertIn("Valor fora do padrao historico", prompt_user)
+        self.assertIn("Novo padrao", prompt_user)
+
+    def test_extract_feature_context_keeps_zero_for_categorical_flags(self):
+        row = pd.Series(
+            {
+                "e_primeiro": 0,
+                "tipo_doc_hot": 0,
+                "dias_ultimo": 0,
+                "mont_mi": 123.45,
+            }
+        )
+
+        features = analyze_ia._extract_feature_context(row)
+
+        self.assertIn("e_primeiro", features)
+        self.assertIn("tipo_doc_hot", features)
+        self.assertEqual(features["e_primeiro"], 0)
+        self.assertEqual(features["tipo_doc_hot"], 0)
+        self.assertNotIn("dias_ultimo", features)
+
+    def test_extract_feature_context_defaults_missing_categorical_flags_to_zero(self):
+        row = pd.Series(
+            {
+                "e_primeiro": pd.NA,
+                "tipo_doc_hot": pd.NA,
+                "dias_ultimo": 5,
+            }
+        )
+
+        features = analyze_ia._extract_feature_context(row)
+
+        self.assertEqual(features.get("e_primeiro"), 0)
+        self.assertEqual(features.get("tipo_doc_hot"), 0)
 
 
 if __name__ == "__main__":

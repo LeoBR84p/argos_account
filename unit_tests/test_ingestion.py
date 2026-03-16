@@ -45,7 +45,7 @@ class TestIngestion(unittest.TestCase):
                 return iter([chunk])
             return __import__("pandas").DataFrame()
 
-        with patch("ingestion.sqlite3.connect", return_value=fake_conn), patch("ingestion.pd.read_sql_query", side_effect=_fake_read_sql_query), patch("ingestion.pq.ParquetWriter") as writer_cls:
+        with patch("ingestion.Path.exists", return_value=True), patch("ingestion.sqlite3.connect", return_value=fake_conn), patch("ingestion.pd.read_sql_query", side_effect=_fake_read_sql_query), patch("ingestion.pq.ParquetWriter") as writer_cls:
             writer = MagicMock()
             writer_cls.return_value.__enter__.return_value = writer
             out_path, rows = ingestion.read_sqlite("x.sqlite", "01/01/2024", "31/01/2024", chunk_size=2)

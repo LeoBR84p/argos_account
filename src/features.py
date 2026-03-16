@@ -117,8 +117,8 @@ def main() -> None:
 
 # ler os dados de input em parquet
 def load_data(path: Path) -> pd.DataFrame:
-    path = RAW_LEDGER_PATH
-    table = pq.read_table(path)
+    source_path = Path(path)
+    table = pq.read_table(source_path)
     return table.to_pandas()
 
 
