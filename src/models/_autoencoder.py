@@ -243,14 +243,6 @@ def main() -> None:
             dropout_rate=cfg.dropout_rate,
         ).to(device)
 
-        # torch.compile: aplica JIT com TorchInductor para kernels CUDA otimizados.
-        # Em falha de ambiente (ex.: sem suporte de backend), segue sem compilacao.
-        if cfg.device == "cuda":
-            try:
-                model = torch.compile(model, mode="default")
-            except Exception:
-                pass
-
         warm_start_info = _maybe_warm_start(model, MODEL_PATH, cfg.strict_warm_start, cfg.warm_start, device)
         _log_step(7, "inicializar modelo", step_start, f"warm_start={warm_start_info['warm_start_used']}")
         pbar.set_postfix_str(f"warm_start_used={warm_start_info['warm_start_used']}")

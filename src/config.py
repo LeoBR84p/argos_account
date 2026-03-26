@@ -1,59 +1,5 @@
-import os
 from dataclasses import dataclass, field
 from typing import List
-
-
-def _env_bool(var_name: str, default: bool) -> bool:
-    raw = os.getenv(var_name)
-    if raw is None:
-        return default
-    return raw.strip().lower() in {"1", "true", "t", "yes", "y", "on"}
-
-
-def _env_int(var_name: str, default: int) -> int:
-    raw = os.getenv(var_name)
-    if raw is None:
-        return default
-    try:
-        return int(raw)
-    except ValueError:
-        return default
-
-
-def _cap_train_batch(value: int) -> int:
-    return max(1, min(value, 8192))
-
-
-def _resolve_default_device() -> str:
-    use_cuda = _env_bool("USE_CUDA", AWS)
-    if not use_cuda:
-        return "cpu"
-
-    try:
-        import torch  # import local para evitar dependencia forte no carregamento do modulo
-
-        return "cuda" if torch.cuda.is_available() else "cpu"
-    except Exception:
-        return "cpu"
-
-
-# ambiente de execucao
-AWS = _env_bool("AWS", False)
-
-# entradas e saidas S3 (usadas quando AWS=True)
-S3_INPUT_PARQUET_URI = os.getenv("S3_INPUT_PARQUET_URI", "")
-S3_BASE_PREFIX_URI = os.getenv("S3_BASE_PREFIX_URI", "")
-
-# runtime default para redes neurais
-DEFAULT_DEVICE = _resolve_default_device()
-DEFAULT_TRAIN_NUM_WORKERS = _env_int(
-    "NUM_WORKERS",
-    min(8, (os.cpu_count() or 4)) if AWS else 4,
-)
-DEFAULT_AE_TRAIN_BATCH_SIZE = _cap_train_batch(_env_int("AE_BATCH_SIZE", 8192 if AWS else 4096))
-DEFAULT_TCN_TRAIN_BATCH_SIZE = _cap_train_batch(_env_int("TCN_BATCH_SIZE", 4096 if AWS else 3072))
-DEFAULT_AE_SCORE_BATCH_SIZE = _env_int("AE_SCORE_BATCH_SIZE", 65536 if AWS else 32768)
-DEFAULT_TCN_SCORE_BATCH_SIZE = _env_int("TCN_SCORE_BATCH_SIZE", 65536 if AWS else 32768)
 
 # início e fim do período de interesse
 START_TRAIN = "2024-01-01"
@@ -303,16 +249,12 @@ BENFORD_CRITERIA = {
 @dataclass(frozen=True)
 class AutoencoderConfig:
     # Runtime
-    device: str = DEFAULT_DEVICE
+    device: str = "cpu"
     random_state: int = 67
-    score_batch_size: int = DEFAULT_AE_SCORE_BATCH_SIZE
+    score_batch_size: int = 32768
     shap_sample: int = 200
-    train_num_workers: int = DEFAULT_TRAIN_NUM_WORKERS
+    train_num_workers: int = 4
     batch_progress: bool = False
-    # CUDA optimizations
-    use_amp: bool = field(default_factory=lambda: DEFAULT_DEVICE == "cuda")
-    pin_memory: bool = field(default_factory=lambda: DEFAULT_DEVICE == "cuda")
-    persistent_workers: bool = True
     log_epoch_metrics: bool = True
 
     # Warm start
@@ -320,7 +262,7 @@ class AutoencoderConfig:
     strict_warm_start: bool = False
 
     # Training
-    batch_size: int = DEFAULT_AE_TRAIN_BATCH_SIZE
+    batch_size: int = 4096
     noise_std: float = 0.05
     noise_fraction_train: float = 0.1
     noise_resample_each_epoch: bool = True
@@ -349,13 +291,10 @@ class TcnAutoencoderConfig:
     # Runtime
     device: str = AUTOENCODER_CONFIG.device
     random_state: int = AUTOENCODER_CONFIG.random_state
-    score_batch_size: int = DEFAULT_TCN_SCORE_BATCH_SIZE
+    score_batch_size: int = AUTOENCODER_CONFIG.score_batch_size
     shap_sample: int = AUTOENCODER_CONFIG.shap_sample
-    train_num_workers: int = DEFAULT_TRAIN_NUM_WORKERS
+    train_num_workers: int = 4
     batch_progress: bool = AUTOENCODER_CONFIG.batch_progress
-    use_amp: bool = AUTOENCODER_CONFIG.use_amp
-    pin_memory: bool = AUTOENCODER_CONFIG.pin_memory
-    persistent_workers: bool = AUTOENCODER_CONFIG.persistent_workers
     log_epoch_metrics: bool = AUTOENCODER_CONFIG.log_epoch_metrics
 
     # TCN Parameters
@@ -366,11 +305,11 @@ class TcnAutoencoderConfig:
     kernel_size: int = 3
 
     # Training
-    batch_size: int = DEFAULT_TCN_TRAIN_BATCH_SIZE
+    batch_size: int = 3072
     epochs: int = 80
     learning_rate: float = 7e-4
     scheduler_factor: float = AUTOENCODER_CONFIG.scheduler_factor
-    scheduler_patience: int = 4
+    scheduler_patience: int = 2
     patience: int = 6
     weight_decay: float = 0.0
     gradient_clip: float = 1.0

@@ -1,35 +1,6 @@
 # contabil
 
-aws ecs run-task \
-  --region us-east-1 \
-  --cluster <ECS_CLUSTER_NAME> \
-  --launch-type EC2 \
-  --task-definition <TASK_DEFINITION_FAMILY>:<REVISION> \
-  --count 1 \
-  --network-configuration "awsvpcConfiguration={subnets=[<SUBNET_ID>],securityGroups=[<SG_ID>],assignPublicIp=DISABLED}" \
-  --overrides '{
-    "containerOverrides": [
-      {
-        "name": "<CONTAINER_NAME>",
-        "command": [
-          "bash",
-          "-lc",
-          "python -c \"import torch; assert torch.cuda.is_available(), \\\"CUDA indisponivel\\\"; print(torch.__version__); print(torch.cuda.get_device_name(0))\" && python src/maestro.py"
-        ],
-        "environment": [
-          {"name":"AWS","value":"true"},
-          {"name":"USE_CUDA","value":"true"},
-          {"name":"AE_BATCH_SIZE","value":"8192"},
-          {"name":"TCN_BATCH_SIZE","value":"4096"},
-          {"name":"NUM_WORKERS","value":"4"},
-          {"name":"MAX_PARALLEL_PROB_MODELS","value":"3"},
-          {"name":"AE_OVERLAP_AFTER_N","value":"11"},
-          {"name":"S3_INPUT_PARQUET_URI","value":"s3://<bucket>/<prefix>/lanc_contabeis_sap.parquet"},
-          {"name":"S3_BASE_PREFIX_URI","value":"s3://<bucket>/<prefix>"}
-        ]
-      }
-    ]
-  }'
+
 
 ## Getting started
 

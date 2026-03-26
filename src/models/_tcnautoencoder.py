@@ -480,11 +480,6 @@ def main() -> None:
 			kernel_size=cfg.kernel_size,
 			dropout=cfg.dropout,
 		).to(device)
-		if cfg.device == "cuda":
-			try:
-				model = torch.compile(model, mode="default")
-			except Exception:
-				pass
 		_log_step(
 			7,
 			"inicializar modelo",
