@@ -7,6 +7,7 @@ import base64
 import io
 import json
 import traceback
+import warnings
 
 import matplotlib
 
@@ -361,10 +362,20 @@ def _criterion_variance(
 
     max_k = int(max(k_candidates))
     svd = TruncatedSVD(n_components=max_k, random_state=int(random_state))
-    svd.fit(feature_map)
+    with warnings.catch_warnings():
+        # Em mapas degenerados, o sklearn pode emitir RuntimeWarning por variancia total zero.
+        warnings.filterwarnings(
+            "ignore",
+            message=r".*(divide by zero|invalid value encountered in divide).*",
+            category=RuntimeWarning,
+            module=r"sklearn\.decomposition\._truncated_svd",
+        )
+        svd.fit(feature_map)
 
     explained = np.asarray(svd.explained_variance_ratio_, dtype=np.float64)
+    explained = np.nan_to_num(explained, nan=0.0, posinf=0.0, neginf=0.0)
     singular = np.asarray(svd.singular_values_, dtype=np.float64)
+    singular = np.nan_to_num(singular, nan=0.0, posinf=0.0, neginf=0.0)
     cum = np.cumsum(explained)
 
     sv0 = float(singular[0]) if singular.size > 0 else 1.0

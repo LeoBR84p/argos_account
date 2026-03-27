@@ -1,6 +1,6 @@
 {
   "_metadata": {
-    "analysis_file": "embedding_size_analysis/embedding_size_analysis_20260315_004557.json",
+    "analysis_file": "C:\\Users\\leobr\\OneDrive - BNDES\\Documentos\\projetos\\contabil\\src\\analyze\\embedding_size_analysis_20260315_004557.json",
     "analyst": "LEOBR",
     "decision_date": "12-03-2026",
     "justification": "Analise do cotovelo e metricas de consenso indicam que 10 dimensoes de embedding sao adequadas para o modelo IK, equilibrando complexidade e desempenho.",

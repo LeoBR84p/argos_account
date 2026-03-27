@@ -30,7 +30,7 @@ class TestKDEAdaptive(unittest.TestCase):
         self.assertTrue(np.all(np.isfinite(log_density)))
 
     def test_fit_kde_account_handles_zero_variance_scale(self):
-        """Verifica que variancia zero por feature usa scale=1.0 sem quebrar o fit."""
+        """Verifica que variancia zero por feature usa scale=1.0 sem quebrar o fit, e retorna float32."""
         X = np.array(
             [
                 [5.0, 10.0, 2.0],
@@ -39,7 +39,9 @@ class TestKDEAdaptive(unittest.TestCase):
             ],
             dtype=np.float64,
         )
-        _, h_local, _, scaler_scale, h_global = kde._fit_kde_account(X, alpha=0.5, h_clip_min=0.1, h_clip_max=10.0)
+        X_scaled, h_local, _, scaler_scale, h_global = kde._fit_kde_account(X, alpha=0.5, h_clip_min=0.1, h_clip_max=10.0)
+        self.assertEqual(X_scaled.dtype, np.float32)
+        self.assertEqual(h_local.dtype, np.float32)
         self.assertEqual(float(scaler_scale[0]), 1.0)
         self.assertEqual(float(scaler_scale[2]), 1.0)
         self.assertTrue(np.all(np.isfinite(h_local)))
@@ -177,6 +179,57 @@ class TestKDEAdaptive(unittest.TestCase):
                 self.assertEqual(int(meta["score_groups_individual"]), 7)
                 self.assertTrue(bool(meta["thresholds_by_size"]["enabled"]))
                 self.assertIn("size_bucket_q1", meta["parameters"])
+
+    def test_stream_group_scores_returns_valid_arrays(self):
+        """Verifica que _stream_group_scores retorna 3 arrays coerentes sem materializar DataFrame."""
+        df = pd.DataFrame(
+            {
+                "no_conta_5d": ["10000", "10000", "20000"],
+                "area_depto": ["ADM", "ADM", "FIN"],
+                "sign": ["positive", "negative", "positive"],
+                "data_lancto": pd.to_datetime(["2025-10-01", "2025-10-02", "2025-10-03"]),
+                "mont_mi_z": [0.1, 0.2, 0.3],
+                "log1p_var_median_3m": [0.1, 0.2, 0.3],
+                "dias_ultimo": [5.0, 6.0, 7.0],
+                "sin_data": [0.3, 0.4, 0.5],
+                "cos_data": [0.9, 0.8, 0.7],
+            }
+        )
+        model_entry = {
+            "X_train_scaled": np.array([[0.0, 0.0, 0.0, 0.0, 0.0]], dtype=np.float32),
+            "h_local": np.array([0.5], dtype=np.float32),
+            "scaler_mean": np.zeros(5, dtype=np.float64),
+            "scaler_scale": np.ones(5, dtype=np.float64),
+            "n_train": 1,
+            "h_global": 0.5,
+        }
+        kde_models = {"10000|ADM": model_entry}
+        scores, is_fallback, n_trains = kde._stream_group_scores(df, kde_models=kde_models, global_kde=model_entry)
+        self.assertEqual(scores.shape[0], 2)
+        self.assertEqual(is_fallback.shape[0], 2)
+        self.assertEqual(n_trains.shape[0], 2)
+        self.assertFalse(bool(is_fallback[0]))  # 10000|ADM esta em kde_models
+        self.assertTrue(bool(is_fallback[1]))   # 20000|FIN usa fallback
+        self.assertTrue(np.all(np.isfinite(scores)))
+
+    def test_compute_thresholds_by_size_from_arrays_matches_structure(self):
+        """Verifica que _compute_thresholds_by_size_from_arrays retorna estrutura compativel com a variante DataFrame."""
+        rng = np.random.default_rng(42)
+        n = 100
+        score_raw = rng.uniform(0.5, 5.0, size=n).astype(np.float64)
+        is_fallback = np.zeros(n, dtype=bool)
+        is_fallback[:10] = True
+        n_train = rng.integers(10, 300, size=n).astype(np.int64)
+        result = kde._compute_thresholds_by_size_from_arrays(score_raw, is_fallback, n_train, contamination=0.05)
+        self.assertIn("enabled", result)
+        self.assertIn("cuts", result)
+        self.assertIn("thresholds", result)
+        self.assertIn("counts", result)
+        for bucket in ["small", "medium", "large"]:
+            self.assertIn(bucket, result["thresholds"])
+            self.assertIn(bucket, result["counts"])
+        for v in result["thresholds"].values():
+            self.assertTrue(np.isfinite(float(v)) and float(v) > 0.0)
 
 
 if __name__ == "__main__":

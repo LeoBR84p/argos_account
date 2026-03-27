@@ -12,6 +12,7 @@ import json
 import socket
 import sys
 import traceback
+import warnings
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -397,8 +398,18 @@ def _fit_svd(
     svd        : TruncatedSVD ajustado (para inspecionar singular values)
     """
     svd = TruncatedSVD(n_components=int(n_components), random_state=int(random_state))
-    embeddings = svd.fit_transform(feature_map).astype(np.float32)
-    cumvar = float(np.sum(svd.explained_variance_ratio_))
+    with warnings.catch_warnings():
+        # Particoes degeneradas podem zerar variancia global e acionar RuntimeWarning interno.
+        warnings.filterwarnings(
+            "ignore",
+            message=r".*(divide by zero|invalid value encountered in divide).*",
+            category=RuntimeWarning,
+            module=r"sklearn\.decomposition\._truncated_svd",
+        )
+        embeddings = svd.fit_transform(feature_map).astype(np.float32)
+    explained = np.asarray(svd.explained_variance_ratio_, dtype=np.float64)
+    explained = np.nan_to_num(explained, nan=0.0, posinf=0.0, neginf=0.0)
+    cumvar = float(np.sum(explained))
     return embeddings, cumvar, svd
 
 

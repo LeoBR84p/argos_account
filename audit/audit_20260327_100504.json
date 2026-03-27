@@ -1,0 +1,234 @@
+{
+  "audit_schema_version": 1,
+  "applied_at": "2026-03-27T10:05:04",
+  "dry_run": false,
+  "detached_mode": false,
+  "analysis_file": "C:\\Users\\leobr\\OneDrive - BNDES\\Documentos\\projetos\\contabil\\src\\analyze\\contamination_elbow_analysis.json",
+  "decisions_file": "C:\\Users\\leobr\\OneDrive - BNDES\\Documentos\\projetos\\contabil\\src\\analyze\\contamination_decisions_template_20260327_090332.json",
+  "analyst": "LEOBR",
+  "analyst_justification": "mediada dos valores de contamina\u00e7\u00e3o, considerando a distribui\u00e7\u00e3o dos resultados dos algoritmos (exclu\u00eddo KDEAdaptive que n\u00e3o convergiu e KNN com resultados near cap).",
+  "execution_context": {
+    "hostname": "N-00976253",
+    "user": "LEOBR",
+    "cwd": "C:\\Users\\leobr\\OneDrive - BNDES\\Documentos\\projetos\\contabil",
+    "python_version": "3.12.12 (main, Oct 28 2025, 14:15:42) [MSC v.1944 64 bit (AMD64)]",
+    "script_version": "1.0.0"
+  },
+  "decisions_snapshot": {
+    "_metadata": {
+      "analysis_file": "analyze/contamination_elbow_analysis.json",
+      "analyst": "LEOBR",
+      "decision_date": "2026-03-27",
+      "justification": "mediada dos valores de contamina\u00e7\u00e3o, considerando a distribui\u00e7\u00e3o dos resultados dos algoritmos (exclu\u00eddo KDEAdaptive que n\u00e3o convergiu e KNN com resultados near cap).",
+      "approved": true
+    },
+    "decisions": {
+      "isoforest": {
+        "contamination_current": 0.0025,
+        "contamination_new": 0.009,
+        "candidate_used": "conservative",
+        "justification": "mediada dos valores de contamina\u00e7\u00e3o, considerando a distribui\u00e7\u00e3o dos resultados dos algoritmos (exclu\u00eddo KDEAdaptive que n\u00e3o convergiu e KNN com resultados near cap)."
+      },
+      "eif": {
+        "contamination_current": 0.0025,
+        "contamination_new": 0.009,
+        "candidate_used": "conservative",
+        "justification": "mediada dos valores de contamina\u00e7\u00e3o, considerando a distribui\u00e7\u00e3o dos resultados dos algoritmos (exclu\u00eddo KDEAdaptive que n\u00e3o convergiu e KNN com resultados near cap)."
+      },
+      "lof": {
+        "contamination_current": 0.0025,
+        "contamination_new": 0.009,
+        "candidate_used": "conservative",
+        "justification": "mediada dos valores de contamina\u00e7\u00e3o, considerando a distribui\u00e7\u00e3o dos resultados dos algoritmos (exclu\u00eddo KDEAdaptive que n\u00e3o convergiu e KNN com resultados near cap)."
+      },
+      "knn": {
+        "contamination_current": 0.0025,
+        "contamination_new": 0.009,
+        "candidate_used": "conservative",
+        "justification": "mediada dos valores de contamina\u00e7\u00e3o, considerando a distribui\u00e7\u00e3o dos resultados dos algoritmos (exclu\u00eddo KDEAdaptive que n\u00e3o convergiu e KNN com resultados near cap)."
+      },
+      "ecod": {
+        "contamination_current": 0.0025,
+        "contamination_new": 0.009,
+        "candidate_used": "conservative",
+        "justification": "mediada dos valores de contamina\u00e7\u00e3o, considerando a distribui\u00e7\u00e3o dos resultados dos algoritmos (exclu\u00eddo KDEAdaptive que n\u00e3o convergiu e KNN com resultados near cap)."
+      },
+      "hbos": {
+        "contamination_current": 0.0025,
+        "contamination_new": 0.009,
+        "candidate_used": "conservative",
+        "justification": "mediada dos valores de contamina\u00e7\u00e3o, considerando a distribui\u00e7\u00e3o dos resultados dos algoritmos (exclu\u00eddo KDEAdaptive que n\u00e3o convergiu e KNN com resultados near cap)."
+      },
+      "copod": {
+        "contamination_current": 0.0025,
+        "contamination_new": 0.009,
+        "candidate_used": "conservative",
+        "justification": "mediada dos valores de contamina\u00e7\u00e3o, considerando a distribui\u00e7\u00e3o dos resultados dos algoritmos (exclu\u00eddo KDEAdaptive que n\u00e3o convergiu e KNN com resultados near cap)."
+      },
+      "fastabod": {
+        "contamination_current": 0.00025,
+        "contamination_new": 0.009,
+        "candidate_used": "conservative",
+        "justification": "mediada dos valores de contamina\u00e7\u00e3o, considerando a distribui\u00e7\u00e3o dos resultados dos algoritmos (exclu\u00eddo KDEAdaptive que n\u00e3o convergiu e KNN com resultados near cap)."
+      },
+      "mcd": {
+        "contamination_current": 0.00025,
+        "contamination_new": 0.009,
+        "candidate_used": "conservative",
+        "justification": "mediada dos valores de contamina\u00e7\u00e3o, considerando a distribui\u00e7\u00e3o dos resultados dos algoritmos (exclu\u00eddo KDEAdaptive que n\u00e3o convergiu e KNN com resultados near cap)."
+      },
+      "gmm": {
+        "contamination_current": 0.0025,
+        "contamination_new": 0.009,
+        "candidate_used": "conservative",
+        "justification": "mediada dos valores de contamina\u00e7\u00e3o, considerando a distribui\u00e7\u00e3o dos resultados dos algoritmos (exclu\u00eddo KDEAdaptive que n\u00e3o convergiu e KNN com resultados near cap)."
+      },
+      "kdeadaptive": {
+        "contamination_current": 0.0025,
+        "contamination_new": 0.009,
+        "candidate_used": "conservative",
+        "justification": "mediada dos valores de contamina\u00e7\u00e3o, considerando a distribui\u00e7\u00e3o dos resultados dos algoritmos (exclu\u00eddo KDEAdaptive que n\u00e3o convergiu e KNN com resultados near cap)."
+      },
+      "benfordregression": {
+        "contamination_current": 0.0025,
+        "contamination_new": 0.009,
+        "candidate_used": "conservative",
+        "justification": "mediada dos valores de contamina\u00e7\u00e3o, considerando a distribui\u00e7\u00e3o dos resultados dos algoritmos (exclu\u00eddo KDEAdaptive que n\u00e3o convergiu e KNN com resultados near cap)."
+      }
+    }
+  },
+  "config_backup": "C:\\Users\\leobr\\OneDrive - BNDES\\Documentos\\projetos\\contabil\\audit\\config.py.bak_20260327_100504",
+  "changes_applied": [
+    {
+      "model": "isoforest",
+      "config_key": "ISOFOR_CONTAMINATION",
+      "before": 0.0025,
+      "after": 0.009,
+      "candidate_used": "conservative",
+      "decision_justification": "mediada dos valores de contamina\u00e7\u00e3o, considerando a distribui\u00e7\u00e3o dos resultados dos algoritmos (exclu\u00eddo KDEAdaptive que n\u00e3o convergiu e KNN com resultados near cap).",
+      "extra_updates": {}
+    },
+    {
+      "model": "eif",
+      "config_key": "EIF_CONTAMINATION",
+      "before": 0.0025,
+      "after": 0.009,
+      "candidate_used": "conservative",
+      "decision_justification": "mediada dos valores de contamina\u00e7\u00e3o, considerando a distribui\u00e7\u00e3o dos resultados dos algoritmos (exclu\u00eddo KDEAdaptive que n\u00e3o convergiu e KNN com resultados near cap).",
+      "extra_updates": {}
+    },
+    {
+      "model": "lof",
+      "config_key": "LOF_CONTAMINATION",
+      "before": 0.0025,
+      "after": 0.009,
+      "candidate_used": "conservative",
+      "decision_justification": "mediada dos valores de contamina\u00e7\u00e3o, considerando a distribui\u00e7\u00e3o dos resultados dos algoritmos (exclu\u00eddo KDEAdaptive que n\u00e3o convergiu e KNN com resultados near cap).",
+      "extra_updates": {}
+    },
+    {
+      "model": "knn",
+      "config_key": "KNN_CONTAMINATION",
+      "before": 0.0025,
+      "after": 0.009,
+      "candidate_used": "conservative",
+      "decision_justification": "mediada dos valores de contamina\u00e7\u00e3o, considerando a distribui\u00e7\u00e3o dos resultados dos algoritmos (exclu\u00eddo KDEAdaptive que n\u00e3o convergiu e KNN com resultados near cap).",
+      "extra_updates": {}
+    },
+    {
+      "model": "ecod",
+      "config_key": "ECOD_CONTAMINATION",
+      "before": 0.0025,
+      "after": 0.009,
+      "candidate_used": "conservative",
+      "decision_justification": "mediada dos valores de contamina\u00e7\u00e3o, considerando a distribui\u00e7\u00e3o dos resultados dos algoritmos (exclu\u00eddo KDEAdaptive que n\u00e3o convergiu e KNN com resultados near cap).",
+      "extra_updates": {}
+    },
+    {
+      "model": "hbos",
+      "config_key": "HBOS_CONTAMINATION",
+      "before": 0.0025,
+      "after": 0.009,
+      "candidate_used": "conservative",
+      "decision_justification": "mediada dos valores de contamina\u00e7\u00e3o, considerando a distribui\u00e7\u00e3o dos resultados dos algoritmos (exclu\u00eddo KDEAdaptive que n\u00e3o convergiu e KNN com resultados near cap).",
+      "extra_updates": {}
+    },
+    {
+      "model": "copod",
+      "config_key": "COPOD_CONTAMINATION",
+      "before": 0.0025,
+      "after": 0.009,
+      "candidate_used": "conservative",
+      "decision_justification": "mediada dos valores de contamina\u00e7\u00e3o, considerando a distribui\u00e7\u00e3o dos resultados dos algoritmos (exclu\u00eddo KDEAdaptive que n\u00e3o convergiu e KNN com resultados near cap).",
+      "extra_updates": {}
+    },
+    {
+      "model": "fastabod",
+      "config_key": "FABOD_CONTAMINATION",
+      "before": 0.00025,
+      "after": 0.009,
+      "candidate_used": "conservative",
+      "decision_justification": "mediada dos valores de contamina\u00e7\u00e3o, considerando a distribui\u00e7\u00e3o dos resultados dos algoritmos (exclu\u00eddo KDEAdaptive que n\u00e3o convergiu e KNN com resultados near cap).",
+      "extra_updates": {}
+    },
+    {
+      "model": "mcd",
+      "config_key": "MCD_CONTAMINATION",
+      "before": 0.00025,
+      "after": 0.009,
+      "candidate_used": "conservative",
+      "decision_justification": "mediada dos valores de contamina\u00e7\u00e3o, considerando a distribui\u00e7\u00e3o dos resultados dos algoritmos (exclu\u00eddo KDEAdaptive que n\u00e3o convergiu e KNN com resultados near cap).",
+      "extra_updates": {}
+    },
+    {
+      "model": "gmm",
+      "config_key": "GMM_CONTAMINATION",
+      "before": 0.0025,
+      "after": 0.009,
+      "candidate_used": "conservative",
+      "decision_justification": "mediada dos valores de contamina\u00e7\u00e3o, considerando a distribui\u00e7\u00e3o dos resultados dos algoritmos (exclu\u00eddo KDEAdaptive que n\u00e3o convergiu e KNN com resultados near cap).",
+      "extra_updates": {}
+    },
+    {
+      "model": "kdeadaptive",
+      "config_key": "KDEADAPTIVE_CONTAMINATION",
+      "before": 0.0025,
+      "after": 0.009,
+      "candidate_used": "conservative",
+      "decision_justification": "mediada dos valores de contamina\u00e7\u00e3o, considerando a distribui\u00e7\u00e3o dos resultados dos algoritmos (exclu\u00eddo KDEAdaptive que n\u00e3o convergiu e KNN com resultados near cap).",
+      "extra_updates": {}
+    },
+    {
+      "model": "benfordregression",
+      "config_key": "BENFORDREGRESSION_CONTAMINATION",
+      "before": 0.0025,
+      "after": 0.009,
+      "candidate_used": "conservative",
+      "decision_justification": "mediada dos valores de contamina\u00e7\u00e3o, considerando a distribui\u00e7\u00e3o dos resultados dos algoritmos (exclu\u00eddo KDEAdaptive que n\u00e3o convergiu e KNN com resultados near cap).",
+      "extra_updates": {}
+    }
+  ],
+  "changes_skipped": [],
+  "changes_omitted": [],
+  "models_to_retrain": [
+    "isoforest",
+    "eif",
+    "lof",
+    "knn",
+    "ecod",
+    "hbos",
+    "copod",
+    "fastabod",
+    "mcd",
+    "gmm",
+    "kdeadaptive",
+    "benfordregression"
+  ],
+  "retrain_note": "Re-treinar todos os modelos alterados para que threshold_ reflita o novo contamination. Usar o pipeline normal (features.py ou modulos individuais).",
+  "hashes": {
+    "analysis_sha256": "c90dd52d9b29609fafbf6008672b247749dd6538bfb25bdb37a7279dec451e11",
+    "decisions_sha256": "d8f24a41f95eea562a871bc225c06706912eead2780389007e2b9bd4178e53de",
+    "config_before_sha256": "a7dcc7c4594fc956871c5dbe3bac56c02b7822e461950f18c010a18f050dee91",
+    "config_after_sha256": "59c322f79f5f10693ec36914e21dfcca21d5fe86aaa8a82a65052157157b3907"
+  }
+}

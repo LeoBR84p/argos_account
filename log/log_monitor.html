@@ -1,0 +1,153 @@
+<!DOCTYPE html>
+<html lang="pt-br">
+
+<head>
+    <meta charset="UTF-8">
+    <title>Monitor de Log JSONL - Ordenação Avançada</title>
+    <style>
+        body {
+            font-family: 'Segoe UI', system-ui, sans-serif;
+            background: #1e1e1e;
+            color: #ddd;
+            padding: 20px;
+        }
+
+        h2 {
+            color: #4ec9b0;
+            border-bottom: 1px solid #333;
+            padding-bottom: 10px;
+            margin: 0 0 10px 0;
+        }
+
+        #status {
+            font-size: 11px;
+            color: #858585;
+            margin-bottom: 15px;
+            font-family: 'Cascadia Code', monospace;
+        }
+
+        table {
+            width: 100%;
+            border-collapse: collapse;
+            background: #252526;
+        }
+
+        th,
+        td {
+            border: 1px solid #3c3c3c;
+            padding: 10px;
+            text-align: left;
+            font-size: 12px;
+        }
+
+        th {
+            background: #333;
+            color: #569cd6;
+            text-transform: uppercase;
+            font-size: 11px;
+        }
+
+        tr:nth-child(even) {
+            background: #2d2d2d;
+        }
+
+        tr:hover {
+            background: #37373d;
+        }
+
+        .val-error {
+            color: #f48771;
+            font-weight: bold;
+        }
+
+        .val-success {
+            color: #b5cea8;
+        }
+
+        .highlight-col {
+            color: #ce9178;
+        }
+
+        /* Cor para as colunas de ordenação */
+    </style>
+</head>
+
+<body>
+
+    <h2>Pipeline Log Monitor</h2>
+    <div id="status">Iniciando...</div>
+
+    <table id="logTable">
+        <thead id="logHeader"></thead>
+        <tbody id="logBody"></tbody>
+    </table>
+
+    <script>
+        const LOG_FILE = './pipeline_log.jsonl';
+        const REFRESH_RATE = 2000;
+
+        async function updateLog() {
+            try {
+                const response = await fetch(LOG_FILE, { cache: 'no-store' });
+                if (!response.ok) throw new Error('Log não encontrado');
+
+                const text = await response.text();
+                const data = text.trim().split('\n').map(line => JSON.parse(line));
+
+                // LÓGICA DE ORDENAÇÃO MULTINÍVEL
+                data.sort((a, b) => {
+                    // 1. Timestamp (Mais novo primeiro)
+                    const dateA = new Date(a.timestamp || 0);
+                    const dateB = new Date(b.timestamp || 0);
+                    if (dateB - dateA !== 0) return dateB - dateA;
+
+                    // 2. Início (Mais novo primeiro)
+                    const inicioA = new Date(a.inicio || 0);
+                    const inicioB = new Date(b.inicio || 0);
+                    if (inicioB - inicioA !== 0) return inicioB - inicioA;
+
+                    // 3. Etapa (Alfabético Decrescente: Z -> A)
+                    const etapaA = String(a.etapa || "").toLowerCase();
+                    const etapaB = String(b.etapa || "").toLowerCase();
+                    return etapaB.localeCompare(etapaA);
+                });
+
+                renderTable(data);
+                document.getElementById('status').innerText = `Última leitura: ${new Date().toLocaleTimeString()} | Itens: ${data.length}`;
+            } catch (err) {
+                document.getElementById('status').innerText = 'Erro: ' + err.message;
+            }
+        }
+
+        function renderTable(data) {
+            if (data.length === 0) return;
+            const logBody = document.getElementById('logBody');
+            const logHeader = document.getElementById('logHeader');
+
+            // Pega todas as colunas dinamicamente
+            const keys = [...new Set(data.flatMap(obj => Object.keys(obj)))];
+
+            logHeader.innerHTML = `<tr>${keys.map(k => `<th>${k}</th>`).join('')}</tr>`;
+
+            logBody.innerHTML = data.map(row => {
+                return `<tr>${keys.map(k => {
+                    const val = row[k] ?? '-';
+                    let className = '';
+                    if (['timestamp', 'inicio', 'etapa'].includes(k)) className = 'highlight-col';
+                    if (String(val).toLowerCase().includes('error')) className = 'val-error';
+
+                    return `<td class="${className}">${formatValue(val)}</td>`;
+                }).join('')}</tr>`;
+            }).join('');
+        }
+
+        function formatValue(val) {
+            return typeof val === 'object' ? JSON.stringify(val) : val;
+        }
+
+        setInterval(updateLog, REFRESH_RATE);
+        updateLog();
+    </script>
+</body>
+
+</html>

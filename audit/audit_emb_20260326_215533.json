@@ -1,0 +1,43 @@
+{
+  "audit_schema_version": 1,
+  "audit_type": "ik_embedding_dim",
+  "applied_at": "2026-03-26T21:55:33",
+  "dry_run": false,
+  "analysis_file": "C:\\Users\\leobr\\OneDrive - BNDES\\Documentos\\projetos\\contabil\\src\\analyze\\embedding_size_analysis_20260326_214902.json",
+  "decisions_file": "C:\\Users\\leobr\\OneDrive - BNDES\\Documentos\\projetos\\contabil\\src\\analyze\\embedding_decisions_template_20260326_214902.json",
+  "analyst": "LEOBR",
+  "analyst_justification": "Elbow contas=7, areas=10. Regra global=max -> 10. Metricas em contas no consenso: cumvar=0.62, overlap@10=0.69.",
+  "config_path": "C:\\Users\\leobr\\OneDrive - BNDES\\Documentos\\projetos\\contabil\\src\\config.py",
+  "config_backup": null,
+  "change": {
+    "key": "IK_EMBEDDING_DIM",
+    "before": 10,
+    "after": 10
+  },
+  "no_change": true,
+  "next_step": "Rodar train_embedding_ik.py para gerar dicts IK com o novo IK_EMBEDDING_DIM.",
+  "hashes_sha256": {
+    "analysis_file": "487c35b364c9511a4d651854ac887cba08f2e8dcf3864253f09e75bf0c1d92d6",
+    "decisions_file": "0947f9eda6dc74b61d8811a619935f870f7469688d95213dd62f6735808fabb1",
+    "config_before": "a7dcc7c4594fc956871c5dbe3bac56c02b7822e461950f18c010a18f050dee91",
+    "config_after": "a7dcc7c4594fc956871c5dbe3bac56c02b7822e461950f18c010a18f050dee91"
+  },
+  "execution_context": {
+    "hostname": "N-00976253",
+    "user": "LEOBR",
+    "cwd": "C:\\Users\\leobr\\OneDrive - BNDES\\Documentos\\projetos\\contabil",
+    "python_version": "3.11.9 (tags/v3.11.9:de54cf5, Apr  2 2024, 10:12:12) [MSC v.1938 64 bit (AMD64)]",
+    "script_version": "1.0.0"
+  },
+  "decisions_snapshot": {
+    "_metadata": {
+      "analysis_file": "C:\\Users\\leobr\\OneDrive - BNDES\\Documentos\\projetos\\contabil\\src\\analyze\\embedding_size_analysis_20260326_214902.json",
+      "analyst": "LEOBR",
+      "decision_date": "2026-03-26",
+      "justification": "Elbow contas=7, areas=10. Regra global=max -> 10. Metricas em contas no consenso: cumvar=0.62, overlap@10=0.69.",
+      "approved": true
+    },
+    "ik_embedding_dim": 10,
+    "justification": "Elbow contas=7, areas=10. Regra global=max -> 10. Metricas em contas no consenso: cumvar=0.62, overlap@10=0.69. <PREENCHER>"
+  }
+}

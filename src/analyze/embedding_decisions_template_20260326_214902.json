@@ -1,0 +1,11 @@
+{
+  "_metadata": {
+    "analysis_file": "C:\\Users\\leobr\\OneDrive - BNDES\\Documentos\\projetos\\contabil\\src\\analyze\\embedding_size_analysis_20260326_214902.json",
+    "analyst": "LEOBR",
+    "decision_date": "2026-03-26",
+    "justification": "Elbow contas=7, areas=10. Regra global=max -> 10. Metricas em contas no consenso: cumvar=0.62, overlap@10=0.69.",
+    "approved": true
+  },
+  "ik_embedding_dim": 10,
+  "justification": "Elbow contas=7, areas=10. Regra global=max -> 10. Metricas em contas no consenso: cumvar=0.62, overlap@10=0.69. <PREENCHER>"
+}
