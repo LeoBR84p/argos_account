@@ -17,10 +17,10 @@ Set-ExecutionPolicy -ExecutionPolicy RemoteSigned -Scope CurrentUser
 
         - python src/features.py 
 
-4) analisar tamanho dos embeddings categóricos - 
+4) analisar tamanho dos embeddings categóricos -
 
         - python src/analyze_embedding.py
-    
+
     > observar recomendação no output IK_EMBEDDING_DIM
     > alterar arquivo em src/analyze/embedding_decisions_template_DATA_HORA.json
 
@@ -34,21 +34,21 @@ Set-ExecutionPolicy -ExecutionPolicy RemoteSigned -Scope CurrentUser
 
         - python src/set_embedding.py (escolher os arquivos com a data correta)
 
-4) treinar os embeddings
+5) treinar os embeddings
 
     > rodar comando
 
         - python src/train_embedding_ik.py
 
-5) executar plano de contas
+6) executar plano de contas
 
         - python src/general_ledger.py
 
-6) rodar modelo de sanidade - benford
+7) rodar modelo de sanidade - benford
 
         - python src/models/_benford.py
 
-7) rodar modelos de distribuição e distância, dependentes de contamination (ordem sugerida: iqr, mcd, copod, gmm, ecod, isoforest, hbos, benfordregression, kdeadaptive, knn, eif, lof, fastabod )
+8) rodar modelos de distribuição e distância, dependentes de contamination (ordem sugerida: iqr, mcd, copod, gmm, ecod, isoforest, hbos, benfordregression, kdeadaptive, knn, eif, lof, fastabod )
 
         - python src/models/_iqr.py
         - python src/models/_mcd.py
@@ -64,7 +64,7 @@ Set-ExecutionPolicy -ExecutionPolicy RemoteSigned -Scope CurrentUser
         - python src/models/_lof.py
         - python src/models/_fastabod.py
 
-8) Analisar contamination
+9) Analisar contamination
 
         - python src/analyze_contamination.py
 
@@ -81,7 +81,7 @@ Set-ExecutionPolicy -ExecutionPolicy RemoteSigned -Scope CurrentUser
         - python src/set_contamination.py
         > escolher os arquivos corretos e confirmar
 
-9) Rodar novamente os modelos que usam contamination (exceto iqr, benford e redes neurais)
+10) Rodar novamente os modelos que usam contamination (exceto iqr, benford e redes neurais)
 
         - python src/models/_mcd.py
         - python src/models/_copod.py
@@ -96,7 +96,7 @@ Set-ExecutionPolicy -ExecutionPolicy RemoteSigned -Scope CurrentUser
         - python src/models/_lof.py
         - python src/models/_fastabod.py
 
-10) Rodar as redes neurais
+11) Rodar as redes neurais
 
         - python src/models/_autoencoder.py
         - python src/models/_tcnautoencoder.py

@@ -1,4 +1,5 @@
 ﻿import sys
+import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -150,9 +151,256 @@ class TestTcnAutoencoder(unittest.TestCase):
         assert_array_almost_equal(peak_timestep, np.array([1, 2], dtype=np.int32), decimal=0)
         assert_array_almost_equal(peak_contribution, np.array([2.0, 3.0], dtype=np.float32), decimal=4)
 
+    # ------------------------------------------------------------------
+    # Preproc-cache helpers
+    # ------------------------------------------------------------------
+
+    def _make_spec(self, n: int = 5, seq: int = 3) -> tcn.SlidingWindowSpec:
+        """Build a minimal SlidingWindowSpec for test purposes."""
+        return tcn.SlidingWindowSpec(
+            sorted_row_idx=np.arange(n, dtype=np.int64),
+            endpoint_sorted_pos=np.arange(seq - 1, n, dtype=np.int64),
+            endpoint_row_idx=np.arange(seq - 1, n, dtype=np.int64),
+            sequence_length=seq,
+        )
+
+    def test_save_and_load_windows_npz(self):
+        """Verifica round-trip de SlidingWindowSpec via .npz."""
+        spec = self._make_spec()
+        with tempfile.TemporaryDirectory() as tmpdir:
+            path = Path(tmpdir) / "test_windows.npz"
+            tcn._save_windows_npz(path, spec)
+            loaded = tcn._load_windows_npz(path, spec.sequence_length)
+        assert_array_almost_equal(spec.sorted_row_idx, loaded.sorted_row_idx, decimal=0)
+        assert_array_almost_equal(spec.endpoint_sorted_pos, loaded.endpoint_sorted_pos, decimal=0)
+        assert_array_almost_equal(spec.endpoint_row_idx, loaded.endpoint_row_idx, decimal=0)
+        self.assertEqual(loaded.sequence_length, spec.sequence_length)
+
+    def test_reconstruct_dense_ref(self):
+        """Verifica reconstrucao de DenseMatrixRef a partir de .npy existente."""
+        matrix = np.random.rand(4, 3).astype(np.float32)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmppath = Path(tmpdir)
+            np.save(tmppath / "mymodel_dense.npy", matrix)
+            with patch.object(tcn, "MODELS_ARTIFACTS_DIR", tmppath):
+                ref = tcn._reconstruct_dense_ref("mymodel")
+        self.assertEqual(ref.shape, (4, 3))
+        self.assertEqual(ref.feature_dim, 3)
+
+    def test_reconstruct_index_ref(self):
+        """Verifica reconstrucao de IndexVectorRef a partir de .npy existente."""
+        vec = np.arange(6, dtype=np.int64)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmppath = Path(tmpdir)
+            np.save(tmppath / "myidx.npy", vec)
+            with patch.object(tcn, "MODELS_ARTIFACTS_DIR", tmppath):
+                ref = tcn._reconstruct_index_ref("myidx")
+        self.assertEqual(ref.shape, (6,))
+
+    def test_compute_data_fingerprint_determinism_and_sensitivity(self):
+        """Verifica que fingerprint e deterministico e muda ao alterar parametros."""
+        from dataclasses import dataclass
+
+        @dataclass(frozen=True)
+        class FakeCfg:
+            sequence_length: int = 12
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tp = Path(tmpdir)
+            f1 = tp / "train.parquet"
+            f2 = tp / "test.parquet"
+            f3 = tp / "score.parquet"
+            for f in (f1, f2, f3):
+                f.write_bytes(b"x")
+            with (
+                patch.object(tcn, "TRAIN_PATH", f1),
+                patch.object(tcn, "TEST_PATH", f2),
+                patch.object(tcn, "SCORE_PATH", f3),
+            ):
+                cfg = FakeCfg(sequence_length=12)
+                fp1 = tcn._compute_data_fingerprint(cfg)
+                fp2 = tcn._compute_data_fingerprint(cfg)
+                self.assertEqual(fp1, fp2, "fingerprint deve ser deterministico")
+
+                cfg2 = FakeCfg(sequence_length=24)
+                fp3 = tcn._compute_data_fingerprint(cfg2)
+                self.assertNotEqual(fp1, fp3, "fingerprint deve mudar com sequence_length diferente")
+
+    def test_save_and_load_preproc_cache_roundtrip(self):
+        """Verifica round-trip completo do cache de preprocessamento."""
+        spec = self._make_spec()
+        account_vocab = {"OOV": 0, "10001": 1}
+        unit_vocab = {"OOV": 0, "AUTO": 1, "A": 2}
+        names = ["mont_mi_z", "tipo_doc_hot"]
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmppath = Path(tmpdir)
+            cache_path = tmppath / "cache.json"
+            train_npz = tmppath / "train.npz"
+            test_npz = tmppath / "test.npz"
+            score_npz = tmppath / "score.npz"
+
+            # Write 9 dummy .npy files so _load_preproc_cache finds them
+            for name in (
+                "tcnautoencoder_train_scalar_dense",
+                "tcnautoencoder_test_scalar_dense",
+                "tcnautoencoder_score_scalar_dense",
+            ):
+                np.save(tmppath / f"{name}.npy", np.zeros((2, 2), dtype=np.float32))
+            for name in (
+                "tcnautoencoder_train_account_idx",
+                "tcnautoencoder_test_account_idx",
+                "tcnautoencoder_score_account_idx",
+                "tcnautoencoder_train_unit_idx",
+                "tcnautoencoder_test_unit_idx",
+                "tcnautoencoder_score_unit_idx",
+            ):
+                np.save(tmppath / f"{name}.npy", np.zeros((2,), dtype=np.int64))
+
+            with (
+                patch.object(tcn, "MODELS_ARTIFACTS_DIR", tmppath),
+                patch.object(tcn, "PREPROC_CACHE_PATH", cache_path),
+                patch.object(tcn, "TRAIN_WINDOWS_NPZ_PATH", train_npz),
+                patch.object(tcn, "TEST_WINDOWS_NPZ_PATH", test_npz),
+                patch.object(tcn, "SCORE_WINDOWS_NPZ_PATH", score_npz),
+            ):
+                tcn._save_preproc_cache(
+                    "fp_abc", account_vocab, unit_vocab, names,
+                    10, 2, 100, 5.0, 3.5,
+                    spec, spec, spec,
+                )
+                result = tcn._load_preproc_cache("fp_abc")
+
+        self.assertIsNotNone(result)
+        assert result is not None
+        self.assertEqual(result["account_vocab"], account_vocab)
+        self.assertEqual(result["unit_vocab"], unit_vocab)
+        self.assertEqual(result["scalar_feature_names"], names)
+        self.assertEqual(result["score_len"], 100)
+        self.assertAlmostEqual(result["global_avg"], 5.0)
+        self.assertAlmostEqual(result["global_median"], 3.5)
+
+    def test_load_preproc_cache_returns_none_on_fingerprint_mismatch(self):
+        """Verifica que cache invalido e descartado se fingerprint diferir."""
+        spec = self._make_spec()
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmppath = Path(tmpdir)
+            cache_path = tmppath / "cache.json"
+            train_npz = tmppath / "train.npz"
+            test_npz = tmppath / "test.npz"
+            score_npz = tmppath / "score.npz"
+            for name in (
+                "tcnautoencoder_train_scalar_dense",
+                "tcnautoencoder_test_scalar_dense",
+                "tcnautoencoder_score_scalar_dense",
+            ):
+                np.save(tmppath / f"{name}.npy", np.zeros((2, 2), dtype=np.float32))
+            for name in (
+                "tcnautoencoder_train_account_idx",
+                "tcnautoencoder_test_account_idx",
+                "tcnautoencoder_score_account_idx",
+                "tcnautoencoder_train_unit_idx",
+                "tcnautoencoder_test_unit_idx",
+                "tcnautoencoder_score_unit_idx",
+            ):
+                np.save(tmppath / f"{name}.npy", np.zeros((2,), dtype=np.int64))
+            with (
+                patch.object(tcn, "MODELS_ARTIFACTS_DIR", tmppath),
+                patch.object(tcn, "PREPROC_CACHE_PATH", cache_path),
+                patch.object(tcn, "TRAIN_WINDOWS_NPZ_PATH", train_npz),
+                patch.object(tcn, "TEST_WINDOWS_NPZ_PATH", test_npz),
+                patch.object(tcn, "SCORE_WINDOWS_NPZ_PATH", score_npz),
+            ):
+                tcn._save_preproc_cache(
+                    "fp_original", {}, {}, [],
+                    0, 0, 0, 0.0, 0.0,
+                    spec, spec, spec,
+                )
+                result = tcn._load_preproc_cache("fp_diferente")
+        self.assertIsNone(result)
+
+    def test_load_preproc_cache_returns_none_when_missing(self):
+        """Verifica que load retorna None quando o arquivo de cache nao existe."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmppath = Path(tmpdir)
+            with (
+                patch.object(tcn, "MODELS_ARTIFACTS_DIR", tmppath),
+                patch.object(tcn, "PREPROC_CACHE_PATH", tmppath / "cache.json"),
+                patch.object(tcn, "TRAIN_WINDOWS_NPZ_PATH", tmppath / "t.npz"),
+                patch.object(tcn, "TEST_WINDOWS_NPZ_PATH", tmppath / "v.npz"),
+                patch.object(tcn, "SCORE_WINDOWS_NPZ_PATH", tmppath / "s.npz"),
+            ):
+                result = tcn._load_preproc_cache("any_fp")
+        self.assertIsNone(result)
+
+    def _make_checkpoint_path(self, tmpdir: str) -> Path:
+        """Create a dummy checkpoint file (empty) so .exists() returns True."""
+        p = Path(tmpdir) / "checkpoint.pt"
+        p.touch()
+        return p
+
+    def _checkpoint_payload(self, epoch: int = 5, lr: float = 1e-4, has_history: bool = True) -> dict:
+        return {
+            "epoch": epoch,
+            "best_val_loss": 0.05,
+            "history": [{"train_loss": 0.1, "val_loss": 0.05}] if has_history else [],
+            "optimizer_state_dict": {"param_groups": [{"lr": lr}]},
+            "created_at": "2026-01-01T00:00:00",
+        }
+
+    def test_prompt_checkpoint_resume_no_checkpoint(self):
+        """Verifica retorno False quando nenhum checkpoint existe."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            missing = Path(tmpdir) / "no_checkpoint.pt"
+            with patch.object(tcn, "CHECKPOINT_PATH", missing):
+                result = tcn._prompt_checkpoint_resume()
+        self.assertFalse(result)
+
+    def test_prompt_checkpoint_resume_user_says_no(self):
+        """Verifica retorno False quando usuario responde 'n'."""
+        payload = self._checkpoint_payload()
+        with tempfile.TemporaryDirectory() as tmpdir:
+            chkpt_path = self._make_checkpoint_path(tmpdir)
+            with (
+                patch.object(tcn, "CHECKPOINT_PATH", chkpt_path),
+                patch.object(tcn.torch, "load", return_value=payload),
+                patch("sys.stdin") as mock_stdin,
+                patch("builtins.input", return_value="n"),
+            ):
+                mock_stdin.isatty.return_value = True
+                result = tcn._prompt_checkpoint_resume()
+        self.assertFalse(result)
+
+    def test_prompt_checkpoint_resume_user_says_yes(self):
+        """Verifica retorno True quando usuario pressiona Enter (padrao Y)."""
+        payload = self._checkpoint_payload(epoch=3, lr=7e-4)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            chkpt_path = self._make_checkpoint_path(tmpdir)
+            with (
+                patch.object(tcn, "CHECKPOINT_PATH", chkpt_path),
+                patch.object(tcn.torch, "load", return_value=payload),
+                patch("sys.stdin") as mock_stdin,
+                patch("builtins.input", return_value=""),
+            ):
+                mock_stdin.isatty.return_value = True
+                result = tcn._prompt_checkpoint_resume()
+        self.assertTrue(result)
+
+    def test_prompt_checkpoint_resume_non_interactive(self):
+        """Verifica retorno True automatico em execucao sem TTY."""
+        payload = self._checkpoint_payload(epoch=1, lr=1e-3, has_history=False)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            chkpt_path = self._make_checkpoint_path(tmpdir)
+            with (
+                patch.object(tcn, "CHECKPOINT_PATH", chkpt_path),
+                patch.object(tcn.torch, "load", return_value=payload),
+                patch("sys.stdin") as mock_stdin,
+            ):
+                mock_stdin.isatty.return_value = False
+                result = tcn._prompt_checkpoint_resume()
+        self.assertTrue(result)
+
 
 if __name__ == "__main__":
     __import__("helpers").run_logged_unittest_main(module_name=__name__, module_file=__file__)
-
-
 
