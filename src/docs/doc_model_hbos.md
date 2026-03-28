@@ -1,4 +1,4 @@
-﻿# doc_model_hbos.md
+# doc_model_hbos.md
 
 ## 1. Identificacao
 - **Arquivo:** _hbos.py
@@ -82,7 +82,7 @@ As secoes 8.1+ deste arquivo registram os deltas as-is do modelo sobre esse cont
 
 | Arquivo | Formato | Conteudo |
 |---|---|---|
-| output/hbos.parquet | Parquet zstd | Registros atipicos com degree |
+| output/hbos.parquet | Parquet snappy | Registros atipicos com degree |
 | output/hbos.csv | CSV BRL | Saida operacional |
 | src/models/artifacts/hbos.joblib | joblib lz4 | Modelo + bins + features ativas |
 | src/models/artifacts/hbos_meta.json | JSON | Parametros, thresholds, bins e drift |

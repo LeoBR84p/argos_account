@@ -1,4 +1,4 @@
-﻿# doc_model_mcd.md
+# doc_model_mcd.md
 
 ## 1. Identificacao
 - **Arquivo:** _mcd.py
@@ -83,7 +83,7 @@ As secoes 8.1+ deste arquivo registram os deltas as-is do modelo sobre esse cont
 
 | Arquivo | Formato | Conteudo |
 |---|---|---|
-| output/mcd.parquet | Parquet zstd | Registros atipicos com degree |
+| output/mcd.parquet | Parquet snappy | Registros atipicos com degree |
 | output/mcd.csv | CSV BRL | Saida operacional |
 | src/models/artifacts/mcd.joblib | joblib lz4 | Modelo + metadados robustos |
 | src/models/artifacts/mcd_meta.json | JSON | thresholds, deltas, covariancia e drift |

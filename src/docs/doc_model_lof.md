@@ -1,4 +1,4 @@
-﻿# doc_model_lof.md
+# doc_model_lof.md
 
 ## 1. Identificacao
 - **Arquivo:** _lof.py
@@ -86,13 +86,13 @@ As secoes 8.1+ deste arquivo registram os deltas as-is do modelo sobre esse cont
 
 | Arquivo | Formato | Conteudo |
 |---|---|---|
-| output/lof.parquet | Parquet zstd | Registros atipicos e degree |
+| output/lof.parquet | Parquet snappy | Registros atipicos e degree |
 | output/lof.csv | CSV BRL | Saida operacional |
 | src/models/artifacts/lof.joblib | joblib lz4 | Modelo + scaler + metadados |
 | src/models/artifacts/lof_meta.json | JSON | Parametros, scaling e rastreabilidade |
 
 **Padroes de serializacao aplicados:**
-- Parquet: compressao zstd.
+- Parquet: compressao snappy.
 - joblib: compressao lz4.
 - CSV: codificacao utf-8, separador ;, data dd/mm/aaaa e numeros no padrao brasileiro.
 

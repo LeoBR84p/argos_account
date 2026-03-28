@@ -1,4 +1,4 @@
-﻿# doc_model_autoencoder.md
+# doc_model_autoencoder.md
 
 ## 1. Identificacao
 - **Arquivo:** _autoencoder.py
@@ -90,7 +90,7 @@ As secoes 8.1+ deste arquivo registram os deltas as-is do modelo sobre esse cont
 
 | Arquivo | Formato | Conteudo |
 |---|---|---|
-| output/autoencoder.parquet | Parquet zstd | lancamentos atipicos com degree + SHAP |
+| output/autoencoder.parquet | Parquet snappy | lancamentos atipicos com degree + SHAP |
 | output/autoencoder.csv | CSV BRL | saida operacional |
 | src/models/artifacts/autoencoder.pt | checkpoint torch | pesos do modelo |
 | src/models/artifacts/autoencoder_meta.json | JSON | config, threshold, historico e drift |

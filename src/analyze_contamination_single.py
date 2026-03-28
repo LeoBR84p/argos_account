@@ -192,7 +192,7 @@ def _save_single_scores_parquet(score_df: pd.DataFrame, model_name: str, scores:
 	out = score_df[["id", "no_conta_5d", "area_depto"]].copy()
 	out[f"score_{model_name}"] = np.asarray(scores, dtype=np.float32)
 	table = pa.Table.from_pandas(out, preserve_index=False)
-	pq.write_table(table, output_path, compression="zstd")
+	pq.write_table(table, output_path, compression="snappy")
 	return output_path
 
 

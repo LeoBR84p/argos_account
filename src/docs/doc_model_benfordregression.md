@@ -1,4 +1,4 @@
-﻿# doc_model_benfordregression.md
+# doc_model_benfordregression.md
 
 ## 1. Identificacao
 - **Arquivo:** _benfordregression.py
@@ -96,7 +96,7 @@ As secoes 8.1+ deste arquivo registram os deltas as-is do modelo sobre esse cont
 
 | Arquivo | Formato | Conteudo |
 |---|---|---|
-| output/benfordregression.parquet | Parquet zstd | lancamentos atipicos com score final |
+| output/benfordregression.parquet | Parquet snappy | lancamentos atipicos com score final |
 | output/benfordregression.csv | CSV BRL | saida operacional |
 | src/models/artifacts/benfordregression.joblib | joblib lz4 | modelos 1d/2d, encoders, fallback_dict e thresholds |
 | src/models/artifacts/benfordregression_meta.json | JSON | metricas de treino/teste/score, estabilidade e drift |

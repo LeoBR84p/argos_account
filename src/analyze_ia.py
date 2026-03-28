@@ -1039,7 +1039,7 @@ def _save_outputs(
     html_path.write_text(html, encoding="utf-8")
 
     parquet_df = _to_export_dataframe(rows)
-    parquet_df.to_parquet(parquet_path, index=False, engine="pyarrow", compression="zstd")
+    parquet_df.to_parquet(parquet_path, index=False, engine="pyarrow", compression="snappy")
 
     csv_df = _to_brazilian_csv_frame(parquet_df)
     csv_df.to_csv(csv_path, sep=";", encoding="utf-8", index=False)

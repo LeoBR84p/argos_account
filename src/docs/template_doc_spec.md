@@ -138,7 +138,7 @@ Scripts de pipeline, orquestração e utilitários:
 
 | Arquivo | Formato | Conteúdo |
 |---|---|---|
-| `[nome].parquet` | Parquet zstd | Registros atípicos com colunas: id, atipico, atipico_degree, avg, median, ... |
+| `[nome].parquet` | Parquet snappy | Registros atípicos com colunas: id, atipico, atipico_degree, avg, median, ... |
 | `[nome].csv` | CSV BRL | Idem, formatado para análise humana (separador `;`, decimais com `,`) |
 | `[nome].joblib` | joblib lz4 | Modelo serializado + feature_names + fill_values |
 | `[nome]_meta.json` | JSON | Metadados de treino, threshold, métricas de qualidade |
@@ -249,7 +249,7 @@ atipico_degree = −score(x)      # negado: maior = mais anômalo (convenção d
 |---|---|---|
 | Algoritmo base | [PyOD / sklearn / implementação própria] | [versão] |
 | Compressão de modelo | joblib lz4 | — |
-| Serialização de saída | pyarrow zstd | — |
+| Serialização de saída | pyarrow snappy | — |
 | [outros] | [biblioteca] | [versão] |
 
 [Se implementação própria: explicar por que a biblioteca disponível foi insuficiente]

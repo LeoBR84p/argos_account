@@ -38,7 +38,7 @@ Dependencias anteriores: nenhuma no pipeline de dados; requer apenas arquivo SQL
    - cl em ('40','50')
    - estorno nulo ou vazio
 6. Gera colunas derivadas no proprio SQL para evitar pos-processamento pesado em Python.
-7. Le em chunks (default 200000), converte tipos, aplica schema fixo Arrow e grava parquet incremental com compressao zstd.
+7. Le em chunks (default 200000), converte tipos, aplica schema fixo Arrow e grava parquet incremental com compressao snappy.
 8. Registra eventos de execucao em pipeline_log.jsonl (etapas 1/2 e 2/2).
 
 ## 7. Parametros relevantes
@@ -46,7 +46,7 @@ Dependencias anteriores: nenhuma no pipeline de dados; requer apenas arquivo SQL
 - chunk_size (argumento de read_sqlite): controla memoria e throughput de leitura/escrita.
 
 ## 8. Padrao de serializacao e compressao
-- Parquet: compressao zstd.
+- Parquet: compressao snappy.
 - CSV: nao aplicavel neste script.
 - joblib: nao aplicavel neste script.
 

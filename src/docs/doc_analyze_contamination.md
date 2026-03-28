@@ -88,7 +88,7 @@ Observacoes importantes:
 
 | Arquivo | Formato | Conteudo |
 |---|---|---|
-| src/analyze/scores_raw_<timestamp>.parquet | Parquet zstd | colunas score_<modelo> alinhadas ao painel_score (exceto COPOD) |
+| src/analyze/scores_raw_<timestamp>.parquet | Parquet snappy | colunas score_<modelo> alinhadas ao painel_score (exceto COPOD) |
 | src/analyze/contamination_elbow_analysis.json | JSON | candidatos por modelo, estatisticas e metadados |
 | src/analyze/contamination_decisions_template_<timestamp>.json | JSON | template para set_contamination.py |
 | src/analyze/contamination_elbow_report_<timestamp>.html | HTML | relatorio visual dos cotovelos/histogramas + resumo operacional do prefilter |

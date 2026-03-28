@@ -57,7 +57,7 @@ Racional:
 
 ### 3.2 Serializacao
 
-- Parquet: compressao zstd (quando aplicavel).
+- Parquet: compressao snappy (quando aplicavel).
 - CSV: padrao BRL (`;`, decimal `,`) para consumo humano.
 - Joblib: payload versionado por campos, com metadados de threshold/features.
 - PT (PyTorch): checkpoints para modelos neurais.

@@ -282,7 +282,7 @@ def main() -> None:
 	unique_cases = int(consolidated.loc[:, ["emp", "no_doc", "data_lancto"]].drop_duplicates().shape[0])
 	comparison_pct = (float(unique_cases) / float(total_score_unique_cases) * 100.0) if total_score_unique_cases > 0 else 0.0
 	OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
-	consolidated.to_parquet(output_parquet_path, engine="pyarrow", index=False, compression="zstd")
+	consolidated.to_parquet(output_parquet_path, engine="pyarrow", index=False, compression="snappy")
 	_log_step(
 		7,
 		"persistir parquet consolidado",

@@ -176,7 +176,7 @@ def build_general_ledger_from_sqlite(
                 table = prepare_chunk(chunk)
                 if writer is None:
                     fixed_schema = upgrade_dict_indices(table.schema)
-                    writer = pq.ParquetWriter(out_path, fixed_schema, compression="zstd")
+                    writer = pq.ParquetWriter(out_path, fixed_schema, compression="snappy")
 
                 table = table.cast(fixed_schema)
                 writer.write_table(table)

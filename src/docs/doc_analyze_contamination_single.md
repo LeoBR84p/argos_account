@@ -37,7 +37,7 @@ Todos em `src/analyze/`.
 
 | Arquivo | Formato | Conteudo |
 |---|---|---|
-| scores_raw_single_<modelo>_<timestamp>.parquet | Parquet zstd | id, no_conta_5d, area_depto, score_<modelo> |
+| scores_raw_single_<modelo>_<timestamp>.parquet | Parquet snappy | id, no_conta_5d, area_depto, score_<modelo> |
 | contamination_elbow_analysis_single_<modelo>_<timestamp>.json | JSON | resumo da analise para o modelo selecionado |
 | contamination_decisions_template_single_<modelo>_<timestamp>.json | JSON | template para aplicacao manual posterior |
 | contamination_elbow_report_single_<modelo>_<timestamp>.html | HTML | painel visual da curva de score/ratio e top percentis |

@@ -30,7 +30,7 @@ Gerar um catalogo de razao geral a partir do SQLite, com registros unicos por `e
 2. Valida existencia da view/tabela `lanctos_with_area_and_nature` no SQLite.
 3. Registra funcao `REGEXP` na conexao para compatibilidade com a fonte SQL.
 4. Executa agregacao SQL com `GROUP BY emp, ano, conta_do_razao`.
-5. Processa em chunks com `tqdm` e grava parquet incremental com compressao `zstd`.
+5. Processa em chunks com `tqdm` e grava parquet incremental com compressao `snappy`.
 6. Registra eventos no `pipeline_log.jsonl` (2 etapas).
 
 ## 7. Tipagem de saida

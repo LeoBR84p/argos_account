@@ -1,4 +1,4 @@
-﻿# doc_model_ecod.md
+# doc_model_ecod.md
 
 ## 1. Identificacao
 - **Arquivo:** _ecod.py
@@ -83,12 +83,12 @@ As secoes 8.1+ deste arquivo registram os deltas as-is do modelo sobre esse cont
 
 | Arquivo | Formato | Conteudo |
 |---|---|---|
-| output/ecod.parquet | Parquet zstd | Registros atipicos com degree |
+| output/ecod.parquet | Parquet snappy | Registros atipicos com degree |
 | output/ecod.csv | CSV BRL | Saida operacional |
 | src/models/artifacts/ecod.joblib | joblib lz4 | Modelo + metadados de features ativas |
 | src/models/artifacts/ecod_meta.json | JSON | Parametros, threshold e drift |
 
-**Padroes de serializacao aplicados:** parquet zstd, joblib lz4, CSV BRL (utf-8, ;, data e numero BR).
+**Padroes de serializacao aplicados:** parquet snappy, joblib lz4, CSV BRL (utf-8, ;, data e numero BR).
 
 ### 8.2 Campos de output
 

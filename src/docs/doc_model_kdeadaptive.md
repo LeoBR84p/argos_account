@@ -1,4 +1,4 @@
-﻿# doc_model_kdeadaptive.md
+# doc_model_kdeadaptive.md
 
 ## 1. Identificacao
 - **Arquivo:** _kdeadaptive.py
@@ -97,7 +97,7 @@ As secoes 8.1+ deste arquivo registram os deltas as-is do modelo sobre esse cont
 
 | Arquivo | Formato | Conteudo |
 |---|---|---|
-| output/kdeadaptive.parquet | Parquet zstd | Registros atipicos com degree e flag de conta nova |
+| output/kdeadaptive.parquet | Parquet snappy | Registros atipicos com degree e flag de conta nova |
 | output/kdeadaptive.csv | CSV BRL | Saida operacional |
 | src/models/artifacts/kdeadaptive.joblib | joblib lz4 | Modelos KDE por grupo + global |
 | src/models/artifacts/kdeadaptive_meta.json | JSON | thresholds, contagens de grupos, fallback e drift |

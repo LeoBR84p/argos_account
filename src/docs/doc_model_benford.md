@@ -1,4 +1,4 @@
-﻿# doc_model_benford.md
+# doc_model_benford.md
 
 ## 1. Identificacao
 - **Arquivo:** _benford.py
@@ -76,7 +76,7 @@ As secoes 8.1+ deste arquivo registram os deltas as-is do modelo sobre esse cont
 
 | Arquivo | Formato | Conteudo |
 |---|---|---|
-| output/benford.parquet | Parquet zstd | frequencias observadas e esperadas por teste/digito |
+| output/benford.parquet | Parquet snappy | frequencias observadas e esperadas por teste/digito |
 | output/benford.csv | CSV BRL | versao tabular operacional |
 | output/benford.json | JSON | chi2, MAD e classificacao por grupo e tipo_teste |
 

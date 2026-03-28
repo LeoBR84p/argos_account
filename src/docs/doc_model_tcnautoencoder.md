@@ -1,4 +1,4 @@
-﻿# doc_model_tcnautoencoder.md
+# doc_model_tcnautoencoder.md
 
 ## 1. Identificacao
 - **Arquivo:** _tcnautoencoder.py
@@ -92,7 +92,7 @@ As secoes 8.1+ deste arquivo registram os deltas as-is do modelo sobre esse cont
 
 | Arquivo | Formato | Conteudo |
 |---|---|---|
-| output/tcnautoencoder.parquet | Parquet zstd | lancamentos atipicos com SHAP temporal |
+| output/tcnautoencoder.parquet | Parquet snappy | lancamentos atipicos com SHAP temporal |
 | output/tcnautoencoder.csv | CSV BRL | saida operacional |
 | src/models/artifacts/tcnautoencoder.pt | checkpoint torch | pesos do TCN autoencoder |
 | src/models/artifacts/tcnautoencoder_meta.json | JSON | threshold, historico, config e drift |

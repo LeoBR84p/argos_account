@@ -33,7 +33,7 @@
 
 ### 1.3 Formatos
 
-- Parquet: compressao zstd.
+- Parquet: compressao snappy.
 - CSV: formato BRL para uso humano.
 
 ---

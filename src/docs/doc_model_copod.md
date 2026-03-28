@@ -1,4 +1,4 @@
-﻿# doc_model_copod.md
+# doc_model_copod.md
 
 ## 1. Identificacao
 - **Arquivo:** _copod.py
@@ -79,7 +79,7 @@ As secoes 8.1+ deste arquivo registram os deltas as-is do modelo sobre esse cont
 
 | Arquivo | Formato | Conteudo |
 |---|---|---|
-| output/copod.parquet | Parquet zstd | Registros atipicos com degree |
+| output/copod.parquet | Parquet snappy | Registros atipicos com degree |
 | output/copod.csv | CSV BRL | Saida operacional |
 | src/models/artifacts/copod.joblib | joblib lz4 | Modelo + features ativas |
 | src/models/artifacts/copod_meta.json | JSON | Thresholds, deltas, n_jobs efetivo e drift |

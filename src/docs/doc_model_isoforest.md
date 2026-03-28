@@ -1,4 +1,4 @@
-﻿# doc_model_isoforest.md
+# doc_model_isoforest.md
 
 ## 1. Identificacao
 - **Arquivo:** _isoforest.py
@@ -91,13 +91,13 @@ As secoes 8.1+ deste arquivo registram os deltas as-is do modelo sobre esse cont
 
 | Arquivo | Formato | Conteudo |
 |---|---|---|
-| output/isoforest.parquet | Parquet zstd | Registros atipicos com score e referencias |
+| output/isoforest.parquet | Parquet snappy | Registros atipicos com score e referencias |
 | output/isoforest.csv | CSV BRL | Mesmo conteudo para analise operacional |
 | src/models/artifacts/isoforest.joblib | joblib lz4 | Modelo + metadados de features e embeddings |
 | src/models/artifacts/isoforest_meta.json | JSON | Parametros, periodos, dimensoes, artefatos |
 
 **Padroes de serializacao aplicados:**
-- Parquet: compressao zstd.
+- Parquet: compressao snappy.
 - joblib: compressao lz4.
 - CSV: codificacao utf-8, separador ;, data em padrao brasileiro (dd/mm/aaaa) e numeros no padrao brasileiro (milhar com ponto e decimal com virgula).
 

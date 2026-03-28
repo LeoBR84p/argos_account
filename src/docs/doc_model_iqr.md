@@ -1,4 +1,4 @@
-﻿# doc_model_iqr.md
+# doc_model_iqr.md
 
 ## 1. Identificacao
 - **Arquivo:** _iqr.py
@@ -82,11 +82,11 @@ As secoes 8.1+ deste arquivo registram os deltas as-is do modelo sobre esse cont
 
 | Arquivo | Formato | Conteudo |
 |---|---|---|
-| output/iqr.parquet | Parquet zstd | Registros anomalos e limites usados |
+| output/iqr.parquet | Parquet snappy | Registros anomalos e limites usados |
 | output/iqr.csv | CSV BRL | Mesmo conteudo para leitura operacional |
 
 **Padroes de serializacao aplicados:**
-- Parquet: compressao zstd.
+- Parquet: compressao snappy.
 - CSV: codificacao utf-8, separador ;, data em padrao brasileiro (dd/mm/aaaa) e numeros no padrao brasileiro (milhar com ponto e decimal com virgula).
 - joblib: nao aplicavel neste modelo.
 
@@ -142,7 +142,7 @@ Complexidade aproximada:
 
 | Componente | Biblioteca | Observacao |
 |---|---|---|
-| IO parquet | pyarrow | escrita zstd |
+| IO parquet | pyarrow | escrita snappy |
 | Dados tabulares | pandas | merges e filtros |
 | Progresso | tqdm | barra de etapas |
 

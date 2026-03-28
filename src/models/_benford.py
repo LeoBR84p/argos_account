@@ -253,7 +253,7 @@ def main() -> None:
         print("Parquet")
         parquet_path = BENFORD_OUTPUT_PARQUET_PATH
         table = pa.Table.from_pandas(result_df, preserve_index=False)
-        pq.write_table(table, parquet_path, compression="zstd")
+        pq.write_table(table, parquet_path, compression="snappy")
         print(f"Parquet: {parquet_path}")
         step_end = datetime.now()
         log_execution_event(

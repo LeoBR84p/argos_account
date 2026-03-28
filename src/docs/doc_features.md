@@ -53,7 +53,7 @@ Dependencias anteriores: input/lanc_contabeis_sap.parquet disponivel.
 - TEST_TO_TRAIN_RATIO.
 
 ## 7.1 Padrao de serializacao e compressao
-- Parquet: compressao zstd para painel_train, painel_test e painel_score.
+- Parquet: compressao snappy para painel_train, painel_test e painel_score.
 - CSV: nao aplicavel neste script.
 - joblib: nao aplicavel neste script.
 

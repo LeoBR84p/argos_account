@@ -1,4 +1,4 @@
-﻿# doc_model_knn.md
+# doc_model_knn.md
 
 ## 1. Identificacao
 - **Arquivo:** _knn.py
@@ -93,13 +93,13 @@ As secoes 8.1+ deste arquivo registram os deltas as-is do modelo sobre esse cont
 
 | Arquivo | Formato | Conteudo |
 |---|---|---|
-| output/knn.parquet | Parquet zstd | Registros atipicos com degree e referencias |
+| output/knn.parquet | Parquet snappy | Registros atipicos com degree e referencias |
 | output/knn.csv | CSV BRL | Saida operacional |
 | src/models/artifacts/knn.joblib | joblib lz4 | Modelo + metadados de features/embeddings |
 | src/models/artifacts/knn_meta.json | JSON | Parametros, thresholds, drift e rastreabilidade |
 
 **Padroes de serializacao aplicados:**
-- Parquet: compressao zstd.
+- Parquet: compressao snappy.
 - joblib: compressao lz4.
 - CSV: codificacao utf-8, separador ;, data dd/mm/aaaa e numeros no padrao brasileiro.
 

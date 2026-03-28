@@ -279,7 +279,7 @@ def _filter_and_save(
     cols: list[str],
     out_name: str,
 ) -> Path:
-    """Filtra por período, seleciona colunas e grava parquet com zstd."""
+    """Filtra por período, seleciona colunas e grava parquet com snappy."""
     mask = (df["data_lancto"] >= pd.Timestamp(date_from)) & (df["data_lancto"] <= pd.Timestamp(date_to))
     subset = df.loc[mask, [c for c in cols if c in df.columns]].reset_index(drop=True)
 
@@ -287,7 +287,7 @@ def _filter_and_save(
     out_path = PROCESSED_DIR / out_name
 
     table = pa.Table.from_pandas(subset, preserve_index=False)
-    pq.write_table(table, out_path, compression="zstd")
+    pq.write_table(table, out_path, compression="snappy")
     print(f"{out_name}: {len(subset):,} registros  →  {out_path}")
     return out_path
 
@@ -451,12 +451,12 @@ def build_train(df: pd.DataFrame, dias_lookup: pd.DataFrame, var_3m_lookup: pd.D
     PROCESSED_DIR.mkdir(parents=True, exist_ok=True)
     out_path = PANEL_TRAIN_PATH
     table = pa.Table.from_pandas(subset, preserve_index=False)
-    pq.write_table(table, out_path, compression="zstd")
+    pq.write_table(table, out_path, compression="snappy")
     print(f"painel_train.parquet: {len(subset):,} registros  →  {out_path}")
 
     test_out_path = PANEL_TEST_PATH
     test_table = pa.Table.from_pandas(test_subset, preserve_index=False)
-    pq.write_table(test_table, test_out_path, compression="zstd")
+    pq.write_table(test_table, test_out_path, compression="snappy")
     print(f"painel_test.parquet: {len(test_subset):,} registros  →  {test_out_path}")
 
     return out_path
@@ -489,7 +489,7 @@ def build_score(df: pd.DataFrame, dias_lookup: pd.DataFrame, var_3m_lookup: pd.D
     PROCESSED_DIR.mkdir(parents=True, exist_ok=True)
     out_path = PANEL_SCORE_PATH
     table = pa.Table.from_pandas(subset, preserve_index=False)
-    pq.write_table(table, out_path, compression="zstd")
+    pq.write_table(table, out_path, compression="snappy")
     print(f"painel_score.parquet: {len(subset):,} registros  →  {out_path}")
 
     return out_path

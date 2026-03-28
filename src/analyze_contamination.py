@@ -1240,7 +1240,7 @@ def _build_scores_frame(score_df: pd.DataFrame, all_scores: dict[str, dict[str, 
 def _save_scores_parquet(scores_df: pd.DataFrame, timestamp: str) -> Path:
 	output_path = OUTPUT_DIR / f"scores_raw_{timestamp}.parquet"
 	table = pa.Table.from_pandas(scores_df, preserve_index=False)
-	pq.write_table(table, output_path, compression="zstd")
+	pq.write_table(table, output_path, compression="snappy")
 	return output_path
 
 

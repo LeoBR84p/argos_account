@@ -1,4 +1,4 @@
-﻿# doc_ensembler.md
+# doc_ensembler.md
 
 ## 1. Identificacao
 - **Arquivo:** ensembler.py
@@ -27,7 +27,7 @@ Unificar outputs dos detectores em um unico dataset comparavel por registro, apl
 
 | Arquivo | Formato | Conteudo |
 |---|---|---|
-| output/analise_YYYYMM-YYYYMM.parquet | Parquet zstd | consolidado final de sinais/graus |
+| output/analise_YYYYMM-YYYYMM.parquet | Parquet snappy | consolidado final de sinais/graus |
 | output/analise_YYYYMM-YYYYMM.csv | CSV BRL | saida operacional consolidada |
 
 Campos principais gerados:

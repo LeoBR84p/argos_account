@@ -1072,7 +1072,7 @@ def _persist_model(
 def _save_outputs(df: pd.DataFrame) -> None:
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
     table = pa.Table.from_pandas(df, preserve_index=False)
-    pq.write_table(table, OUTPUT_PARQUET_PATH, compression="zstd")
+    pq.write_table(table, OUTPUT_PARQUET_PATH, compression="snappy")
     df.to_csv(OUTPUT_CSV_PATH, sep=";", encoding="utf-8", index=False)
 
 

@@ -95,3 +95,8 @@ Set-ExecutionPolicy -ExecutionPolicy RemoteSigned -Scope CurrentUser
         - python src/models/_eif.py
         - python src/models/_lof.py
         - python src/models/_fastabod.py
+
+10) Rodar as redes neurais
+
+        - python src/models/_autoencoder.py
+        - python src/models/_tcnautoencoder.py

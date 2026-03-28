@@ -18,7 +18,7 @@ Por padrão, o script sempre gera os 3 formatos em src/analyze/ (via paths.ANALY
 
 Características das saídas:
 - CSV em UTF-8, separador ';' e formatação brasileira de datas/valores.
-- Parquet com compressão zstd.
+- Parquet com compressão snappy.
 - HTML com cartões de explicação por registro.
 
 ## 4. Regras principais

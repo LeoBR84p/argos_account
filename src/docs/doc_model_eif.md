@@ -1,4 +1,4 @@
-﻿# doc_model_eif.md
+# doc_model_eif.md
 
 ## 1. Identificacao
 - **Arquivo:** _eif.py
@@ -83,13 +83,13 @@ As secoes 8.1+ deste arquivo registram os deltas as-is do modelo sobre esse cont
 
 | Arquivo | Formato | Conteudo |
 |---|---|---|
-| output/eif.parquet | Parquet zstd | Registros atipicos com degree e referencias |
+| output/eif.parquet | Parquet snappy | Registros atipicos com degree e referencias |
 | output/eif.csv | CSV BRL | Versao operacional para analise humana |
 | src/models/artifacts/eif.joblib | joblib lz4 | Modelo + metadados de features/embeddings |
 | src/models/artifacts/eif_meta.json | JSON | Parametros, thresholds, drift e notas tecnicas |
 
 **Padroes de serializacao aplicados:**
-- Parquet: compressao zstd.
+- Parquet: compressao snappy.
 - joblib: compressao lz4.
 - CSV: codificacao utf-8, separador ;, data dd/mm/aaaa e numeros no padrao brasileiro.
 

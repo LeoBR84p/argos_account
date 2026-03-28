@@ -29,7 +29,7 @@ Campos adicionais por modelo (quando presentes):
 - shap_* e shap_tcn_*
 
 Formato:
-- Parquet com compressao zstd.
+- Parquet com compressao snappy.
 - CSV em padrao BRL para leitura operacional.
 
 ## 3. Payload de modelo serializado

@@ -1,4 +1,4 @@
-﻿# doc_model_gmm.md
+# doc_model_gmm.md
 
 ## 1. Identificacao
 - **Arquivo:** _gmm.py
@@ -89,7 +89,7 @@ As secoes 8.1+ deste arquivo registram os deltas as-is do modelo sobre esse cont
 
 | Arquivo | Formato | Conteudo |
 |---|---|---|
-| output/gmm.parquet | Parquet zstd | Registros atipicos com degree |
+| output/gmm.parquet | Parquet snappy | Registros atipicos com degree |
 | output/gmm.csv | CSV BRL | Saida operacional |
 | src/models/artifacts/gmm.joblib | joblib lz4 | Modelo + pesos/componentes |
 | src/models/artifacts/gmm_meta.json | JSON | thresholds, convergencia EM, BIC/AIC e drift |

@@ -1,4 +1,4 @@
-﻿# doc_model_fastabod.md
+# doc_model_fastabod.md
 
 ## 1. Identificacao
 - **Arquivo:** _fastabod.py
@@ -87,7 +87,7 @@ As secoes 8.1+ deste arquivo registram os deltas as-is do modelo sobre esse cont
 
 | Arquivo | Formato | Conteudo |
 |---|---|---|
-| output/fastabod.parquet | Parquet zstd | Registros atipicos com degree |
+| output/fastabod.parquet | Parquet snappy | Registros atipicos com degree |
 | output/fastabod.csv | CSV BRL | Saida operacional |
 | src/models/artifacts/fastabod.joblib | joblib lz4 | Modelo + features |
 | src/models/artifacts/fastabod_meta.json | JSON | thresholds, deltas, rates e drift |

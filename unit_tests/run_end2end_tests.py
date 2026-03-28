@@ -191,7 +191,7 @@ def _sample_from_parquet_rowgroup(source_path: Path, n_rows: int, seed: int) -> 
 def _write_parquet(df: pd.DataFrame, path: Path) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     table = pa.Table.from_pandas(df, preserve_index=False)
-    pq.write_table(table, path, compression="zstd")
+    pq.write_table(table, path, compression="snappy")
 
 
 def _stage(stage_name: str, fn: Callable[[], dict[str, object] | None]) -> None:
