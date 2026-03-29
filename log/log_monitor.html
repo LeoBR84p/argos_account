@@ -3,20 +3,25 @@
 
 <head>
     <meta charset="UTF-8">
-    <title>Monitor de Log JSONL - Ordenação Avançada</title>
+    <title>Monitor de Log JSONL</title>
     <style>
+        * {
+            box-sizing: border-box;
+        }
+
         body {
             font-family: 'Segoe UI', system-ui, sans-serif;
             background: #1e1e1e;
             color: #ddd;
             padding: 20px;
+            margin: 0;
         }
 
         h2 {
             color: #4ec9b0;
             border-bottom: 1px solid #333;
             padding-bottom: 10px;
-            margin: 0 0 10px 0;
+            margin: 0 0 6px 0;
         }
 
         #status {
@@ -26,16 +31,58 @@
             font-family: 'Cascadia Code', monospace;
         }
 
+        /* ── Tab bar ── */
+        #tabBar {
+            display: flex;
+            gap: 2px;
+            border-bottom: 2px solid #3c3c3c;
+            margin-bottom: 14px;
+        }
+
+        .tab {
+            background: #2d2d2d;
+            color: #858585;
+            border: 1px solid #3c3c3c;
+            border-bottom: none;
+            padding: 6px 20px;
+            cursor: pointer;
+            font-size: 12px;
+            font-family: 'Segoe UI', system-ui, sans-serif;
+            border-radius: 4px 4px 0 0;
+            margin-bottom: -2px;
+            outline: none;
+            transition: color 0.15s, background 0.15s;
+        }
+
+        .tab:hover {
+            background: #37373d;
+            color: #ddd;
+        }
+
+        .tab.active {
+            background: #1e1e1e;
+            color: #4ec9b0;
+            border-color: #3c3c3c;
+            border-bottom-color: #1e1e1e;
+        }
+
+        /* ── Table ── */
         table {
             width: 100%;
             border-collapse: collapse;
             background: #252526;
         }
 
+        thead {
+            position: sticky;
+            top: 0;
+            z-index: 10;
+        }
+
         th,
         td {
             border: 1px solid #3c3c3c;
-            padding: 10px;
+            padding: 8px 10px;
             text-align: left;
             font-size: 12px;
         }
@@ -43,10 +90,56 @@
         th {
             background: #333;
             color: #569cd6;
-            text-transform: uppercase;
             font-size: 11px;
         }
 
+        /* Sort header row */
+        th.sortable {
+            cursor: pointer;
+            user-select: none;
+            text-transform: uppercase;
+            white-space: nowrap;
+        }
+
+        th.sortable:hover {
+            background: #3c3c3c;
+        }
+
+        th.sort-asc {
+            color: #4ec9b0;
+        }
+
+        th.sort-desc {
+            color: #4ec9b0;
+        }
+
+        /* Filter header row */
+        th.filter-cell {
+            background: #252526;
+            padding: 4px 6px;
+        }
+
+        .filter-input {
+            width: 100%;
+            background: #1a1a1a;
+            color: #ccc;
+            border: 1px solid #444;
+            border-radius: 3px;
+            padding: 3px 6px;
+            font-size: 11px;
+            font-family: 'Cascadia Code', monospace;
+            outline: none;
+        }
+
+        .filter-input:focus {
+            border-color: #569cd6;
+        }
+
+        .filter-input::placeholder {
+            color: #555;
+        }
+
+        /* Data rows */
         tr:nth-child(even) {
             background: #2d2d2d;
         }
@@ -67,15 +160,19 @@
         .highlight-col {
             color: #ce9178;
         }
-
-        /* Cor para as colunas de ordenação */
     </style>
 </head>
 
 <body>
 
-    <h2>Pipeline Log Monitor</h2>
-    <div id="status">Iniciando...</div>
+    <div id="tabBar">
+        <button class="tab active" data-file="pipeline_log.jsonl">pipeline_log</button>
+        <button class="tab" data-file="drift_monitor.jsonl">drift_monitor</button>
+        <button class="tab" data-file="tests_log.jsonl">tests_log</button>
+    </div>
+
+    <h2 id="pageTitle">Pipeline Log Monitor</h2>
+    <div id="status">Iniciando…</div>
 
     <table id="logTable">
         <thead id="logHeader"></thead>
@@ -83,70 +180,278 @@
     </table>
 
     <script>
-        const LOG_FILE = './pipeline_log.jsonl';
+        const FILE_TITLES = {
+            'pipeline_log.jsonl': 'Pipeline Log Monitor',
+            'drift_monitor.jsonl': 'Drift Monitor',
+            'tests_log.jsonl': 'Tests Log Monitor',
+        };
+
+        let currentFile = null;
+        let rawData = [];
+        let columnKeys = [];
+        let filters = {};
+        let sortKey = null;
+        let sortDir = null;   // 'asc' | 'desc' | null
+        let lastFetchTime = '';
+        let refreshTimer = null;
+        let lastResolvedPath = '';
         const REFRESH_RATE = 2000;
 
+        /* ── Tab selection ── */
+        document.querySelectorAll('.tab').forEach(btn =>
+            btn.addEventListener('click', () => selectFile(btn.dataset.file))
+        );
+
+        // Filter: delegated event bound once to keep listeners stable.
+        document.getElementById('logHeader').addEventListener('input', e => {
+            const inp = e.target.closest('.filter-input');
+            if (!inp) return;
+            setFilter(inp.dataset.key, inp.value);
+        });
+
+        document.getElementById('logHeader').addEventListener('keyup', e => {
+            const inp = e.target.closest('.filter-input');
+            if (!inp) return;
+            setFilter(inp.dataset.key, inp.value);
+        });
+
+        document.getElementById('logHeader').addEventListener('change', e => {
+            const inp = e.target.closest('.filter-input');
+            if (!inp) return;
+            setFilter(inp.dataset.key, inp.value);
+        });
+
+        function selectFile(file) {
+            if (file === currentFile) return;
+            currentFile = file;
+            filters = {};
+            sortKey = null;
+            sortDir = null;
+            rawData = [];
+            columnKeys = [];
+
+            document.getElementById('pageTitle').textContent = FILE_TITLES[file];
+            document.querySelectorAll('.tab').forEach(b =>
+                b.classList.toggle('active', b.dataset.file === file)
+            );
+            document.getElementById('logHeader').innerHTML = '';
+            document.getElementById('logBody').innerHTML = '';
+            document.getElementById('status').textContent = 'Carregando…';
+
+            clearInterval(refreshTimer);
+            updateLog();
+            refreshTimer = setInterval(updateLog, REFRESH_RATE);
+        }
+
+        /* ── Data loading ── */
         async function updateLog() {
             try {
-                const response = await fetch(LOG_FILE, { cache: 'no-store' });
-                if (!response.ok) throw new Error('Log não encontrado');
+                const res = await fetchLogWithFallback(currentFile);
 
-                const text = await response.text();
-                const data = text.trim().split('\n').map(line => JSON.parse(line));
+                const text = await res.text();
+                rawData = text.trim().split('\n')
+                    .filter(l => l.trim())
+                    .map(l => { try { return JSON.parse(l); } catch { return null; } })
+                    .filter(Boolean);
 
-                // LÓGICA DE ORDENAÇÃO MULTINÍVEL
-                data.sort((a, b) => {
-                    // 1. Timestamp (Mais novo primeiro)
-                    const dateA = new Date(a.timestamp || 0);
-                    const dateB = new Date(b.timestamp || 0);
-                    if (dateB - dateA !== 0) return dateB - dateA;
+                const newKeys = [...new Set(rawData.flatMap(o => Object.keys(o)))];
+                const keysChanged = JSON.stringify(newKeys) !== JSON.stringify(columnKeys);
+                columnKeys = newKeys;
 
-                    // 2. Início (Mais novo primeiro)
-                    const inicioA = new Date(a.inicio || 0);
-                    const inicioB = new Date(b.inicio || 0);
-                    if (inicioB - inicioA !== 0) return inicioB - inicioA;
+                const displayed = applyFiltersAndSort();
+                if (keysChanged) {
+                    renderFullTable(displayed);
+                } else {
+                    // Keys unchanged: only refresh body to preserve filter-input focus
+                    softRefreshBody(displayed);
+                }
 
-                    // 3. Etapa (Alfabético Decrescente: Z -> A)
-                    const etapaA = String(a.etapa || "").toLowerCase();
-                    const etapaB = String(b.etapa || "").toLowerCase();
-                    return etapaB.localeCompare(etapaA);
-                });
-
-                renderTable(data);
-                document.getElementById('status').innerText = `Última leitura: ${new Date().toLocaleTimeString()} | Itens: ${data.length}`;
+                lastFetchTime = new Date().toLocaleTimeString();
+                updateStatus(displayed.length);
             } catch (err) {
-                document.getElementById('status').innerText = 'Erro: ' + err.message;
+                const protocolHint = window.location.protocol === 'file:'
+                    ? ' | Dica: abra via Live Server/Live Preview (file:// bloqueia fetch em muitos browsers).'
+                    : '';
+                document.getElementById('status').textContent = 'Erro: ' + err.message + protocolHint;
             }
         }
 
-        function renderTable(data) {
-            if (data.length === 0) return;
-            const logBody = document.getElementById('logBody');
-            const logHeader = document.getElementById('logHeader');
+        async function fetchLogWithFallback(fileName) {
+            const ts = Date.now();
+            const candidates = [
+                `./${fileName}?_=${ts}`,
+                `${fileName}?_=${ts}`,
+                `../${fileName}?_=${ts}`,
+                `./log/${fileName}?_=${ts}`,
+                `/log/${fileName}?_=${ts}`,
+            ];
 
-            // Pega todas as colunas dinamicamente
-            const keys = [...new Set(data.flatMap(obj => Object.keys(obj)))];
+            let lastError = null;
+            for (const path of candidates) {
+                try {
+                    const res = await fetch(path, { cache: 'no-store' });
+                    if (res.ok) {
+                        lastResolvedPath = path;
+                        return res;
+                    }
+                    lastError = new Error(`HTTP ${res.status} em ${path}`);
+                } catch (err) {
+                    lastError = err;
+                }
+            }
 
-            logHeader.innerHTML = `<tr>${keys.map(k => `<th>${k}</th>`).join('')}</tr>`;
+            throw new Error(
+                `Não foi possível carregar ${fileName}. Tentativas: ${candidates.join(', ')}. ` +
+                `Último erro: ${lastError?.message || 'desconhecido'}`
+            );
+        }
 
-            logBody.innerHTML = data.map(row => {
-                return `<tr>${keys.map(k => {
-                    const val = row[k] ?? '-';
-                    let className = '';
-                    if (['timestamp', 'inicio', 'etapa'].includes(k)) className = 'highlight-col';
-                    if (String(val).toLowerCase().includes('error')) className = 'val-error';
+        /* ── Filter & sort logic ── */
+        function applyFiltersAndSort() {
+            const activeFilters = Object.entries(filters)
+                .map(([col, text]) => [col, String(text ?? '').trim()])
+                .filter(([, text]) => text.length > 0);
 
-                    return `<td class="${className}">${formatValue(val)}</td>`;
-                }).join('')}</tr>`;
+            let result = rawData.filter(row =>
+                activeFilters.every(([col, text]) => {
+                    return matchesFilter(String(row[col] ?? ''), text);
+                })
+            );
+
+            if (sortKey && sortDir) {
+                result = [...result].sort((a, b) => {
+                    const cmp = String(a[sortKey] ?? '').localeCompare(
+                        String(b[sortKey] ?? ''), 'pt-BR', { numeric: true, sensitivity: 'base' }
+                    );
+                    return sortDir === 'asc' ? cmp : -cmp;
+                });
+            } else {
+                // Default: timestamp desc → inicio desc → etapa desc
+                result = [...result].sort((a, b) => {
+                    const tA = +new Date(a.timestamp || 0), tB = +new Date(b.timestamp || 0);
+                    if (tB - tA) return tB - tA;
+                    const iA = +new Date(a.inicio || 0), iB = +new Date(b.inicio || 0);
+                    if (iB - iA) return iB - iA;
+                    return String(b.etapa || '').localeCompare(String(a.etapa || ''));
+                });
+            }
+            return result;
+        }
+
+        function toggleSort(key) {
+            if (sortKey !== key) { sortKey = key; sortDir = 'asc'; }
+            else if (sortDir === 'asc') sortDir = 'desc';
+            else { sortKey = null; sortDir = null; }
+            renderFullTable(applyFiltersAndSort());
+        }
+
+        function setFilter(key, value) {
+            const normalized = String(value ?? '').trim();
+            if (normalized) {
+                filters[key] = normalized;
+            } else {
+                delete filters[key];
+            }
+            const displayed = applyFiltersAndSort();
+            renderBody(displayed);
+            updateStatus(displayed.length);
+        }
+
+        function updateStatus(displayedCount) {
+            document.getElementById('status').textContent =
+                `Última leitura: ${lastFetchTime} | Fonte: ${lastResolvedPath || '-'} | Total: ${rawData.length} | Exibindo: ${displayedCount}`;
+        }
+
+        /* ── Rendering ── */
+        function renderFullTable(data) {
+            renderHeader();
+            renderBody(data);
+        }
+
+        function renderHeader() {
+            if (!columnKeys.length) {
+                document.getElementById('logHeader').innerHTML = '';
+                return;
+            }
+
+            const sortRow = columnKeys.map(k => {
+                let cls = 'sortable';
+                let ind = '';
+                if (sortKey === k && sortDir === 'asc') { cls += ' sort-asc'; ind = ' ▲'; }
+                if (sortKey === k && sortDir === 'desc') { cls += ' sort-desc'; ind = ' ▼'; }
+                return `<th class="${cls}" data-key="${escAttr(k)}" title="Clique para ordenar">${escHtml(k)}${ind}</th>`;
             }).join('');
+
+            const filterRow = columnKeys.map(k =>
+                `<th class="filter-cell"><input class="filter-input" type="text" data-key="${escAttr(k)}" placeholder="contém termo…" value="${escHtml(filters[k] || '')}"></th>`
+            ).join('');
+
+            document.getElementById('logHeader').innerHTML =
+                `<tr class="sort-row">${sortRow}</tr><tr class="filter-row">${filterRow}</tr>`;
+
+            // Sort: delegated click on header row
+            document.querySelector('#logHeader .sort-row').addEventListener('click', e => {
+                const th = e.target.closest('th.sortable');
+                if (th) toggleSort(th.dataset.key);
+            });
+
         }
 
-        function formatValue(val) {
-            return typeof val === 'object' ? JSON.stringify(val) : val;
+        function renderBody(data) {
+            if (!columnKeys.length) { document.getElementById('logBody').innerHTML = ''; return; }
+            document.getElementById('logBody').innerHTML = data.map(row =>
+                `<tr>${columnKeys.map(k => {
+                    const val = row[k] ?? '-';
+                    let cls = '';
+                    if (['timestamp', 'inicio', 'etapa'].includes(k)) cls = 'highlight-col';
+                    if (String(val).toLowerCase().includes('error')) cls = 'val-error';
+                    return `<td class="${cls}">${escHtml(formatVal(val))}</td>`;
+                }).join('')}</tr>`
+            ).join('');
         }
 
-        setInterval(updateLog, REFRESH_RATE);
-        updateLog();
+        // Refresh body while preserving filter-input focus (keys didn't change)
+        function softRefreshBody(data) {
+            const active = document.activeElement;
+            const focusKey = active?.dataset?.key;
+            const selStart = active?.selectionStart;
+            const selEnd = active?.selectionEnd;
+
+            renderBody(data);
+
+            if (focusKey) {
+                const el = document.querySelector(`.filter-input[data-key="${escAttr(focusKey)}"]`);
+                if (el) { el.focus(); try { el.setSelectionRange(selStart, selEnd); } catch { } }
+            }
+        }
+
+        /* ── Helpers ── */
+        function formatVal(v) {
+            return typeof v === 'object' ? JSON.stringify(v) : String(v);
+        }
+
+        function escHtml(s) {
+            return String(s)
+                .replace(/&/g, '&amp;').replace(/</g, '&lt;')
+                .replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+        }
+
+        function escAttr(s) {
+            return String(s)
+                .replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+        }
+
+        function matchesFilter(cellValue, filterText) {
+            const cell = String(cellValue).toLowerCase();
+            const filter = String(filterText).toLowerCase().trim();
+            if (!filter) return true;
+
+            // Filtro por coluna: contém o termo digitado.
+            return cell.includes(filter);
+        }
+
+        /* ── Boot ── */
+        selectFile('pipeline_log.jsonl');
     </script>
 </body>
 

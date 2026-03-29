@@ -100,3 +100,13 @@ Set-ExecutionPolicy -ExecutionPolicy RemoteSigned -Scope CurrentUser
 
         - python src/models/_autoencoder.py
         - python src/models/_tcnautoencoder.py
+
+12) Gerar conjunto de registros para analise com IA (opcional)
+
+        - python outcome_reader.py
+
+13) Analise com IA
+
+    > Inserir login e senha da rede para conexão AWS, além de escolher o arquivo correto de input
+
+        - python src/proxy.py --run "python src/analyze_ia.py"

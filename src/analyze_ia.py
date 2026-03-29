@@ -19,7 +19,7 @@ from tqdm import tqdm
 
 from helpers import get_general_logger, log_execution_event
 
-from paths import ANALYZE_DIR, AWS_KEY_PATH, OUTPUT_DIR, PANEL_SCORE_PATH, RAW_LEDGER_PATH
+from paths import ANALYZE_DIR, AWS_KEY_PATH, OUTPUT_DIR, RAW_LEDGER_PATH
 
 DEFAULT_MODEL_ID = "mistral.mistral-large-3-675b-instruct"
 DEFAULT_REGION = "sa-east-1"
@@ -103,8 +103,8 @@ def main() -> None:
 
         step_start = datetime.now()
         target_keys = matched[["emp_key", "no_doc_key", "data_lancto_key"]].drop_duplicates().copy()
-        painel_subset = _load_painel_score_subset(target_keys)
-        matched = _attach_ids(matched, painel_subset)
+        id_lookup = _build_id_lookup_from_analysis(analysis_df, target_keys)
+        matched = _attach_ids(matched, id_lookup)
         matched["id"] = matched["id"].apply(_canonical_doc_number)
 
         ledger_subset = _load_ledger_by_ids(matched["id"])
@@ -344,7 +344,24 @@ def _resolve_input_csv_path(explicit_csv: str | None) -> Path:
     )
     if not candidates:
         raise FileNotFoundError("Nenhum arquivo analyze_ia_*.csv encontrado em output/.")
-    return candidates[0]
+
+    if not sys.stdin.isatty():
+        return candidates[0]
+
+    print("Arquivos de entrada encontrados (padrao analyze_ia_[periodo].csv):")
+    for idx, path in enumerate(candidates, start=1):
+        modified = datetime.fromtimestamp(path.stat().st_mtime).strftime("%d/%m/%Y %H:%M:%S")
+        print(f"  {idx:2d}) {path.name}  (modificado em {modified})")
+
+    while True:
+        answer = input(f"Selecione o numero do CSV para processar [1-{len(candidates)}] (Enter=1): ").strip()
+        if answer == "":
+            return candidates[0]
+        if answer.isdigit():
+            selected = int(answer)
+            if 1 <= selected <= len(candidates):
+                return candidates[selected - 1]
+        print("Selecao invalida. Informe um numero da lista.")
 
 
 def _parse_brl_number(value: Any) -> float | None:
@@ -370,6 +387,11 @@ def _parse_brl_number(value: Any) -> float | None:
 def _canonical_doc_number(value: Any) -> str:
     if value is None:
         return ""
+    try:
+        if pd.isna(value):
+            return ""
+    except Exception:
+        pass
     text = str(value).strip()
     if not text:
         return ""
@@ -490,15 +512,15 @@ def _load_analysis_parquet(parquet_path: Path) -> pd.DataFrame:
     return out
 
 
-def _load_painel_score_subset(target_keys: pd.DataFrame) -> pd.DataFrame:
-    cols = ["id", "emp", "no_doc", "data_lancto", "no_conta_5d", "area_depto", "mont_mi"]
-    painel = pd.read_parquet(PANEL_SCORE_PATH, columns=cols, engine="pyarrow")
-    painel["emp_key"] = _norm_emp(painel["emp"])
-    painel["no_doc_key"] = _norm_no_doc(painel["no_doc"])
-    painel["data_lancto_key"] = _norm_date_any(painel["data_lancto"])
+def _build_id_lookup_from_analysis(analysis_df: pd.DataFrame, target_keys: pd.DataFrame) -> pd.DataFrame:
+    cols = ["id", "emp_key", "no_doc_key", "data_lancto_key", "no_conta_5d", "area_depto", "mont_mi"]
+    missing = [col for col in cols if col not in analysis_df.columns]
+    if missing:
+        raise ValueError(f"Parquet de analise sem colunas necessarias para lookup de id: {missing}")
 
     key_df = target_keys[["emp_key", "no_doc_key", "data_lancto_key"]].drop_duplicates()
-    out = painel.merge(key_df, on=["emp_key", "no_doc_key", "data_lancto_key"], how="inner")
+    lookup = analysis_df[cols].copy()
+    out = lookup.merge(key_df, on=["emp_key", "no_doc_key", "data_lancto_key"], how="inner")
     out["id"] = out["id"].apply(_canonical_doc_number)
     return out
 
