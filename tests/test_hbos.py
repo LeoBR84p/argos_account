@@ -227,6 +227,23 @@ class TestHbos(unittest.TestCase):
                 self.assertAlmostEqual(float(meta["parameters"]["threshold_test_calibrated"]), 0.70, places=6)
 
 
+class TestHbosMainRaisesWhenMissing(unittest.TestCase):
+    def test_raises_when_train_panel_missing(self):
+        with patch("models._hbos.TRAIN_PATH", Path("/nonexistent/train.parquet")):
+            with self.assertRaises(FileNotFoundError):
+                hbos.main()
+
+    def test_raises_when_test_panel_missing(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmpdir:
+            fake_train = Path(tmpdir) / "train.parquet"
+            fake_train.touch()
+            with patch("models._hbos.TRAIN_PATH", fake_train):
+                with patch("models._hbos.TEST_PATH", Path("/nonexistent/test.parquet")):
+                    with self.assertRaises(FileNotFoundError):
+                        hbos.main()
+
+
 if __name__ == "__main__":
     __import__("helpers").run_logged_unittest_main(module_name=__name__, module_file=__file__)
 

@@ -54,6 +54,9 @@ ONE_TO_ONE_TEST_FILES = [
     "test_set_embedding.py",
     "test_tcn_autoencoder.py",
     "test_train_embedding_ik.py",
+    "test_probability.py",
+    "test_proxy.py",
+    "test_convert_config2json.py",
 ]
 
 # Smoke selection: one representative test method per 1:1 file.
@@ -89,6 +92,9 @@ SMOKE_TEST_BY_FILE = {
     "test_set_embedding.py": "test_update_preserves_inline_comment",
     "test_tcn_autoencoder.py": "test_normalize_category",
     "test_train_embedding_ik.py": "test_train_pipeline_writes_dicts_and_meta",
+    "test_probability.py": "test_boundaries_exact",
+    "test_proxy.py": "test_basic_url_format",
+    "test_convert_config2json.py": "test_uppercase_name_with_scalar_is_supported",
 }
 
 

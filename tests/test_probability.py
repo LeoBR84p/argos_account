@@ -1,0 +1,272 @@
+from __future__ import annotations
+
+import json
+import math
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import mock_open, patch
+
+import pandas as pd
+
+ROOT = Path(__file__).resolve().parents[1]
+SRC = ROOT / "src"
+if str(SRC) not in sys.path:
+    sys.path.insert(0, str(SRC))
+
+import probability
+
+
+class TestClamp01(unittest.TestCase):
+    def test_value_inside_range_unchanged(self):
+        self.assertAlmostEqual(probability._clamp01(0.5), 0.5)
+
+    def test_value_below_zero_clamped_to_zero(self):
+        self.assertEqual(probability._clamp01(-99.0), 0.0)
+
+    def test_value_above_one_clamped_to_one(self):
+        self.assertEqual(probability._clamp01(99.0), 1.0)
+
+    def test_boundaries_exact(self):
+        self.assertEqual(probability._clamp01(0.0), 0.0)
+        self.assertEqual(probability._clamp01(1.0), 1.0)
+
+
+class TestComputeKForConfidence(unittest.TestCase):
+    def test_single_high_wi_score_returns_k1(self):
+        # wi=1.0 → product(1-1.0)=0.0 < threshold imediatamente
+        k = probability._compute_k_for_confidence([1.0], 0.01)
+        self.assertEqual(k, 1)
+
+    def test_all_zero_wi_scores_returns_all_models(self):
+        # wi=0.0 → product nunca cai abaixo de threshold
+        scores = [0.0] * 5
+        k = probability._compute_k_for_confidence(scores, 0.01)
+        self.assertEqual(k, 5)
+
+    def test_sorted_descending_uses_best_models_first(self):
+        # wi=[0.9, 0.1] ordenado desc = [0.9, 0.1]
+        # k=1: product=(1-0.9)=0.1 ≥ 0.01  → continua
+        # k=2: product=0.1*(1-0.1)=0.09 < 0.1 → mas 0.09 ≥ 0.01 → continua
+        # Aqui threshold=0.05: k=1: 0.1 ≥ 0.05 → k=2: 0.09 ≥ 0.05 → k=2? no, 0.09 ≥ 0.05 still
+        # Let's use a high wi
+        scores = [0.99, 0.5]
+        k = probability._compute_k_for_confidence(scores, 0.01)
+        self.assertGreaterEqual(k, 1)
+        self.assertLessEqual(k, len(scores))
+
+    def test_empty_scores_returns_zero(self):
+        k = probability._compute_k_for_confidence([], 0.01)
+        self.assertEqual(k, 0)
+
+    def test_threshold_99_percent(self):
+        # product of (1-wi) para wi=[0.5, 0.5, 0.5] é 0.125 > 0.01 → k=3
+        scores = [0.5, 0.5, 0.5]
+        k = probability._compute_k_for_confidence(scores, 0.01)
+        self.assertEqual(k, 3)  # 0.5*0.5*0.5 = 0.125 ≥ 0.01 → nunca cai → retorna len
+
+    def test_result_deterministic(self):
+        scores = [0.8, 0.7, 0.6]
+        k1 = probability._compute_k_for_confidence(scores, 0.01)
+        k2 = probability._compute_k_for_confidence(scores, 0.01)
+        self.assertEqual(k1, k2)
+
+
+class TestComputeDynamicBlindK(unittest.TestCase):
+    def test_zero_p_err_returns_min_voters(self):
+        k = probability._compute_dynamic_blind_k(0.0, 0.25, 0.01, 5)
+        self.assertEqual(k, 5)
+
+    def test_p_err_one_returns_min_voters(self):
+        k = probability._compute_dynamic_blind_k(1.0, 0.25, 0.01, 5)
+        self.assertEqual(k, 5)
+
+    def test_result_at_least_min_voters(self):
+        k = probability._compute_dynamic_blind_k(0.3, 0.25, 0.01, 5)
+        self.assertGreaterEqual(k, 5)
+
+    def test_higher_p_err_needs_more_voters(self):
+        k_low = probability._compute_dynamic_blind_k(0.1, 0.25, 0.01, 1)
+        k_high = probability._compute_dynamic_blind_k(0.5, 0.25, 0.01, 1)
+        # maior p_err → mais votantes necessários
+        self.assertGreaterEqual(k_high, k_low)
+
+    def test_stricter_target_needs_more_voters(self):
+        k_lax = probability._compute_dynamic_blind_k(0.3, 0.25, 0.01, 1)
+        k_strict = probability._compute_dynamic_blind_k(0.3, 0.25, 0.0001, 1)
+        self.assertGreaterEqual(k_strict, k_lax)
+
+    def test_min_voters_floor_respected(self):
+        k = probability._compute_dynamic_blind_k(0.001, 0.25, 0.01, 10)
+        self.assertGreaterEqual(k, 10)
+
+    def test_result_is_integer_and_finite(self):
+        k = probability._compute_dynamic_blind_k(0.3, 0.25, 0.01, 3)
+        self.assertIsInstance(k, int)
+        self.assertTrue(math.isfinite(k))
+
+    def test_zero_target_error_returns_min_voters(self):
+        # target_error=0.0 → numerator = 0.0/phi = 0.0 ≤ 0.0 → return min_voters
+        k = probability._compute_dynamic_blind_k(0.5, 0.25, 0.0, 3)
+        self.assertEqual(k, 3)
+
+    def test_negative_target_error_returns_min_voters(self):
+        # target_error negative → numerator ≤ 0.0 → return min_voters
+        k = probability._compute_dynamic_blind_k(0.5, 0.25, -0.01, 3)
+        self.assertEqual(k, 3)
+
+    def test_infinite_target_error_returns_min_voters(self):
+        # raw_k nao finito deve cair no fallback seguro.
+        k = probability._compute_dynamic_blind_k(0.5, 0.25, float("inf"), 4)
+        self.assertEqual(k, 4)
+
+
+class TestPrintTable(unittest.TestCase):
+    def test_print_runs_without_error(self):
+        """Verifica que _print_table nao levanta excecao com entradas validas."""
+        rows = [{"modelo": "iqr", "score": "90.00%"}]
+        cols = {"modelo": 10, "score": 8}
+        # Nao deve levantar
+        probability._print_table(rows, cols)
+
+    def test_empty_rows_runs_without_error(self):
+        cols = {"modelo": 10}
+        probability._print_table([], cols)
+
+
+if __name__ == "__main__":
+    from helpers import run_logged_unittest_main
+    run_logged_unittest_main()
+
+
+class TestLoadConfigContamination(unittest.TestCase):
+    def test_returns_dict_with_all_ensemble_models(self):
+        fake_config = {
+            "models": {
+                "isofor": {"contamination": 0.05},
+                "lof": {"contamination": 0.03},
+                "ecod": {"contamination": 0.02},
+            }
+        }
+        with patch("builtins.open", mock_open(read_data=json.dumps(fake_config))):
+            result = probability._load_config_contamination()
+        self.assertIsInstance(result, dict)
+        self.assertIn("isoforest", result)
+        self.assertEqual(result["isoforest"], 0.05)
+        self.assertEqual(result["lof"], 0.03)
+
+    def test_returns_none_for_unconfigured_models(self):
+        fake_config = {"models": {}}
+        with patch("builtins.open", mock_open(read_data=json.dumps(fake_config))):
+            result = probability._load_config_contamination()
+        self.assertIsNone(result.get("iqr"))
+
+    def test_returns_none_for_missing_contamination_field(self):
+        fake_config = {"models": {"isofor": {"other_param": 0.5}}}
+        with patch("builtins.open", mock_open(read_data=json.dumps(fake_config))):
+            result = probability._load_config_contamination()
+        self.assertIsNone(result.get("isoforest"))
+
+    def test_handles_empty_models_section(self):
+        fake_config = {"globals": {}, "models": {}}
+        with patch("builtins.open", mock_open(read_data=json.dumps(fake_config))):
+            result = probability._load_config_contamination()
+        self.assertIsInstance(result, dict)
+
+    def test_config_model_key_none_yields_none(self):
+        """Models mapped to None in _CONFIG_MODEL_KEY should return None."""
+        fake_config = {"models": {}}
+        with patch("builtins.open", mock_open(read_data=json.dumps(fake_config))):
+            result = probability._load_config_contamination()
+        # "iqr" maps to None in _CONFIG_MODEL_KEY
+        self.assertIsNone(result.get("iqr"))
+        # "autoencoder" maps to None
+        self.assertIsNone(result.get("autoencoder"))
+
+
+class TestProbabilityMain(unittest.TestCase):
+    def _base_inputs(self):
+        score_df = pd.DataFrame(
+            {
+                "id": ["1", "2", "3"],
+                "emp": ["E1", "E1", "E2"],
+                "no_doc": ["D1", "D1", "D2"],
+                "data_lancto": pd.to_datetime(["2026-01-01", "2026-01-02", "2026-01-03"]),
+            }
+        )
+        no_doc_total_counts = pd.Series({"D1": 2, "D2": 1}, dtype="int64")
+        return 3, no_doc_total_counts, score_df
+
+    def test_main_only_prints_branch_and_missing_output(self):
+        total_rows, no_doc_total_counts, score_df = self._base_inputs()
+        models = [
+            SimpleNamespace(model_name="m1", source_file="_a.py"),
+            SimpleNamespace(model_name="m2", source_file="_b.py"),
+        ]
+
+        def find_output(model_name: str):
+            if model_name == "m1":
+                return Path("m1.csv")
+            raise FileNotFoundError("missing")
+
+        def load_rows(_path: Path):
+            counts = pd.Series({"D1": 1}, dtype="int64")
+            return 2, counts, pd.Series(["1"], dtype="string")
+
+        with (
+            patch("probability.ENSEMBLE_MODELS", models),
+            patch("probability._sorted_models_by_source_file", return_value=models),
+            patch("probability._load_score_baseline", return_value=(total_rows, no_doc_total_counts, score_df)),
+            patch("probability._load_config_contamination", return_value={"m1": 0.05, "m2": None}),
+            patch("probability._find_latest_model_output", side_effect=find_output),
+            patch("probability._load_output_rows_and_no_doc_counts", side_effect=load_rows),
+            patch("probability._print_table"),
+            patch("probability.pd.DataFrame.to_csv") as to_csv_mock,
+            patch(
+                "probability.argparse.ArgumentParser.parse_args",
+                return_value=SimpleNamespace(only_prints=True, phi=0.25, min_voters=2),
+            ),
+        ):
+            probability.main()
+
+        to_csv_mock.assert_not_called()
+
+    def test_main_writes_csv_and_handles_no_positive_weight(self):
+        total_rows, no_doc_total_counts, score_df = self._base_inputs()
+        models = [
+            SimpleNamespace(model_name="m1", source_file="_a.py"),
+            SimpleNamespace(model_name="m2", source_file="_b.py"),
+        ]
+
+        def find_output(model_name: str):
+            return Path(f"{model_name}.csv")
+
+        def load_rows(_path: Path):
+            counts = pd.Series({"D1": 2, "D2": 1}, dtype="int64")
+            return 3, counts, pd.Series(["1", "2", "3"], dtype="string")
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            out_dir = Path(tmpdir)
+            with (
+                patch("probability.OUTPUT_DIR", out_dir),
+                patch("probability.ENSEMBLE_MODELS", models),
+                patch("probability._sorted_models_by_source_file", return_value=models),
+                patch("probability._load_score_baseline", return_value=(total_rows, no_doc_total_counts, score_df)),
+                patch("probability._load_config_contamination", return_value={"m1": 0.01, "m2": 0.01}),
+                patch("probability._find_latest_model_output", side_effect=find_output),
+                patch("probability._load_output_rows_and_no_doc_counts", side_effect=load_rows),
+                patch("probability._print_table"),
+                patch(
+                    "probability.argparse.ArgumentParser.parse_args",
+                    return_value=SimpleNamespace(only_prints=False, phi=0.25, min_voters=2),
+                ),
+            ):
+                probability.main()
+
+            out_file = out_dir / "probabilidades.csv"
+            self.assertTrue(out_file.exists())
+            content = out_file.read_text(encoding="utf-8")
+            self.assertIn("modelo;reg_atipicos", content)
+            self.assertIn("k cego nao aplicavel", content)

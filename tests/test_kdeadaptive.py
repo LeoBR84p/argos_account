@@ -231,6 +231,78 @@ class TestKDEAdaptive(unittest.TestCase):
         for v in result["thresholds"].values():
             self.assertTrue(np.isfinite(float(v)) and float(v) > 0.0)
 
+    def test_sample_group_indices_respects_cap(self):
+        """Verifica amostragem estratificada por mes/sinal com cap respeitado e indices ordenados."""
+        idx = np.arange(12, dtype=np.int64)
+        data_lancto = pd.Series(pd.to_datetime(["2025-01-01"] * 6 + ["2025-02-01"] * 6))
+        sign = pd.Series(["positive", "negative"] * 6)
+        out = kde._sample_group_indices(
+            idx,
+            data_lancto_series=data_lancto,
+            sign_series=sign,
+            cap=5,
+            random_state=11,
+        )
+        self.assertLessEqual(len(out), 5)
+        self.assertTrue(np.all(np.diff(out) >= 0))
+        self.assertTrue(set(out.tolist()).issubset(set(idx.tolist())))
+
+    def test_train_kde_models_returns_models_and_fallback_stats(self):
+        """Verifica treino por grupo com fallback para grupos abaixo do minimo e treino global valido."""
+        train_full = pd.DataFrame(
+            {
+                "no_conta_5d": ["10000"] * 5 + ["20000"] * 2,
+                "area_depto": ["ADM"] * 5 + ["FIN"] * 2,
+                "data_lancto": pd.to_datetime(
+                    [
+                        "2025-01-01",
+                        "2025-01-02",
+                        "2025-01-03",
+                        "2025-02-01",
+                        "2025-02-02",
+                        "2025-02-10",
+                        "2025-02-11",
+                    ]
+                ),
+                "sign": ["positive", "negative", "positive", "negative", "positive", "positive", "negative"],
+                "mont_mi_z": [0.1, 0.2, 0.3, 0.4, 0.5, 0.9, 1.0],
+                "log1p_var_median_3m": [0.1, 0.2, 0.3, 0.4, 0.5, 0.9, 1.0],
+                "dias_ultimo": [1.0, 2.0, 3.0, 4.0, 5.0, 9.0, 10.0],
+                "sin_data": [0.0, 0.1, 0.2, 0.3, 0.4, 0.8, 0.9],
+                "cos_data": [1.0, 0.9, 0.8, 0.7, 0.6, 0.2, 0.1],
+            }
+        )
+        with (
+            patch("models._kdeadaptive.KDEADAPTIVE_MIN_LANCAMENTOS", 3),
+            patch("models._kdeadaptive.KDEADAPTIVE_TRAIN_CAP_PER_ACCOUNT", 4),
+            patch("models._kdeadaptive.KDEADAPTIVE_GLOBAL_TRAIN_CAP", 6),
+            patch("models._kdeadaptive.KDEADAPTIVE_RANDOM_STATE", 13),
+        ):
+            kde_models, global_kde, stats = kde._train_kde_models(train_full)
+
+        self.assertEqual(len(kde_models), 1)
+        self.assertIn("10000|ADM", kde_models)
+        self.assertEqual(int(stats["train_groups_fallback"]), 1)
+        self.assertGreaterEqual(int(global_kde["n_train"]), 1)
+        self.assertIn("p50", stats["n_train_distribution"])
+
+
+class TestKdeadaptiveMainRaisesWhenMissing(unittest.TestCase):
+    def test_raises_when_train_panel_missing(self):
+        with patch("models._kdeadaptive.TRAIN_PATH", Path("/nonexistent/train.parquet")):
+            with self.assertRaises(FileNotFoundError):
+                kde.main()
+
+    def test_raises_when_test_panel_missing(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmpdir:
+            fake_train = Path(tmpdir) / "train.parquet"
+            fake_train.touch()
+            with patch("models._kdeadaptive.TRAIN_PATH", fake_train):
+                with patch("models._kdeadaptive.TEST_PATH", Path("/nonexistent/test.parquet")):
+                    with self.assertRaises(FileNotFoundError):
+                        kde.main()
+
 
 if __name__ == "__main__":
     __import__("helpers").run_logged_unittest_main(module_name=__name__, module_file=__file__)

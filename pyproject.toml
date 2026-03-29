@@ -28,6 +28,10 @@ dependencies = [
 managed = true
 package = false
 
+[tool.uv.dev-dependencies]
+pytest = ">=9.0.2"
+pytest-cov = ">=7.1.0"
+
 [[tool.uv.index]]
 name = "pytorch-cu121"
 url = "https://download.pytorch.org"
@@ -46,6 +50,6 @@ addopts = [
     "--cov=src",
     "--cov-report=html:log/coverage_html",
     "--cov-report=term-missing",
-    "--cov-fail-under=0",
+    "--cov-fail-under=40",
     "-v",
 ]

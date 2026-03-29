@@ -1,5 +1,8 @@
 ﻿import sys
 import unittest
+import json
+import tempfile
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, cast
 from unittest.mock import MagicMock, patch
@@ -35,6 +38,47 @@ class _DummyAE:
 
 
 class TestAutoencoder(unittest.TestCase):
+    def test_autoencoder_forward_paths(self):
+        """Verifica formas de saida nos caminhos compose_input, forward e forward_dense."""
+        model = autoencoder.Autoencoder(
+            scalar_dim=3,
+            account_vocab_size=4,
+            unit_vocab_size=5,
+            layer_dims=[6],
+            bottleneck_dim=2,
+            dropout_rate=0.0,
+        )
+        scalar = torch.ones((2, 3), dtype=torch.float32)
+        account_idx = torch.tensor([0, 1], dtype=torch.long)
+        unit_idx = torch.tensor([1, 2], dtype=torch.long)
+
+        x_full = model.compose_input(scalar, account_idx, unit_idx)
+        self.assertEqual(tuple(x_full.shape), (2, model.input_dim))
+
+        recon, target = model(scalar, account_idx, unit_idx)
+        self.assertEqual(tuple(recon.shape), (2, 3))
+        self.assertEqual(tuple(target.shape), (2, 3))
+
+        recon_dense = model.forward_dense(x_full)
+        self.assertEqual(tuple(recon_dense.shape), (2, 3))
+
+    def test_reconstruction_error_dense_model_forward(self):
+        """Verifica saida do wrapper denso de erro de reconstrucao."""
+        base_model = autoencoder.Autoencoder(
+            scalar_dim=2,
+            account_vocab_size=3,
+            unit_vocab_size=3,
+            layer_dims=[4],
+            bottleneck_dim=2,
+            dropout_rate=0.0,
+        )
+        dense_model = autoencoder.ReconstructionErrorDenseModel(base_model)
+        x_full = torch.ones((3, base_model.input_dim), dtype=torch.float32)
+        errors = dense_model(x_full)
+
+        self.assertEqual(tuple(errors.shape), (3, 1))
+        self.assertTrue(torch.isfinite(errors).all().item())
+
     def test_normalize_category(self):
         """Verifica mapeamento de categoria para tokens AUTO/OOV no autoencoder."""
         self.assertEqual(autoencoder._normalize_category(None, True), "AUTO")
@@ -134,6 +178,152 @@ class TestAutoencoder(unittest.TestCase):
         self.assertEqual(out.shape, (2,))
         self.assertEqual(out.dtype, np.float32)
         self.assertAlmostEqual(float(out[0]), 1.0, places=4)
+
+    def test_train_autoencoder_one_epoch(self):
+        """Executa treino minimo para cobrir loop de treinamento e checkpoint."""
+
+        class _IterTqdm:
+            def __init__(self, iterable, *args, **kwargs):
+                self._iterable = iterable
+                _ = args, kwargs
+
+            def __iter__(self):
+                return iter(self._iterable)
+
+            def set_postfix_str(self, text):
+                _ = text
+
+        def _tqdm_passthrough(iterable, *args, **kwargs):
+            return _IterTqdm(iterable, *args, **kwargs)
+
+        cfg = replace(
+            autoencoder.AUTOENCODER_CONFIG,
+            epochs=1,
+            batch_size=2,
+            train_num_workers=0,
+            batch_progress=False,
+            log_epoch_metrics=False,
+            early_stopping_patience=1,
+            noise_fraction_train=0.0,
+            noise_std=0.0,
+        )
+        model = autoencoder.Autoencoder(
+            scalar_dim=2,
+            account_vocab_size=3,
+            unit_vocab_size=3,
+            layer_dims=[4],
+            bottleneck_dim=2,
+            dropout_rate=0.0,
+        )
+        train_scalar = np.ones((6, 2), dtype=np.float32)
+        val_scalar = np.ones((4, 2), dtype=np.float32)
+        train_idx = np.zeros((6,), dtype=np.int64)
+        val_idx = np.zeros((4,), dtype=np.int64)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            ckpt = Path(tmpdir) / "checkpoint.pt"
+            with (
+                patch("models._autoencoder.CHECKPOINT_PATH", ckpt),
+                patch("models._autoencoder.tqdm", _tqdm_passthrough),
+                patch("models._autoencoder.log_execution_event"),
+            ):
+                history = autoencoder._train_autoencoder(
+                    model,
+                    train_scalar,
+                    train_idx,
+                    train_idx,
+                    val_scalar,
+                    val_idx,
+                    val_idx,
+                    cfg,
+                    torch.device("cpu"),
+                    logger=object(),
+                )
+        self.assertEqual(history["epochs_ran"], 1)
+        self.assertGreaterEqual(history["best_epoch"], 1)
+
+    def test_embedding_dict_iqr_enrich_and_persist_outputs(self):
+        """Cobre serializacao de dicionarios, IQR, enrich, persistencia de modelo e saida."""
+        vocab = {"OOV": 0, "AUTO": 1, "A": 2}
+        weights = np.array([[0.0, 0.0], [0.1, 0.2], [0.3, 0.4]], dtype=np.float32)
+        payload = {
+            "rows": [{"no_conta_5d": "12345", "area_depto": "ADM", "sign": "positive", "avg": 10.0, "median": 9.0}],
+            "rows_no_conta_1d": [{"no_conta_1d": "1", "sign": "positive", "avg": 8.0, "median": 7.0}],
+        }
+        result_df = pd.DataFrame(
+            [{"no_conta_5d": "12345", "area_depto": "ADM", "no_conta_1d": "1", "sign": "positive", "atipico": 1, "atipico_degree": 1.2}]
+        )
+        model = autoencoder.Autoencoder(
+            scalar_dim=2,
+            account_vocab_size=3,
+            unit_vocab_size=3,
+            layer_dims=[4],
+            bottleneck_dim=2,
+            dropout_rate=0.0,
+        )
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            emb_path = tmp / "dict.json"
+            iqr_path = tmp / "iqr.json"
+            model_path = tmp / "model.pt"
+            meta_path = tmp / "meta.json"
+            out_csv = tmp / "out.csv"
+            out_parquet = tmp / "out.parquet"
+
+            iqr_path.write_text(json.dumps(payload), encoding="utf-8")
+
+            with (
+                patch("models._autoencoder.MODELS_DIR", tmp),
+                patch("models._autoencoder.MODEL_PATH", model_path),
+                patch("models._autoencoder.MODEL_META_PATH", meta_path),
+                patch("models._autoencoder.OUTPUT_DIR", tmp),
+                patch("models._autoencoder.OUTPUT_CSV_PATH", out_csv),
+                patch("models._autoencoder.OUTPUT_PARQUET_PATH", out_parquet),
+                patch("models._autoencoder.TRAIN_PATH", tmp / "train.parquet"),
+                patch("models._autoencoder.TEST_PATH", tmp / "test.parquet"),
+                patch("models._autoencoder.SCORE_PATH", tmp / "score.parquet"),
+                patch("models._autoencoder.DICT_IQR_PATH", iqr_path),
+            ):
+                autoencoder._save_embedding_dict(emb_path, "no_conta_5d", vocab, weights)
+                self.assertTrue(emb_path.exists())
+
+                pair_df, d1_df = autoencoder._load_iqr_dictionary(iqr_path)
+                enriched = autoencoder._enrich_with_reference_stats(result_df, pair_df, d1_df, global_avg=1.0, global_median=1.0)
+                self.assertIn("avg", enriched.columns)
+                self.assertIn("median", enriched.columns)
+
+                autoencoder._persist_model(
+                    model=model,
+                    feature_names=["f1", "f2"],
+                    threshold=0.5,
+                    cfg=autoencoder.AUTOENCODER_CONFIG,
+                    train_history={"epochs_ran": 1},
+                    warm_start_info={"warm_start_used": False},
+                )
+                self.assertTrue(model_path.exists())
+                self.assertTrue(meta_path.exists())
+
+                autoencoder._save_outputs(enriched)
+                self.assertTrue(out_csv.exists())
+                self.assertTrue(out_parquet.exists())
+
+
+class TestAutoencoderMainRaisesWhenMissing(unittest.TestCase):
+    def test_raises_when_train_panel_missing(self):
+        with patch("models._autoencoder.TRAIN_PATH", Path("/nonexistent/train.parquet")):
+            with self.assertRaises(FileNotFoundError):
+                autoencoder.main()
+
+    def test_raises_when_test_panel_missing(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmpdir:
+            fake_train = Path(tmpdir) / "train.parquet"
+            fake_train.touch()
+            with patch("models._autoencoder.TRAIN_PATH", fake_train):
+                with patch("models._autoencoder.TEST_PATH", Path("/nonexistent/test.parquet")):
+                    with self.assertRaises(FileNotFoundError):
+                        autoencoder.main()
 
 
 if __name__ == "__main__":

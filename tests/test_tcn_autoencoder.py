@@ -1,7 +1,10 @@
 ﻿import sys
 import tempfile
 import unittest
+import json
+from dataclasses import replace
 from pathlib import Path
+from typing import Any, cast
 from unittest.mock import MagicMock, patch
 
 import numpy as np
@@ -399,6 +402,205 @@ class TestTcnAutoencoder(unittest.TestCase):
                 mock_stdin.isatty.return_value = False
                 result = tcn._prompt_checkpoint_resume()
         self.assertTrue(result)
+
+    def test_sliding_window_dataset_collate_and_materialize(self):
+        """Cobre caminhos de materializacao e collation do dataset temporal."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            scalar = np.arange(20, dtype=np.float32).reshape(10, 2)
+            idx = np.arange(10, dtype=np.int64)
+            np.save(tmp / "scalar.npy", scalar)
+            np.save(tmp / "acc.npy", idx)
+            np.save(tmp / "unit.npy", idx)
+
+            spec = tcn.SlidingWindowSpec(
+                sorted_row_idx=np.arange(10, dtype=np.int64),
+                endpoint_sorted_pos=np.array([2, 3, 4], dtype=np.int64),
+                endpoint_row_idx=np.array([2, 3, 4], dtype=np.int64),
+                sequence_length=3,
+            )
+            ds = tcn.SlidingWindowDataset(
+                tcn.DenseMatrixRef(tmp / "scalar.npy", scalar.shape, str(scalar.dtype)),
+                tcn.IndexVectorRef(tmp / "acc.npy", idx.shape, str(idx.dtype)),
+                tcn.IndexVectorRef(tmp / "unit.npy", idx.shape, str(idx.dtype)),
+                spec,
+            )
+
+            s_np, a_np, u_np = ds.materialize_by_indices(np.array([0, 1], dtype=np.int64))
+            self.assertEqual(s_np.shape, (2, 3, 2))
+            self.assertEqual(a_np.shape, (2, 3))
+            self.assertEqual(u_np.shape, (2, 3))
+
+            s_t, a_t, u_t = ds.collate_endpoints([2, 3])
+            self.assertEqual(tuple(s_t.shape), (2, 3, 2))
+            self.assertEqual(tuple(a_t.shape), (2, 3))
+            self.assertEqual(tuple(u_t.shape), (2, 3))
+
+            # Release mmap handles before TemporaryDirectory cleanup on Windows.
+            ds._scalar_matrix_cache = None
+            ds._account_idx_cache = None
+            ds._unit_idx_cache = None
+
+    def test_train_model_and_compute_reconstruction_errors_minimal(self):
+        """Executa treino minimo do TCN e avalia erro de reconstrucao por janela."""
+
+        class _TinyDataset:
+            def __len__(self):
+                return 4
+
+            def __getitem__(self, idx):
+                return idx
+
+            def collate_endpoints(self, batch_endpoints):
+                b = len(batch_endpoints)
+                scalar = tcn.torch.ones((b, 3, 2), dtype=tcn.torch.float32)
+                acc = tcn.torch.zeros((b, 3), dtype=tcn.torch.long)
+                unit = tcn.torch.zeros((b, 3), dtype=tcn.torch.long)
+                return scalar, acc, unit
+
+            def materialize_by_indices(self, idx):
+                b = len(idx)
+                return (
+                    np.ones((b, 3, 2), dtype=np.float32),
+                    np.zeros((b, 3), dtype=np.int64),
+                    np.zeros((b, 3), dtype=np.int64),
+                )
+
+        class _IterTqdm:
+            def __init__(self, iterable, *args, **kwargs):
+                self._iterable = iterable
+                _ = args, kwargs
+
+            def __iter__(self):
+                return iter(self._iterable)
+
+            def set_postfix_str(self, text):
+                _ = text
+
+        def _tqdm_passthrough(iterable, *args, **kwargs):
+            return _IterTqdm(iterable, *args, **kwargs)
+
+        cfg = replace(
+            tcn.TCN_AUTOENCODER_CONFIG,
+            epochs=1,
+            batch_size=2,
+            train_num_workers=0,
+            batch_progress=False,
+            log_epoch_metrics=False,
+            patience=1,
+            scheduler_patience=1,
+        )
+        model = tcn.TcnAutoencoder(
+            scalar_dim=2,
+            account_vocab_size=3,
+            unit_vocab_size=3,
+            sequence_length=3,
+            bottleneck_channels=2,
+            bottleneck_time=1,
+            kernel_size=3,
+            dropout=0.0,
+        )
+        ds = _TinyDataset()
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            ckpt = Path(tmpdir) / "ckpt.pt"
+            with (
+                patch("models._tcnautoencoder.CHECKPOINT_PATH", ckpt),
+                patch("models._tcnautoencoder.tqdm", _tqdm_passthrough),
+                patch("models._tcnautoencoder.log_execution_event"),
+            ):
+                history = tcn._train_model(
+                    model,
+                    cast(Any, ds),
+                    cast(Any, ds),
+                    cfg,
+                    tcn.torch.device("cpu"),
+                    logger=MagicMock(),
+                    total_steps=13,
+                    resume_from_checkpoint=False,
+                )
+
+                errs = tcn._compute_reconstruction_errors(
+                    model,
+                    cast(Any, ds),
+                    batch_size=2,
+                    num_workers=0,
+                    device=tcn.torch.device("cpu"),
+                    progress_desc="x",
+                )
+
+        self.assertEqual(history["epochs_ran"], 1)
+        self.assertEqual(errs.shape, (4,))
+        self.assertTrue(np.isfinite(errs).all())
+
+    def test_tcn_embedding_iqr_enrich_and_persist_outputs(self):
+        """Cobre serializacao de embedding, IQR/enrich, persistencia e saida CSV/Parquet no TCN."""
+        vocab = {"OOV": 0, "AUTO": 1, "A": 2}
+        weights = np.array([[0.0, 0.0], [0.1, 0.2], [0.3, 0.4]], dtype=np.float32)
+        payload = {
+            "rows": [{"no_conta_5d": "12345", "area_depto": "ADM", "sign": "positive", "avg": 10.0, "median": 9.0}],
+            "rows_no_conta_1d": [{"no_conta_1d": "1", "sign": "positive", "avg": 8.0, "median": 7.0}],
+        }
+        result_df = pd.DataFrame(
+            [{"no_conta_5d": "12345", "area_depto": "ADM", "no_conta_1d": "1", "sign": "positive", "atipico": 1, "atipico_degree": 1.2, "data_lancto": pd.Timestamp("2026-01-01")}]
+        )
+        model = tcn.TcnAutoencoder(
+            scalar_dim=2,
+            account_vocab_size=3,
+            unit_vocab_size=3,
+            sequence_length=3,
+            bottleneck_channels=2,
+            bottleneck_time=1,
+            kernel_size=3,
+            dropout=0.0,
+        )
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            emb_path = tmp / "dict.json"
+            iqr_path = tmp / "iqr.json"
+            model_path = tmp / "model.pt"
+            meta_path = tmp / "meta.json"
+            out_csv = tmp / "out.csv"
+            out_parquet = tmp / "out.parquet"
+
+            iqr_path.write_text(json.dumps(payload), encoding="utf-8")
+
+            with (
+                patch("models._tcnautoencoder.MODEL_ARTIFACTS_DIR", tmp),
+                patch("models._tcnautoencoder.MODEL_PATH", model_path),
+                patch("models._tcnautoencoder.MODEL_META_PATH", meta_path),
+                patch("models._tcnautoencoder.OUTPUT_DIR", tmp),
+                patch("models._tcnautoencoder.OUTPUT_CSV_PATH", out_csv),
+                patch("models._tcnautoencoder.OUTPUT_PARQUET_PATH", out_parquet),
+                patch("models._tcnautoencoder.TRAIN_PATH", tmp / "train.parquet"),
+                patch("models._tcnautoencoder.TEST_PATH", tmp / "test.parquet"),
+                patch("models._tcnautoencoder.SCORE_PATH", tmp / "score.parquet"),
+                patch("models._tcnautoencoder.DICT_IQR_PATH", iqr_path),
+                patch("models._tcnautoencoder.DICT_ACCOUNT_TCN_AUTOENCODER_PATH", tmp / "acc.json"),
+                patch("models._tcnautoencoder.DICT_UNIT_TCN_AUTOENCODER_PATH", tmp / "unit.json"),
+            ):
+                tcn._save_embedding_dict(emb_path, "no_conta_5d", vocab, weights)
+                self.assertTrue(emb_path.exists())
+
+                pair_df, d1_df = tcn._load_iqr_dictionary(iqr_path)
+                enriched = tcn._enrich_with_reference_stats(result_df, pair_df, d1_df, global_avg=1.0, global_median=1.0)
+                self.assertIn("avg", enriched.columns)
+                self.assertIn("median", enriched.columns)
+
+                tcn._persist_model(
+                    model=model,
+                    feature_names=["f1", "f2"],
+                    threshold=0.5,
+                    cfg=tcn.TCN_AUTOENCODER_CONFIG,
+                    train_history={"epochs_ran": 1},
+                )
+                self.assertTrue(model_path.exists())
+                self.assertTrue(meta_path.exists())
+
+                tcn._save_outputs(enriched)
+                self.assertTrue(out_csv.exists())
+                self.assertTrue(out_parquet.exists())
 
 
 if __name__ == "__main__":

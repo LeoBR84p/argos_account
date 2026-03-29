@@ -18,6 +18,11 @@ model_artifacts/
 tests/end2end/
 tests/end2end/**
 
+# Coverage HTML report
+log/coverage_html/
+log/coverage_html/**
+.coverage
+
 # Model artifacts
 *.joblib
 **/*.joblib

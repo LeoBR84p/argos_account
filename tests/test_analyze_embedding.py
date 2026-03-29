@@ -5,140 +5,366 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 SRC = ROOT / "src"
 if str(SRC) not in sys.path:
-    sys.path.insert(0, str(SRC))
+	sys.path.insert(0, str(SRC))
 
 import analyze_embedding as emb
 
 
 class TestEmbeddingSize(unittest.TestCase):
-    def _sample_df(self) -> pd.DataFrame:
-        return pd.DataFrame(
-            {
-                "no_conta_5d": ["10000", "10000", "10000", "20000", "20000", "30000"],
-                "area_depto": ["ADM", "ADM", "ADM", "FIN", "FIN", "FIN"],
-                "data_lancto": pd.to_datetime([
-                    "2026-01-01",
-                    "2026-01-02",
-                    "2026-01-03",
-                    "2026-01-01",
-                    "2026-01-03",
-                    "2026-01-02",
-                ]),
-                "no_doc": ["1", "2", "3", "4", "5", "6"],
-                "mont_mi_z": [0.0, 0.1, 0.2, 1.0, 1.2, 2.0],
-                "tipo_doc_hot": [1, 0, 1, 1, 0, 1],
-                "sin_data": [0.0, 0.1, 0.2, 0.4, 0.5, 0.7],
-                "cos_data": [1.0, 0.9, 0.8, 0.7, 0.6, 0.5],
-                "dias_ultimo": [0, 1, 1, 0, 2, 0],
-                "e_primeiro": [1, 0, 0, 1, 0, 1],
-                "log1p_var_median_3m": [0.0, 0.1, 0.2, 0.6, 0.8, 1.0],
-            }
-        )
+	def _sample_df(self) -> pd.DataFrame:
+		return pd.DataFrame(
+			{
+				"no_conta_5d": ["10000", "10000", "10000", "20000", "20000", "30000"],
+				"area_depto": ["ADM", "ADM", "ADM", "FIN", "FIN", "FIN"],
+				"data_lancto": pd.to_datetime([
+					"2026-01-01",
+					"2026-01-02",
+					"2026-01-03",
+					"2026-01-01",
+					"2026-01-03",
+					"2026-01-02",
+				]),
+				"no_doc": ["1", "2", "3", "4", "5", "6"],
+				"mont_mi_z": [0.0, 0.1, 0.2, 1.0, 1.2, 2.0],
+				"tipo_doc_hot": [1, 0, 1, 1, 0, 1],
+				"sin_data": [0.0, 0.1, 0.2, 0.4, 0.5, 0.7],
+				"cos_data": [1.0, 0.9, 0.8, 0.7, 0.6, 0.5],
+				"dias_ultimo": [0, 1, 1, 0, 2, 0],
+				"e_primeiro": [1, 0, 0, 1, 0, 1],
+				"log1p_var_median_3m": [0.0, 0.1, 0.2, 0.6, 0.8, 1.0],
+			}
+		)
 
-    def test_compute_entity_profiles_shapes_and_exclusions(self):
-        df = self._sample_df()
-        profiles, ids, excluded = emb._compute_entity_profiles(
-            df=df,
-            group_col="no_conta_5d",
-            scalar_features=emb.SCALAR_FEATURES,
-            min_lancamentos=2,
-        )
-        self.assertEqual(profiles.shape[1], 15)
-        self.assertEqual(len(ids), 2)
-        self.assertEqual(set(ids), {"10000", "20000"})
-        self.assertEqual(excluded, ["30000"])
+	def test_compute_entity_profiles_shapes_and_exclusions(self):
+		df = self._sample_df()
+		profiles, ids, excluded = emb._compute_entity_profiles(
+			df=df,
+			group_col="no_conta_5d",
+			scalar_features=emb.SCALAR_FEATURES,
+			min_lancamentos=2,
+		)
+		self.assertEqual(profiles.shape[1], 15)
+		self.assertEqual(len(ids), 2)
+		self.assertEqual(set(ids), {"10000", "20000"})
+		self.assertEqual(excluded, ["30000"])
 
-    def test_build_ik_feature_map_degenerate_columns_are_point_five(self):
-        profiles = np.ones((8, 15), dtype=np.float32)
-        fm, partitions = emb._build_ik_feature_map(
-            profiles=profiles,
-            n_estimators=20,
-            psi=4,
-            random_state=42,
-        )
-        self.assertEqual(fm.shape, (8, 20))
-        self.assertEqual(len(partitions), 20)
-        self.assertTrue(np.allclose(fm, 0.5))
-        self.assertTrue(all(int(ref_side) == -1 for _, _, ref_side in partitions))
+	def test_build_ik_feature_map_degenerate_columns_are_point_five(self):
+		profiles = np.ones((8, 15), dtype=np.float32)
+		fm, partitions = emb._build_ik_feature_map(
+			profiles=profiles,
+			n_estimators=20,
+			psi=4,
+			random_state=42,
+		)
+		self.assertEqual(fm.shape, (8, 20))
+		self.assertEqual(len(partitions), 20)
+		self.assertTrue(np.allclose(fm, 0.5))
+		self.assertTrue(all(int(ref_side) == -1 for _, _, ref_side in partitions))
 
-    def test_effective_k_candidates_filters_by_n_entities(self):
-        eff = emb._effective_k_candidates([3, 5, 7, 10], n_entities=8, n_estimators=200)
-        self.assertEqual(eff, [3, 5, 7])
+	def test_effective_k_candidates_filters_by_n_entities(self):
+		eff = emb._effective_k_candidates([3, 5, 7, 10], n_entities=8, n_estimators=200)
+		self.assertEqual(eff, [3, 5, 7])
 
-    def test_effective_k_candidates_also_respects_n_estimators(self):
-        eff = emb._effective_k_candidates([3, 5, 7, 10], n_entities=20, n_estimators=7)
-        self.assertEqual(eff, [3, 5, 7])
+	def test_effective_k_candidates_also_respects_n_estimators(self):
+		eff = emb._effective_k_candidates([3, 5, 7, 10], n_entities=20, n_estimators=7)
+		self.assertEqual(eff, [3, 5, 7])
 
-    def test_criterion_variance_returns_candidate_elbow(self):
-        rng = np.random.default_rng(42)
-        fm = rng.integers(0, 2, size=(120, 60), dtype=np.int8).astype(np.float32)
-        ks = [3, 5, 7, 10, 12]
-        out = emb._criterion_variance(fm, ks, random_state=42)
-        self.assertIn(out["elbow_k"], ks)
-        self.assertEqual(len(out["cumvar"]), len(ks))
-        self.assertEqual(len(out["delta"]), len(ks))
+	def test_criterion_variance_returns_candidate_elbow(self):
+		rng = np.random.default_rng(42)
+		fm = rng.integers(0, 2, size=(120, 60), dtype=np.int8).astype(np.float32)
+		ks = [3, 5, 7, 10, 12]
+		out = emb._criterion_variance(fm, ks, random_state=42)
+		self.assertIn(out["elbow_k"], ks)
+		self.assertEqual(len(out["cumvar"]), len(ks))
+		self.assertEqual(len(out["delta"]), len(ks))
 
-    def test_criterion_knn_overlap_returns_expected_structure(self):
-        rng = np.random.default_rng(42)
-        fm = rng.integers(0, 2, size=(300, 80), dtype=np.int8).astype(np.float32)
-        ks = [3, 5, 7, 10]
-        out = emb._criterion_knn_overlap(
-            feature_map=fm,
-            k_candidates=ks,
-            sample_size=120,
-            n_neighbors=10,
-            random_state=42,
-        )
-        self.assertIn(out["elbow_k"], ks)
-        self.assertEqual(len(out["overlap_at_10"]), len(ks))
-        self.assertEqual(len(out["deltas_raw"]), len(ks) - 1)
-        self.assertTrue(0 <= out["sample_size_used"] <= 120)
-        self.assertTrue(0 <= out["n_neighbors_used"] <= 10)
+	def test_criterion_knn_overlap_returns_expected_structure(self):
+		rng = np.random.default_rng(42)
+		fm = rng.integers(0, 2, size=(300, 80), dtype=np.int8).astype(np.float32)
+		ks = [3, 5, 7, 10]
+		out = emb._criterion_knn_overlap(
+			feature_map=fm,
+			k_candidates=ks,
+			sample_size=120,
+			n_neighbors=10,
+			random_state=42,
+		)
+		self.assertIn(out["elbow_k"], ks)
+		self.assertEqual(len(out["overlap_at_10"]), len(ks))
+		self.assertEqual(len(out["deltas_raw"]), len(ks) - 1)
+		self.assertTrue(0 <= out["sample_size_used"] <= 120)
+		self.assertTrue(0 <= out["n_neighbors_used"] <= 10)
 
-    def test_consensus_elbow_uses_max_when_divergent(self):
-        out = emb._consensus_elbow(
-            variance={"elbow_k": 12},
-            knn={"elbow_k": 15},
-        )
-        self.assertEqual(out["consensus"], 15)
+	def test_consensus_elbow_uses_max_when_divergent(self):
+		out = emb._consensus_elbow(
+			variance={"elbow_k": 12},
+			knn={"elbow_k": 15},
+		)
+		self.assertEqual(out["consensus"], 15)
 
-    def test_save_decisions_template_uses_global_recommendation(self):
-        analysis = {
-            "accounts": {
-                "quality_metrics_at_consensus": {
-                    "cumvar": 0.66,
-                    "overlap_at_10": 0.51,
-                }
-            },
-            "recommendation": {
-                "accounts_elbow_consensus": 15,
-                "units_elbow_consensus": 12,
-                "ik_embedding_dim_suggested": 15,
-                "rule_used": "max(account_elbow_consensus, unit_elbow_consensus)",
-            }
-        }
-        with tempfile.TemporaryDirectory() as tmpdir:
-            tmp = Path(tmpdir)
-            old_dir = emb.OUTPUT_DIR
-            try:
-                emb.OUTPUT_DIR = tmp
-                path = emb._save_decisions_template(analysis, "20260315_120000")
-            finally:
-                emb.OUTPUT_DIR = old_dir
+	def test_save_decisions_template_uses_global_recommendation(self):
+		analysis = {
+			"accounts": {
+				"quality_metrics_at_consensus": {
+					"cumvar": 0.66,
+					"overlap_at_10": 0.51,
+				}
+			},
+			"recommendation": {
+				"accounts_elbow_consensus": 15,
+				"units_elbow_consensus": 12,
+				"ik_embedding_dim_suggested": 15,
+				"rule_used": "max(account_elbow_consensus, unit_elbow_consensus)",
+			}
+		}
+		with tempfile.TemporaryDirectory() as tmpdir:
+			tmp = Path(tmpdir)
+			old_dir = emb.OUTPUT_DIR
+			try:
+				emb.OUTPUT_DIR = tmp
+				path = emb._save_decisions_template(analysis, "20260315_120000")
+			finally:
+				emb.OUTPUT_DIR = old_dir
 
-            payload = __import__("json").loads(path.read_text(encoding="utf-8-sig"))
-            self.assertEqual(payload["ik_embedding_dim"], 15)
-            self.assertEqual(payload["_metadata"]["approved"], False)
-            self.assertIn("cumvar=0.66", payload["justification"])
-            self.assertIn("overlap@10=0.51", payload["justification"])
+			payload = __import__("json").loads(path.read_text(encoding="utf-8-sig"))
+			self.assertEqual(payload["ik_embedding_dim"], 15)
+			self.assertEqual(payload["_metadata"]["approved"], False)
+			self.assertIn("cumvar=0.66", payload["justification"])
+			self.assertIn("overlap@10=0.51", payload["justification"])
 
+	# ------------------------------------------------------------------
+	# NEW: covering _load_panel, _prepare_reference_keys, _moving_average_3,
+	#      _knn_overlap_indices, _get_metric_at_k, _consensus_elbow edge cases,
+	#      _build_entity_block, _save_analysis_json, plot panels, and
+	#      criterion edge cases.
+	# ------------------------------------------------------------------
 
-if __name__ == "__main__":
-    __import__("helpers").run_logged_unittest_main(module_name=__name__, module_file=__file__)
+	def test_load_panel_raises_on_missing_file(self):
+		with self.assertRaises(FileNotFoundError):
+			emb._load_panel(Path("/nonexistent/path/panel.parquet"))
 
+	def test_prepare_reference_keys_basic_string_columns(self):
+		df = self._sample_df()
+		out = emb._prepare_reference_keys(df)
+		self.assertEqual(out["no_conta_5d"].dtype, object)
+		self.assertEqual(out["area_depto"].dtype, object)
+		# None-like values replaced with "AUTO"
+		self.assertNotIn(None, out["area_depto"].tolist())
 
+	def test_prepare_reference_keys_derives_sine_cosine_when_absent(self):
+		df = self._sample_df().drop(columns=["sin_data", "cos_data"])
+		out = emb._prepare_reference_keys(df)
+		self.assertIn("sin_data", out.columns)
+		self.assertIn("cos_data", out.columns)
+		self.assertTrue(out["sin_data"].notna().all())
+
+	def test_prepare_reference_keys_adds_log1p_fallback_when_absent(self):
+		df = self._sample_df().drop(columns=["log1p_var_median_3m"])
+		captured = []
+		with __import__("unittest.mock", fromlist=["patch"]).patch("builtins.print", side_effect=lambda *a, **kw: captured.append(str(a[0]) if a else "")):
+			out = emb._prepare_reference_keys(df)
+		self.assertIn("log1p_var_median_3m", out.columns)
+		self.assertTrue(any("fallback" in msg.lower() for msg in captured))
+
+	def test_moving_average_3_empty_returns_empty(self):
+		result = emb._moving_average_3(np.array([], dtype=np.float64))
+		self.assertEqual(result.size, 0)
+
+	def test_moving_average_3_normal_array(self):
+		arr = np.array([1.0, 2.0, 3.0, 4.0, 5.0], dtype=np.float64)
+		result = emb._moving_average_3(arr)
+		self.assertEqual(result.shape, arr.shape)
+		# Middle element should be average of 2,3,4 = 3.0
+		self.assertAlmostEqual(float(result[2]), 3.0, places=6)
+
+	def test_knn_overlap_indices_full_overlap(self):
+		# Identical neighbor indices → overlap = 1.0
+		a = np.array([[1, 2, 3], [0, 2, 3]], dtype=np.int64)
+		b = np.array([[1, 2, 3], [0, 2, 3]], dtype=np.int64)
+		result = emb._knn_overlap_indices(a, b, top_n=3)
+		self.assertAlmostEqual(result, 1.0, places=6)
+
+	def test_knn_overlap_indices_no_overlap(self):
+		a = np.array([[0, 1], [2, 3]], dtype=np.int64)
+		b = np.array([[4, 5], [6, 7]], dtype=np.int64)
+		result = emb._knn_overlap_indices(a, b, top_n=2)
+		self.assertAlmostEqual(result, 0.0, places=6)
+
+	def test_knn_overlap_indices_zero_top_n_returns_zero(self):
+		a = np.array([[1, 2]], dtype=np.int64)
+		b = np.array([[1, 2]], dtype=np.int64)
+		result = emb._knn_overlap_indices(a, b, top_n=0)
+		self.assertEqual(result, 0.0)
+
+	def test_get_metric_at_k_found(self):
+		metric = {"k_candidates": [3, 5, 7], "cumvar": [0.4, 0.6, 0.8]}
+		result = emb._get_metric_at_k(metric, "cumvar", 5)
+		assert result is not None
+		self.assertAlmostEqual(result, 0.6, places=6)
+
+	def test_get_metric_at_k_not_found_returns_none(self):
+		metric = {"k_candidates": [3, 5], "cumvar": [0.4, 0.6]}
+		result = emb._get_metric_at_k(metric, "cumvar", 10)
+		self.assertIsNone(result)
+
+	def test_get_metric_at_k_missing_list_returns_none(self):
+		result = emb._get_metric_at_k({}, "cumvar", 5)
+		self.assertIsNone(result)
+
+	def test_consensus_elbow_both_none(self):
+		out = emb._consensus_elbow({"elbow_k": None}, {"elbow_k": None})
+		self.assertIsNone(out["consensus"])
+
+	def test_consensus_elbow_variance_none_uses_knn(self):
+		out = emb._consensus_elbow({"elbow_k": None}, {"elbow_k": 7})
+		self.assertEqual(out["consensus"], 7)
+		self.assertIsNone(out["variance_elbow"])
+
+	def test_consensus_elbow_knn_none_uses_variance(self):
+		out = emb._consensus_elbow({"elbow_k": 5}, {"elbow_k": None})
+		self.assertEqual(out["consensus"], 5)
+		self.assertIsNone(out["knn_elbow"])
+
+	def test_build_entity_block_quality_ok_when_thresholds_met(self):
+		k_candidates = [3, 5, 7]
+		var = {
+			"k_candidates": k_candidates,
+			"cumvar": [0.40, 0.65, 0.75],
+			"delta": [0.20, 0.25, 0.10],
+			"singular_normalized": [1.0, 0.8, 0.6],
+			"elbow_k": 5,
+			"elbow_cumvar": 0.65,
+		}
+		knn = {
+			"k_candidates": k_candidates,
+			"overlap_at_10": [0.30, 0.50, 0.60],
+			"overlap_at_5": [0.30, 0.50, 0.60],
+			"overlap_at_1": [0.30, 0.50, 0.60],
+			"deltas_raw": [0.20, 0.10],
+			"elbow_k": 5,
+			"sample_size_used": 50,
+			"n_neighbors_used": 10,
+		}
+		block = emb._build_entity_block(n_total=20, n_included=15, n_excluded=5, var=var, knn=knn)
+		self.assertEqual(block["n_total"], 20)
+		self.assertEqual(block["n_included"], 15)
+		self.assertEqual(block["n_excluded_rare"], 5)
+		self.assertEqual(block["elbow_consensus"], 5)
+		self.assertTrue(block["quality_ok"])
+		self.assertAlmostEqual(block["quality_metrics_at_consensus"]["cumvar"], 0.65, places=6)
+		self.assertAlmostEqual(block["quality_metrics_at_consensus"]["overlap_at_10"], 0.50, places=6)
+
+	def test_build_entity_block_quality_not_ok_when_below_thresholds(self):
+		k_candidates = [3]
+		var = {
+			"k_candidates": k_candidates,
+			"cumvar": [0.30],
+			"delta": [0.30],
+			"singular_normalized": [1.0],
+			"elbow_k": 3,
+			"elbow_cumvar": 0.30,
+		}
+		knn = {
+			"k_candidates": k_candidates,
+			"overlap_at_10": [0.20],
+			"overlap_at_5": [0.20],
+			"overlap_at_1": [0.20],
+			"deltas_raw": [],
+			"elbow_k": 3,
+			"sample_size_used": 10,
+			"n_neighbors_used": 5,
+		}
+		block = emb._build_entity_block(n_total=10, n_included=8, n_excluded=2, var=var, knn=knn)
+		self.assertFalse(block["quality_ok"])
+
+	def test_save_analysis_json_writes_readable_file(self):
+		import json as _json
+
+		analysis = {"generated_at": "2026-01-01T00:00:00", "accounts": {}, "units": {}}
+		with tempfile.TemporaryDirectory() as tmpdir:
+			tmp = Path(tmpdir)
+			old_dir = emb.OUTPUT_DIR
+			try:
+				emb.OUTPUT_DIR = tmp
+				path = emb._save_analysis_json(analysis, "20260101_000000")
+			finally:
+				emb.OUTPUT_DIR = old_dir
+			self.assertTrue(path.exists())
+			loaded = _json.loads(path.read_text(encoding="utf-8"))
+		self.assertEqual(loaded["generated_at"], "2026-01-01T00:00:00")
+
+	def test_plot_variance_panel_returns_nonempty_base64(self):
+		criterion = {
+			"k_candidates": [3, 5, 7],
+			"cumvar": [0.4, 0.6, 0.8],
+			"delta": [0.2, 0.2, 0.2],
+			"elbow_k": 5,
+		}
+		result = emb._plot_variance_panel("Contas", criterion)
+		self.assertIsInstance(result, str)
+		self.assertGreater(len(result), 100)
+
+	def test_plot_knn_panel_returns_nonempty_base64(self):
+		criterion = {
+			"k_candidates": [3, 5, 7],
+			"overlap_at_10": [0.3, 0.5, 0.6],
+			"overlap_at_5": [0.3, 0.5, 0.6],
+			"overlap_at_1": [0.2, 0.4, 0.5],
+			"elbow_k": 5,
+		}
+		result = emb._plot_knn_panel("Areas", criterion)
+		self.assertIsInstance(result, str)
+		self.assertGreater(len(result), 100)
+
+	def test_criterion_variance_empty_feature_map_returns_none_elbow(self):
+		result = emb._criterion_variance(np.empty((0, 15), dtype=np.float32), [3, 5], random_state=42)
+		self.assertIsNone(result["elbow_k"])
+		self.assertEqual(result["k_candidates"], [])
+
+	def test_criterion_knn_overlap_few_entities_returns_zeros(self):
+		fm = np.ones((2, 10), dtype=np.float32)
+		result = emb._criterion_knn_overlap(fm, [3, 5, 7], sample_size=100, n_neighbors=10, random_state=42)
+		self.assertEqual(result["overlap_at_10"], [0.0, 0.0, 0.0])
+		self.assertEqual(result["n_neighbors_used"], 0)
+
+	def test_main_happy_path_with_mocked_pipeline(self):
+		df = self._sample_df()
+		var = {
+			"k_candidates": [3, 5],
+			"cumvar": [0.56, 0.62],
+			"delta": [0.12, 0.06],
+			"singular_normalized": [1.0, 0.8],
+			"elbow_k": 5,
+			"elbow_cumvar": 0.62,
+		}
+		knn = {
+			"k_candidates": [3, 5],
+			"overlap_at_10": [0.41, 0.47],
+			"overlap_at_5": [0.39, 0.45],
+			"overlap_at_1": [0.20, 0.30],
+			"deltas_raw": [0.06],
+			"elbow_k": 5,
+			"sample_size_used": 10,
+			"n_neighbors_used": 5,
+		}
+
+		with tempfile.TemporaryDirectory() as tmpdir:
+			tmp = Path(tmpdir)
+			with (
+				patch.object(emb, "OUTPUT_DIR", tmp),
+				patch.object(emb, "_load_panel", return_value=df),
+				patch.object(emb, "_compute_entity_profiles", side_effect=[(np.ones((3, 15), dtype=np.float32), ["10000", "20000"], ["30000"]), (np.ones((2, 15), dtype=np.float32), ["ADM", "FIN"], ["AUTO"])]),
+				patch.object(emb, "_build_ik_feature_map", side_effect=[(np.ones((3, 20), dtype=np.float32), [(0, 0, -1)] * 20), (np.ones((2, 20), dtype=np.float32), [(0, 0, -1)] * 20)]),
+				patch.object(emb, "_effective_k_candidates", return_value=[3, 5]),
+				patch.object(emb, "_criterion_variance", return_value=var),
+				patch.object(emb, "_criterion_knn_overlap", return_value=knn),
+			):
+				emb.main()
+
+			self.assertTrue(any(p.name.startswith("embedding_size_analysis_") for p in tmp.iterdir()))
 

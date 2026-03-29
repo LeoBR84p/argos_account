@@ -194,6 +194,23 @@ class TestFastABOD(unittest.TestCase):
         self.assertEqual(all_scores.shape[0], 1_000_000)
 
 
+class TestFastabodMainRaisesWhenMissing(unittest.TestCase):
+    def test_raises_when_train_panel_missing(self):
+        with patch("models._fastabod.TRAIN_PATH", Path("/nonexistent/train.parquet")):
+            with self.assertRaises(FileNotFoundError):
+                fastabod.main()
+
+    def test_raises_when_test_panel_missing(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmpdir:
+            fake_train = Path(tmpdir) / "train.parquet"
+            fake_train.touch()
+            with patch("models._fastabod.TRAIN_PATH", fake_train):
+                with patch("models._fastabod.TEST_PATH", Path("/nonexistent/test.parquet")):
+                    with self.assertRaises(FileNotFoundError):
+                        fastabod.main()
+
+
 if __name__ == "__main__":
     __import__("helpers").run_logged_unittest_main(module_name=__name__, module_file=__file__)
 

@@ -194,3 +194,81 @@ if __name__ == "__main__":
     __import__("helpers").run_logged_unittest_main(module_name=__name__, module_file=__file__)
 
 
+class TestEcodResolveFeatureSeries(unittest.TestCase):
+	def test_uses_mont_mi_wz_when_z_missing(self):
+		df = pd.DataFrame({"mont_mi_wz": [1.0, 2.0]})
+		result = ecod._resolve_feature_series(df, "mont_mi_z")
+		self.assertEqual(list(result), [1.0, 2.0])
+
+	def test_raises_when_column_missing(self):
+		df = pd.DataFrame({"other_col": [1.0]})
+		with self.assertRaises(KeyError):
+			ecod._resolve_feature_series(df, "mont_mi_z")
+
+	def test_uses_direct_column_for_other_features(self):
+		df = pd.DataFrame({"tipo_doc_hot": [0.0, 1.0]})
+		result = ecod._resolve_feature_series(df, "tipo_doc_hot")
+		self.assertEqual(list(result), [0.0, 1.0])
+
+
+class TestEcodDownsampleTrainingFrame(unittest.TestCase):
+	def _base_df(self, n: int) -> pd.DataFrame:
+		return pd.DataFrame({
+			"no_conta_5d": [f"1000{i % 5}" for i in range(n)],
+			"data_lancto": pd.date_range("2024-01-01", periods=n, freq="D"),
+			"mont_mi_z": [float(i) for i in range(n)],
+		})
+
+	def test_no_downsample_when_under_cap(self):
+		df = self._base_df(10)
+		with patch("models._ecod.ECOD_TRAINING_ROWS_CAP", 100):
+			result = ecod._downsample_training_frame(df)
+		self.assertEqual(len(result), 10)
+
+	def test_no_downsample_when_cap_is_zero(self):
+		df = self._base_df(10)
+		with patch("models._ecod.ECOD_TRAINING_ROWS_CAP", 0):
+			result = ecod._downsample_training_frame(df)
+		self.assertEqual(len(result), 10)
+
+	def test_downsamples_to_cap(self):
+		df = self._base_df(200)
+		with patch("models._ecod.ECOD_TRAINING_ROWS_CAP", 50):
+			result = ecod._downsample_training_frame(df)
+		self.assertLessEqual(len(result), 55)  # may be slightly over due to rounding
+
+	def test_fallback_when_date_columns_missing(self):
+		df = pd.DataFrame({"mont_mi_z": range(200)})
+		with patch("models._ecod.ECOD_TRAINING_ROWS_CAP", 50):
+			result = ecod._downsample_training_frame(df)
+		self.assertEqual(len(result), 50)
+
+
+class TestEcodMainRaisesWhenMissing(unittest.TestCase):
+	def test_raises_when_train_panel_missing(self):
+		with patch("models._ecod.TRAIN_PATH", Path("/nonexistent/train.parquet")):
+			with self.assertRaises(FileNotFoundError):
+				ecod.main()
+
+	def test_raises_when_test_panel_missing(self):
+		with tempfile.TemporaryDirectory() as tmpdir:
+			train = Path(tmpdir) / "train.parquet"
+			pd.DataFrame({"id": ["1"]}).to_parquet(train)
+			with patch("models._ecod.TRAIN_PATH", train), \
+				patch("models._ecod.TEST_PATH", Path("/nonexistent/test.parquet")):
+				with self.assertRaises(FileNotFoundError):
+					ecod.main()
+
+	def test_raises_when_score_panel_missing(self):
+		with tempfile.TemporaryDirectory() as tmpdir:
+			train = Path(tmpdir) / "train.parquet"
+			test = Path(tmpdir) / "test.parquet"
+			pd.DataFrame({"id": ["1"]}).to_parquet(train)
+			pd.DataFrame({"id": ["1"]}).to_parquet(test)
+			with patch("models._ecod.TRAIN_PATH", train), \
+				patch("models._ecod.TEST_PATH", test), \
+				patch("models._ecod.SCORE_PATH", Path("/nonexistent/score.parquet")):
+				with self.assertRaises(FileNotFoundError):
+					ecod.main()
+
+

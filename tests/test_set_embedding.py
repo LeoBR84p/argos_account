@@ -152,4 +152,218 @@ if __name__ == "__main__":
     __import__("helpers").run_logged_unittest_main(module_name=__name__, module_file=__file__)
 
 
+class TestLoadJsonEmbedding(unittest.TestCase):
+	def test_raises_when_json_root_is_list(self):
+		with tempfile.TemporaryDirectory() as tmpdir:
+			p = Path(tmpdir) / "bad.json"
+			p.write_text("[1, 2, 3]", encoding="utf-8")
+			with self.assertRaises(ValueError):
+				embs._load_json(p)
+
+
+
+class TestParseCurrentValue(unittest.TestCase):
+	def test_raises_when_key_missing(self):
+		with self.assertRaises(ValueError):
+			embs._parse_current_value("OTHER_KEY = 10\n")
+
+	def test_raises_when_value_not_integer(self):
+		with self.assertRaises(ValueError):
+			embs._parse_current_value("IK_EMBEDDING_DIM = 10.5\n")
+
+	def test_returns_integer_value(self):
+		result = embs._parse_current_value("IK_EMBEDDING_DIM = 10\n")
+		self.assertEqual(result, 10)
+
+
+
+class TestUpdateConfigValueEmbedding(unittest.TestCase):
+	def test_raises_when_key_not_found(self):
+		with self.assertRaises(ValueError):
+			embs._update_config_value("OTHER_KEY = 10\n", "IK_EMBEDDING_DIM", 15)
+
+	def test_raises_when_key_duplicated(self):
+		txt = "IK_EMBEDDING_DIM = 10\nIK_EMBEDDING_DIM = 12\n"
+		with self.assertRaises(ValueError):
+			embs._update_config_value(txt, "IK_EMBEDDING_DIM", 15)
+
+
+
+class TestValidateAllEmbeddingErrors(unittest.TestCase):
+	def _analysis(self) -> dict:
+		return {"recommendation": {"ik_embedding_dim_suggested": 15}}
+
+	def _decisions(self, dim=15, approved=True) -> dict:
+		return {
+			"_metadata": {
+				"analyst": "a",
+				"justification": "j",
+				"approved": approved,
+				"analysis_file": str(Path("analysis.json")),
+			},
+			"ik_embedding_dim": dim,
+			"justification": "ok",
+		}
+
+	def test_missing_metadata(self):
+		decisions = {"_metadata": "bad", "ik_embedding_dim": 15, "justification": "ok"}
+		errs, _, _ = embs._validate_all(
+			analysis=self._analysis(),
+			analysis_file=Path("analysis.json"),
+			decisions_doc=decisions,
+			config_text="IK_EMBEDDING_DIM = 10\n",
+		)
+		self.assertTrue(any("_metadata" in e for e in errs))
+
+	def test_dim_out_of_range_low(self):
+		errs, _, _ = embs._validate_all(
+			analysis=self._analysis(),
+			analysis_file=Path("analysis.json"),
+			decisions_doc=self._decisions(dim=3),
+			config_text="IK_EMBEDDING_DIM = 10\n",
+		)
+		self.assertTrue(any("ik_embedding_dim" in e for e in errs))
+
+	def test_dim_out_of_range_high(self):
+		errs, _, _ = embs._validate_all(
+			analysis=self._analysis(),
+			analysis_file=Path("analysis.json"),
+			decisions_doc=self._decisions(dim=100),
+			config_text="IK_EMBEDDING_DIM = 10\n",
+		)
+		self.assertTrue(any("ik_embedding_dim" in e for e in errs))
+
+	def test_missing_dim_field(self):
+		decisions = self._decisions()
+		del decisions["ik_embedding_dim"]
+		errs, _, _ = embs._validate_all(
+			analysis=self._analysis(),
+			analysis_file=Path("analysis.json"),
+			decisions_doc=decisions,
+			config_text="IK_EMBEDDING_DIM = 10\n",
+		)
+		self.assertTrue(any("ik_embedding_dim" in e for e in errs))
+
+	def test_dim_not_numeric(self):
+		decisions = self._decisions()
+		decisions["ik_embedding_dim"] = "fifteen"
+		errs, _, _ = embs._validate_all(
+			analysis=self._analysis(),
+			analysis_file=Path("analysis.json"),
+			decisions_doc=decisions,
+			config_text="IK_EMBEDDING_DIM = 10\n",
+		)
+		self.assertTrue(any("numerico" in e for e in errs))
+
+	def test_not_approved(self):
+		errs, _, _ = embs._validate_all(
+			analysis=self._analysis(),
+			analysis_file=Path("analysis.json"),
+			decisions_doc=self._decisions(approved=False),
+			config_text="IK_EMBEDDING_DIM = 10\n",
+		)
+		self.assertTrue(any("approved" in e for e in errs))
+
+
+
+class TestApplyEmbeddingSetErrors(unittest.TestCase):
+	def test_returns_1_when_analysis_missing(self):
+		code = embs.apply_embedding_set(
+			analysis_file=Path("/nonexistent/analysis.json"),
+			decisions_file=Path("/nonexistent/decisions.json"),
+			no_confirm=True,
+		)
+		self.assertEqual(code, 1)
+
+	def test_returns_1_when_decisions_missing(self):
+		with tempfile.TemporaryDirectory() as tmpdir:
+			analysis_path = Path(tmpdir) / "analysis.json"
+			analysis_path.write_text("{}", encoding="utf-8")
+			code = embs.apply_embedding_set(
+				analysis_file=analysis_path,
+				decisions_file=Path("/nonexistent/decisions.json"),
+				no_confirm=True,
+			)
+		self.assertEqual(code, 1)
+
+	def test_returns_1_when_config_missing(self):
+		with tempfile.TemporaryDirectory() as tmpdir:
+			analysis_path = Path(tmpdir) / "analysis.json"
+			decisions_path = Path(tmpdir) / "decisions.json"
+			analysis_path.write_text("{}", encoding="utf-8")
+			decisions_path.write_text("{}", encoding="utf-8")
+			with patch("set_embedding.CONFIG_PATH", Path("/nonexistent/config.py")):
+				code = embs.apply_embedding_set(
+					analysis_file=analysis_path,
+					decisions_file=decisions_path,
+					no_confirm=True,
+				)
+		self.assertEqual(code, 1)
+
+	def test_returns_1_when_validation_fails(self):
+		with tempfile.TemporaryDirectory() as tmpdir:
+			tmp = Path(tmpdir)
+			analysis_path = tmp / "analysis.json"
+			decisions_path = tmp / "decisions.json"
+			config_path = tmp / "config.py"
+			analysis_path.write_text("{}", encoding="utf-8")
+			decisions_path.write_text("{\"_metadata\": {}, \"ik_embedding_dim\": 15, \"justification\": \"ok\"}", encoding="utf-8")
+			config_path.write_text("IK_EMBEDDING_DIM = 10\n", encoding="utf-8")
+			with patch("set_embedding.CONFIG_PATH", config_path):
+				code = embs.apply_embedding_set(
+					analysis_file=analysis_path,
+					decisions_file=decisions_path,
+					no_confirm=True,
+				)
+		self.assertEqual(code, 1)
+
+
+class TestEmbeddingCliFlows(unittest.TestCase):
+	def test_collect_decision_candidates_ignores_audit(self):
+		with tempfile.TemporaryDirectory() as tmpdir:
+			tmp = Path(tmpdir)
+			(tmp / "audit").mkdir()
+			good = tmp / "embedding_decisions.json"
+			bad = tmp / "audit" / "embedding_decisions.json"
+			good.write_text("{}", encoding="utf-8")
+			bad.write_text("{}", encoding="utf-8")
+			with patch.object(embs, "PROJ_DIR", tmp):
+				res = embs._collect_decision_candidates()
+		self.assertIn(good, res)
+		self.assertNotIn(bad, res)
+
+	def test_run_interactive_returns_1_when_analysis_missing(self):
+		with tempfile.TemporaryDirectory() as tmpdir:
+			tmp = Path(tmpdir)
+			with patch.object(embs, "ANALYSIS_DIR", tmp):
+				code = embs._run_interactive()
+		self.assertEqual(code, 1)
+
+	def test_run_cli_no_args_delegates_to_interactive(self):
+		with patch("sys.argv", ["prog"]), patch.object(embs, "_run_interactive", return_value=0) as m:
+			code = embs._run_cli()
+		self.assertEqual(code, 0)
+		m.assert_called_once()
+
+	def test_run_cli_requires_both_files(self):
+		with patch("sys.argv", ["prog", "--analysis-file", "a.json"]):
+			code = embs._run_cli()
+		self.assertEqual(code, 1)
+
+	def test_run_cli_with_args_calls_apply(self):
+		with (
+			patch("sys.argv", ["prog", "--analysis-file", "a.json", "--decisions-file", "d.json", "--no-confirm"]),
+			patch.object(embs, "apply_embedding_set", return_value=0) as m,
+		):
+			code = embs._run_cli()
+		self.assertEqual(code, 0)
+		m.assert_called_once()
+
+	def test_main_returns_nonzero_from_run_cli(self):
+		with patch.object(embs, "_run_cli", return_value=1), patch.object(embs, "log_execution_event") as m:
+			code = embs.main()
+		self.assertEqual(code, 1)
+		m.assert_called_once()
+
+
 

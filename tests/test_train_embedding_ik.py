@@ -89,4 +89,86 @@ if __name__ == "__main__":
     __import__("helpers").run_logged_unittest_main(module_name=__name__, module_file=__file__)
 
 
+class TestResolvePsi(unittest.TestCase):
+	def test_negative_raises(self):
+		with self.assertRaises(ValueError):
+			trn._resolve_psi(-1, 100)
+
+	def test_zero_raises(self):
+		with self.assertRaises(ValueError):
+			trn._resolve_psi(0, 100)
+
+	def test_integer_absolute(self):
+		result = trn._resolve_psi(8, 100)
+		self.assertEqual(result, 8)
+
+	def test_fraction_of_n_entities(self):
+		result = trn._resolve_psi(0.5, 100)
+		self.assertEqual(result, 50)
+
+	def test_fraction_small_n(self):
+		result = trn._resolve_psi(0.1, 10)
+		self.assertEqual(result, 1)
+
+	def test_float_that_rounds_to_integer(self):
+		result = trn._resolve_psi(8.0, 100)
+		self.assertEqual(result, 8)
+
+
+class TestMainRaisesWhenPanelMissing(unittest.TestCase):
+	def test_raises_file_not_found(self):
+		with patch.object(trn, "PANEL_TRAIN_PATH", Path("/nonexistent/painel_train.parquet")):
+			with self.assertRaises(FileNotFoundError):
+				trn.main()
+
+
+class TestLoadPanel(unittest.TestCase):
+	def test_raises_when_panel_missing(self):
+		with patch.object(trn, "PANEL_TRAIN_PATH", Path("/nonexistent/file.parquet")):
+			with self.assertRaises(FileNotFoundError):
+				trn._load_panel()
+
+	def test_reads_parquet(self):
+		df = pd.DataFrame({"a": [1, 2, 3]})
+		with tempfile.TemporaryDirectory() as tmpdir:
+			p = Path(tmpdir) / "panel.parquet"
+			df.to_parquet(p)
+			with patch.object(trn, "PANEL_TRAIN_PATH", p):
+				result = trn._load_panel()
+		self.assertEqual(len(result), 3)
+
+
+class TestPrepareReferenceKeys(unittest.TestCase):
+	def _base_df(self) -> pd.DataFrame:
+		n = 10
+		return pd.DataFrame({
+			"no_conta_5d": ["A001"] * n,
+			"area_depto":  ["FIN"] * n,
+			"mont_mi_z": np.ones(n),
+			"tipo_doc_hot": np.ones(n),
+			"sin_data": np.ones(n),
+			"cos_data": np.ones(n),
+			"dias_ultimo": np.ones(n),
+			"e_primeiro": np.ones(n),
+			"log1p_var_median_3m": np.ones(n),
+		})
+
+	def test_missing_column_raises(self):
+		df = self._base_df().drop(columns=["mont_mi_z"])
+		with self.assertRaises(KeyError):
+			trn._prepare_reference_keys(df)
+
+	def test_empty_area_filled_with_auto_token(self):
+		df = self._base_df()
+		df["area_depto"] = ""
+		result = trn._prepare_reference_keys(df)
+		self.assertTrue((result["area_depto"] == trn.AUTO_TOKEN).all())
+
+	def test_mont_mi_z_fallback_from_wz(self):
+		df = self._base_df().drop(columns=["mont_mi_z"])
+		df["mont_mi_wz"] = np.ones(10)
+		result = trn._prepare_reference_keys(df)
+		self.assertIn("mont_mi_z", result.columns)
+
+
 

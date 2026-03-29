@@ -49,6 +49,68 @@ class _DummyPbar:
 
 
 class TestAnalyzeContamination(unittest.TestCase):
+	def test_main_happy_path_with_mocked_pipeline(self):
+		class _DummyTqdm:
+			def __init__(self, *args, **kwargs):
+				_ = args, kwargs
+
+			def __enter__(self):
+				return self
+
+			def __exit__(self, exc_type, exc, tb):
+				_ = exc_type, exc, tb
+				return False
+
+			def update(self, n):
+				_ = n
+
+			def set_postfix_str(self, text):
+				_ = text
+
+		score_df = ac._prepare_reference_keys(self._build_score_df())
+		all_scores = {
+			"ecod": {
+				"scores": np.array([0.1, 0.2, 0.3], dtype=np.float64),
+				"aligned": True,
+				"score_source": "mock",
+				"score_signal": "mock",
+			}
+		}
+		analysis = {
+			"generated_at": "2026-01-01T12:00:00",
+			"models": {
+				"ecod": {
+					"contamination_current": 0.01,
+					"candidates": {
+						"conservador": {"contamination_suggested": 0.02},
+						"central": {"contamination_suggested": 0.03},
+						"agressivo": {"contamination_suggested": 0.04},
+					},
+				}
+			},
+		}
+
+		with tempfile.TemporaryDirectory() as tmpdir:
+			tmp = Path(tmpdir)
+			with (
+				patch.object(ac, "OUTPUT_DIR", tmp),
+				patch.object(ac, "tqdm", _DummyTqdm),
+				patch.object(ac, "_validate_inputs"),
+				patch.object(ac, "_load_panel", return_value=score_df),
+				patch.object(ac, "_prepare_reference_keys", side_effect=lambda x: x),
+				patch.object(ac, "_load_embedding_dict", return_value={"embedding_dim": 2, "category_to_vector": {"OOV": [0, 0], "AUTO": [0, 0]}}),
+				patch.object(ac, "_load_or_build_precomputed_matrices", return_value=({}, "cache mocked")),
+				patch.object(ac, "_collect_scores_by_group", return_value=(all_scores, {}, {"enabled": False})),
+				patch.object(ac, "_build_scores_frame", return_value=score_df.copy()),
+				patch.object(ac, "_save_scores_parquet", return_value=tmp / "scores.parquet"),
+				patch.object(ac, "_compute_elbow_analysis", return_value=analysis),
+				patch.object(ac, "_save_analysis_json", return_value=tmp / "analysis.json"),
+				patch.object(ac, "_save_decisions_template", return_value=tmp / "template.json"),
+				patch.object(ac, "_generate_html_report", return_value=tmp / "report.html"),
+				patch.object(ac, "log_execution_event"),
+			):
+				ac.main(logger=object())
+
 	def _build_score_df(self) -> pd.DataFrame:
 		return pd.DataFrame(
 			{
@@ -396,6 +458,192 @@ class TestAnalyzeContamination(unittest.TestCase):
 		self.assertEqual(expanded[1], 2.0)
 		self.assertEqual(expanded[3], 4.0)
 		self.assertTrue(np.all(expanded[[0, 2, 4]] < 2.0))
+
+	# ------------------------------------------------------------------
+	# NEW: covering cache-disabled path, prefilter_enabled branches,
+	#      resolve_prefilter_top_fraction edge cases, build_prefilter_mask
+	#      fallback paths, score_floor_value, and mismatch error.
+	# ------------------------------------------------------------------
+
+	def test_load_or_build_precomputed_matrices_cache_disabled(self):
+		score_df = ac._prepare_reference_keys(self._build_score_df())
+		emb = self._embedding_dict()
+		with tempfile.TemporaryDirectory() as tmpdir:
+			tmp = Path(tmpdir)
+			dummy_dict = tmp / "dummy_dict.json"
+			dummy_dict.write_text("{}", encoding="utf-8")
+			with (
+				patch("analyze_contamination.OUTPUT_DIR", tmp),
+				patch("analyze_contamination.DICT_ACCOUNT_AUTOENCODER_PATH", dummy_dict),
+				patch("analyze_contamination.DICT_UNIT_AUTOENCODER_PATH", dummy_dict),
+				patch.dict("os.environ", {"ANALYZE_CONTAMINATION_DISABLE_CACHE": "1"}, clear=False),
+			):
+				precomputed, status = ac._load_or_build_precomputed_matrices(score_df, emb, emb)
+		self.assertIn("cache disabled", status)
+		self.assertEqual(precomputed["scalar_matrix"].shape[0], len(score_df))
+		# No cache file should have been written
+		cache_files = list(tmp.glob("matrix_cache_*.npz")) if tmp.exists() else []
+		self.assertEqual(len(cache_files), 0)
+
+	def test_prefilter_enabled_true_string_variants(self):
+		for value in ("true", "yes", "on", "1"):
+			with patch.dict("os.environ", {"ANALYZE_CONTAMINATION_PREFILTER_ENABLED": value}, clear=False):
+				self.assertTrue(ac._prefilter_enabled(), msg=f"Expected True for '{value}'")
+
+	def test_prefilter_enabled_false_string_variants(self):
+		for value in ("0", "false", "no", "off", ""):
+			with patch.dict("os.environ", {"ANALYZE_CONTAMINATION_PREFILTER_ENABLED": value}, clear=False):
+				self.assertFalse(ac._prefilter_enabled(), msg=f"Expected False for '{value}'")
+
+	def test_resolve_prefilter_top_fraction_clamps_min(self):
+		with patch.dict("os.environ", {"ANALYZE_CONTAMINATION_PREFILTER_TOP_FRACTION": "0.001"}, clear=False):
+			val = ac._resolve_prefilter_top_fraction()
+		self.assertEqual(val, 0.01)
+
+	def test_resolve_prefilter_top_fraction_clamps_max(self):
+		with patch.dict("os.environ", {"ANALYZE_CONTAMINATION_PREFILTER_TOP_FRACTION": "0.99"}, clear=False):
+			val = ac._resolve_prefilter_top_fraction()
+		self.assertEqual(val, 0.80)
+
+	def test_resolve_prefilter_top_fraction_invalid_uses_default(self):
+		with patch.dict("os.environ", {"ANALYZE_CONTAMINATION_PREFILTER_TOP_FRACTION": "not_a_float"}, clear=False):
+			val = ac._resolve_prefilter_top_fraction()
+		self.assertEqual(val, ac.PREFILTER_TOP_FRACTION)
+
+	def test_build_prefilter_mask_no_available_full_models_returns_all_true(self):
+		# collected has no PREFILTER_FULL_MODELS keys → fallback to all True
+		collected_empty: dict[str, dict] = {"unknown_model": {"scores": np.ones(5)}}
+		mask, idx = ac._build_prefilter_mask(collected_empty, n_total=5, top_fraction=0.2)
+		self.assertTrue(np.all(mask))
+		self.assertEqual(len(idx), 5)
+
+	def test_build_prefilter_mask_scores_shape_mismatch_falls_back_to_all_true(self):
+		# score length doesn't match n_total for any full model → empty mask → fallback
+		collected = {
+			"ecod": {"scores": np.array([1.0, 2.0], dtype=np.float64)},  # len=2, n_total=5
+		}
+		mask, idx = ac._build_prefilter_mask(collected, n_total=5, top_fraction=0.2)
+		self.assertTrue(np.all(mask))
+		self.assertEqual(len(idx), 5)
+
+	def test_score_floor_value_empty_scores_returns_sentinel(self):
+		result = ac._score_floor_value(np.array([], dtype=np.float64))
+		self.assertEqual(result, -1e12)
+
+	def test_score_floor_value_all_nonfinite_returns_sentinel(self):
+		result = ac._score_floor_value(np.array([np.inf, -np.inf, np.nan], dtype=np.float64))
+		self.assertEqual(result, -1e12)
+
+	def test_score_floor_value_normal_is_below_minimum(self):
+		scores = np.array([1.0, 2.0, 3.0], dtype=np.float64)
+		result = ac._score_floor_value(scores)
+		self.assertLess(result, 1.0)
+		# eps = max(1e-6, 1e-12), so result = 1.0 - eps
+		self.assertAlmostEqual(result, 1.0 - max(1e-6, 1e-12), places=10)
+
+	def test_expand_candidate_scores_mismatch_raises_value_error(self):
+		scores = np.array([1.0, 2.0, 3.0], dtype=np.float64)
+		candidate_idx = np.array([0, 1], dtype=np.int64)  # len=2 != len(scores)=3
+		with self.assertRaises(ValueError):
+			ac._expand_candidate_scores(scores, n_total=5, candidate_indices=candidate_idx)
+
+	def test_resolve_parallel_workers_clamps_to_max_eight(self):
+		with patch.dict("os.environ", {"ANALYZE_CONTAMINATION_PARALLEL_WORKERS": "16"}, clear=False):
+			val = ac._resolve_parallel_workers()
+		self.assertEqual(val, 8)
+
+	def test_collect_scores_by_group_with_prefilter_enabled(self):
+		"""Covers the prefilter-enabled branch of _collect_scores_by_group."""
+		score_df = ac._prepare_reference_keys(self._build_score_df())
+		emb = self._embedding_dict()
+		precomputed = {
+			"scalar_matrix": ac._prepare_scalar_matrix(score_df),
+			"model_matrix_unscaled": ac._prepare_model_matrix(score_df, emb, emb, robust_scaler=None),
+		}
+		pbar = _DummyPbar()
+		from typing import cast
+		stage_map = {name: idx for idx, name in enumerate(ac._ordered_model_names(), start=5)}
+
+		def fake_collect_scores(model_name, score_df_arg, account_dict_arg, unit_dict_arg, precomputed=None, payload=None):
+			return {
+				"scores": np.zeros((len(score_df_arg),), dtype=np.float64),
+				"aligned": True,
+				"score_source": "mock",
+				"score_signal": "mock",
+			}
+
+		with patch.dict(
+			"os.environ",
+			{
+				"ANALYZE_CONTAMINATION_PARALLEL_WORKERS": "1",
+				"ANALYZE_CONTAMINATION_PREFILTER_ENABLED": "1",
+				"ANALYZE_CONTAMINATION_PREFILTER_TOP_FRACTION": "0.50",
+			},
+			clear=False,
+		), patch.object(
+			ac, "_collect_scores", side_effect=fake_collect_scores
+		), patch.object(
+			ac, "_load_model_payload", return_value={"model": object()}
+		), patch.object(ac, "log_execution_event"):
+			all_scores, errors, prefilter_summary = ac._collect_scores_by_group(
+				score_df,
+				emb,
+				emb,
+				precomputed,
+				pbar=cast(Any, pbar),
+				logger=object(),
+				model_stage_map=stage_map,
+			)
+
+		self.assertTrue(bool(prefilter_summary["enabled"]))
+		# All models should eventually be collected (no errors from mock)
+		self.assertGreater(len(all_scores), 0)
+
+	def test_generate_html_report_covers_panels_and_errors(self):
+		analysis = {
+			"generated_at": "2026-01-01T12:00:00",
+			"painel_score_path": "dummy.parquet",
+			"n_records_scored": 3,
+			"method": "elbow",
+			"method_description": "desc",
+			"method_limitations": "lim",
+			"prefilter": {
+				"enabled": True,
+				"top_fraction": 0.1,
+				"candidate_count": 2,
+				"candidate_fraction": 0.2,
+				"candidate_mode": "union",
+				"reason": "ok",
+			},
+			"models": {},
+		}
+		all_scores: dict[str, dict[str, object]] = {}
+		for name in ac.MODEL_PATHS:
+			analysis["models"][name] = {
+				"contamination_current": 0.0025,
+				"score_source": "mock",
+				"score_signal": "mock",
+				"candidates": {
+					"conservador": {"contamination_suggested": 0.01},
+					"central": {"contamination_suggested": 0.02},
+					"agressivo": {"contamination_suggested": 0.03},
+				},
+			}
+			all_scores[name] = {"scores": np.array([0.1, 0.2, 0.9], dtype=np.float64)}
+		analysis["models"]["knn"]["error"] = "falha mock"
+
+		with tempfile.TemporaryDirectory() as tmpdir:
+			tmp = Path(tmpdir)
+			with (
+				patch.object(ac, "OUTPUT_DIR", tmp),
+				patch.object(ac, "_plot_model_panel", return_value="dummy_b64"),
+				patch.object(ac, "_build_top_percentiles_table", return_value="<table></table>"),
+			):
+				out = ac._generate_html_report(analysis, all_scores, timestamp="20260101_000000")
+			self.assertTrue(out.exists())
+			html = out.read_text(encoding="utf-8")
+		self.assertIn("Contamination Calibration", html)
+		self.assertIn("falha mock", html)
 
 
 if __name__ == "__main__":

@@ -4,7 +4,7 @@ import sys
 import unittest
 from pathlib import Path
 from typing import Any
-from unittest.mock import mock_open, patch
+from unittest.mock import MagicMock, mock_open, patch
 
 import numpy as np
 import pandas as pd
@@ -156,6 +156,131 @@ class TestFeatures(unittest.TestCase):
         self.assertIn("rows_no_conta_1d", payload)
         self.assertGreaterEqual(len(payload["rows"]), 2)
         self.assertGreaterEqual(len(payload["rows_no_conta_1d"]), 2)
+
+    def test_save_iqr_dictionary_raises_on_missing_columns(self):
+        """Verifica que KeyError e lancado quando colunas obrigatorias estao ausentes."""
+        df = pd.DataFrame({"irrelevant": [1, 2]})
+        with self.assertRaises(KeyError):
+            features._save_iqr_dictionary(Path("dummy.json"), df, 1.5)
+
+    def test_load_data_with_mock_parquet(self):
+        """Verifica que load_data lê um parquet e retorna DataFrame correto."""
+        from unittest.mock import MagicMock
+        fake_df = pd.DataFrame({"id": [1, 2], "emp": ["E1", "E2"]})
+        fake_table = MagicMock()
+        fake_table.to_pandas.return_value = fake_df
+        with patch("features.pq.read_table", return_value=fake_table):
+            result = features.load_data(Path("dummy.parquet"))
+        self.assertIsInstance(result, pd.DataFrame)
+        self.assertEqual(list(result.columns), ["id", "emp"])
+
+    def test_filter_and_save(self):
+        """Verifica que _filter_and_save filtra pelo periodo e grava parquet."""
+        df = pd.DataFrame(
+            {
+                "id": ["1", "2", "3"],
+                "data_lancto": pd.to_datetime(["2024-01-01", "2024-06-01", "2024-12-31"]),
+                "emp": ["E"] * 3,
+            }
+        )
+        with (
+            patch("features.PROCESSED_DIR", Path("/tmp/test_features")),
+            patch("features.pq.write_table"),
+        ):
+            result = features._filter_and_save(
+                df,
+                "2024-01-01",
+                "2024-06-30",
+                ["id", "data_lancto", "emp"],
+                "test_out.parquet",
+            )
+        self.assertIsInstance(result, Path)
+
+    def _make_train_df(self):
+        """Cria um DataFrame de treino minimo compativel com build_train."""
+        n = 20
+        return pd.DataFrame(
+            {
+                "id": [str(i) for i in range(n)],
+                "emp": ["E"] * n,
+                "data_lancto": pd.date_range("2020-01-01", periods=n, freq="ME"),
+                "no_doc": [str(i) for i in range(n)],
+                "no_conta_5d": (["10001"] * 10) + (["20001"] * 10),
+                "no_conta": (["10001"] * 10) + (["20001"] * 10),
+                "mont_mi": [float(10 + i) for i in range(n)],
+                "tipo_doc": ["AB"] * n,
+                "conta_contr_5d": [None] * n,
+                "area_depto": ["A"] * n,
+            }
+        )
+
+    def test_build_train_runs_without_io(self):
+        """Verifica que build_train retorna Path sem gravar arquivos reais."""
+        df = self._make_train_df()
+        ids = df["id"].tolist()
+        dias_lookup = pd.DataFrame(
+            {"id": ids, "dias_ultimo": [None] + [1] * (len(ids) - 1), "e_primeiro": [1] + [0] * (len(ids) - 1)}
+        )
+        var_3m_lookup = pd.DataFrame(
+            {"id": ids, "log1p_var_median_3m": [0.0] * len(ids)}
+        )
+        with (
+            patch("features.START_TRAIN", "2020-01-01"),
+            patch("features.END_TRAIN", "2021-12-31"),
+            patch("features._save_iqr_dictionary"),
+            patch("features._save_standardization_ruler"),
+            patch("features.pq.write_table"),
+            patch("features.PROCESSED_DIR"),
+            patch("features.PANEL_TRAIN_PATH", Path("train.parquet")),
+            patch("features.PANEL_TEST_PATH", Path("test.parquet")),
+        ):
+            result = features.build_train(df, dias_lookup, var_3m_lookup)
+        self.assertIsInstance(result, Path)
+
+    def test_build_score_runs_without_io(self):
+        """Verifica que build_score retorna Path sem gravar arquivos reais."""
+        df = self._make_train_df()
+        ids = df["id"].tolist()
+        dias_lookup = pd.DataFrame(
+            {"id": ids, "dias_ultimo": [None] + [1] * (len(ids) - 1), "e_primeiro": [1] + [0] * (len(ids) - 1)}
+        )
+        var_3m_lookup = pd.DataFrame(
+            {"id": ids, "log1p_var_median_3m": [0.0] * len(ids)}
+        )
+        with (
+            patch("features.START_SCORE", "2020-01-01"),
+            patch("features.END_SCORE", "2025-12-31"),
+            patch("features._load_standardization_ruler", return_value=(10.0, 2.0)),
+            patch("features.pq.write_table"),
+            patch("features.PROCESSED_DIR"),
+            patch("features.PANEL_SCORE_PATH", Path("score.parquet")),
+        ):
+            result = features.build_score(df, dias_lookup, var_3m_lookup)
+        self.assertIsInstance(result, Path)
+
+    def test_main_function(self):
+        """Verifica execucao do pipeline main() com todas as dependencias mockadas."""
+        from unittest.mock import MagicMock as MM
+        fake_df = self._make_train_df()
+        fake_dias = pd.DataFrame({"id": fake_df["id"], "dias_ultimo": [None] * len(fake_df), "e_primeiro": [1] * len(fake_df)})
+        fake_var = pd.DataFrame({"id": fake_df["id"], "log1p_var_median_3m": [0.0] * len(fake_df)})
+        with (
+            patch("features.get_general_logger", return_value=MM()),
+            patch("features.log_execution_event"),
+            patch("features.load_data", return_value=fake_df),
+            patch("features._build_days_since_last_lookup", return_value=fake_dias),
+            patch("features._build_log1p_var_median_3m_lookup", return_value=fake_var),
+            patch("features.build_train", return_value=Path("train.parquet")),
+            patch("features.build_score", return_value=Path("score.parquet")),
+            patch("features.PANEL_TRAIN_PATH") as ptp,
+            patch("features.PANEL_TEST_PATH") as ptest,
+            patch("features.PANEL_SCORE_PATH") as psp,
+            patch("features.pd.read_parquet", return_value=pd.DataFrame({"id": [1]})),
+        ):
+            ptp.exists.return_value = True
+            ptest.exists.return_value = True
+            psp.exists.return_value = True
+            features.main()
 
 
 if __name__ == "__main__":

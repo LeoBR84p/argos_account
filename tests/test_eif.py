@@ -189,6 +189,23 @@ class TestEIF(unittest.TestCase):
             self.assertEqual(int(meta["n_test_calibrated"]), 400)
 
 
+class TestEifMainRaisesWhenMissing(unittest.TestCase):
+    def test_raises_when_train_panel_missing(self):
+        with patch("models._eif.TRAIN_PATH", Path("/nonexistent/train.parquet")):
+            with self.assertRaises(FileNotFoundError):
+                eif.main()
+
+    def test_raises_when_test_panel_missing(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmpdir:
+            fake_train = Path(tmpdir) / "train.parquet"
+            fake_train.touch()
+            with patch("models._eif.TRAIN_PATH", fake_train):
+                with patch("models._eif.TEST_PATH", Path("/nonexistent/test.parquet")):
+                    with self.assertRaises(FileNotFoundError):
+                        eif.main()
+
+
 if __name__ == "__main__":
     __import__("helpers").run_logged_unittest_main(module_name=__name__, module_file=__file__)
 

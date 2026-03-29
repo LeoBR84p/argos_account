@@ -20,6 +20,79 @@ class TestBenfordRegression(unittest.TestCase):
         self.assertAlmostEqual(float(br.BENFORD_UNIVERSAL_1D.sum()), 1.0, places=10)
         self.assertAlmostEqual(float(br.BENFORD_UNIVERSAL_2D.sum()), 1.0, places=10)
 
+    def test_validate_required_columns_raises_for_missing_core_column(self):
+        df = pd.DataFrame(
+            {
+                "id": ["1"],
+                "emp": ["E1"],
+                "tipo_doc": ["A"],
+                "no_conta_5d": ["12345"],
+                "area_depto": ["ADM"],
+                "data_lancto": ["2026-01-01"],
+                "tipo_doc_hot": [0],
+                "mont_mi": [1.0],
+                "mont_mi_z": [0.1],
+            }
+        )
+        with self.assertRaises(KeyError):
+            br._validate_required_columns(df, "painel_x")
+
+    def test_validate_required_columns_accepts_mont_mi_w_and_mont_mi_wz(self):
+        df = pd.DataFrame(
+            {
+                "id": ["1"],
+                "emp": ["E1"],
+                "no_doc": ["D1"],
+                "tipo_doc": ["A"],
+                "no_conta_5d": ["12345"],
+                "area_depto": ["ADM"],
+                "data_lancto": ["2026-01-01"],
+                "tipo_doc_hot": [0],
+                "mont_mi_w": [1.0],
+                "mont_mi_wz": [0.1],
+            }
+        )
+        br._validate_required_columns(df, "painel_ok")
+
+    def test_extract_digits_handles_invalid_and_negative(self):
+        self.assertEqual(br._extract_digits(-45.67), (4, 5))
+        self.assertEqual(br._extract_digits(0.0045), (4, 5))
+        self.assertEqual(br._extract_digits(0.0), (None, None))
+        self.assertEqual(br._extract_digits(float("nan")), (None, None))
+
+    def test_extract_digit_frequencies_invalid_position_raises(self):
+        with self.assertRaises(ValueError):
+            br._extract_digit_frequencies(np.array([1.0, 2.0], dtype=np.float64), digit_position=3)
+
+    def test_extract_digit_frequencies_returns_zero_total_when_no_valid_digits(self):
+        freq, total = br._extract_digit_frequencies(np.array([0.0, np.nan], dtype=np.float64), digit_position=1)
+        self.assertEqual(total, 0)
+        self.assertEqual(freq.shape[0], 9)
+        self.assertTrue(np.allclose(freq, 0.0))
+
+    def test_quantile_threshold_clamps_contamination(self):
+        values = np.array([0.0, 1.0, 2.0, 3.0], dtype=np.float64)
+        thr_low = br._quantile_threshold(values, contamination=2.0)
+        thr_high = br._quantile_threshold(values, contamination=-1.0)
+        self.assertEqual(thr_low, 0.0)
+        self.assertEqual(thr_high, 3.0)
+
+    def test_quantile_threshold_empty_returns_zero(self):
+        values = np.array([np.nan, np.inf, -np.inf], dtype=np.float64)
+        self.assertEqual(br._quantile_threshold(values, contamination=0.1), 0.0)
+
+    def test_train_and_select_returns_fallback_when_test_is_empty(self):
+        X_train = np.array([[0.0] * len(br.FEATURE_NAMES), [1.0] * len(br.FEATURE_NAMES)], dtype=np.float64)
+        y_train = np.vstack([br.BENFORD_UNIVERSAL_1D, br.BENFORD_UNIVERSAL_1D]).astype(np.float64)
+        X_test = np.empty((0, len(br.FEATURE_NAMES)), dtype=np.float64)
+        y_test = np.empty((0, 9), dtype=np.float64)
+
+        model, selected, r2_ridge, r2_rf = br._train_and_select(X_train, y_train, X_test, y_test)
+        self.assertIsNone(model)
+        self.assertEqual(selected, "fallback_mean")
+        self.assertEqual(r2_ridge, -1.0)
+        self.assertEqual(r2_rf, -1.0)
+
     def test_postprocess_freq_handles_negatives_and_zero_rows(self):
         """Verifica clip, normalizacao e fallback uniforme quando soma de linha e zero."""
         raw = np.array(

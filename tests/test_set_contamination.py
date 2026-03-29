@@ -273,4 +273,332 @@ if __name__ == "__main__":
     __import__("helpers").run_logged_unittest_main(module_name=__name__, module_file=__file__)
 
 
+class TestLoadJsonContamination(unittest.TestCase):
+	def test_raises_when_json_root_is_list(self):
+		with tempfile.TemporaryDirectory() as tmpdir:
+			p = Path(tmpdir) / "bad.json"
+			p.write_text("[1, 2, 3]", encoding="utf-8")
+			with self.assertRaises(ValueError):
+				app._load_json(p)
+
+
+
+class TestResolveAnalysisPath(unittest.TestCase):
+	def test_absolute_path_returned_as_is(self):
+		# Use a path that is truly absolute on the current OS
+		p = Path.cwd() / "some_absolute_path.json"
+		result = app._resolve_analysis_path_from_metadata(str(p))
+		self.assertEqual(result, p)
+
+	def test_relative_path_not_found_returns_first_candidate(self):
+		result = app._resolve_analysis_path_from_metadata("nonexistent_file.json")
+		self.assertIsInstance(result, Path)
+
+	def test_relative_path_found_returns_existing(self):
+		with tempfile.TemporaryDirectory() as tmpdir:
+			p = Path(tmpdir) / "exists.json"
+			p.write_text("{}", encoding="utf-8")
+			with patch.object(app, "PROJ_DIR", Path(tmpdir)):
+				result = app._resolve_analysis_path_from_metadata("exists.json")
+		self.assertEqual(result, Path(tmpdir) / "exists.json")
+
+
+
+class TestParseConfigValuesContamination(unittest.TestCase):
+	def test_raises_when_key_missing(self):
+		with self.assertRaises(ValueError):
+			app._parse_config_values("WRONG_KEY = 0.01\n")
+
+
+
+class TestUpdateConfigValueInString(unittest.TestCase):
+	def test_raises_when_key_not_found(self):
+		with self.assertRaises(ValueError):
+			app.update_config_value_in_string("OTHER_KEY = 0.01\n", "MISSING_KEY", 0.05)
+
+	def test_raises_when_key_duplicated(self):
+		txt = "MY_KEY = 0.01\nMY_KEY = 0.02\n"
+		with self.assertRaises(ValueError):
+			app.update_config_value_in_string(txt, "MY_KEY", 0.05)
+
+
+
+class TestUpdateConfigLiteralInString(unittest.TestCase):
+	def test_raises_when_key_not_found(self):
+		with self.assertRaises(ValueError):
+			app.update_config_literal_in_string("OTHER_KEY = 1\n", "MISSING_KEY", True)
+
+	def test_raises_when_key_duplicated(self):
+		txt = "MY_FLAG = True\nMY_FLAG = False\n"
+		with self.assertRaises(ValueError):
+			app.update_config_literal_in_string(txt, "MY_FLAG", True)
+
+
+
+class TestValidateAllMissingMetadata(unittest.TestCase):
+	def _config_values(self):
+		return {v: 0.0025 for v in app.MODEL_TO_CONFIG_KEY.values()}
+
+	def test_missing_metadata_type(self):
+		decisions = {"_metadata": "not_a_dict", "decisions": {}}
+		errs = app._validate_all(
+			analysis={"models": {}},
+			analysis_file=None,
+			decisions_doc=decisions,
+			config_values=self._config_values(),
+		)
+		self.assertTrue(any("_metadata" in e for e in errs))
+
+	def test_decisions_not_dict_returns_error(self):
+		decisions = {
+			"_metadata": {"analyst": "a", "justification": "j", "approved": True, "analysis_file": "x.json"},
+			"decisions": "not_a_dict",
+		}
+		errs = app._validate_all(
+			analysis={"models": {}},
+			analysis_file=None,
+			decisions_doc=decisions,
+			config_values=self._config_values(),
+		)
+		self.assertTrue(any("decisions must be an object" in e for e in errs))
+
+	def test_unknown_model_in_decisions(self):
+		decisions = {
+			"_metadata": {"analyst": "a", "justification": "j", "approved": True, "analysis_file": "x.json"},
+			"decisions": {"unknownmodel": {"contamination_current": 0.0025, "justification": "ok"}},
+		}
+		errs = app._validate_all(
+			analysis={"models": {}},
+			analysis_file=None,
+			decisions_doc=decisions,
+			config_values=self._config_values(),
+		)
+		self.assertTrue(any("unknown model" in e for e in errs))
+
+	def test_decision_not_dict_reports_error(self):
+		decisions = {
+			"_metadata": {"analyst": "a", "justification": "j", "approved": True, "analysis_file": "x.json"},
+			"decisions": {"isoforest": "not_a_dict"},
+		}
+		errs = app._validate_all(
+			analysis={"models": {}},
+			analysis_file=None,
+			decisions_doc=decisions,
+			config_values=self._config_values(),
+		)
+		self.assertTrue(any("must be an object" in e for e in errs))
+
+	def test_analysis_models_not_dict(self):
+		decisions = {
+			"_metadata": {"analyst": "a", "justification": "j", "approved": True, "analysis_file": "x.json"},
+			"decisions": {},
+		}
+		errs = app._validate_all(
+			analysis={"models": "not_a_dict"},
+			analysis_file=None,
+			decisions_doc=decisions,
+			config_values=self._config_values(),
+		)
+		self.assertTrue(any("analysis.models must be an object" in e for e in errs))
+
+	def test_contamination_current_not_numeric(self):
+		decisions = {
+			"_metadata": {"analyst": "a", "justification": "j", "approved": True, "analysis_file": "x.json"},
+			"decisions": {"isoforest": {"contamination_current": "bad", "justification": "ok"}},
+		}
+		errs = app._validate_all(
+			analysis={"models": {}},
+			analysis_file=None,
+			decisions_doc=decisions,
+			config_values=self._config_values(),
+		)
+		self.assertTrue(any("must be numeric" in e for e in errs))
+
+	def test_contamination_new_out_of_range(self):
+		decisions = {
+			"_metadata": {"analyst": "a", "justification": "j", "approved": True, "analysis_file": "x.json"},
+			"decisions": {"isoforest": {"contamination_current": 0.0025, "contamination_new": 0.5, "justification": "ok"}},
+		}
+		errs = app._validate_all(
+			analysis={"models": {}},
+			analysis_file=None,
+			decisions_doc=decisions,
+			config_values=self._config_values(),
+		)
+		self.assertTrue(any("0.10" in e for e in errs))
+
+	def test_kdeadaptive_invalid_q1(self):
+		decisions = {
+			"_metadata": {"analyst": "a", "justification": "j", "approved": True, "analysis_file": "x.json"},
+			"decisions": {"kdeadaptive": {
+				"contamination_current": 0.0025,
+				"justification": "ok",
+				"size_bucket_q1_new": 0.01,  # too low
+			}},
+		}
+		errs = app._validate_all(
+			analysis={"models": {}},
+			analysis_file=None,
+			decisions_doc=decisions,
+			config_values=self._config_values(),
+		)
+		self.assertTrue(any("size_bucket_q1" in e for e in errs))
+
+	def test_kdeadaptive_q2_less_than_q1(self):
+		decisions = {
+			"_metadata": {"analyst": "a", "justification": "j", "approved": True, "analysis_file": "x.json"},
+			"decisions": {"kdeadaptive": {
+				"contamination_current": 0.0025,
+				"justification": "ok",
+				"size_bucket_q1_new": 0.6,
+				"size_bucket_q2_new": 0.5,  # q2 <= q1
+			}},
+		}
+		errs = app._validate_all(
+			analysis={"models": {}},
+			analysis_file=None,
+			decisions_doc=decisions,
+			config_values=self._config_values(),
+		)
+		self.assertTrue(any("greater than" in e for e in errs))
+
+	def test_kdeadaptive_min_groups_less_than_one(self):
+		decisions = {
+			"_metadata": {"analyst": "a", "justification": "j", "approved": True, "analysis_file": "x.json"},
+			"decisions": {"kdeadaptive": {
+				"contamination_current": 0.0025,
+				"justification": "ok",
+				"size_bucket_min_groups_new": 0,  # < 1
+			}},
+		}
+		errs = app._validate_all(
+			analysis={"models": {}},
+			analysis_file=None,
+			decisions_doc=decisions,
+			config_values=self._config_values(),
+		)
+		self.assertTrue(any("min_groups" in e for e in errs))
+
+	def test_kdeadaptive_enabled_not_bool(self):
+		decisions = {
+			"_metadata": {"analyst": "a", "justification": "j", "approved": True, "analysis_file": "x.json"},
+			"decisions": {"kdeadaptive": {
+				"contamination_current": 0.0025,
+				"justification": "ok",
+				"size_buckets_enabled_new": 1,  # not bool
+			}},
+		}
+		errs = app._validate_all(
+			analysis={"models": {}},
+			analysis_file=None,
+			decisions_doc=decisions,
+			config_values=self._config_values(),
+		)
+		self.assertTrue(any("boolean" in e for e in errs))
+
+
+
+class TestApplyContaminationErrors(unittest.TestCase):
+	def test_returns_1_when_decisions_missing(self):
+		code = app.apply_contamination(
+			analysis_file=None,
+			decisions_file=Path("/nonexistent/decisions.json"),
+		)
+		self.assertEqual(code, 1)
+
+
+class TestInteractiveAndMainFlows(unittest.TestCase):
+	def test_prompt_yes_no_defaults(self):
+		with patch("builtins.input", return_value=""):
+			self.assertTrue(app._prompt_yes_no("ok", default=True))
+		with patch("builtins.input", return_value=""):
+			self.assertFalse(app._prompt_yes_no("ok", default=False))
+
+	def test_choose_file_by_index(self):
+		with tempfile.TemporaryDirectory() as tmpdir:
+			p1 = Path(tmpdir) / "a.json"
+			p2 = Path(tmpdir) / "b.json"
+			p1.write_text("{}", encoding="utf-8")
+			p2.write_text("{}", encoding="utf-8")
+			with patch("builtins.input", side_effect=["2"]):
+				chosen = app._choose_file("x", [p1, p2])
+		self.assertEqual(chosen, p2)
+
+	def test_run_interactive_without_decisions_returns_1(self):
+		with tempfile.TemporaryDirectory() as tmpdir:
+			tmp = Path(tmpdir)
+			(tmp / "analyze").mkdir()
+			with patch.object(app, "ANALYSIS_DIR", tmp / "analyze"), patch.object(app, "PROJ_DIR", tmp):
+				code = app._run_interactive()
+		self.assertEqual(code, 1)
+
+	def test_run_interactive_cancelled_returns_1(self):
+		with tempfile.TemporaryDirectory() as tmpdir:
+			tmp = Path(tmpdir)
+			analysis = tmp / "analyze" / "contamination_elbow_analysis.json"
+			dec = tmp / "decisions.json"
+			analysis.parent.mkdir()
+			analysis.write_text("{}", encoding="utf-8")
+			dec.write_text("{}", encoding="utf-8")
+			with (
+				patch.object(app, "ANALYSIS_DIR", analysis.parent),
+				patch.object(app, "PROJ_DIR", tmp),
+				patch.object(app, "_choose_file", side_effect=[analysis, dec]),
+				patch.object(app, "_prompt_yes_no", return_value=False),
+			):
+				code = app._run_interactive()
+		self.assertEqual(code, 1)
+
+	def test_main_returns_code_and_logs(self):
+		with patch.object(app, "_run_interactive", return_value=0), patch.object(app, "log_execution_event") as m:
+			code = app.main()
+		self.assertEqual(code, 0)
+		m.assert_called_once()
+
+	def test_returns_1_when_config_missing(self):
+		with tempfile.TemporaryDirectory() as tmpdir:
+			decisions_path = Path(tmpdir) / "decisions.json"
+			decisions_path.write_text("{\"_metadata\": {}, \"decisions\": {}}", encoding="utf-8")
+			with patch("set_contamination.CONFIG_PATH", Path("/nonexistent/config.py")):
+				code = app.apply_contamination(
+					analysis_file=None,
+					decisions_file=decisions_path,
+				)
+		self.assertEqual(code, 1)
+
+	def test_returns_1_when_analysis_set_but_missing(self):
+		with tempfile.TemporaryDirectory() as tmpdir:
+			decisions_path = Path(tmpdir) / "decisions.json"
+			config_path = Path(tmpdir) / "config.py"
+			config_path.write_text("ISOFOR_CONTAMINATION = 0.0025\n", encoding="utf-8")
+			decisions_path.write_text("{\"_metadata\": {}, \"decisions\": {}}", encoding="utf-8")
+			with patch("set_contamination.CONFIG_PATH", config_path):
+				code = app.apply_contamination(
+					analysis_file=Path("/nonexistent/analysis.json"),
+					decisions_file=decisions_path,
+				)
+		self.assertEqual(code, 1)
+
+
+
+class TestPrintSummaryContamination(unittest.TestCase):
+	def test_print_summary_all_empty(self):
+		app._print_summary(
+			changes_applied=[],
+			changes_skipped=[],
+			changes_omitted=[],
+			backup_path=None,
+			audit_path=None,
+		)
+
+	def test_print_summary_with_values(self):
+		app._print_summary(
+			changes_applied=[{"model": "isoforest", "config_key": "ISOFOR_CONTAMINATION", "before": 0.0025, "after": 0.005}],
+			changes_skipped=["ecod"],
+			changes_omitted=[{"model": "lof", "reason": "model_omitted_from_decisions"}],
+			backup_path=Path("/tmp/backup"),
+			audit_path=Path("/tmp/audit"),
+		)
+
+
 
