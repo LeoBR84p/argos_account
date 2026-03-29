@@ -1,4 +1,7 @@
-# Schemas Operacionais de Artefatos
+# template_doc_artifacts_schemas_operacionais.md
+
+Última versão em: 29/03/2026
+
 ## Output, model payload e meta JSON
 
 ---
@@ -7,9 +10,9 @@
 
 ### 1.1 Contrato base (todos os votantes)
 
-| Campo | Tipo esperado | Interpretacao operacional |
-|---|---|---|
-| `id` | string | chave tecnica do lancamento |
+| Campo | Tipo esperado | Interpretação operacional |
+| --- | --- | --- |
+| `id` | string | chave técnica do lancamento |
 | `emp` | string | empresa |
 | `no_doc` | string | documento contabil |
 | `tipo_doc` | string | categoria documental |
@@ -20,36 +23,39 @@
 | `mont_mi_z` ou `mont_mi_wz` | float | magnitude padronizada |
 | `atipico` | int/bool | flag final de anomalia |
 | `atipico_degree` | float | intensidade da anomalia no modelo |
-| `avg` | float | media de referencia do grupo |
-| `median` | float | mediana de referencia do grupo |
+| `avg` | float | media de referência do grupo |
+| `median` | float | mediana de referência do grupo |
 
 ### 1.2 Deltas por modelo/grupo
 
-| Campo adicional | Presenca tipica | Uso |
-|---|---|---|
-| `is_new_account` | BenfordRegression, KDEAdaptive | sinaliza conta/grupo novo sem historico robusto |
+| Campo adicional | Presenca típica | Uso |
+| --- | --- | --- |
+| `is_new_account` | BenfordRegression, KDEAdaptive | sinaliza conta/grupo novo sem histórico robusto |
 | `is_fallback` | BenfordRegression, KDEAdaptive | score obtido por fallback global/hierarquico |
 | `shap_*` | modelos com explainability habilitada | atribuicao por feature |
 
 ### 1.3 Formatos
 
-- Parquet: compressao snappy.
+- Parquet: compressão snappy.
 - CSV: formato BRL para uso humano.
 
 ---
 
-## 2. `atipico_degree` — direcao e escala
+## 2. `atipico_degree` — direção e escala
 
-Regra geral de classificacao:
+Regra geral de classificação:
+
 - `atipico = 1` quando condicao de threshold do modelo e satisfeita.
 
 Atenção:
-- a direcao semantica do `atipico_degree` nao e universal por formula crua;
-- a documentacao do modelo deve declarar explicitamente se maior valor implica maior anomalia apos transformacoes internas.
 
-Checklist minimo por doc de modelo:
+- a direção semantica do `atipico_degree` nao e universal por formula crua;
+- a documentação do modelo deve declarar explicitamente se maior valor implica maior anomalia apos transformacoes internas.
+
+Checklist mínimo por doc de modelo:
+
 1. formula declarada;
-2. direcao declarada;
+2. direção declarada;
 3. regra de threshold declarada.
 
 ---
@@ -71,6 +77,7 @@ payload = {
 ```
 
 Campos opcionais comuns:
+
 - `scaler` (LOF e similares);
 - campos de embedding (dimensoes/fontes);
 - estruturas de fallback (BenfordRegression/KDEAdaptive).
@@ -78,7 +85,7 @@ Campos opcionais comuns:
 ### 3.2 Contrato base para `.pt`
 
 - checkpoint de rede neural com pesos e metadados auxiliares definidos pelo modulo.
-- a documentacao deve indicar:
+- a documentação deve indicar:
   - como restaurar o modelo;
   - quais dicts/artefatos complementares sao obrigatorios.
 
@@ -89,12 +96,12 @@ Campos opcionais comuns:
 ### 4.1 Bloco base esperado
 
 | Campo | Tipo | Papel |
-|---|---|---|
+| --- | --- | --- |
 | `model_type` | string | identificacao do detector |
-| `created_at` | string ISO | timestamp de geracao |
+| `created_at` | string ISO | timestamp de geração |
 | `input_files` | object | rastreabilidade de entradas |
-| `output_files` | object | rastreabilidade de saidas |
-| `parameters` | object | parametros usados na execucao |
+| `output_files` | object | rastreabilidade de saídas |
+| `parameters` | object | parametros usados na execução |
 | `feature_names` | array | ordem efetiva da matriz de score |
 | `score_rows` / equivalente | inteiro | volume de score |
 | `anomaly_rows` / equivalente | inteiro | volume de anomalias |
@@ -111,6 +118,7 @@ Campos opcionais comuns:
 ### 4.3 Deltas por modelo
 
 Cada doc de modelo deve listar apenas os deltas relevantes do seu meta, por exemplo:
+
 - BenfordRegression: blocos `threshold_1d/2d`, `exceedance_rate_*`, `score_groups`.
 - IF/EIF/LOF/kNN: `embedding_source`, `embedding_sizes`, `anomaly_degree_definition`.
 
@@ -118,7 +126,8 @@ Cada doc de modelo deve listar apenas os deltas relevantes do seu meta, por exem
 
 ## 5. Arrays `.npy` (quando aplicavel)
 
-Quando houver persistencia de NPY, documentar:
+Quando houver persistência de NPY, documentar:
+
 1. nome do arquivo;
 2. shape e dtype;
 3. etapa de pipeline que gera;
@@ -130,6 +139,7 @@ Quando houver persistencia de NPY, documentar:
 ## 6. Guidance para secao 8 dos `doc_model_*.md`
 
 Ao documentar um modelo:
+
 1. herdar contrato base deste arquivo;
 2. adicionar apenas deltas do modelo;
 3. citar dependencias transversais em `template_doc_artifacts_transversais.md`;

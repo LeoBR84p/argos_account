@@ -2,6 +2,9 @@
 input/**
 output/**
 
+# Model artifacts directory (root level)
+model_artifacts/
+
 # Python cache
 **/__pycache__/
 
@@ -12,8 +15,8 @@ output/**
 **/.vscode/
 
 # End to end test artifacts
-unit_tests/end2end/
-unit_tests/end2end/**
+tests/end2end/
+tests/end2end/**
 
 # Model artifacts
 *.joblib
@@ -23,9 +26,11 @@ unit_tests/end2end/**
 *.npy
 **/*.npy
 
+# NumPy compressed archives
+*.npz
+**/*.npz
+
 # Analyze contamination generated artifacts
-matrix_cache*.npz
-**/matrix_cache*.npz
 scores_raw_*.parquet
 **/scores_raw_*.parquet
 

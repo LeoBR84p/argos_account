@@ -1,4 +1,7 @@
-# Artefatos Transversais
+# template_doc_artifacts_transversais.md
+
+Última versão em: 29/03/2026
+
 ## Contratos compartilhados por multiplos modelos
 
 ---
@@ -7,9 +10,10 @@
 
 ### 1.1 Papel
 
-Régua estatistica por grupo para:
-- detector IQR (classificacao);
-- enriquecimento de referencia (`avg`/`median`) nos demais modelos.
+Régua estatística por grupo para:
+
+- detector IQR (classificação);
+- enriquecimento de referência (`avg`/`median`) nos demais modelos.
 
 ### 1.2 Estrutura observada (as-is)
 
@@ -51,6 +55,7 @@ Régua estatistica por grupo para:
 ### 2.1 Papel
 
 Regua de padronizacao de magnitude para `features.py`:
+
 - salva `mean/std` no treino;
 - reaplica no score para construir `mont_mi_z`.
 
@@ -65,6 +70,7 @@ Regua de padronizacao de magnitude para `features.py`:
 ```
 
 Nota importante:
+
 - `dict_iqr.json` e `ruler.json` sao artefatos distintos e ativos.
 
 ---
@@ -100,7 +106,7 @@ Nota importante:
 
 ### 4.1 Papel
 
-Registrar qualidade e contexto da geracao dos embeddings IK.
+Registrar qualidade e contexto da geração dos embeddings IK.
 
 ### 4.2 Campos relevantes (as-is)
 
@@ -119,14 +125,16 @@ Registrar qualidade e contexto da geracao dos embeddings IK.
 
 ### 5.1 Papel
 
-Resultado da analise Benford classica (`_benford.py`), usado como artefato forense e de apoio analitico.
+Resultado da análise Benford classica (`_benford.py`), usado como artefato forense e de apoio analítico.
 
 ### 5.2 Observacao de schema as-is
 
 O payload atual e mapeado por chaves de grupo (ex.: `BNDE_1`, `BNDE_2`) com blocos de testes (`1`, `2`, `12`) contendo campos como:
+
 - `tipo_teste`, `df`, `calc_x2`, `x2_0.01`, `x2_0.05`, `mad`, `mad_result`.
 
 Importante:
+
 - esse schema as-is pode divergir de modelos teoricos mais completos com `summary`/`thresholds_mad`.
 - no contrato documental, tratar diferenca como `GAP_AS_IS` quando aplicavel.
 
@@ -134,16 +142,19 @@ Importante:
 
 ## 6. `.npy` do TCN Autoencoder
 
-Arquivos tecnicos observados:
+Arquivos técnicos observados:
+
 - `tcnautoencoder_train_dense.npy`
 - `tcnautoencoder_test_dense.npy`
 - `tcnautoencoder_score_dense.npy`
 - variantes `*_scalar_dense.npy`, `*_account_idx.npy`, `*_unit_idx.npy`
 
 Uso:
+
 - cache/intermediarios de treino e score no pipeline TCN.
 
 Documentar em cada doc de modelo:
+
 - shape/dtype esperado;
-- etapa de geracao;
+- etapa de geração;
 - impacto de ausencia.

@@ -13,7 +13,7 @@ from typing import Any
 
 ROOT = Path(__file__).resolve().parents[1]
 SRC = ROOT / "src"
-UNIT_TESTS_DIR = ROOT / "unit_tests"
+UNIT_TESTS_DIR = ROOT / "tests"
 AUX_TEST_DIR = UNIT_TESTS_DIR / "aux_test"
 
 if str(SRC) not in sys.path:
@@ -34,7 +34,6 @@ ONE_TO_ONE_TEST_FILES = [
     "test_copod.py",
     "test_ecod.py",
     "test_eif.py",
-    "test_ensembler.py",
     "test_fastabod.py",
     "test_features.py",
     "test_gmm.py",
@@ -70,7 +69,6 @@ SMOKE_TEST_BY_FILE = {
     "test_copod.py": "test_prepare_scalar_matrix_uses_7_features",
     "test_ecod.py": "test_prepare_scalar_matrix_uses_fallback_column",
     "test_eif.py": "test_c_factor_non_negative",
-    "test_ensembler.py": "test_select_qualified_keys",
     "test_fastabod.py": "test_predict_fastabod_rule_and_degree_signal",
     "test_features.py": "test_normalize_category",
     "test_gmm.py": "test_predict_gmm_rule_and_degree_signal",

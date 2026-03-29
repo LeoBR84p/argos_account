@@ -1,10 +1,12 @@
-# Performance Benchmark
+# performance_benchmark.md
+
+Última versão em: 29/03/2026
 
 Fonte: log/pipeline_log.jsonl
 Gerado em: 2026-03-16 11:38:40
 
-| nome | numero_etapas (numero max de etapas) | tempo estimado (min) |
-|---|---:|---:|
+| nome | numero_etapas (número max de etapas) | tempo estimado (min) |
+| --- | ---: | ---: |
 | _autoencoder.py | 13 | 60.9 |
 | _benford.py | 6 | 1.77 |
 | _benfordregression.py | 10 | 4.25 |
@@ -24,7 +26,6 @@ Gerado em: 2026-03-16 11:38:40
 | analyze_contamination.py | 21 | 91.2 |
 | analyze_contamination_single.py | 9 | 63.53 |
 | analyze_ia.py | 7 | 4.28 |
-| ensembler.py | 8 | 0.23 |
 | features.py | 5 | 34.17 |
 | ingestion.py | 2 | 49.98 |
 | set_contamination.py | 5 | 5.1 |

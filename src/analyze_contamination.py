@@ -45,6 +45,7 @@ from config import (
 	OOV_TOKEN,
 )
 from paths import (
+    ANALYZE_DIR,
 	BENFORDREGRESSION_MODEL_PATH,
 	COPOD_MODEL_PATH,
 	DICT_ACCOUNT_AUTOENCODER_PATH,
@@ -66,7 +67,7 @@ from paths import (
 _THIS = Path(__file__).resolve()
 SRC_DIR = _THIS.parent
 
-OUTPUT_DIR = SRC_DIR / "analyze"
+OUTPUT_DIR = ANALYZE_DIR
 TIMESTAMP = datetime.now().strftime("%Y%m%d_%H%M%S")
 
 MODEL_PATHS: dict[str, Path] = {
@@ -1362,7 +1363,7 @@ def _build_decisions_template(analysis: dict[str, Any], analysis_file_path: str)
 
 
 def _save_decisions_template(analysis: dict[str, Any], timestamp: str) -> Path:
-	analysis_path_rel = Path("analyze") / "contamination_elbow_analysis.json"
+	analysis_path_rel = Path("output/analyze") / "contamination_elbow_analysis.json"
 	template = _build_decisions_template(analysis, analysis_file_path=analysis_path_rel.as_posix())
 	output_path = OUTPUT_DIR / f"contamination_decisions_template_{timestamp}.json"
 	with open(output_path, "w", encoding="utf-8") as fp:

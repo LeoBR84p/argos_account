@@ -251,7 +251,7 @@ class TestAnalyzeContamination(unittest.TestCase):
 				self.assertEqual(payload["_metadata"]["approved"], False)
 				self.assertEqual(
 					payload["_metadata"]["analysis_file"],
-					"analyze/contamination_elbow_analysis.json",
+					"output/analyze/contamination_elbow_analysis.json",
 				)
 
 	def test_load_embedding_dict_accepts_utf8_bom(self):
@@ -297,7 +297,13 @@ class TestAnalyzeContamination(unittest.TestCase):
 
 		with tempfile.TemporaryDirectory() as tmpdir:
 			tmp = Path(tmpdir)
-			with patch("analyze_contamination.OUTPUT_DIR", tmp):
+			dummy_dict = tmp / "dummy_dict.json"
+			dummy_dict.write_text("{}", encoding="utf-8")
+			with (
+				patch("analyze_contamination.OUTPUT_DIR", tmp),
+				patch("analyze_contamination.DICT_ACCOUNT_AUTOENCODER_PATH", dummy_dict),
+				patch("analyze_contamination.DICT_UNIT_AUTOENCODER_PATH", dummy_dict),
+			):
 				precomputed_1, status_1 = ac._load_or_build_precomputed_matrices(score_df, emb, emb)
 				self.assertIn("cache miss", status_1)
 				self.assertEqual(precomputed_1["scalar_matrix"].shape[0], len(score_df))

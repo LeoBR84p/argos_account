@@ -138,7 +138,7 @@ class TestTcnAutoencoder(unittest.TestCase):
         background_np = np.zeros((2, 3, 4), dtype=np.float32)
         target_np = np.zeros((2, 3, 4), dtype=np.float32)
 
-        with patch.object(tcn.shap, "GradientExplainer", FakeExplainer):
+        with patch("shap.GradientExplainer", FakeExplainer):
             shap_values, peak_timestep, peak_contribution = tcn._compute_shap_values_temporal(
                 DummyModel(),
                 background_np,
@@ -182,7 +182,7 @@ class TestTcnAutoencoder(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmpdir:
             tmppath = Path(tmpdir)
             np.save(tmppath / "mymodel_dense.npy", matrix)
-            with patch.object(tcn, "MODELS_ARTIFACTS_DIR", tmppath):
+            with patch.object(tcn, "MODEL_ARTIFACTS_DIR", tmppath):
                 ref = tcn._reconstruct_dense_ref("mymodel")
         self.assertEqual(ref.shape, (4, 3))
         self.assertEqual(ref.feature_dim, 3)
@@ -193,7 +193,7 @@ class TestTcnAutoencoder(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmpdir:
             tmppath = Path(tmpdir)
             np.save(tmppath / "myidx.npy", vec)
-            with patch.object(tcn, "MODELS_ARTIFACTS_DIR", tmppath):
+            with patch.object(tcn, "MODEL_ARTIFACTS_DIR", tmppath):
                 ref = tcn._reconstruct_index_ref("myidx")
         self.assertEqual(ref.shape, (6,))
 
@@ -258,7 +258,7 @@ class TestTcnAutoencoder(unittest.TestCase):
                 np.save(tmppath / f"{name}.npy", np.zeros((2,), dtype=np.int64))
 
             with (
-                patch.object(tcn, "MODELS_ARTIFACTS_DIR", tmppath),
+                patch.object(tcn, "MODEL_ARTIFACTS_DIR", tmppath),
                 patch.object(tcn, "PREPROC_CACHE_PATH", cache_path),
                 patch.object(tcn, "TRAIN_WINDOWS_NPZ_PATH", train_npz),
                 patch.object(tcn, "TEST_WINDOWS_NPZ_PATH", test_npz),
@@ -305,7 +305,7 @@ class TestTcnAutoencoder(unittest.TestCase):
             ):
                 np.save(tmppath / f"{name}.npy", np.zeros((2,), dtype=np.int64))
             with (
-                patch.object(tcn, "MODELS_ARTIFACTS_DIR", tmppath),
+                patch.object(tcn, "MODEL_ARTIFACTS_DIR", tmppath),
                 patch.object(tcn, "PREPROC_CACHE_PATH", cache_path),
                 patch.object(tcn, "TRAIN_WINDOWS_NPZ_PATH", train_npz),
                 patch.object(tcn, "TEST_WINDOWS_NPZ_PATH", test_npz),
@@ -324,7 +324,7 @@ class TestTcnAutoencoder(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmpdir:
             tmppath = Path(tmpdir)
             with (
-                patch.object(tcn, "MODELS_ARTIFACTS_DIR", tmppath),
+                patch.object(tcn, "MODEL_ARTIFACTS_DIR", tmppath),
                 patch.object(tcn, "PREPROC_CACHE_PATH", tmppath / "cache.json"),
                 patch.object(tcn, "TRAIN_WINDOWS_NPZ_PATH", tmppath / "t.npz"),
                 patch.object(tcn, "TEST_WINDOWS_NPZ_PATH", tmppath / "v.npz"),

@@ -1,11 +1,17 @@
-# Roteiro de Checklist Recorrente de Documentação
+# template_doc_checklist.md
+
+Última versão em: 29/03/2026
+
 ## Projeto contabil (BNDES)
 
 ## 1. Objetivo
+
 Padronizar a geração e revisão da documentação técnica dos arquivos do projeto, garantindo rastreabilidade ao código, completude dos templates e qualidade mínima para aceite em revisão humana.
 
 ## 2. Escopo
+
 Este roteiro cobre:
+
 1. Pré-execução da rodada de documentação
 2. Geração de cada documento por LLM
 3. Revisão com critérios obrigatórios, recomendados e desqualificadores
@@ -13,6 +19,7 @@ Este roteiro cobre:
 5. Geração e manutenção do spec mestre em arquivo separado
 
 ## 3. Convenções operacionais
+
 1. Todos os documentos gerados devem ser salvos em src/docs.
 2. Regra de nomenclatura:
 3. Não-modelo: doc_[nome].md
@@ -25,6 +32,7 @@ Este roteiro cobre:
 ## 4. Checklist recorrente por documento
 
 ### 4.1 Checklist de preparação
+
 1. Confirmar arquivo-fonte alvo e tipo de template.
 2. Ler arquivo-fonte completo antes de escrever qualquer seção.
 3. Ler src/config.py quando o documento depende de parâmetros.
@@ -33,6 +41,7 @@ Este roteiro cobre:
 6. Validar naming do arquivo de saída em src/docs.
 
 ### 4.2 Checklist de geração
+
 1. Preencher 100% dos campos obrigatórios do template aplicável.
 2. Incluir tabelas de parâmetros, inputs, outputs e campos de log quando exigido.
 3. Incluir fórmulas exatas da implementação quando o template exigir matemática.
@@ -43,6 +52,7 @@ Este roteiro cobre:
 8. Para modelos com parâmetro de contamination: documentar que a execução inicial usa valor padrão 0,25% (0.0025) e que a calibração posterior ocorre via analyze_contamination.py e set_contamination.py com decisão baseada em elbow.
 
 ### 4.3 Checklist de revisão obrigatória (go/no-go)
+
 1. O1: Todos os campos do template presentes.
 2. O2: Nenhuma informação inventada, rastreável ao código.
 3. O3: Uso correto de [VERIFICAR COM AUTOR].
@@ -52,6 +62,7 @@ Este roteiro cobre:
 7. O6: Dados de entrada e colunas efetivamente usadas conferem com código.
 
 ### 4.4 Checklist de qualidade recomendada
+
 1. Atingir no mínimo 80% dos critérios R1 a R12.
 2. Priorizar R2, R9 e R10 para modelos.
 3. Priorizar R11 para doc_features.
@@ -59,6 +70,7 @@ Este roteiro cobre:
 5. Referências em formato ABNT + URL válida + existência confirmada da fonte.
 
 ### 4.5 Checklist de reprovação imediata
+
 1. D1: Valor factual errado do código.
 2. D2: Seção obrigatória ausente.
 3. D3: Documento descreve arquivo diferente do nome do doc.
@@ -66,6 +78,7 @@ Este roteiro cobre:
 5. D5: Parâmetro em doc_config sem campo Referência.
 
 ## 5. Ordem de execução recomendada
+
 1. doc_config_global.md
 2. doc_config_periodos.md
 3. doc_config_embeddings.md
@@ -97,6 +110,7 @@ Este roteiro cobre:
 29. doc_train_embedding_ik.md
 
 ## 6. Ajustes recomendados do spec para aderência ao repositório atual
+
 1. Substituir apply_contamination.py por set_contamination.py.
 2. Substituir embedding_size.py por analyze_embedding.py.
 3. Substituir embedding_set.py por set_embedding.py.
@@ -111,9 +125,11 @@ Este roteiro cobre:
 Use este prompt-base para cada arquivo:
 
 ### 7.1 Prompt base
+
 Você é responsável por gerar documentação técnica no padrão do projeto contabil (BNDES).
 
 Regras absolutas:
+
 1. Leia o arquivo-fonte completo antes de documentar.
 2. Preencha todos os campos obrigatórios do template aplicável.
 3. Não invente informações.
@@ -124,11 +140,13 @@ Regras absolutas:
 8. Aplicar regra anti-alucinação de referência: confirmar que a fonte existe, abre e contém o conteúdo associado ao parâmetro/algoritmo.
 
 Tarefa:
+
 1. Arquivo-fonte alvo: [ARQUIVO]
 2. Tipo de template: [MODELO | CALIBRACAO | NAO-MODELO | INFRA | CONFIG]
 3. Caminho de saída obrigatório: src/docs/[NOME_DO_DOC]
 
 Validação final antes de encerrar:
+
 1. Conferir nome e local de saída.
 2. Conferir parâmetros em src/config.py.
 3. Conferir campos de entrada e saída no código-fonte.
@@ -138,6 +156,7 @@ Validação final antes de encerrar:
 7. Para modelos com contamination, conferir se o doc registra explicitamente o fluxo: default 0,25% -> analyze_contamination.py -> set_contamination.py (elbow).
 
 ## 8. Critérios de aceite da rodada
+
 1. 100% dos critérios obrigatórios O1-O6 atendidos.
 2. Pelo menos 80% dos recomendados R1-R12 atendidos.
 3. Zero ocorrência de D1-D5.
@@ -146,17 +165,19 @@ Validação final antes de encerrar:
 ## 9. Controle de execução por item
 
 | Item | Arquivo-fonte | Doc alvo | Status | Revisor | Data | Pendências |
-|---|---|---|---|---|---|---|
+| --- | --- | --- | --- | --- | --- | --- |
 | 1 | src/config.py (global) | src/docs/doc_config_global.md | TODO |  |  |  |
-| 2 | src/config.py (periodos) | src/docs/doc_config_periodos.md | TODO |  |  |  |
+| 2 | src/config.py (períodos) | src/docs/doc_config_periodos.md | TODO |  |  |  |
 | 3 | src/config.py (embeddings) | src/docs/doc_config_embeddings.md | TODO |  |  |  |
 
 ## 10. Observações
+
 1. Este roteiro é o controle operacional.
 2. O spec completo de documentação continua sendo a referência principal de conteúdo.
 3. Em caso de conflito entre este roteiro e o código-fonte, prevalece o código-fonte.
 
 ## 11. Decisões fechadas nesta sessão
+
 1. O spec mestre será mantido em arquivo separado como template de referência.
 2. O escopo final é de 16 modelos documentados.
 3. Tempos de execução devem ser extraídos dos logs de benchmark já existentes; o texto deve afirmar explicitamente a origem no log.

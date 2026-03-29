@@ -20,7 +20,7 @@ from sklearn.decomposition import TruncatedSVD
 from sklearn.neighbors import NearestNeighbors
 
 from helpers import get_general_logger, log_execution_event
-from paths import PANEL_TRAIN_PATH
+from paths import ANALYZE_DIR, PANEL_TRAIN_PATH
 
 
 _THIS = Path(__file__).resolve()
@@ -33,7 +33,7 @@ IK_MIN_LANCAMENTOS = 5
 KNN_SAMPLE_SIZE = 2_000
 KNN_NEIGHBORS = 10
 K_CANDIDATES = [3, 5, 7, 10, 12, 15, 20, 25, 30]
-OUTPUT_DIR = SRC_DIR / "analyze"
+OUTPUT_DIR = ANALYZE_DIR
 
 SCALAR_FEATURES = [
     "mont_mi_z",
@@ -690,7 +690,7 @@ def _save_decisions_template(analysis: dict[str, Any], timestamp: str) -> Path:
 
     payload = {
         "_metadata": {
-            "analysis_file": f"analyze/embedding_size_analysis_{timestamp}.json",
+            "analysis_file": f"output/analyze/embedding_size_analysis_{timestamp}.json",
             "analyst": "<PREENCHER>",
             "decision_date": "<PREENCHER>",
             "justification": "<PREENCHER>",

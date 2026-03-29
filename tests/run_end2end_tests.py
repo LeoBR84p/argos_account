@@ -16,7 +16,7 @@ import pyarrow.parquet as pq
 from _config_tests import ROOT, log_e2e_stage, timestamp_tag
 
 
-E2E_WORKSPACE_DIR = ROOT / "unit_tests" / "end2end"
+E2E_WORKSPACE_DIR = ROOT / "tests" / "end2end"
 
 TARGET_ROWS = {
     "train": 1_000,
@@ -213,8 +213,8 @@ def _stage(stage_name: str, fn: Callable[[], dict[str, object] | None]) -> None:
 
 
 def _run_real_pipeline(run_dir: Path) -> None:
-    artifacts_dir = run_dir / "src" / "models" / "artifacts"
-    analyze_dir = run_dir / "src" / "analyze"
+    artifacts_dir = run_dir / "model_artifacts"
+    analyze_dir = run_dir / "output" / "analyze"
     input_processed_dir = run_dir / "input" / "processed"
     output_dir = run_dir / "output"
 
@@ -258,8 +258,8 @@ def _run_real_pipeline(run_dir: Path) -> None:
     _stage("stage_ingestion", stage_ingestion)
 
     def stage_features_artifacts() -> dict[str, object]:
-        src_ruler = ROOT / "src" / "models" / "artifacts" / "ruler.json"
-        src_iqr = ROOT / "src" / "models" / "artifacts" / "dict_iqr.json"
+        src_ruler = ROOT / "model_artifacts" / "ruler.json"
+        src_iqr = ROOT / "model_artifacts" / "dict_iqr.json"
         _assert_paths_exist([src_ruler, src_iqr], "stage_features")
         artifacts_dir.mkdir(parents=True, exist_ok=True)
         shutil.copy2(src_ruler, artifacts_dir / "ruler.json")
@@ -367,13 +367,6 @@ def _run_real_pipeline(run_dir: Path) -> None:
 
     _stage("stage_models_post_contamination", stage_models_post_contamination)
 
-    def stage_ensembler() -> dict[str, object]:
-        _run_python_script(run_dir, "src/ensembler.py")
-        _assert_paths_exist([output_dir / "ensemble.csv", output_dir / "ensemble.parquet"], "stage_ensembler")
-        return {}
-
-    _stage("stage_ensembler", stage_ensembler)
-
     def stage_logs() -> dict[str, object]:
         _assert_paths_exist(
             [run_dir / "log" / "pipeline_log.jsonl", run_dir / "log" / "drift_monitor.jsonl"],
@@ -385,8 +378,6 @@ def _run_real_pipeline(run_dir: Path) -> None:
 
     def stage_final_artifacts() -> dict[str, object]:
         expected = [
-            output_dir / "ensemble.csv",
-            output_dir / "ensemble.parquet",
             artifacts_dir / "dict_account_ik.json",
             artifacts_dir / "dict_unit_ik.json",
             artifacts_dir / "ik_meta.json",

@@ -36,3 +36,16 @@ explicit = true
 [build-system]
 requires = ["hatchling"]
 build-backend = "hatchling.build"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+python_files = ["test_*.py"]
+python_classes = ["Test*"]
+python_functions = ["test_*"]
+addopts = [
+    "--cov=src",
+    "--cov-report=html:log/coverage_html",
+    "--cov-report=term-missing",
+    "--cov-fail-under=0",
+    "-v",
+]

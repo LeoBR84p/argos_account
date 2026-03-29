@@ -1,33 +1,50 @@
-# doc_analyze_ia.md
+﻿# doc_analyze_ia.md
 
-## 1. Objetivo
+Última versão em: 29/03/2026
+
+## 1. Identificação
+
+- **Arquivo:** src/analyze_ia.py
+- **Tipo:** Análise assistida por LLM sobre registros sinalizados
+- **Execução típica:** execução sob demanda após geração do `analyze_ia_[periodo].csv`
+
+## 2. Objetivo
+
 O script src/analyze_ia.py enriquece registros previamente sinalizados como atípicos e gera explicações textuais de motivo de atipicidade via LLM (AWS Bedrock), mantendo os dados determinísticos calculados em Python como fonte principal.
 
-## 2. Entradas
-- CSV base: output/analyze_ia_[periodo].csv (ou output/analyse_ia_[periodo].csv).
-- Parquet base: output/analise_[periodo].parquet.
+## 3. Entradas
+
+- CSV base: output/analyze_ia_[período].csv.
+- Parquet base: output/analise_[período].parquet.
 - Painel de score: input/processed/painel_score.parquet (via paths.PANEL_SCORE_PATH).
 - Ledger bruto: input/lanc_contabeis_sap.parquet (via paths.RAW_LEDGER_PATH).
 - Token AWS: aws.key no root (via paths.AWS_KEY_PATH) quando AWS_BEARER_TOKEN_BEDROCK nao estiver definida.
 
-## 3. Saídas
-Por padrão, o script sempre gera os 3 formatos em src/analyze/ (via paths.ANALYZE_DIR), sem timestamp no nome:
-- analyze_ia_report_[periodo].html
-- analyze_ia_report_[periodo].csv
-- analyze_ia_report_[periodo].parquet
+## 4. Saídas
+
+Por padrão, o script sempre gera os 3 formatos em output/analyze/ (via paths.ANALYZE_DIR), sem timestamp no nome:
+
+- analyze_ia_report_[período].html
+- analyze_ia_report_[período].csv
+- analyze_ia_report_[período].parquet
 
 Características das saídas:
+
 - CSV em UTF-8, separador ';' e formatação brasileira de datas/valores.
 - Parquet com compressão snappy.
 - HTML com cartões de explicação por registro.
 
-## 4. Regras principais
+## 5. Regras principais
+
 - As chaves de junção são emp, no_doc e data_lancto (normalizadas).
 - O script cruza o CSV alvo com o parquet de análise para obter features e sinais de modelos.
 - O vínculo com id utiliza painel_score e heurística por menor diferença de mont_mi quando há múltiplos candidatos.
-- A LLM só infere motivo/confianca; os campos analíticos seguem o cálculo determinístico em Python.
+- A LLM só infere motivo/confiança; os campos analíticos seguem o cálculo determinístico em Python.
+- Se o CSV de entrada tiver `score_r_pct` (gerado por `outcome_reader.py`), o campo é propagado para HTML/CSV/Parquet de saída.
+- `score_r_pct` **não** é enviado no payload para a LLM.
 
-## 5. Execução
+## 6. Execução
+
 Exemplos:
 
 ```bash
@@ -38,6 +55,7 @@ python src/analyze_ia.py --output-stem analyze_ia_report_custom
 ```
 
 Argumentos relevantes:
+
 - --csv: caminho do CSV de entrada. Se omitido, o script escolhe o analyze_ia_*.csv mais recente em output/.
 - --csv (atalho): se informar apenas o nome do arquivo, o script tenta resolver em output/ automaticamente.
 - --parquet: override do parquet de análise.
@@ -46,18 +64,23 @@ Argumentos relevantes:
 - --dry-run: não chama LLM.
 - --limit: limita registros processados.
 
-## 6. Prompt LLM (AWS Bedrock)
+## 7. Prompt LLM (AWS Bedrock)
+
 O script monta o prompt na função `prompts_aws` e envia uma única mensagem para a API `converse`.
 
 ### 6.1 Prompt de sistema
+
 Diretriz principal aplicada ao modelo:
+
 - atuar como analista de anomalias contábeis com foco em explicabilidade;
 - não recalcular sinais;
 - não inventar dados;
 - responder em JSON estrito.
 
 ### 6.2 Prompt de usuário
+
 Inclui:
+
 - contexto do projeto (detecção de atipicidade com modelos estatísticos/ML);
 - regra de que os dados determinísticos em Python são a fonte da verdade;
 - tarefa de inferir apenas motivo e confiança;
@@ -73,37 +96,50 @@ Formato exigido na resposta:
 `{"motivo_atipicidade": "...", "confianca_ia": 0}`
 
 ### 6.3 Payload enviado no caso
+
 O campo `Caso` do prompt recebe um JSON do registro com, entre outros, os campos:
+
 - identificação e contexto: `emp`, `no_doc`, `data_lancto`, `unidade`, `id`;
 - conta e valor: `no_conta`, `conta_contr`, `mont_mi`;
 - sinais agregados: `n_modelos_sinalizado`, `modelos_detectaram`;
 - estatísticas de referência: `media`, `mediana`, `lower_bound`, `upper_bound`;
 - contexto adicional: `features_context`.
 
+Campo explicitamente excluido do payload LLM:
+
+- `score_r_pct` (usado apenas para exibição/exportação determinística).
+
 Interpretação esperada de `features_context`:
+
 - as chaves variam por registro;
 - apenas chaves presentes devem ser consideradas;
 - ausência de chave não deve ser tratada como evidência;
 - os valores são determinísticos do pipeline (não devem ser recalculados pela LLM).
 
 ### 6.4 Catálogo de modelos no prompt
+
 O prompt de usuário lista explicitamente os seguintes nomes (mesmo padrão enviado em `modelos_detectaram`):
+
 - `iqr`, `isoforest`, `lof`, `autoencoder`, `tcnautoencoder`, `ecod`, `hbos`, `copod`, `benfordregression`, `kdeadaptive`, `eif`, `knn`, `fastabod`, `mcd`, `gmm`.
 
 Para cada modelo, o texto informa:
+
 - por que ele é usado no contexto de detecção;
 - qual padrão de atipicidade ele tende a capturar (densidade, isolamento, cauda, reconstrução, distância, etc.).
 
 ### 6.5 Pós-processamento da resposta
+
 - O retorno textual da LLM é parseado para JSON;
 - `confianca_ia` é normalizada para o intervalo [0, 100];
 - em caso de falha no parse, o texto bruto é reaproveitado como motivo.
 
 ### 6.6 Chamada Bedrock
+
 - API: `converse`.
 - O script envia uma única mensagem (`role=user`) contendo `prompt_system + "\n\n" + prompt_user`.
 - Configuração de inferência atual: `temperature=0.1`, `topP=0.9`, `maxTokens=500`.
 
-## 7. Dependências
+## 8. Dependências
+
 - pandas, pyarrow, boto3.
 - paths.py para resolução padronizada de diretórios e arquivos.

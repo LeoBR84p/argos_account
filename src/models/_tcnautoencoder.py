@@ -1,4 +1,4 @@
-from __future__ import annotations
+﻿from __future__ import annotations
 
 from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta
@@ -34,7 +34,7 @@ from paths import (
 	DICT_ACCOUNT_TCN_AUTOENCODER_PATH,
 	DICT_IQR_PATH,
 	DICT_UNIT_TCN_AUTOENCODER_PATH,
-	MODELS_ARTIFACTS_DIR,
+	MODEL_ARTIFACTS_DIR,
 	MODELS_DIR,
 	OUTPUT_DIR,
 	PANEL_SCORE_PATH,
@@ -61,9 +61,9 @@ OUTPUT_CSV_PATH = TCN_AUTOENCODER_OUTPUT_CSV_PATH
 OUTPUT_PARQUET_PATH = TCN_AUTOENCODER_OUTPUT_PARQUET_PATH
 CHECKPOINT_PATH = MODEL_PATH.with_name(f"{MODEL_PATH.stem}_checkpoint.pt")
 PREPROC_CACHE_PATH = MODEL_PATH.with_name(f"{MODEL_PATH.stem}_preproc_cache.json")
-TRAIN_WINDOWS_NPZ_PATH = MODELS_ARTIFACTS_DIR / "tcnautoencoder_train_windows.npz"
-TEST_WINDOWS_NPZ_PATH = MODELS_ARTIFACTS_DIR / "tcnautoencoder_test_windows.npz"
-SCORE_WINDOWS_NPZ_PATH = MODELS_ARTIFACTS_DIR / "tcnautoencoder_score_windows.npz"
+TRAIN_WINDOWS_NPZ_PATH = MODEL_ARTIFACTS_DIR / "tcnautoencoder_train_windows.npz"
+TEST_WINDOWS_NPZ_PATH = MODEL_ARTIFACTS_DIR / "tcnautoencoder_test_windows.npz"
+SCORE_WINDOWS_NPZ_PATH = MODEL_ARTIFACTS_DIR / "tcnautoencoder_score_windows.npz"
 
 # Canonical base names for all .npy artifact files written/read by this module.
 # Using constants here ensures _load_preproc_cache existence checks and the
@@ -444,15 +444,15 @@ def _load_windows_npz(path: Path, sequence_length: int) -> SlidingWindowSpec:
 
 
 def _reconstruct_dense_ref(name: str) -> DenseMatrixRef:
-	"""Reconstrói um ``DenseMatrixRef`` a partir de um arquivo ``<name>_dense.npy`` existente em ``MODELS_ARTIFACTS_DIR``."""
-	path = MODELS_ARTIFACTS_DIR / f"{name}_dense.npy"
+	"""Reconstrói um ``DenseMatrixRef`` a partir de um arquivo ``<name>_dense.npy`` existente em ``MODEL_ARTIFACTS_DIR``."""
+	path = MODEL_ARTIFACTS_DIR / f"{name}_dense.npy"
 	arr = np.load(path, mmap_mode="r")
 	return DenseMatrixRef(path=path, shape=(int(arr.shape[0]), int(arr.shape[1])), dtype=str(arr.dtype))
 
 
 def _reconstruct_index_ref(name: str) -> IndexVectorRef:
-	"""Reconstrói um ``IndexVectorRef`` a partir de um arquivo ``<name>.npy`` existente em ``MODELS_ARTIFACTS_DIR``."""
-	path = MODELS_ARTIFACTS_DIR / f"{name}.npy"
+	"""Reconstrói um ``IndexVectorRef`` a partir de um arquivo ``<name>.npy`` existente em ``MODEL_ARTIFACTS_DIR``."""
+	path = MODEL_ARTIFACTS_DIR / f"{name}.npy"
 	arr = np.load(path, mmap_mode="r")
 	return IndexVectorRef(path=path, shape=(int(arr.shape[0]),), dtype=str(arr.dtype))
 
@@ -472,7 +472,7 @@ def _save_preproc_cache(
 	score_windows: SlidingWindowSpec,
 ) -> None:
 	"""Persiste vocabulários, metadados de pré-processamento e janelas NPZ em disco para reutilização na próxima execução."""
-	MODELS_ARTIFACTS_DIR.mkdir(parents=True, exist_ok=True)
+	MODEL_ARTIFACTS_DIR.mkdir(parents=True, exist_ok=True)
 	payload: dict[str, Any] = {
 		"fingerprint": fingerprint,
 		"account_vocab": account_vocab,
@@ -503,7 +503,7 @@ def _load_preproc_cache(fingerprint: str) -> dict[str, Any] | None:
 		f"{_TEST_SCALAR_NAME}_dense",
 		f"{_SCORE_SCALAR_NAME}_dense",
 	):
-		if not (MODELS_ARTIFACTS_DIR / f"{npy_name}.npy").exists():
+		if not (MODEL_ARTIFACTS_DIR / f"{npy_name}.npy").exists():
 			return None
 	for npy_name in (
 		_TRAIN_ACCOUNT_NAME,
@@ -513,7 +513,7 @@ def _load_preproc_cache(fingerprint: str) -> dict[str, Any] | None:
 		_TEST_UNIT_NAME,
 		_SCORE_UNIT_NAME,
 	):
-		if not (MODELS_ARTIFACTS_DIR / f"{npy_name}.npy").exists():
+		if not (MODEL_ARTIFACTS_DIR / f"{npy_name}.npy").exists():
 			return None
 	try:
 		with open(PREPROC_CACHE_PATH, encoding="utf-8") as fp:
@@ -543,21 +543,21 @@ def _configure_torch_threads() -> dict[str, int]:
 
 
 def _save_npy(name: str, array: np.ndarray) -> Path:
-	"""Cria o diretório de artefatos se necessário, salva *array* em ``MODELS_ARTIFACTS_DIR/<name>.npy`` e retorna o caminho."""
-	MODELS_ARTIFACTS_DIR.mkdir(parents=True, exist_ok=True)
-	path = MODELS_ARTIFACTS_DIR / f"{name}.npy"
+	"""Cria o diretório de artefatos se necessário, salva *array* em ``MODEL_ARTIFACTS_DIR/<name>.npy`` e retorna o caminho."""
+	MODEL_ARTIFACTS_DIR.mkdir(parents=True, exist_ok=True)
+	path = MODEL_ARTIFACTS_DIR / f"{name}.npy"
 	np.save(path, array, allow_pickle=False)
 	return path
 
 
 def _save_dense_matrix_to_npy(name: str, matrix: np.ndarray) -> DenseMatrixRef:
-	"""Salva uma matriz densa em ``MODELS_ARTIFACTS_DIR/<name>_dense.npy`` e retorna um ``DenseMatrixRef`` com caminho, formato e dtype."""
+	"""Salva uma matriz densa em ``MODEL_ARTIFACTS_DIR/<name>_dense.npy`` e retorna um ``DenseMatrixRef`` com caminho, formato e dtype."""
 	path = _save_npy(f"{name}_dense", matrix)
 	return DenseMatrixRef(path=path, shape=(int(matrix.shape[0]), int(matrix.shape[1])), dtype=str(matrix.dtype))
 
 
 def _save_index_vector_to_npy(name: str, vector: np.ndarray) -> IndexVectorRef:
-	"""Salva um vetor de índices em ``MODELS_ARTIFACTS_DIR/<name>.npy`` e retorna um ``IndexVectorRef`` com caminho, formato e dtype."""
+	"""Salva um vetor de índices em ``MODEL_ARTIFACTS_DIR/<name>.npy`` e retorna um ``IndexVectorRef`` com caminho, formato e dtype."""
 	path = _save_npy(name, vector)
 	return IndexVectorRef(path=path, shape=(int(vector.shape[0]),), dtype=str(vector.dtype))
 
@@ -1547,7 +1547,7 @@ def _save_embedding_dict(path: Path, field: str, vocab: dict[str, int], embeddin
 		"vector_to_category": vector_to_category,
 	}
 
-	MODELS_ARTIFACTS_DIR.mkdir(parents=True, exist_ok=True)
+	MODEL_ARTIFACTS_DIR.mkdir(parents=True, exist_ok=True)
 	with open(path, "w", encoding="utf-8") as fp:
 		json.dump(payload, fp, ensure_ascii=True, indent=2)
 
@@ -1628,7 +1628,7 @@ def _persist_model(
 	train_history: dict[str, Any],
 ) -> None:
 	"""Salva os pesos do modelo (PyTorch), metadados JSON e limiar de anomalia em disco."""
-	MODELS_ARTIFACTS_DIR.mkdir(parents=True, exist_ok=True)
+	MODEL_ARTIFACTS_DIR.mkdir(parents=True, exist_ok=True)
 
 	payload = {
 		"state_dict": model.state_dict(),

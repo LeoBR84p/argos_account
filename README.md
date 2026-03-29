@@ -70,7 +70,6 @@ Set-ExecutionPolicy -ExecutionPolicy RemoteSigned -Scope CurrentUser
 
     > Verificar src/analyze/contamination_elbow_report_DATA_HORA.html
     Sugestão de usar a mediana dos valores de contamination, excluindo modelos que não convergiram (pode ocorrer com KDE e KNN pode ficar near cap)
-
     > Preencher src/analyze/contamination_decisions_template_DATA_HORA.json
         - analyst: seu LOGIN
         - decision_date: data
@@ -101,11 +100,25 @@ Set-ExecutionPolicy -ExecutionPolicy RemoteSigned -Scope CurrentUser
         - python src/models/_autoencoder.py
         - python src/models/_tcnautoencoder.py
 
-12) Gerar conjunto de registros para analise com IA (opcional)
+12) Analisar probabilidades conjuntas de erro e acerto de cada modelo Wi, Peso em K e ScoreR
 
-        - python outcome_reader.py
+    > Wi é a chance estimada do modelo acertar (encontrar uma atipicidade)
+    > Peso em k é a chance do modelo falhar (modelo não encontrar uma atipicidade), não confundir com Falso Positivo
+    > O valor k indica, em uma votação cega (sem saber qual modelo está votando, mas assumindo um mínimo de 5 e na certeza de que 1 modelo subótimo vota) qual seria o número de modelos necessários para garantir 99% e 99,99% de certeza de que dados documentos contábeis são uma anomalia
+    > O valor k é calibrado como uma taxa estimada de erro/novelty, que é um fator phi revisado humanamente (Human in the loop). O projeto foi iniciado com uma taxa de erro = 0,25 e novelty =0,75 (ou seja, após aplicação piloto, 75% dos valores atípicos foram assumidos como alterações legítimas de comportamento que não indicam erro). Ao longo do tempo, com a aplicação do método, uma matriz de confusão deve ser produzida, permitindo a atualização do fator phi e ajuste.
+    > O resultado dessa análise é informativo.
 
-13) Analise com IA
+        - python src/probability.py
+        - python src/probability.py --print-only
+
+13) Gerar conjunto de registros para analise com IA (opcional)
+
+    > ScoreR é a chance de um determinado registro ser o não um erro, dados os modelos que o apontaram.
+
+        - python src/outcome_reader.py
+        - python src/outcome_reader.py --print-only
+
+14) Analise com IA
 
     > Inserir login e senha da rede para conexão AWS, além de escolher o arquivo correto de input
 

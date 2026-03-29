@@ -74,7 +74,7 @@ def main() -> None:
 
         step_start = datetime.now()
         matched = analysis_df.merge(
-            input_df[["csv_row", "emp_key", "no_doc_key", "data_lancto_key"]],
+            input_df[["csv_row", "emp_key", "no_doc_key", "data_lancto_key", "score_r_pct"]],
             on=["emp_key", "no_doc_key", "data_lancto_key"],
             how="inner",
         )
@@ -223,6 +223,7 @@ def main() -> None:
                         "conta_contr": _canonical_doc_number(row_s.get("conta_contr", "")),
                         "mont_mi_original": _safe_float(row_s.get("mont_mi_original")),
                         "mont_mi_original_fmt": _format_brl(row_s.get("mont_mi_original"), decimals=2),
+                        "score_r_pct": _safe_float(row_s.get("score_r_pct")),
                         "n_modelos_sinalizado": len(models_union),
                         "modelos_detectaram": sorted(models_union),
                         "avg": _safe_float(row_s.get("avg")),
@@ -493,6 +494,9 @@ def _load_input_csv(csv_path: Path) -> pd.DataFrame:
     out["emp_key"] = _norm_emp(out["emp"])
     out["no_doc_key"] = _norm_no_doc(out["no_doc"])
     out["data_lancto_key"] = _norm_date_ddmmyyyy(out["data_lancto"])
+    if "score_r_pct" not in out.columns:
+        out["score_r_pct"] = None
+    out["score_r_pct"] = out["score_r_pct"].apply(_parse_brl_number)
     out = out.dropna(subset=["data_lancto_key"]).copy()
     return out
 
@@ -898,64 +902,66 @@ def _resolve_output_paths(csv_path: Path, output_stem: str | None) -> tuple[Path
 
 
 def _render_html(rows: list[dict[str, Any]], csv_name: str, parquet_name: str) -> str:
-        cards: list[str] = []
-        grouped: dict[tuple[str, str, str], list[dict[str, Any]]] = {}
-        for row in rows:
-                key = (str(row.get("emp", "")), str(row.get("no_doc", "")), str(row.get("data_lancto_fmt", "")))
-                grouped.setdefault(key, []).append(row)
+    cards: list[str] = []
+    grouped: dict[tuple[str, str, str], list[dict[str, Any]]] = {}
+    for row in rows:
+        key = (str(row.get("emp", "")), str(row.get("no_doc", "")), str(row.get("data_lancto_fmt", "")))
+        grouped.setdefault(key, []).append(row)
 
-        for idx, ((emp, no_doc, data_lancto), group_rows) in enumerate(grouped.items(), start=1):
-                unidade = str(group_rows[0].get("area_depto", ""))
-                motivo = str(group_rows[0].get("motivo_atipicidade", ""))
-                confianca = group_rows[0].get("confianca_ia")
-                conf_text = "" if confianca is None else f"{float(confianca):.1f}%"
+    for idx, ((emp, no_doc, data_lancto), group_rows) in enumerate(grouped.items(), start=1):
+        unidade = str(group_rows[0].get("area_depto", ""))
+        motivo = str(group_rows[0].get("motivo_atipicidade", ""))
+        confianca = group_rows[0].get("confianca_ia")
+        conf_text = "" if confianca is None else f"{float(confianca):.1f}%"
+        score_r_val = _safe_float(group_rows[0].get("score_r_pct"))
+        score_r_text = "" if score_r_val is None else f"{score_r_val:.2f}%"
 
-                modelos_set: set[str] = set()
-                for item in group_rows:
-                        for model in item.get("modelos_detectaram", []):
-                                modelos_set.add(str(model))
-                modelos_text = ", ".join(sorted(modelos_set)) if modelos_set else "(nenhum)"
+        modelos_set: set[str] = set()
+        for item in group_rows:
+            for model in item.get("modelos_detectaram", []):
+                modelos_set.add(str(model))
+        modelos_text = ", ".join(sorted(modelos_set)) if modelos_set else "(nenhum)"
 
-                table_rows: list[str] = []
-                for item in group_rows:
-                        features = item.get("features_context", {}) if isinstance(item.get("features_context", {}), dict) else {}
-                        features_html = "<br>".join(
-                                f"<span class='k'>{escape(str(k))}</span>: <span class='v'>{escape(str(v))}</span>"
-                                for k, v in features.items()
-                        )
-                        if not features_html:
-                                features_html = "-"
+        table_rows: list[str] = []
+        for item in group_rows:
+            features = item.get("features_context", {}) if isinstance(item.get("features_context", {}), dict) else {}
+            features_html = "<br>".join(
+                f"<span class='k'>{escape(str(k))}</span>: <span class='v'>{escape(str(v))}</span>"
+                for k, v in features.items()
+            )
+            if not features_html:
+                features_html = "-"
 
-                        table_rows.append(
-                                "<tr>"
-                                f"<td>{escape(_canonical_doc_number(item.get('id', '')))}</td>"
-                                f"<td>{escape(_canonical_doc_number(item.get('no_conta', '')))}</td>"
-                                f"<td>{escape(_canonical_doc_number(item.get('conta_contr', '')))}</td>"
-                                f"<td>{escape(str(item.get('mont_mi_original_fmt', '')))}</td>"
-                                f"<td>{int(item.get('n_modelos_sinalizado', 0) or 0)}</td>"
-                                f"<td>{features_html}</td>"
-                                "</tr>"
-                        )
+            table_rows.append(
+                "<tr>"
+                f"<td>{escape(_canonical_doc_number(item.get('id', '')))}</td>"
+                f"<td>{escape(_canonical_doc_number(item.get('no_conta', '')))}</td>"
+                f"<td>{escape(_canonical_doc_number(item.get('conta_contr', '')))}</td>"
+                f"<td>{escape(str(item.get('mont_mi_original_fmt', '')))}</td>"
+                f"<td>{int(item.get('n_modelos_sinalizado', 0) or 0)}</td>"
+                f"<td>{features_html}</td>"
+                "</tr>"
+            )
 
-                cards.append(
-                        "<section class='card'>"
-                        f"<div class='l1'>[{idx}] emp: {escape(emp)} | no_doc: {escape(no_doc)} | data_lancto: {escape(data_lancto)} | Unidade: {escape(unidade)} | Registros: {len(group_rows)}</div>"
-                        "<div class='ctx-title'>Modelos que detectaram (grupo no_doc)</div>"
-                        f"<div class='l4'>{escape(modelos_text)}</div>"
-                        "<table class='tbl'>"
-                        "<thead><tr><th>id</th><th>no_conta</th><th>conta_contr</th><th>mont_mi</th><th>n modelos</th><th>features</th></tr></thead>"
-                        f"<tbody>{''.join(table_rows)}</tbody>"
-                        "</table>"
-                        "<div class='ctx-title'>Motivo de atipicidade (LLM)</div>"
-                        f"<div class='l6'>{escape(motivo)}</div>"
-                        f"<div class='l7'>Grau de confianca da IA: {escape(conf_text)}</div>"
-                        "</section>"
-                )
+        cards.append(
+            "<section class='card'>"
+            f"<div class='l1'>[{idx}] emp: {escape(emp)} | no_doc: {escape(no_doc)} | data_lancto: {escape(data_lancto)} | Unidade: {escape(unidade)} | Registros: {len(group_rows)} | ScoreR: {escape(score_r_text)}</div>"
+            "<div class='ctx-title'>Modelos que detectaram (grupo no_doc)</div>"
+            f"<div class='l4'>{escape(modelos_text)}</div>"
+            "<table class='tbl'>"
+            "<thead><tr><th>id</th><th>no_conta</th><th>conta_contr</th><th>mont_mi</th><th>n modelos</th><th>features</th></tr></thead>"
+            f"<tbody>{''.join(table_rows)}</tbody>"
+            "</table>"
+            "<div class='ctx-title'>Motivo de atipicidade (LLM)</div>"
+            f"<div class='l6'>{escape(motivo)}</div>"
+            f"<div class='l7'>Grau de confianca da IA: {escape(conf_text)}</div>"
+            "</section>"
+        )
 
-        generated_at = datetime.now().strftime("%d/%m/%Y %H:%M:%S")
-        body = "\n".join(cards)
+    generated_at = datetime.now().strftime("%d/%m/%Y %H:%M:%S")
+    body = "\n".join(cards)
 
-        return f"""<!DOCTYPE html>
+    return f"""<!DOCTYPE html>
 <html lang=\"pt-BR\">
 <head>
     <meta charset=\"utf-8\" />
@@ -1002,6 +1008,7 @@ def _to_export_dataframe(records_out: list[dict[str, Any]]) -> pd.DataFrame:
                 "no_conta",
                 "conta_contr",
                 "mont_mi",
+                "score_r_pct",
                 "n_modelos_sinalizado",
                 "media",
                 "mediana",
@@ -1026,6 +1033,8 @@ def _to_export_dataframe(records_out: list[dict[str, Any]]) -> pd.DataFrame:
     out["no_conta"] = df["no_conta"].astype("string")
     out["conta_contr"] = df["conta_contr"].astype("string")
     out["mont_mi"] = pd.to_numeric(df["mont_mi_original"], errors="coerce")
+    score_r_col = df["score_r_pct"] if "score_r_pct" in df.columns else pd.Series([None] * len(df))
+    out["score_r_pct"] = pd.to_numeric(score_r_col, errors="coerce")
     out["n_modelos_sinalizado"] = pd.to_numeric(df["n_modelos_sinalizado"], errors="coerce").fillna(0).astype("int64")
     out["media"] = pd.to_numeric(df["avg"], errors="coerce")
     out["mediana"] = pd.to_numeric(df["median"], errors="coerce")
@@ -1042,6 +1051,7 @@ def _to_export_dataframe(records_out: list[dict[str, Any]]) -> pd.DataFrame:
 def _to_brazilian_csv_frame(parquet_like_df: pd.DataFrame) -> pd.DataFrame:
     out = parquet_like_df.copy()
     out["mont_mi"] = out["mont_mi"].apply(lambda v: _format_brl(v, decimals=2))
+    out["score_r_pct"] = out["score_r_pct"].apply(lambda v: _format_brl(v, decimals=2))
     out["media"] = out["media"].apply(lambda v: _format_brl(v, decimals=2))
     out["mediana"] = out["mediana"].apply(lambda v: _format_brl(v, decimals=2))
     out["lower_bound"] = out["lower_bound"].apply(lambda v: _format_brl(v, decimals=2))

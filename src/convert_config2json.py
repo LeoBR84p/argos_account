@@ -50,7 +50,7 @@ def _load_config_module(config_path: Path) -> ModuleType:
 
 
 def _to_plain_value(value: Any) -> Any:
-    if is_dataclass(value):
+    if is_dataclass(value) and not isinstance(value, type):
         return {k: _to_plain_value(v) for k, v in asdict(value).items()}
     if isinstance(value, dict):
         return {str(k): _to_plain_value(v) for k, v in value.items()}

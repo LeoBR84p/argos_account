@@ -58,7 +58,7 @@ class TestOutcomeReader(unittest.TestCase):
                 encoding="utf-8",
             )
 
-            rows, counts = ordr._load_output_rows_and_no_doc_counts(csv_path)
+            rows, counts, _ids = ordr._load_output_rows_and_no_doc_counts(csv_path)
 
             self.assertEqual(rows, 2)
             self.assertEqual(int(counts.loc["DOC1"]), 1)
@@ -70,12 +70,14 @@ class TestOutcomeReader(unittest.TestCase):
             pd.DataFrame(
                 {
                     "id": ["1", "2", "3"],
+                    "emp": ["E1", "E1", "E2"],
                     "no_doc": ["D1", "D1", "D2"],
+                    "data_lancto": ["01/01/2026", "02/01/2026", "03/01/2026"],
                 }
             ).to_parquet(score_path, index=False)
 
             with patch("outcome_reader.SCORE_PATH", score_path):
-                total_rows, counts = ordr._load_score_baseline()
+                total_rows, counts, _score_df = ordr._load_score_baseline()
 
             self.assertEqual(total_rows, 3)
             self.assertEqual(int(counts.loc["D1"]), 2)

@@ -204,7 +204,7 @@ def _save_single_analysis_json(analysis: dict[str, Any], model_name: str, timest
 
 
 def _save_single_decisions_template(analysis: dict[str, Any], model_name: str, timestamp: str) -> Path:
-	analysis_file_name = f"analyze/contamination_elbow_analysis_single_{model_name}_{timestamp}.json"
+	analysis_file_name = f"output/analyze/contamination_elbow_analysis_single_{model_name}_{timestamp}.json"
 	template = _build_single_decisions_template(analysis, model_name, analysis_file_name)
 	output_path = OUTPUT_DIR / f"contamination_decisions_template_single_{model_name}_{timestamp}.json"
 	with open(output_path, "w", encoding="utf-8") as fp:
