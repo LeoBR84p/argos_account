@@ -87,6 +87,19 @@ OUTPUT_COLUMNS = [
 	"median",
 ]
 
+SCORE_GROUP_COLUMNS = [
+	"no_conta_5d",
+	"area_depto",
+	"atipico",
+	"atipico_degree",
+	"score_raw",
+	"n_train",
+	"size_bucket",
+	"threshold_used",
+	"is_fallback",
+	"is_new_account",
+]
+
 LOAD_COLUMNS = sorted(
 	set(
 		OUTPUT_COLUMNS
@@ -734,7 +747,7 @@ def _build_score_groups(
 				"is_new_account": bool(is_new_account),
 			}
 		)
-	return pd.DataFrame(rows)
+	return pd.DataFrame(rows, columns=SCORE_GROUP_COLUMNS)
 
 
 def _size_bucket_for_n_train(n_train: int, thresholds_by_size: dict[str, Any] | None) -> str:

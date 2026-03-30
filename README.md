@@ -109,17 +109,22 @@ Set-ExecutionPolicy -ExecutionPolicy RemoteSigned -Scope CurrentUser
     > O resultado dessa análise é informativo.
 
         - python src/probability.py
-        - python src/probability.py --print-only
+        - python src/probability.py --only-prints
 
 13) Gerar conjunto de registros para analise com IA (opcional)
 
     > ScoreR é a chance de um determinado registro ser o não um erro, dados os modelos que o apontaram.
 
         - python src/outcome_reader.py
-        - python src/outcome_reader.py --print-only
+        - python src/outcome_reader.py --only-prints
 
 14) Analise com IA
 
     > Inserir login e senha da rede para conexão AWS, além de escolher o arquivo correto de input
 
         - python src/proxy.py --run "python src/analyze_ia.py"
+
+15) Extra
+
+    > Executar testes
+        - python -m pytesst --cov=src --cov-branch

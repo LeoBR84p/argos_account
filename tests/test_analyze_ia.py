@@ -699,3 +699,91 @@ class TestAnalyzeIA(unittest.TestCase):
 		result = analyze_ia._attach_ids(analysis_df, painel_df)
 		self.assertEqual(result.iloc[0]["id"], "100")
 
+	def test_resolve_input_csv_path_uses_output_fallback_for_nonexistent_explicit(self):
+		with tempfile.TemporaryDirectory() as tmpdir:
+			tmp = Path(tmpdir)
+			fallback = tmp / "analyze_ia_202601-202601.csv"
+			fallback.write_text("emp;no_doc;data_lancto\n", encoding="utf-8")
+			old_output = analyze_ia.OUTPUT_DIR
+			try:
+				analyze_ia.OUTPUT_DIR = tmp
+				got = analyze_ia._resolve_input_csv_path("analyze_ia_202601-202601.csv")
+			finally:
+				analyze_ia.OUTPUT_DIR = old_output
+		self.assertEqual(got, fallback)
+
+	def test_resolve_input_csv_path_interactive_invalid_then_valid(self):
+		with tempfile.TemporaryDirectory() as tmpdir:
+			tmp = Path(tmpdir)
+			f1 = tmp / "analyze_ia_202401-202401.csv"
+			f2 = tmp / "analyze_ia_202402-202402.csv"
+			f1.write_text("emp;no_doc;data_lancto\n", encoding="utf-8")
+			f2.write_text("emp;no_doc;data_lancto\n", encoding="utf-8")
+			os.utime(f1, (1, 1))
+			os.utime(f2, (2, 2))
+
+			old_output = analyze_ia.OUTPUT_DIR
+			try:
+				analyze_ia.OUTPUT_DIR = tmp
+				with (
+					patch("sys.stdin.isatty", return_value=True),
+					patch("builtins.input", side_effect=["x", "2"]),
+				):
+					got = analyze_ia._resolve_input_csv_path(None)
+			finally:
+				analyze_ia.OUTPUT_DIR = old_output
+		self.assertEqual(got.name, "analyze_ia_202401-202401.csv")
+
+	def test_extract_text_from_bedrock_response_reasoning_content(self):
+		response = {
+			"output": {
+				"message": {
+					"content": [{"reasoningContent": {"reasoningText": {"text": "rationale"}}}]
+				}
+			}
+		}
+		self.assertEqual(analyze_ia._extract_text_from_bedrock_response(response), "rationale")
+
+	def test_ensure_proxy_configured_uses_env_credentials(self):
+		with patch.dict(os.environ, {"PROXY_USER": "u", "PROXY_PASSWORD": "p"}, clear=False):
+			with (
+				patch("analyze_ia.proxy_helper.configure_proxy", return_value="http://proxy:8080") as cfg,
+				patch("analyze_ia.proxy_helper._mask_proxy_url", return_value="masked"),
+			):
+				analyze_ia._ensure_proxy_configured_for_bedrock()
+		cfg.assert_called_once_with(user_id="u", password="p")
+
+	def test_ensure_proxy_configured_non_interactive_raises(self):
+		with patch.dict(os.environ, {"HTTP_PROXY": "http://127.0.0.1:8080"}, clear=False):
+			with patch("sys.stdin.isatty", return_value=False):
+				with self.assertRaises(RuntimeError):
+					analyze_ia._ensure_proxy_configured_for_bedrock()
+
+	def test_to_export_dataframe_handles_missing_score_r_col(self):
+		records = [
+			{
+				"csv_row": 1,
+				"emp": "E1",
+				"no_doc": "D1",
+				"data_lancto_fmt": "01/01/2026",
+				"area_depto": "ADM",
+				"id": "1",
+				"no_conta": "10000",
+				"conta_contr": "20000",
+				"mont_mi_original": 10.0,
+				"n_modelos_sinalizado": 1,
+				"avg": 10.0,
+				"median": 10.0,
+				"lower_bound": 5.0,
+				"upper_bound": 15.0,
+				"modelos_detectaram": ["isoforest"],
+				"motivo_atipicidade": "x",
+				"confianca_ia": 90.0,
+				"llm_bruto": "{}",
+				"features_context": {"e_primeiro": 1},
+			}
+		]
+		df = analyze_ia._to_export_dataframe(records)
+		self.assertIn("score_r_pct", df.columns)
+		self.assertTrue(df["score_r_pct"].isna().all())
+

@@ -645,6 +645,55 @@ class TestAnalyzeContamination(unittest.TestCase):
 		self.assertIn("Contamination Calibration", html)
 		self.assertIn("falha mock", html)
 
+	def test_score_group_a_invalid_mask_raises(self):
+		score_df = ac._prepare_reference_keys(self._build_score_df())
+		payload = {
+			"model": _DummyModel([1.0, 2.0, 3.0]),
+			"active_mask": [True, False],
+			"active_features": ["unknown", "mont_mi_z"],
+		}
+		with self.assertRaises(ValueError):
+			ac._score_group_a("ecod", payload, score_df)
+
+	def test_score_group_b_lof_missing_scaler_raises(self):
+		score_df = ac._prepare_reference_keys(self._build_score_df())
+		emb = self._embedding_dict()
+		with self.assertRaises(KeyError):
+			ac._score_group_b(
+				"lof",
+				{"model": _DummyModel([0.1, 0.2, 0.3])},
+				ac._prepare_model_matrix(score_df, emb, emb),
+				emb,
+				emb,
+			)
+
+	def test_score_copod_missing_attr_raises(self):
+		with self.assertRaises(AttributeError):
+			ac._score_copod({"model": object()})
+
+	def test_collect_scores_unknown_model_raises(self):
+		score_df = ac._prepare_reference_keys(self._build_score_df())
+		emb = self._embedding_dict()
+		with self.assertRaises(KeyError):
+			ac._collect_scores("unknown", score_df, emb, emb)
+
+	def test_build_scores_frame_raises_on_length_mismatch(self):
+		score_df = ac._prepare_reference_keys(self._build_score_df())
+		all_scores = {
+			"ecod": {"aligned": True, "scores": np.array([1.0], dtype=np.float64)}
+		}
+		with self.assertRaises(ValueError):
+			ac._build_scores_frame(score_df, all_scores)
+
+	def test_build_top_percentiles_table_no_data(self):
+		html = ac._build_top_percentiles_table(np.array([], dtype=np.float64))
+		self.assertIn("No data", html)
+
+	def test_plot_model_panel_handles_empty_scores(self):
+		img = ac._plot_model_panel("ecod", np.array([], dtype=np.float64), 0.01, model_analysis={})
+		self.assertTrue(isinstance(img, str))
+		self.assertGreater(len(img), 10)
+
 
 if __name__ == "__main__":
 	__import__("helpers").run_logged_unittest_main(module_name=__name__, module_file=__file__)

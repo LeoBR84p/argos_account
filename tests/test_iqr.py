@@ -1,5 +1,6 @@
 ﻿import json
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import mock_open, patch
@@ -165,6 +166,84 @@ class TestIqrMainRaisesWhenMissing(unittest.TestCase):
 				patch("models._iqr.DICT_IQR_PATH", Path("/nonexistent/dict.json")):
 				with self.assertRaises(FileNotFoundError):
 					iqr.main()
+
+
+class TestIqrMainHappyPath(unittest.TestCase):
+	def test_main_runs_and_persists_outputs(self):
+		class _DummyTqdm:
+			def __init__(self, *args, **kwargs):
+				_ = args, kwargs
+			def __enter__(self):
+				return self
+			def __exit__(self, exc_type, exc, tb):
+				_ = exc_type, exc, tb
+				return False
+			def set_postfix_str(self, text):
+				_ = text
+			def update(self, n):
+				_ = n
+
+		input_df = pd.DataFrame(
+			{
+				"id": ["1"],
+				"emp": ["E"],
+				"no_doc": ["D"],
+				"tipo_doc": ["T"],
+				"no_conta_5d": ["12345"],
+				"area_depto": ["A"],
+				"data_lancto": ["2026-01-01"],
+				"mont_mi": [10.0],
+			}
+		)
+		dict_df = pd.DataFrame(
+			{
+				"no_conta_5d": ["12345"],
+				"area_depto": ["A"],
+				"sign": ["positive"],
+				"iqr": [1.0],
+				"lower_bound": [0.0],
+				"upper_bound": [5.0],
+				"avg": [2.0],
+				"median": [2.0],
+			}
+		)
+		dict_1d = pd.DataFrame(
+			{
+				"no_conta_1d": ["1"],
+				"sign": ["positive"],
+				"iqr": [1.0],
+				"lower_bound": [0.0],
+				"upper_bound": [5.0],
+				"avg": [2.0],
+				"median": [2.0],
+			}
+		)
+
+		with tempfile.TemporaryDirectory() as tmpdir:
+			tmp = Path(tmpdir)
+			panel = tmp / "painel_score.parquet"
+			dict_path = tmp / "dict_iqr.json"
+			out_csv = tmp / "iqr.csv"
+			out_parquet = tmp / "iqr.parquet"
+			panel.write_text("ok", encoding="utf-8")
+			dict_path.write_text("ok", encoding="utf-8")
+
+			with (
+				patch.object(iqr, "tqdm", _DummyTqdm),
+				patch.object(iqr, "PANEL_SCORE_PATH", panel),
+				patch.object(iqr, "DICT_IQR_PATH", dict_path),
+				patch.object(iqr, "IQR_OUTPUT_CSV_PATH", out_csv),
+				patch.object(iqr, "IQR_OUTPUT_PARQUET_PATH", out_parquet),
+				patch.object(iqr, "OUTPUT_DIR", tmp),
+				patch("models._iqr.pd.read_parquet", return_value=input_df),
+				patch("models._iqr._load_iqr_dictionary", return_value=(dict_df, dict_1d)),
+				patch("models._iqr._save_parquet") as save_parquet_mock,
+				patch("models._iqr._save_csv_brl") as save_csv_mock,
+			):
+				iqr.main()
+
+			self.assertTrue(save_parquet_mock.called)
+			self.assertTrue(save_csv_mock.called)
 
 
 

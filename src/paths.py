@@ -1,9 +1,12 @@
 ﻿# %%
+import os
 from pathlib import Path
 
 _THIS = Path(__file__).resolve()
 SRC_DIR = _THIS.parents[0]           # .../contabil/src
-PROJ_DIR = _THIS.parents[1]          # .../contabil
+_DEFAULT_PROJ_DIR = _THIS.parents[1]  # .../contabil
+_RUNTIME_ROOT = os.getenv("CONTABIL_RUNTIME_ROOT", "").strip()
+PROJ_DIR = Path(_RUNTIME_ROOT).resolve() if _RUNTIME_ROOT else _DEFAULT_PROJ_DIR
 HOME = SRC_DIR
 
 MODELS_DIR = SRC_DIR / "models"

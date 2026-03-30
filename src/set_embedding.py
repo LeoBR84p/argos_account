@@ -22,7 +22,9 @@ __version__ = "1.0.0"
 
 _THIS = Path(__file__).resolve()
 SRC_DIR = _THIS.parent
-PROJ_DIR = _THIS.parents[1]
+_DEFAULT_PROJ_DIR = _THIS.parents[1]
+_RUNTIME_ROOT = os.getenv("CONTABIL_RUNTIME_ROOT", "").strip()
+PROJ_DIR = Path(_RUNTIME_ROOT).resolve() if _RUNTIME_ROOT else _DEFAULT_PROJ_DIR
 CONFIG_PATH = SRC_DIR / "config.py"
 ANALYSIS_DIR = SRC_DIR / "analyze"
 AUDIT_DIR = PROJ_DIR / "audit"

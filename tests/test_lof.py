@@ -1,4 +1,6 @@
-﻿import sys
+﻿import json
+import sys
+import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -113,6 +115,116 @@ class TestLofMainRaisesWhenMissing(unittest.TestCase):
                 with patch("models._lof.TEST_PATH", Path("/nonexistent/test.parquet")):
                     with self.assertRaises(FileNotFoundError):
                         lof.main()
+
+
+class TestLofAdditionalBranches(unittest.TestCase):
+    def _base_df(self) -> pd.DataFrame:
+        return pd.DataFrame(
+            {
+                "id": ["1"],
+                "emp": ["E"],
+                "no_doc": ["D"],
+                "tipo_doc": ["T"],
+                "no_conta_5d": ["12345"],
+                "area_depto": ["A"],
+                "data_lancto": ["2026-01-01"],
+                "log1p_var_median_3m": [0.1],
+                "mont_mi_z": [0.0],
+                "tipo_doc_hot": [0],
+                "sin_data": [0.1],
+                "cos_data": [0.9],
+                "dias_ultimo": [1.0],
+                "e_primeiro": [0],
+                "mont_mi": [10.0],
+            }
+        )
+
+    def test_validate_required_columns_missing_mont_variants(self):
+        df = self._base_df().drop(columns=["mont_mi_z"], errors="ignore")
+        with self.assertRaises(KeyError):
+            lof._validate_required_columns(df, "painel")
+
+    def test_prepare_reference_keys_raises_without_mont_columns(self):
+        df = pd.DataFrame({"no_conta_5d": ["12345"], "area_depto": ["A"]})
+        with self.assertRaises(KeyError):
+            lof._prepare_reference_keys(df)
+
+    def test_load_embedding_dictionary_error_branches(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            p = Path(tmpdir) / "d.json"
+
+            p.write_text(json.dumps({"x": 1}), encoding="utf-8")
+            with self.assertRaises(KeyError):
+                lof._load_embedding_dictionary(p, "f")
+
+            p.write_text(json.dumps({"category_to_vector": {"AUTO": [0.0]}}), encoding="utf-8")
+            with self.assertRaises(KeyError):
+                lof._load_embedding_dictionary(p, "f")
+
+            p.write_text(json.dumps({"category_to_vector": {"OOV": "bad", "AUTO": [0.0]}}), encoding="utf-8")
+            with self.assertRaises(TypeError):
+                lof._load_embedding_dictionary(p, "f")
+
+            p.write_text(json.dumps({"category_to_vector": {"OOV": [0.0], "AUTO": [0.0, 1.0]}}), encoding="utf-8")
+            with self.assertRaises(ValueError):
+                lof._load_embedding_dictionary(p, "f")
+
+    def test_load_iqr_dictionary_error_branches(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            p = Path(tmpdir) / "iqr.json"
+            p.write_text(json.dumps({"rows": [{"no_conta_5d": "1"}], "rows_no_conta_1d": []}), encoding="utf-8")
+            with self.assertRaises(KeyError):
+                lof._load_iqr_dictionary(p)
+
+            p.write_text(
+                json.dumps(
+                    {
+                        "rows": [{"no_conta_5d": "1", "area_depto": "A", "sign": "positive", "avg": 1.0, "median": 1.0}],
+                        "rows_no_conta_1d": [{"no_conta_1d": "1"}],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            with self.assertRaises(KeyError):
+                lof._load_iqr_dictionary(p)
+
+    def test_build_global_reference_stats_empty(self):
+        avg, med = lof._build_global_reference_stats(pd.DataFrame({"mont_mi": [np.nan]}))
+        self.assertEqual((avg, med), (0.0, 0.0))
+
+    def test_fit_lof_passes_leaf_size_only_for_ball_tree(self):
+        class _DummyLOF:
+            def __init__(self, **kwargs):
+                self.kwargs = kwargs
+            def fit(self, X):
+                self.fitted = np.asarray(X)
+                return self
+
+        with patch("models._lof.LocalOutlierFactor", _DummyLOF), patch("models._lof.LOF_ALGORITHM", 2):
+            model = lof._fit_lof(np.zeros((3, 2), dtype=np.float32))
+            self.assertIn("leaf_size", model.kwargs)
+
+        with patch("models._lof.LocalOutlierFactor", _DummyLOF), patch("models._lof.LOF_ALGORITHM", 3):
+            model = lof._fit_lof(np.zeros((3, 2), dtype=np.float32))
+            self.assertNotIn("leaf_size", model.kwargs)
+
+    def test_predict_lof_threshold_and_labels(self):
+        df = self._base_df().loc[np.arange(1).repeat(3)].reset_index(drop=True)
+        df["no_conta_1d"] = "1"
+        df["sign"] = "positive"
+        account_dict = {"embedding_dim": 10, "category_to_vector": {"OOV": [0.0] * 10, "AUTO": [0.0] * 10, "12345": [0.1] * 10}}
+        unit_dict = {"embedding_dim": 10, "category_to_vector": {"OOV": [0.0] * 10, "AUTO": [0.0] * 10, "A": [0.2] * 10}}
+        scaler, _ = lof._fit_log1p_robust_scaler(df)
+
+        class _Model:
+            offset_ = -0.5
+            def score_samples(self, X):
+                _ = X
+                return np.array([-0.1, -0.8, -0.6], dtype=np.float64)
+
+        out, thr = lof._predict_lof(_Model(), df.copy(), account_dict, unit_dict, scaler)
+        self.assertAlmostEqual(thr, 0.5, places=6)
+        self.assertEqual(out["atipico"].tolist(), [0, 1, 1])
 
 
 if __name__ == "__main__":

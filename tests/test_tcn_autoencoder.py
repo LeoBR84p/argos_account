@@ -533,6 +533,135 @@ class TestTcnAutoencoder(unittest.TestCase):
         self.assertEqual(errs.shape, (4,))
         self.assertTrue(np.isfinite(errs).all())
 
+    def test_train_model_resumes_from_checkpoint(self):
+        """Verifica caminho de retomada de checkpoint no treino do TCN."""
+
+        class _TinyDataset:
+            def __len__(self):
+                return 2
+
+            def __getitem__(self, idx):
+                return idx
+
+            def collate_endpoints(self, batch_endpoints):
+                b = len(batch_endpoints)
+                scalar = tcn.torch.ones((b, 3, 2), dtype=tcn.torch.float32)
+                acc = tcn.torch.zeros((b, 3), dtype=tcn.torch.long)
+                unit = tcn.torch.zeros((b, 3), dtype=tcn.torch.long)
+                return scalar, acc, unit
+
+        class _IterTqdm:
+            def __init__(self, iterable, *args, **kwargs):
+                self._iterable = iterable
+                _ = args, kwargs
+
+            def __iter__(self):
+                return iter(self._iterable)
+
+            def set_postfix_str(self, text):
+                _ = text
+
+        def _tqdm_passthrough(iterable, *args, **kwargs):
+            return _IterTqdm(iterable, *args, **kwargs)
+
+        cfg = replace(
+            tcn.TCN_AUTOENCODER_CONFIG,
+            epochs=1,
+            batch_size=2,
+            train_num_workers=0,
+            batch_progress=False,
+            log_epoch_metrics=False,
+            patience=1,
+            scheduler_patience=1,
+        )
+
+        model = tcn.TcnAutoencoder(
+            scalar_dim=2,
+            account_vocab_size=3,
+            unit_vocab_size=3,
+            sequence_length=3,
+            bottleneck_channels=2,
+            bottleneck_time=1,
+            kernel_size=3,
+            dropout=0.0,
+        )
+        optimizer = tcn.AdamW(model.parameters(), lr=cfg.learning_rate, weight_decay=cfg.weight_decay)
+        scheduler = tcn.ReduceLROnPlateau(
+            optimizer,
+            mode="min",
+            factor=float(cfg.scheduler_factor),
+            patience=int(cfg.scheduler_patience),
+        )
+        checkpoint_payload = {
+            "epoch": 0,
+            "model_state_dict": model.state_dict(),
+            "optimizer_state_dict": optimizer.state_dict(),
+            "scheduler_state_dict": scheduler.state_dict(),
+            "best_val_loss": 0.1,
+            "best_epoch": 1,
+            "patience_counter": 0,
+            "history": [{"epoch": 1, "train_loss": 0.2, "val_loss": 0.1}],
+        }
+
+        ds = _TinyDataset()
+        with tempfile.TemporaryDirectory() as tmpdir:
+            ckpt = Path(tmpdir) / "checkpoint.pt"
+            ckpt.touch()
+            with (
+                patch("models._tcnautoencoder.CHECKPOINT_PATH", ckpt),
+                patch("models._tcnautoencoder.tqdm", _tqdm_passthrough),
+                patch("models._tcnautoencoder.torch.load", return_value=checkpoint_payload),
+                patch("models._tcnautoencoder.log_execution_event"),
+            ):
+                history = tcn._train_model(
+                    model,
+                    cast(Any, ds),
+                    cast(Any, ds),
+                    cfg,
+                    tcn.torch.device("cpu"),
+                    logger=MagicMock(),
+                    total_steps=13,
+                    resume_from_checkpoint=True,
+                )
+
+        self.assertGreaterEqual(history["epochs_ran"], 1)
+
+    def test_compute_shap_values_temporal_raises_on_unexpected_ndim(self):
+        """Verifica erro quando SHAP retorna formato inesperado."""
+
+        class DummyModel(tcn.TcnAutoencoder):
+            scalar_dim = 2
+
+            def __init__(self):
+                tcn.nn.Module.__init__(self)
+
+            def eval(self):
+                return self
+
+            def forward_dense(self, x_full_seq):
+                return x_full_seq[:, :, : self.scalar_dim]
+
+        class FakeExplainer:
+            def __init__(self, wrapped, background_tensor):
+                _ = wrapped, background_tensor
+
+            def shap_values(self, target_tensor):
+                _ = target_tensor
+                return np.array([1.0, 2.0], dtype=np.float32)
+
+        background_np = np.zeros((1, 3, 4), dtype=np.float32)
+        target_np = np.zeros((1, 3, 4), dtype=np.float32)
+
+        with patch("shap.GradientExplainer", FakeExplainer):
+            with self.assertRaises(RuntimeError):
+                tcn._compute_shap_values_temporal(
+                    DummyModel(),
+                    background_np,
+                    target_np,
+                    batch_size=16,
+                    device=tcn.torch.device("cpu"),
+                )
+
     def test_tcn_embedding_iqr_enrich_and_persist_outputs(self):
         """Cobre serializacao de embedding, IQR/enrich, persistencia e saida CSV/Parquet no TCN."""
         vocab = {"OOV": 0, "AUTO": 1, "A": 2}

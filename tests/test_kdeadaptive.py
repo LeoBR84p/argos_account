@@ -286,6 +286,44 @@ class TestKDEAdaptive(unittest.TestCase):
         self.assertGreaterEqual(int(global_kde["n_train"]), 1)
         self.assertIn("p50", stats["n_train_distribution"])
 
+    def test_resolve_feature_series_missing_column_raises(self):
+        df = pd.DataFrame({"a": [1.0]})
+        with self.assertRaises(KeyError):
+            kde._resolve_feature_series(df, "mont_mi_z")
+
+    def test_score_adaptive_kde_raises_on_dim_mismatch(self):
+        X_new = np.zeros((2, 3), dtype=np.float64)
+        X_train = np.zeros((2, 2), dtype=np.float64)
+        with self.assertRaises(ValueError):
+            kde._score_adaptive_kde(X_new, X_train, np.ones((2,), dtype=np.float64))
+
+    def test_score_adaptive_kde_raises_on_h_local_mismatch(self):
+        X_new = np.zeros((2, 2), dtype=np.float64)
+        X_train = np.zeros((3, 2), dtype=np.float64)
+        with self.assertRaises(ValueError):
+            kde._score_adaptive_kde(X_new, X_train, np.ones((2,), dtype=np.float64))
+
+    def test_size_bucket_for_n_train_thresholds_disabled_defaults_medium(self):
+        self.assertEqual(kde._size_bucket_for_n_train(10, None), kde.SIZE_BUCKET_MEDIUM)
+
+    def test_threshold_for_size_bucket_invalid_value_falls_back(self):
+        cfg = {"enabled": True, "thresholds": {kde.SIZE_BUCKET_SMALL: "invalid"}}
+        val = kde._threshold_for_size_bucket(kde.SIZE_BUCKET_SMALL, 1.23, cfg)
+        self.assertEqual(val, 1.23)
+
+    def test_compute_thresholds_by_size_from_arrays_no_individual_groups(self):
+        score_raw = np.array([1.0, 2.0], dtype=np.float64)
+        is_fallback = np.array([True, True], dtype=bool)
+        n_train = np.array([0, 0], dtype=np.int64)
+        out = kde._compute_thresholds_by_size_from_arrays(score_raw, is_fallback, n_train, contamination=0.05)
+        self.assertFalse(bool(out["enabled"]))
+        self.assertEqual(out["reason"], "no_individual_groups")
+
+    def test_format_brl_series_all_invalid_returns_empty_strings(self):
+        s = pd.Series([np.nan, np.inf, -np.inf])
+        out = kde._format_brl_series(s)
+        self.assertEqual(out.tolist(), ["", "", ""])
+
 
 class TestKdeadaptiveMainRaisesWhenMissing(unittest.TestCase):
     def test_raises_when_train_panel_missing(self):
@@ -302,6 +340,76 @@ class TestKdeadaptiveMainRaisesWhenMissing(unittest.TestCase):
                 with patch("models._kdeadaptive.TEST_PATH", Path("/nonexistent/test.parquet")):
                     with self.assertRaises(FileNotFoundError):
                         kde.main()
+
+    def test_main_happy_path_with_mocked_pipeline(self):
+        class _DummyTqdm:
+            def __init__(self, *args, **kwargs):
+                _ = args, kwargs
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc, tb):
+                _ = exc_type, exc, tb
+                return False
+
+            def update(self, n):
+                _ = n
+
+        base_df = pd.DataFrame(
+            {
+                "id": ["1"],
+                "emp": ["E1"],
+                "no_doc": ["D1"],
+                "tipo_doc": ["A"],
+                "no_conta_5d": ["10000"],
+                "area_depto": ["ADM"],
+                "data_lancto": pd.to_datetime(["2025-01-01"]),
+                "mont_mi": [10.0],
+                "mont_mi_z": [0.1],
+                "tipo_doc_hot": [0],
+                "sin_data": [0.0],
+                "cos_data": [1.0],
+                "dias_ultimo": [1.0],
+                "e_primeiro": [0],
+                "log1p_var_median_3m": [0.1],
+                "no_conta_1d": ["1"],
+                "sign": ["positive"],
+            }
+        )
+        group_scores = pd.DataFrame(
+            [
+                {
+                    "no_conta_5d": "10000",
+                    "area_depto": "ADM",
+                    "atipico": 1,
+                    "atipico_degree": 1.2,
+                    "is_new_account": False,
+                    "is_fallback": False,
+                    "score_raw": 1.2,
+                }
+            ]
+        )
+
+        with (
+            patch.object(kde, "tqdm", _DummyTqdm),
+            patch.object(kde, "_load_panels", return_value=(base_df.copy(), base_df.copy(), base_df.copy())),
+            patch.object(kde, "_validate_required_columns"),
+            patch.object(kde, "_prepare_reference_keys", side_effect=lambda x: x.copy()),
+            patch.object(kde, "_train_kde_models", return_value=({}, {"n_train": 1}, {"kde_models_trained": 0, "train_groups_fallback": 0, "n_train_distribution": {"p25": 1.0, "p50": 1.0, "p75": 1.0, "max": 1.0}})),
+            patch.object(kde, "_stream_group_scores", return_value=(np.array([1.0], dtype=np.float64), np.array([False], dtype=bool), np.array([5], dtype=np.int64))),
+            patch.object(kde, "_compute_thresholds_by_size_from_arrays", return_value={"enabled": False, "thresholds": {}, "cuts": {}}),
+            patch.object(kde, "_build_score_groups", return_value=group_scores),
+            patch.object(kde, "_load_iqr_dictionary", return_value=(pd.DataFrame([{"no_conta_5d": "10000", "area_depto": "ADM", "sign": "positive", "avg": 10.0, "median": 10.0}]), pd.DataFrame([{"no_conta_1d": "1", "sign": "positive", "avg": 10.0, "median": 10.0}]))),
+            patch.object(kde, "_build_global_reference_stats", return_value=(10.0, 10.0)),
+            patch.object(kde, "_enrich_with_reference_stats", side_effect=lambda result_df, *args, **kwargs: result_df.assign(avg=10.0, median=10.0)),
+            patch.object(kde, "_compute_degree_stats", return_value={"count": 1.0, "mean": 1.2, "std": 0.0, "p50": 1.2, "p90": 1.2, "p95": 1.2, "p99": 1.2, "max": 1.2}),
+            patch.object(kde, "_persist_model"),
+            patch.object(kde, "_save_outputs"),
+            patch.object(kde, "log_drift_event"),
+            patch.object(kde, "log_execution_event"),
+        ):
+            kde.main()
 
 
 if __name__ == "__main__":

@@ -218,6 +218,199 @@ class TestKnnMainRaisesWhenMissing(unittest.TestCase):
                         knn.main()
 
 
+class TestKnnAdditionalBranches(unittest.TestCase):
+    def test_validate_required_columns_missing_mont_variants(self):
+        df = pd.DataFrame(
+            {
+                "id": ["1"],
+                "emp": ["E"],
+                "no_doc": ["D"],
+                "tipo_doc": ["T"],
+                "no_conta_5d": ["12345"],
+                "area_depto": ["A"],
+                "data_lancto": ["2026-01-01"],
+                "log1p_var_median_3m": [0.1],
+            }
+        )
+        with self.assertRaises(KeyError):
+            knn._validate_required_columns(df, "painel")
+
+    def test_prepare_reference_keys_raises_without_mont_columns(self):
+        df = pd.DataFrame({"no_conta_5d": ["12345"], "area_depto": ["A"]})
+        with self.assertRaises(KeyError):
+            knn._prepare_reference_keys(df)
+
+    def test_calibrate_threshold_test_edge_cases(self):
+        account_dict = {"embedding_dim": 10, "category_to_vector": {"OOV": [0.0] * 10, "AUTO": [0.0] * 10, "10000": [0.1] * 10}}
+        unit_dict = {"embedding_dim": 10, "category_to_vector": {"OOV": [0.0] * 10, "AUTO": [0.0] * 10, "ADM": [0.2] * 10}}
+
+        empty_threshold, n_test, rate = knn._calibrate_threshold_test(object(), pd.DataFrame(), account_dict, unit_dict)
+        self.assertEqual((empty_threshold, n_test, rate), (0.0, 0, 0.0))
+
+        df = pd.DataFrame(
+            {
+                "id": ["1"],
+                "emp": ["E1"],
+                "no_doc": ["D1"],
+                "tipo_doc": ["AA"],
+                "no_conta_5d": ["10000"],
+                "area_depto": ["ADM"],
+                "data_lancto": pd.to_datetime(["2025-10-01"]),
+                "mont_mi": [10.0],
+                "mont_mi_z": [0.0],
+                "tipo_doc_hot": [0],
+                "sin_data": [0.1],
+                "cos_data": [0.9],
+                "dias_ultimo": [1.0],
+                "e_primeiro": [0],
+                "log1p_var_median_3m": [0.05],
+                "no_conta_1d": ["1"],
+                "sign": ["positive"],
+            }
+        )
+
+        class _BadModel:
+            def decision_function(self, X):
+                _ = X
+                return np.array([np.nan], dtype=np.float64)
+
+        threshold, n_test, rate = knn._calibrate_threshold_test(_BadModel(), df, account_dict, unit_dict)
+        self.assertEqual((threshold, n_test, rate), (0.0, 0, 0.0))
+
+    def test_load_embedding_dictionary_error_branches(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            p = Path(tmpdir) / "d.json"
+
+            p.write_text(json.dumps({"x": 1}), encoding="utf-8")
+            with self.assertRaises(KeyError):
+                knn._load_embedding_dictionary(p, "f")
+
+            p.write_text(json.dumps({"category_to_vector": {"AUTO": [0.0]}}), encoding="utf-8")
+            with self.assertRaises(KeyError):
+                knn._load_embedding_dictionary(p, "f")
+
+            p.write_text(json.dumps({"category_to_vector": {"OOV": "bad", "AUTO": [0.0]}}), encoding="utf-8")
+            with self.assertRaises(TypeError):
+                knn._load_embedding_dictionary(p, "f")
+
+            p.write_text(json.dumps({"category_to_vector": {"OOV": [0.0], "AUTO": [0.0, 1.0]}}), encoding="utf-8")
+            with self.assertRaises(ValueError):
+                knn._load_embedding_dictionary(p, "f")
+
+    def test_load_iqr_dictionary_error_branches(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            p = Path(tmpdir) / "iqr.json"
+            p.write_text(json.dumps({"rows": [{"no_conta_5d": "1"}], "rows_no_conta_1d": []}), encoding="utf-8")
+            with self.assertRaises(KeyError):
+                knn._load_iqr_dictionary(p)
+
+            p.write_text(
+                json.dumps(
+                    {
+                        "rows": [{"no_conta_5d": "1", "area_depto": "A", "sign": "positive", "avg": 1.0, "median": 1.0}],
+                        "rows_no_conta_1d": [{"no_conta_1d": "1"}],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            with self.assertRaises(KeyError):
+                knn._load_iqr_dictionary(p)
+
+    def test_build_global_reference_stats_empty(self):
+        avg, med = knn._build_global_reference_stats(pd.DataFrame({"mont_mi": [np.nan]}))
+        self.assertEqual((avg, med), (0.0, 0.0))
+
+    def test_fit_knn_builds_model_with_expected_kwargs(self):
+        class _FakeKNN:
+            def __init__(self, **kwargs):
+                self.kwargs = kwargs
+            def fit(self, X):
+                self.fitted = np.asarray(X)
+                self.threshold_ = 0.1
+                self.decision_scores_ = np.array([0.1], dtype=np.float64)
+                return self
+
+        with patch("models._knn.KNN", _FakeKNN):
+            model = knn._fit_knn(np.zeros((4, 3), dtype=np.float32))
+        self.assertIn("n_neighbors", model.kwargs)
+        self.assertIn("contamination", model.kwargs)
+        self.assertIn("algorithm", model.kwargs)
+
+    def test_load_panels_success(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            train = tmp / "train.parquet"
+            test = tmp / "test.parquet"
+            score = tmp / "score.parquet"
+            dict_iqr = tmp / "dict_iqr.json"
+            dict_acc = tmp / "dict_account.json"
+            dict_unit = tmp / "dict_unit.json"
+            for p in [train, test, score, dict_iqr, dict_acc, dict_unit]:
+                p.write_text("ok", encoding="utf-8")
+
+            marker_train = pd.DataFrame({"id": ["1"]})
+            marker_test = pd.DataFrame({"id": ["2"]})
+            marker_score = pd.DataFrame({"id": ["3"]})
+
+            with (
+                patch("models._knn.TRAIN_PATH", train),
+                patch("models._knn.TEST_PATH", test),
+                patch("models._knn.SCORE_PATH", score),
+                patch("models._knn.DICT_IQR_PATH", dict_iqr),
+                patch("models._knn.DICT_ACCOUNT_IK_PATH", dict_acc),
+                patch("models._knn.DICT_UNIT_IK_PATH", dict_unit),
+                patch("models._knn._read_panel", side_effect=[marker_train, marker_test, marker_score]),
+            ):
+                train_df, test_df, score_df = knn._load_panels()
+
+            self.assertEqual(train_df.iloc[0]["id"], "1")
+            self.assertEqual(test_df.iloc[0]["id"], "2")
+            self.assertEqual(score_df.iloc[0]["id"], "3")
+
+    def test_enrich_with_reference_stats_uses_fallback(self):
+        result_df = pd.DataFrame(
+            {
+                "no_conta_5d": ["10000", "20000"],
+                "area_depto": ["ADM", "ADM"],
+                "no_conta_1d": ["1", "2"],
+                "sign": ["positive", "positive"],
+            }
+        )
+        pair_df = pd.DataFrame({"no_conta_5d": ["10000"], "area_depto": ["ADM"], "sign": ["positive"], "avg": [10.0], "median": [11.0]})
+        one_df = pd.DataFrame({"no_conta_1d": ["2"], "sign": ["positive"], "avg": [20.0], "median": [21.0]})
+
+        out = knn._enrich_with_reference_stats(result_df, pair_df, one_df, global_avg=30.0, global_median=31.0)
+        self.assertEqual(out["avg"].tolist(), [10.0, 20.0])
+        self.assertEqual(out["median"].tolist(), [11.0, 21.0])
+
+    def test_save_outputs_writes_files(self):
+        df = pd.DataFrame(
+            {
+                "id": ["1"],
+                "emp": ["E"],
+                "no_doc": ["D"],
+                "tipo_doc": ["T"],
+                "no_conta_5d": ["10000"],
+                "area_depto": ["ADM"],
+                "data_lancto": pd.to_datetime(["2026-01-01"]),
+                "mont_mi": [1.0],
+                "mont_mi_z": [0.1],
+                "atipico": [1],
+                "atipico_degree": [1.2],
+                "avg": [1.0],
+                "median": [1.0],
+            }
+        )
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            out_csv = tmp / "knn.csv"
+            out_parquet = tmp / "knn.parquet"
+            with patch("models._knn.OUTPUT_DIR", tmp), patch("models._knn.OUTPUT_CSV_PATH", out_csv), patch("models._knn.OUTPUT_PARQUET_PATH", out_parquet):
+                knn._save_outputs(df)
+            self.assertTrue(out_csv.exists())
+            self.assertTrue(out_parquet.exists())
+
+
 if __name__ == "__main__":
     __import__("helpers").run_logged_unittest_main(module_name=__name__, module_file=__file__)
 

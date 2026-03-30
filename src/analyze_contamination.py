@@ -476,6 +476,30 @@ def _run_model_collection_phase(
 			data_out["prefilter_total_count"] = int(n_total)
 			return data_out
 
+		def _finalize_model_result(model_name: str, data_or_exc: dict[str, Any] | Exception, elapsed: float) -> None:
+			if isinstance(data_or_exc, Exception):
+				errors[model_name] = f"{type(data_or_exc).__name__}: {data_or_exc}"
+				print(f"ERROR: {model_name} -> {errors[model_name]}")
+				traceback.print_exc()
+				pbar.set_postfix_str(f"grupo {group_name} | falha em {model_name}")
+				result = f"erro score ({phase_label}): {errors[model_name]}"
+			else:
+				data = data_or_exc
+				all_scores[model_name] = _materialize_result(model_name, data)
+				print(f"OK: {model_name} ({elapsed:.2f}s)")
+				pbar.set_postfix_str(f"grupo {group_name} | {model_name} em {elapsed:.1f}s")
+				result = f"ok; phase={phase_label}; elapsed_s={elapsed:.3f}; score_source={data.get('score_source', 'unknown')}"
+
+			pbar.update(1)
+			log_execution_event(
+				logger,
+				executed_file=__file__,
+				process_step=f"{model_stage_map[model_name]}/21 - coletar scores {model_name}",
+				start_time=model_started_at[model_name],
+				end_time=datetime.now(),
+				result=result,
+			)
+
 		if workers == 1:
 			for model_name in ready_model_names:
 				model_t0 = perf_counter()
@@ -488,26 +512,11 @@ def _run_model_collection_phase(
 						precomputed=precomputed,
 						payload=loaded_payloads[model_name],
 					)
-					all_scores[model_name] = _materialize_result(model_name, data)
 					elapsed = perf_counter() - model_t0
-					print(f"OK: {model_name} ({elapsed:.2f}s)")
-					pbar.set_postfix_str(f"grupo {group_name} | {model_name} em {elapsed:.1f}s")
-					result = f"ok; phase={phase_label}; elapsed_s={elapsed:.3f}; score_source={data.get('score_source', 'unknown')}"
+					_finalize_model_result(model_name, data, elapsed)
 				except Exception as exc:
-					errors[model_name] = f"{type(exc).__name__}: {exc}"
-					print(f"ERROR: {model_name} -> {errors[model_name]}")
-					traceback.print_exc()
-					pbar.set_postfix_str(f"grupo {group_name} | falha em {model_name}")
-					result = f"erro score ({phase_label}): {errors[model_name]}"
-				pbar.update(1)
-				log_execution_event(
-					logger,
-					executed_file=__file__,
-					process_step=f"{model_stage_map[model_name]}/21 - coletar scores {model_name}",
-					start_time=model_started_at[model_name],
-					end_time=datetime.now(),
-					result=result,
-				)
+					elapsed = perf_counter() - model_t0
+					_finalize_model_result(model_name, exc, elapsed)
 			continue
 
 		def _run_one(model_name: str) -> tuple[str, dict[str, Any], float]:
@@ -528,25 +537,9 @@ def _run_model_collection_phase(
 				model_name = futures[fut]
 				try:
 					name, data, elapsed = fut.result()
-					all_scores[name] = _materialize_result(name, data)
-					print(f"OK: {name} ({elapsed:.2f}s)")
-					pbar.set_postfix_str(f"grupo {group_name} | {name} em {elapsed:.1f}s")
-					result = f"ok; phase={phase_label}; elapsed_s={elapsed:.3f}; score_source={data.get('score_source', 'unknown')}"
+					_finalize_model_result(name, data, elapsed)
 				except Exception as exc:
-					errors[model_name] = f"{type(exc).__name__}: {exc}"
-					print(f"ERROR: {model_name} -> {errors[model_name]}")
-					traceback.print_exc()
-					pbar.set_postfix_str(f"grupo {group_name} | falha em {model_name}")
-					result = f"erro score ({phase_label}): {errors[model_name]}"
-				pbar.update(1)
-				log_execution_event(
-					logger,
-					executed_file=__file__,
-					process_step=f"{model_stage_map[model_name]}/21 - coletar scores {model_name}",
-					start_time=model_started_at[model_name],
-					end_time=datetime.now(),
-					result=result,
-				)
+					_finalize_model_result(model_name, exc, 0.0)
 
 
 def _collect_scores_by_group(

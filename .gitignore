@@ -19,11 +19,15 @@ model_artifacts/
 # End to end test artifacts
 tests/end2end/
 tests/end2end/**
+**/aux_test/
+tests/mock_run/
+tests/mock_run/**
 
 # Coverage HTML report
 log/coverage_html/
 log/coverage_html/**
 .coverage
+.coverage*
 
 # Model artifacts
 *.joblib
@@ -43,3 +47,6 @@ scores_raw_*.parquet
 
 # AWS key file
 aws.key
+
+# File
+FUTURE.md

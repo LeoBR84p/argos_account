@@ -242,6 +242,152 @@ class TestAutoencoder(unittest.TestCase):
         self.assertEqual(history["epochs_ran"], 1)
         self.assertGreaterEqual(history["best_epoch"], 1)
 
+    def test_train_autoencoder_resumes_from_checkpoint(self):
+        """Verifica retomada de treino quando checkpoint valido existe."""
+
+        class _IterTqdm:
+            def __init__(self, iterable, *args, **kwargs):
+                self._iterable = iterable
+                _ = args, kwargs
+
+            def __iter__(self):
+                return iter(self._iterable)
+
+            def set_postfix_str(self, text):
+                _ = text
+
+        def _tqdm_passthrough(iterable, *args, **kwargs):
+            return _IterTqdm(iterable, *args, **kwargs)
+
+        cfg = replace(
+            autoencoder.AUTOENCODER_CONFIG,
+            epochs=1,
+            batch_size=2,
+            train_num_workers=0,
+            batch_progress=False,
+            log_epoch_metrics=False,
+            early_stopping_patience=1,
+            noise_fraction_train=0.0,
+            noise_std=0.0,
+        )
+        model = autoencoder.Autoencoder(
+            scalar_dim=2,
+            account_vocab_size=3,
+            unit_vocab_size=3,
+            layer_dims=[4],
+            bottleneck_dim=2,
+            dropout_rate=0.0,
+        )
+        train_scalar = np.ones((6, 2), dtype=np.float32)
+        val_scalar = np.ones((4, 2), dtype=np.float32)
+        train_idx = np.zeros((6,), dtype=np.int64)
+        val_idx = np.zeros((4,), dtype=np.int64)
+
+        optimizer = autoencoder.AdamW(model.parameters(), lr=cfg.learning_rate, weight_decay=cfg.weight_decay)
+        scheduler = autoencoder.ReduceLROnPlateau(
+            optimizer,
+            mode="min",
+            factor=cfg.scheduler_factor,
+            patience=cfg.scheduler_patience,
+        )
+        checkpoint_payload = {
+            "epoch": 0,
+            "model_state_dict": model.state_dict(),
+            "optimizer_state_dict": optimizer.state_dict(),
+            "scheduler_state_dict": scheduler.state_dict(),
+            "best_val_loss": 0.1,
+            "best_epoch": 1,
+            "patience_counter": 0,
+            "history": [{"epoch": 1, "train_loss": 0.2, "val_loss": 0.1}],
+        }
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            ckpt = Path(tmpdir) / "checkpoint.pt"
+            ckpt.touch()
+            with (
+                patch("models._autoencoder.CHECKPOINT_PATH", ckpt),
+                patch("models._autoencoder.tqdm", _tqdm_passthrough),
+                patch("models._autoencoder.torch.load", return_value=checkpoint_payload),
+                patch("models._autoencoder.log_execution_event"),
+            ):
+                history = autoencoder._train_autoencoder(
+                    model,
+                    train_scalar,
+                    train_idx,
+                    train_idx,
+                    val_scalar,
+                    val_idx,
+                    val_idx,
+                    cfg,
+                    torch.device("cpu"),
+                    logger=object(),
+                )
+        self.assertGreaterEqual(history["epochs_ran"], 1)
+
+    def test_train_autoencoder_invalid_checkpoint_falls_back(self):
+        """Verifica fallback para treino do zero quando checkpoint esta invalido."""
+
+        class _IterTqdm:
+            def __init__(self, iterable, *args, **kwargs):
+                self._iterable = iterable
+                _ = args, kwargs
+
+            def __iter__(self):
+                return iter(self._iterable)
+
+            def set_postfix_str(self, text):
+                _ = text
+
+        def _tqdm_passthrough(iterable, *args, **kwargs):
+            return _IterTqdm(iterable, *args, **kwargs)
+
+        cfg = replace(
+            autoencoder.AUTOENCODER_CONFIG,
+            epochs=1,
+            batch_size=2,
+            train_num_workers=0,
+            batch_progress=False,
+            log_epoch_metrics=False,
+            early_stopping_patience=1,
+            noise_fraction_train=0.0,
+            noise_std=0.0,
+        )
+        model = autoencoder.Autoencoder(
+            scalar_dim=2,
+            account_vocab_size=3,
+            unit_vocab_size=3,
+            layer_dims=[4],
+            bottleneck_dim=2,
+            dropout_rate=0.0,
+        )
+        train_scalar = np.ones((4, 2), dtype=np.float32)
+        val_scalar = np.ones((2, 2), dtype=np.float32)
+        train_idx = np.zeros((4,), dtype=np.int64)
+        val_idx = np.zeros((2,), dtype=np.int64)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            ckpt = Path(tmpdir) / "checkpoint.pt"
+            ckpt.touch()
+            with (
+                patch("models._autoencoder.CHECKPOINT_PATH", ckpt),
+                patch("models._autoencoder.tqdm", _tqdm_passthrough),
+                patch("models._autoencoder.torch.load", side_effect=RuntimeError("bad checkpoint")),
+                patch("models._autoencoder.log_execution_event"),
+            ):
+                history = autoencoder._train_autoencoder(
+                    model,
+                    train_scalar,
+                    train_idx,
+                    train_idx,
+                    val_scalar,
+                    val_idx,
+                    val_idx,
+                    cfg,
+                    torch.device("cpu"),
+                    logger=object(),
+                )
+        self.assertEqual(history["epochs_ran"], 1)
+
     def test_embedding_dict_iqr_enrich_and_persist_outputs(self):
         """Cobre serializacao de dicionarios, IQR, enrich, persistencia de modelo e saida."""
         vocab = {"OOV": 0, "AUTO": 1, "A": 2}

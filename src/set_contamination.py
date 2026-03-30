@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import argparse
 from datetime import datetime
 from pathlib import Path
 from typing import Any, TypeGuard
@@ -22,7 +23,9 @@ __version__ = "1.0.0"
 
 _THIS = Path(__file__).resolve()
 SRC_DIR = _THIS.parent
-PROJ_DIR = _THIS.parents[1]
+_DEFAULT_PROJ_DIR = _THIS.parents[1]
+_RUNTIME_ROOT = os.getenv("CONTABIL_RUNTIME_ROOT", "").strip()
+PROJ_DIR = Path(_RUNTIME_ROOT).resolve() if _RUNTIME_ROOT else _DEFAULT_PROJ_DIR
 CONFIG_PATH = SRC_DIR / "config.py"
 ANALYSIS_DIR = SRC_DIR / "analyze"
 AUDIT_DIR = PROJ_DIR / "audit"
@@ -426,11 +429,12 @@ def apply_contamination(
     analysis_file: Path | None,
     decisions_file: Path,
 ) -> int:
+    logger = get_general_logger(__file__)
     if not decisions_file.exists():
-        print(f"ERRO: decisions file not found: {decisions_file}")
+        logger.error("Decisions file not found: %s", decisions_file)
         return 1
     if not CONFIG_PATH.exists():
-        print(f"ERRO: config file not found: {CONFIG_PATH}")
+        logger.error("Config file not found: %s", CONFIG_PATH)
         return 1
 
     decisions_doc = _load_json(decisions_file)
@@ -444,11 +448,11 @@ def apply_contamination(
 
     if analysis_file is not None:
         if not analysis_file.exists():
-            print(f"ERRO: analysis file not found: {analysis_file}")
+            logger.error("Analysis file not found: %s", analysis_file)
             return 1
         analysis = _load_json(analysis_file)
     else:
-        print("AVISO: analysis file ausente; seguindo em detached_mode com validacao focada em decisions/config.")
+        logger.warning("Analysis file ausente; seguindo em detached_mode com validacao focada em decisions/config.")
         analysis = {"models": {name: {} for name in MODEL_TO_CONFIG_KEY}}
 
     config_before = _read_config_text()
@@ -462,7 +466,7 @@ def apply_contamination(
     )
     if errors:
         for err in errors:
-            print(f"ERRO: {err}")
+            logger.error("%s", err)
         return 1
 
     resolved = _resolve_model_decisions(decisions_doc=decisions_doc, config_values=config_values)
@@ -582,6 +586,7 @@ def _choose_file(prompt: str, files: list[Path]) -> Path:
 
 
 def _run_interactive() -> int:
+    logger = get_general_logger(__file__)
     analysis_candidates = sorted(ANALYSIS_DIR.glob("contamination_elbow_analysis.json"), reverse=True)
     if not analysis_candidates:
         # Backward compatibility for older generated artifacts.
@@ -589,7 +594,7 @@ def _run_interactive() -> int:
 
     decision_candidates = sorted(PROJ_DIR.glob("**/*decisions*.json"), reverse=True)
     if not decision_candidates:
-        print("ERRO: no decisions JSON files found in workspace.")
+        logger.error("No decisions JSON files found in workspace.")
         return 1
 
     print("Apply contamination calibration")
@@ -597,7 +602,7 @@ def _run_interactive() -> int:
     if analysis_candidates:
         analysis_file = _choose_file("Selecione o arquivo de analise:", analysis_candidates)
     else:
-        print(f"AVISO: no analysis files found in {ANALYSIS_DIR}. O script vai usar detached_mode.")
+        logger.warning("No analysis files found in %s. O script vai usar detached_mode.", ANALYSIS_DIR)
     decisions_file = _choose_file("Selecione o arquivo de decisao:", decision_candidates)
 
     print("\nResumo da execucao:")
@@ -615,12 +620,38 @@ def _run_interactive() -> int:
     )
 
 
+def _run_cli() -> int:
+    parser = argparse.ArgumentParser(description="Apply contamination decisions to config.py")
+    parser.add_argument("--analysis-file", type=str, default=None)
+    parser.add_argument("--decisions-file", type=str, default=None)
+    parser.add_argument("--no-confirm", action="store_true")
+    args = parser.parse_args()
+
+    has_any = bool(args.analysis_file or args.decisions_file or args.no_confirm)
+    if not has_any:
+        return _run_interactive()
+
+    if not args.decisions_file:
+        print("ERRO: --decisions-file e obrigatorio no modo CLI")
+        return 1
+
+    if (not args.no_confirm) and (not _prompt_yes_no("Confirmar execucao?", default=False)):
+        print("Operacao cancelada.")
+        return 1
+
+    analysis_file = Path(args.analysis_file) if args.analysis_file else None
+    return apply_contamination(
+        analysis_file=analysis_file,
+        decisions_file=Path(args.decisions_file),
+    )
+
+
 def main() -> int:
     logger = get_general_logger(__file__)
     step_start = datetime.now()
     result = "ok"
     try:
-        exit_code = _run_interactive()
+        exit_code = _run_cli()
         if int(exit_code) != 0:
             result = f"falha: exit_code={int(exit_code)}"
         return exit_code

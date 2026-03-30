@@ -13,6 +13,7 @@ from config import (
     END_SCORE,
     END_TRAIN,
     IQR_MULTIPLIER,
+    RANDOM_SEED,
     START_SCORE,
     START_TRAIN,
     TEST_TO_TRAIN_RATIO,
@@ -33,12 +34,14 @@ SCORE_COLS = [
     "sin_data", "cos_data", "dias_ultimo", "e_primeiro", "log1p_var_median_3m",
 ]
 
+LOGGER = get_general_logger(__file__)
+
 def main() -> None:
     """Executa pipeline completo de features (train/test e score)."""
     logger = get_general_logger(__file__)
     total_steps = 5
     source_path = RAW_LEDGER_PATH
-    print(f"Lendo base de entrada: {source_path}")
+    logger.info("Lendo base de entrada: %s", source_path)
     with tqdm(total=total_steps, desc="Pipeline features", unit="etapa") as pbar:
         step_start = datetime.now()
         df = load_data(source_path)
@@ -259,13 +262,12 @@ def _build_log1p_var_median_3m_lookup(df: pd.DataFrame) -> pd.DataFrame:
         g["log1p_var_median_3m"] = np.sign(ratio) * np.log1p(np.abs(ratio))
         return g[["id", "log1p_var_median_3m"]]
 
-    grouped = ref.groupby(["area_depto", "no_conta_5d"], dropna=False, sort=False, observed=False)
-    parts: list[pd.DataFrame] = []
-    for _, grp in grouped:
-        parts.append(_calc_group_variation(grp))
-
-    if parts:
-        var_lookup = pd.concat(parts, axis=0, ignore_index=True)
+    grouped = ref.groupby(["area_depto", "no_conta_5d"], dropna=False, sort=False, observed=False)[
+        ["id", "data_lancto", "no_doc", "mont_mi"]
+    ]
+    var_lookup = grouped.apply(_calc_group_variation)
+    if isinstance(var_lookup, pd.DataFrame):
+        var_lookup = var_lookup.reset_index(drop=True)
     else:
         var_lookup = pd.DataFrame(columns=["id", "log1p_var_median_3m"])
 
@@ -288,7 +290,7 @@ def _filter_and_save(
 
     table = pa.Table.from_pandas(subset, preserve_index=False)
     pq.write_table(table, out_path, compression="snappy")
-    print(f"{out_name}: {len(subset):,} registros  →  {out_path}")
+    LOGGER.info("%s: %s registros -> %s", out_name, f"{len(subset):,}", out_path)
     return out_path
 
 
@@ -359,7 +361,13 @@ def _add_winsorized_column(
         winsorized.loc[mask] = (
             subset_df[column].clip(lower=lower_val, upper=upper_val).astype("float64")
         )
-        print(f"  no_conta_5d[{digito}*]: n={int(mask.sum()):,}  |  corte [{lower_val:.2f}, {upper_val:.2f}]")
+        LOGGER.info(
+            "no_conta_5d[%s*]: n=%s | corte [%.2f, %.2f]",
+            digito,
+            f"{int(mask.sum()):,}",
+            lower_val,
+            upper_val,
+        )
 
     df[f"{column}_w"] = winsorized
     return df
@@ -380,16 +388,16 @@ def build_train(df: pd.DataFrame, dias_lookup: pd.DataFrame, var_3m_lookup: pd.D
     train_df = train_df.merge(dias_lookup, on="id", how="left")
     train_df = train_df.merge(var_3m_lookup, on="id", how="left")
 
-    print(f"Winsorização restrita ao período de treino ({START_TRAIN} → {END_TRAIN}):")
+    LOGGER.info("Winsorizacao restrita ao periodo de treino (%s -> %s)", START_TRAIN, END_TRAIN)
     train_df = _add_winsorized_column(train_df, column="mont_mi")
 
     before_dropna = len(train_df)
     train_df = train_df.dropna(subset=["mont_mi_w"]).reset_index(drop=True)
-    print(f"Dropna em mont_mi_w: {before_dropna - len(train_df):,} linhas removidas")
+    LOGGER.info("Dropna em mont_mi_w: %s linhas removidas", f"{before_dropna - len(train_df):,}")
 
     iqr_ref_df = _fill_area_depto(train_df)
     _save_iqr_dictionary(DICT_IQR_PATH, iqr_ref_df, multiplier=float(IQR_MULTIPLIER))
-    print(f"Dicionário IQR salvo em {DICT_IQR_PATH}")
+    LOGGER.info("Dicionario IQR salvo em %s", DICT_IQR_PATH)
 
     # Split estratificado por no_conta_1d para manter a mesma proporção por grupo (1/2/3/4).
     ratio = float(TEST_TO_TRAIN_RATIO)
@@ -399,7 +407,7 @@ def build_train(df: pd.DataFrame, dias_lookup: pd.DataFrame, var_3m_lookup: pd.D
 
     grouped = train_df.groupby("no_conta_1d", sort=True)
     for no_conta_1d, grp in grouped:
-        grp = grp.sample(frac=1.0, random_state=67).reset_index(drop=True)
+        grp = grp.sample(frac=1.0, random_state=RANDOM_SEED).reset_index(drop=True)
         grp_n = len(grp)
         grp_test_size = int(grp_n * ratio)
         if grp_test_size <= 0 and grp_n > 1:
@@ -416,8 +424,12 @@ def build_train(df: pd.DataFrame, dias_lookup: pd.DataFrame, var_3m_lookup: pd.D
 
         train_parts.append(grp_train)
         test_parts.append(grp_test)
-        print(
-            f"Split no_conta_1d={no_conta_1d}: total={grp_n:,}  treino={len(grp_train):,}  teste={len(grp_test):,}"
+        LOGGER.info(
+            "Split no_conta_1d=%s: total=%s treino=%s teste=%s",
+            no_conta_1d,
+            f"{grp_n:,}",
+            f"{len(grp_train):,}",
+            f"{len(grp_test):,}",
         )
 
     train_split_df = pd.concat(train_parts, axis=0, ignore_index=True)
@@ -431,7 +443,7 @@ def build_train(df: pd.DataFrame, dias_lookup: pd.DataFrame, var_3m_lookup: pd.D
         std_train = 1.0
 
     _save_standardization_ruler(RULER_PATH, mean_train, std_train)
-    print(f"Régua salva em {RULER_PATH}: mean={mean_train:.6f}, std={std_train:.6f}")
+    LOGGER.info("Regua salva em %s: mean=%.6f, std=%.6f", RULER_PATH, mean_train, std_train)
 
     train_split_df["mont_mi_wz"] = (train_split_df["mont_mi_w"] - mean_train) / std_train
     test_split_df["mont_mi_wz"] = (test_split_df["mont_mi_w"] - mean_train) / std_train
@@ -452,12 +464,12 @@ def build_train(df: pd.DataFrame, dias_lookup: pd.DataFrame, var_3m_lookup: pd.D
     out_path = PANEL_TRAIN_PATH
     table = pa.Table.from_pandas(subset, preserve_index=False)
     pq.write_table(table, out_path, compression="snappy")
-    print(f"painel_train.parquet: {len(subset):,} registros  →  {out_path}")
+    LOGGER.info("painel_train.parquet: %s registros -> %s", f"{len(subset):,}", out_path)
 
     test_out_path = PANEL_TEST_PATH
     test_table = pa.Table.from_pandas(test_subset, preserve_index=False)
     pq.write_table(test_table, test_out_path, compression="snappy")
-    print(f"painel_test.parquet: {len(test_subset):,} registros  →  {test_out_path}")
+    LOGGER.info("painel_test.parquet: %s registros -> %s", f"{len(test_subset):,}", test_out_path)
 
     return out_path
 
@@ -490,7 +502,7 @@ def build_score(df: pd.DataFrame, dias_lookup: pd.DataFrame, var_3m_lookup: pd.D
     out_path = PANEL_SCORE_PATH
     table = pa.Table.from_pandas(subset, preserve_index=False)
     pq.write_table(table, out_path, compression="snappy")
-    print(f"painel_score.parquet: {len(subset):,} registros  →  {out_path}")
+    LOGGER.info("painel_score.parquet: %s registros -> %s", f"{len(subset):,}", out_path)
 
     return out_path
 

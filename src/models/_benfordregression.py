@@ -78,6 +78,14 @@ FEATURE_NAMES = [
 	"n_periodos_historico",
 ]
 
+KEY_COLUMNS = [
+	"no_conta_5d",
+	"area_depto",
+	"ano_mes",
+	"no_conta_1d",
+	"total_validos",
+]
+
 OUTPUT_COLUMNS = [
 	"id",
 	"emp",
@@ -653,7 +661,7 @@ def _build_regression_dataset(
 		)
 
 	X_df = pd.DataFrame(feature_rows, columns=FEATURE_NAMES)
-	keys_df = pd.DataFrame(keys_rows)
+	keys_df = pd.DataFrame(keys_rows, columns=KEY_COLUMNS)
 	y_1d = np.vstack(y_1d_list).astype(np.float64, copy=False) if y_1d_list else np.empty((0, 9), dtype=np.float64)
 	y_2d = np.vstack(y_2d_list).astype(np.float64, copy=False) if y_2d_list else np.empty((0, 10), dtype=np.float64)
 	return {

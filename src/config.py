@@ -33,17 +33,52 @@ DOC_AUTO = [ "00" , "12" , "15" , "16" , "17" , "19" , "1A" , "1C" , "1E" , "1F"
 # proporção do conjunto de teste em relação ao treino (para validação local)
 TEST_TO_TRAIN_RATIO = 0.2
 
+# shared tokens and numeric guards
+OOV_TOKEN = "OOV"
+AUTO_TOKEN = "AUTO"
+EMBEDDING_DIM = 10
+FEATURE_ABS_CLIP = 1_000_000.0
+
+# Benford - Critérios de Nigrini https://en.wikipedia.org/wiki/Benford%27s_law#Forensic_accounting_application
+# Baseado em: Nigrini, M. J. (2012). Benford's Law: Applications for Forensic Accounting, Auditing, and Fraud Detection
+
+BENFORD_CRITERIA = {
+    "tipo_teste_1": [  # 1º dígito
+        {"max": 0.006, "resultado": "OK"},  # 0.000 <= MAD <= 0.006
+        {"min": 0.006, "max": 0.012, "resultado": "Aceitável"},  # 0.006 < MAD <= 0.012
+        {"min": 0.012, "max": 0.015, "resultado": "Atenção"},  # 0.012 < MAD <= 0.015
+    ],
+    "tipo_teste_2": [  # 2º dígito
+        {"max": 0.008, "resultado": "OK"},  # 0.000 <= MAD <= 0.008
+        {"min": 0.008, "max": 0.010, "resultado": "Aceitável"},  # 0.008 < MAD <= 0.010
+        {"min": 0.010, "max": 0.012, "resultado": "Atenção"},  # 0.010 < MAD <= 0.012
+    ],
+    "tipo_teste_12": [  # 1º e 2º dígito
+        {"max": 0.012, "resultado": "OK"},  # 0.000 <= MAD <= 0.012
+        {"min": 0.012, "max": 0.018, "resultado": "Aceitável"},  # 0.012 < MAD <= 0.018
+        {"min": 0.018, "max": 0.022, "resultado": "Atenção"},  # 0.018 < MAD <= 0.022
+    ],
+}
+
 # distancia interquartil
 IQR_MULTIPLIER = 3.0 # regra de negócio definida para identificar outliers extremos - Teste de Tukey padrão é 1,5
+
+# seed canônica do projeto
+RANDOM_SEED = 67
+
+# ensemble de modelos
+# 4 de 15 votantes (inclui GMM como 15o detector); elevar somente apos backtest
+ENSEMBLER_MIN_MODELS = 4
+TOTALLY_ATYPICAL = True
+ENSEMBLER_ENABLE_DEGREE_PERCENTILES = True  # camada analitica; nao altera voto binario
 
 # isolation forest
 ISOFOR_N_ESTIMATORS = 200
 ISOFOR_CONTAMINATION = 0.009
-# Fixed subsample chosen to balance tree diversity and representation of rare accounts
-# under the 1M training cap; avoids the very small sample used by sklearn "auto".
+# Fixed subsample chosen to balance tree diversity and representation of rare accounts under the 1M training cap; avoids the very small sample used by sklearn "auto".
 ISOFOR_MAX_SAMPLES = 100000
 ISOFOR_BOOTSTRAP = False
-ISOFOR_RANDOM_STATE = 42
+ISOFOR_RANDOM_STATE = RANDOM_SEED
 ISOFOR_N_JOBS = -1
 ISOFOR_TRAINING_ROWS_CAP = 1000000
 ISOFOR_SCORE_BATCH_SIZE = 250000
@@ -65,18 +100,16 @@ EIF_N_ESTIMATORS = 200
 EIF_MAX_SAMPLES = 256
 
 # Isolation Kernel Embeddings (IK) - Configuração
-IK_EMBEDDING_DIM = 10  # valor default, será atualizado pelo pipeline
+IK_EMBEDDING_DIM = 5  # valor default, será atualizado pelo pipeline
 IK_N_ESTIMATORS = 200
 IK_PSI = 0.0025
-IK_RANDOM_STATE = 42
+IK_RANDOM_STATE = RANDOM_SEED
 IK_MIN_LANCAMENTOS = 30
-OOV_TOKEN = "<OOV>"
-AUTO_TOKEN = "<AUTO>"
 EIF_MAX_DEPTH = 8
 EIF_CONTAMINATION = 0.009
 EIF_SCORE_BATCH_SIZE = 250_000
 EIF_TRAINING_ROWS_CAP = 1_000_000
-EIF_RANDOM_STATE = 97
+EIF_RANDOM_STATE = RANDOM_SEED
 EIF_THRESHOLD_STABILITY_ALERT = 0.10
 
 # kNN (k-Nearest Neighbors)
@@ -88,7 +121,7 @@ KNN_N_JOBS = -1
 KNN_LEAF_SIZE = 30
 KNN_SCORE_BATCH_SIZE = 250_000
 KNN_TRAINING_ROWS_CAP = 200_000
-KNN_RANDOM_STATE = 103
+KNN_RANDOM_STATE = RANDOM_SEED
 KNN_THRESHOLD_STABILITY_ALERT = 0.10
 
 # FastABOD (Fast Angle-Based Outlier Detection)
@@ -100,7 +133,7 @@ FABOD_N_JOBS = -1
 FABOD_LEAF_SIZE = 30
 FABOD_SCORE_BATCH_SIZE = 250_000
 FABOD_TRAINING_ROWS_CAP = 20_000
-FABOD_RANDOM_STATE = 107
+FABOD_RANDOM_STATE = RANDOM_SEED
 FABOD_THRESHOLD_STABILITY_ALERT = 0.10
 # FABOD usa apenas 7 features escalares: o sinal angular degrada no espaco com embeddings.
 
@@ -110,7 +143,7 @@ MCD_SUPPORT_FRACTION = None  # alternativa para maior contaminacao: 0.75 (requer
 MCD_STORE_PRECISION = True
 MCD_SCORE_BATCH_SIZE = 250_000
 MCD_TRAINING_ROWS_CAP = 100_000
-MCD_RANDOM_STATE = 113
+MCD_RANDOM_STATE = RANDOM_SEED
 MCD_THRESHOLD_STABILITY_ALERT = 0.10
 # MCD usa apenas 7 features escalares (sem embeddings): queda de SNR em alta dimensao
 # e violacao da premissa gaussiana multivariada para embeddings densos.
@@ -125,7 +158,7 @@ GMM_N_INIT = 1
 GMM_CONTAMINATION = 0.009
 GMM_SCORE_BATCH_SIZE = 250_000
 GMM_TRAINING_ROWS_CAP = 100_000
-GMM_RANDOM_STATE = 117
+GMM_RANDOM_STATE = RANDOM_SEED
 GMM_THRESHOLD_STABILITY_ALERT = 0.10
 # GMM usa apenas 7 features escalares (sem embeddings): mesma justificativa do MCD.
 # BIC/AIC sao persistidos no meta para calibrao futura de k apos backtest.
@@ -141,14 +174,14 @@ LOF_N_JOBS = -1
 LOF_LEAF_SIZE = 50
 LOF_TRAINING_ROWS_CAP = 1_000_000
 LOF_SCORE_BATCH_SIZE = 250_000
-LOF_RANDOM_STATE = 67
+LOF_RANDOM_STATE = RANDOM_SEED
 
 # ECOD (Empirical Cumulative Distribution Outlier Detection)
 ECOD_CONTAMINATION = 0.009
 ECOD_N_JOBS = -1
 ECOD_TRAINING_ROWS_CAP = 1_000_000
 ECOD_SCORE_BATCH_SIZE = 250_000
-ECOD_RANDOM_STATE = 71
+ECOD_RANDOM_STATE = RANDOM_SEED
 ECOD_ZERO_VARIANCE_EPSILON = 1e-12
 
 ECOD_FEATURE_COLUMNS = [
@@ -169,14 +202,14 @@ HBOS_ZERO_VARIANCE_EPSILON = ECOD_ZERO_VARIANCE_EPSILON
 HBOS_MIN_BINS = 5
 HBOS_MAX_BINS = 100
 HBOS_FALLBACK_BINS = 10
-HBOS_RANDOM_STATE = 42
+HBOS_RANDOM_STATE = RANDOM_SEED
 
 # COPOD (Copula-Based Outlier Detection)
 COPOD_CONTAMINATION = 0.009
 COPOD_N_JOBS = -1
 COPOD_TRAINING_ROWS_CAP = 1_000_000
 COPOD_ZERO_VARIANCE_EPSILON = ECOD_ZERO_VARIANCE_EPSILON
-COPOD_RANDOM_STATE = 79
+COPOD_RANDOM_STATE = RANDOM_SEED
 # COPOD_SCORE_BATCH_SIZE: nao aplicavel. O COPOD requer score completo em uma chamada,
 # pois decision_function recalcula ECDF sobre os dados passados e batches geram
 # scores inconsistentes entre lotes.
@@ -188,7 +221,7 @@ BENFORDREGRESSION_RIDGE_ALPHA = 1.0
 BENFORDREGRESSION_RF_N_ESTIMATORS = 200
 BENFORDREGRESSION_RF_MAX_DEPTH = 8
 BENFORDREGRESSION_RF_MIN_SAMPLES_LEAF = 5
-BENFORDREGRESSION_RANDOM_STATE = 83
+BENFORDREGRESSION_RANDOM_STATE = RANDOM_SEED
 BENFORDREGRESSION_THRESHOLD_STABILITY_ALERT = 0.10
 # BENFORDREGRESSION_SCORE_BATCH_SIZE: nao aplicavel. Scoring por grupos agregados.
 
@@ -203,48 +236,13 @@ KDEADAPTIVE_H_CLIP_MAX = 10.0
 KDEADAPTIVE_H_GLOBAL_MIN = 1e-3
 KDEADAPTIVE_SCALE_EPSILON = 1e-12
 KDEADAPTIVE_SCORE_CHUNK_SIZE = 2048
-KDEADAPTIVE_RANDOM_STATE = 89
+KDEADAPTIVE_RANDOM_STATE = RANDOM_SEED
 KDEADAPTIVE_THRESHOLD_STABILITY_ALERT = 0.10
 KDEADAPTIVE_SIZE_BUCKETS_ENABLED = True
 KDEADAPTIVE_SIZE_BUCKET_Q1 = 1.0 / 3.0
 KDEADAPTIVE_SIZE_BUCKET_Q2 = 2.0 / 3.0
 KDEADAPTIVE_SIZE_BUCKET_MIN_GROUPS = 20
 # KDEADAPTIVE_SCORE_BATCH_SIZE: nao aplicavel. Scoring por grupos agregados.
-
-# ensemble de modelos
-# 4 de 15 votantes (inclui GMM como 15o detector); elevar somente apos backtest
-ENSEMBLER_MIN_MODELS = 4
-TOTALLY_ATYPICAL = True
-ENSEMBLER_ENABLE_DEGREE_PERCENTILES = True  # camada analitica; nao altera voto binario
-
-# shared tokens and numeric guards
-OOV_TOKEN = "OOV"
-AUTO_TOKEN = "AUTO"
-EMBEDDING_DIM = 10
-FEATURE_ABS_CLIP = 1_000_000.0
-
-# Benford - Critérios de Nigrini
-# https://en.wikipedia.org/wiki/Benford%27s_law#Forensic_accounting_application
-# Baseado em: Nigrini, M. J. (2012). Benford's Law: Applications for Forensic Accounting, Auditing, and Fraud Detection
-
-BENFORD_CRITERIA = {
-    "tipo_teste_1": [  # 1º dígito
-        {"max": 0.006, "resultado": "OK"},  # 0.000 <= MAD <= 0.006
-        {"min": 0.006, "max": 0.012, "resultado": "Aceitável"},  # 0.006 < MAD <= 0.012
-        {"min": 0.012, "max": 0.015, "resultado": "Atenção"},  # 0.012 < MAD <= 0.015
-    ],
-    "tipo_teste_2": [  # 2º dígito
-        {"max": 0.008, "resultado": "OK"},  # 0.000 <= MAD <= 0.008
-        {"min": 0.008, "max": 0.010, "resultado": "Aceitável"},  # 0.008 < MAD <= 0.010
-        {"min": 0.010, "max": 0.012, "resultado": "Atenção"},  # 0.010 < MAD <= 0.012
-    ],
-    "tipo_teste_12": [  # 1º e 2º dígito
-        {"max": 0.012, "resultado": "OK"},  # 0.000 <= MAD <= 0.012
-        {"min": 0.012, "max": 0.018, "resultado": "Aceitável"},  # 0.012 < MAD <= 0.018
-        {"min": 0.018, "max": 0.022, "resultado": "Atenção"},  # 0.018 < MAD <= 0.022
-    ],
-}
-
 
 @dataclass(frozen=True)
 class AutoencoderConfig:

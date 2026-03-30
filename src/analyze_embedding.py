@@ -19,6 +19,7 @@ import pyarrow.parquet as pq
 from sklearn.decomposition import TruncatedSVD
 from sklearn.neighbors import NearestNeighbors
 
+from config import IK_MIN_LANCAMENTOS, IK_N_ESTIMATORS, IK_PSI, IK_RANDOM_STATE
 from helpers import get_general_logger, log_execution_event
 from paths import ANALYZE_DIR, PANEL_TRAIN_PATH
 
@@ -26,10 +27,6 @@ from paths import ANALYZE_DIR, PANEL_TRAIN_PATH
 _THIS = Path(__file__).resolve()
 SRC_DIR = _THIS.parent
 
-IK_N_ESTIMATORS = 200
-IK_PSI = 16
-IK_RANDOM_STATE = 42
-IK_MIN_LANCAMENTOS = 5
 KNN_SAMPLE_SIZE = 2_000
 KNN_NEIGHBORS = 10
 K_CANDIDATES = [3, 5, 7, 10, 12, 15, 20, 25, 30]
@@ -295,7 +292,7 @@ def _compute_entity_profiles(
 def _build_ik_feature_map(
     profiles: np.ndarray,
     n_estimators: int,
-    psi: int,
+    psi: float,
     random_state: int,
 ) -> tuple[np.ndarray, list[tuple[int, float, int]]]:
     n_entities, d_profile = profiles.shape
@@ -305,10 +302,11 @@ def _build_ik_feature_map(
     rng = np.random.default_rng(int(random_state))
     feature_map = np.empty((n_entities, int(n_estimators)), dtype=np.float32)
     partitions: list[tuple[int, float, int]] = []
+    psi_int = max(1, int(round(float(psi))))
 
     for t in range(int(n_estimators)):
-        replace = n_entities < int(psi)
-        ref_idx = rng.choice(n_entities, size=int(psi), replace=replace)
+        replace = n_entities < psi_int
+        ref_idx = rng.choice(n_entities, size=psi_int, replace=replace)
         ref = profiles[ref_idx, :]
 
         axis = int(rng.integers(0, d_profile))
@@ -337,6 +335,12 @@ def _effective_k_candidates(k_candidates: list[int], n_entities: int, n_estimato
         if 1 < int(k) < int(n_entities) and int(k) <= int(n_estimators)
     ]
     eff = sorted(set(eff))
+
+    # Fallback para datasets reduzidos (ex.: E2E mock): quando nao houver
+    # candidato valido e houver ao menos 3 entidades, usar k=2.
+    if not eff and int(n_entities) >= 3 and int(n_estimators) >= 2:
+        eff = [2]
+
     if eff != sorted(set(int(k) for k in k_candidates)):
         print(
             "INFO: k_candidates reduzidos para limites efetivos "

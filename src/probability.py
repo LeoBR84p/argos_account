@@ -8,6 +8,7 @@ from typing import Any
 
 import pandas as pd
 
+from helpers import get_general_logger
 from outcome_reader import (
     ENSEMBLE_MODELS,
     OUTPUT_DIR,
@@ -41,6 +42,7 @@ _CONFIG_MODEL_KEY: dict[str, str | None] = {
 
 
 def main() -> None:
+    logger = get_general_logger(__file__)
     parser = argparse.ArgumentParser(
         description=(
             "Calcula metricas de confiabilidade por modelo (unicidade, P(FP|Alerta), Wi_Score) "
@@ -200,7 +202,7 @@ def main() -> None:
     )
     print(f"Modelos listados: {len(raw):,}/{len(models):,}")
     if missing_outputs:
-        print(f"Saidas ausentes (usados zeros): {', '.join(sorted(missing_outputs))}")
+        logger.warning("Saidas ausentes (usados zeros): %s", ", ".join(sorted(missing_outputs)))
     print("* Contamination nao configurado: valor assumido = % de atipicos do modelo")
     print("* Wi_Score e a chance estimada do modelo estar correto; Peso em K e a chance estimada de estar errado")
     print()
@@ -218,9 +220,7 @@ def main() -> None:
             f"[log(0.0001/phi)/log(P_err_medio)]"
         )
     else:
-        print(
-            "k cego nao aplicavel: nenhum modelo com Peso em K > 0 para calibragem dinamica"
-        )
+        logger.warning("k cego nao aplicavel: nenhum modelo com Peso em K > 0 para calibragem dinamica")
 
     # ── Salvar CSV ───────────────────────────────────────────────────────────────
     if not args.only_prints:

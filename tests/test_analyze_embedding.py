@@ -74,6 +74,10 @@ class TestEmbeddingSize(unittest.TestCase):
 		eff = emb._effective_k_candidates([3, 5, 7, 10], n_entities=20, n_estimators=7)
 		self.assertEqual(eff, [3, 5, 7])
 
+	def test_effective_k_candidates_fallback_small_entities(self):
+		eff = emb._effective_k_candidates([3, 5, 7, 10], n_entities=3, n_estimators=200)
+		self.assertEqual(eff, [2])
+
 	def test_criterion_variance_returns_candidate_elbow(self):
 		rng = np.random.default_rng(42)
 		fm = rng.integers(0, 2, size=(120, 60), dtype=np.int8).astype(np.float32)

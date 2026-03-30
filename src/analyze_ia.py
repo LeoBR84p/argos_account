@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import re
 import sys
@@ -54,7 +55,7 @@ def main() -> None:
 
     with tqdm(total=total_steps, desc="Pipeline Analyze IA", unit="etapa") as pbar:
         step_start = datetime.now()
-        csv_path = _resolve_input_csv_path(args.csv)
+        csv_path = _resolve_input_csv_path(args.csv, non_interactive=bool(args.non_interactive))
         if not csv_path.exists():
             raise FileNotFoundError(f"CSV nao encontrado: {csv_path}")
 
@@ -120,7 +121,10 @@ def main() -> None:
         bedrock_client = None
         inference_profile_id = (args.inference_profile_id or os.getenv("AWS_BEDROCK_INFERENCE_PROFILE_ID", "").strip()) or None
         if not args.dry_run:
-            _ensure_proxy_configured_for_bedrock()
+            _ensure_proxy_configured_for_bedrock(
+                non_interactive=bool(args.non_interactive),
+                skip_proxy_setup=bool(args.skip_proxy_setup),
+            )
             token_file = Path(args.aws_token_file) if args.aws_token_file else AWS_KEY_PATH
             _prepare_token(token_file)
             bedrock_client = _build_bedrock_client(args.region)
@@ -198,8 +202,8 @@ def main() -> None:
                 if llm.bruto.startswith("LLM_ERROR:"):
                     llm_error_count += 1
                     if not first_non_proxy_error_logged:
-                        print("Aviso: falha nao-proxy na LLM detectada; mantendo envio 1 a 1 por grupo.")
-                        print(f"Detalhe da falha LLM: {llm.bruto[:500]}")
+                        logger.warning("Falha nao-proxy na LLM detectada; mantendo envio 1 a 1 por grupo.")
+                        logger.warning("Detalhe da falha LLM: %s", llm.bruto[:500])
                         first_non_proxy_error_logged = True
                 else:
                     llm_ok_count += 1
@@ -213,7 +217,7 @@ def main() -> None:
 
                 rows.append(
                     {
-                        "csv_row": int(pd.to_numeric(pd.Series([row_s.get("csv_row")]), errors="coerce").fillna(0).iloc[0]),
+                        "csv_row": _safe_int(row_s.get("csv_row"), default=0),
                         "emp": row_s.get("emp"),
                         "no_doc": row_s.get("no_doc"),
                         "data_lancto_fmt": row_data_lancto_fmt,
@@ -316,6 +320,19 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="Nao chama LLM; preenche motivo/confianca com placeholders para validar pipeline.",
     )
+    parser.add_argument(
+        "--non-interactive",
+        action="store_true",
+        help="Desativa qualquer prompt interativo (selecao de CSV e setup de proxy).",
+    )
+    parser.add_argument(
+        "--skip-proxy-setup",
+        action="store_true",
+        help=(
+            "Nao tenta configurar proxy automaticamente. "
+            "Use quando o ambiente ja possui proxy valido configurado."
+        ),
+    )
     return parser.parse_args()
 
 
@@ -330,7 +347,7 @@ def _infer_period_from_csv_name(path: Path) -> str:
     )
 
 
-def _resolve_input_csv_path(explicit_csv: str | None) -> Path:
+def _resolve_input_csv_path(explicit_csv: str | None, *, non_interactive: bool = False) -> Path:
     if explicit_csv:
         candidate = Path(explicit_csv)
         if candidate.exists():
@@ -346,7 +363,7 @@ def _resolve_input_csv_path(explicit_csv: str | None) -> Path:
     if not candidates:
         raise FileNotFoundError("Nenhum arquivo analyze_ia_*.csv encontrado em output/.")
 
-    if not sys.stdin.isatty():
+    if non_interactive or not sys.stdin.isatty():
         return candidates[0]
 
     print("Arquivos de entrada encontrados (padrao analyze_ia_[periodo].csv):")
@@ -534,39 +551,81 @@ def _attach_ids(analysis_df: pd.DataFrame, painel_df: pd.DataFrame) -> pd.DataFr
     working = analysis_df.copy()
     painel = painel_df.copy()
 
+    if "id" in working.columns:
+        working = working.rename(columns={"id": "id_src"})
+    else:
+        working["id_src"] = pd.NA
+
     working["mont_mi"] = pd.to_numeric(working["mont_mi"], errors="coerce")
     painel["mont_mi"] = pd.to_numeric(painel["mont_mi"], errors="coerce")
 
-    grouped: dict[tuple[Any, ...], pd.DataFrame] = {
-        key: grp.loc[:, ["id", "mont_mi"]].reset_index(drop=True)
-        for key, grp in painel.groupby(key_cols, dropna=False, observed=False)
-    }
+    working["__row_id"] = range(len(working))
 
-    ids: list[Any] = []
-    for row in working.itertuples(index=False):
-        key = (row.emp_key, row.no_doc_key, row.data_lancto_key, row.no_conta_5d, row.area_depto)
-        cand = grouped.get(key)
-        if cand is None or cand.empty:
-            ids.append(pd.NA)
-            continue
-        if len(cand) == 1:
-            ids.append(cand.iloc[0]["id"])
-            continue
+    candidates = painel[key_cols + ["id", "mont_mi"]].copy()
+    candidates["__cand_order"] = (
+        candidates.groupby(key_cols, dropna=False, observed=False).cumcount()
+    )
 
-        if pd.isna(row.mont_mi):
-            ids.append(cand.iloc[0]["id"])
-            continue
+    group_sizes = (
+        candidates.groupby(key_cols, dropna=False, observed=False)
+        .size()
+        .rename("__cand_count")
+        .reset_index()
+    )
 
-        row_mont = _safe_float(row.mont_mi)
-        if row_mont is None:
-            ids.append(cand.iloc[0]["id"])
-            continue
+    single_keys = group_sizes[group_sizes["__cand_count"] == 1][key_cols]
+    single_candidates = candidates.merge(single_keys, on=key_cols, how="inner")
+    single_map = (
+        single_candidates[key_cols + ["id"]]
+        .drop_duplicates(subset=key_cols, keep="first")
+        .rename(columns={"id": "id_single"})
+    )
 
-        deltas = (cand["mont_mi"] - row_mont).abs()
-        pick_idx = int(deltas.fillna(float("inf")).idxmin())
-        ids.append(cand.loc[pick_idx, "id"])
+    working = working.merge(single_map, on=key_cols, how="left")
+    if "id_single" not in working.columns:
+        raise ValueError("Falha interna em _attach_ids: merge de candidato unico nao retornou coluna id_single.")
 
-    working["id"] = pd.Series(ids).apply(_canonical_doc_number)
+    working["id"] = working["id_src"].where(working["id_src"].notna(), working["id_single"])
+    if "id" not in working.columns:
+        raise ValueError("Falha interna em _attach_ids: coluna id canônica nao foi criada apos merge inicial.")
+
+    unresolved = working[working["id"].isna()].copy()
+    if not unresolved.empty:
+        multi_keys = group_sizes[group_sizes["__cand_count"] > 1][key_cols]
+        multi_candidates = candidates.merge(multi_keys, on=key_cols, how="inner")
+
+        candidate_pairs = unresolved[
+            key_cols + ["__row_id", "mont_mi"]
+        ].merge(
+            multi_candidates,
+            on=key_cols,
+            how="left",
+            suffixes=("_row", "_cand"),
+        )
+
+        candidate_pairs = candidate_pairs[candidate_pairs["id"].notna()].copy()
+        if not candidate_pairs.empty:
+            candidate_pairs["__abs_delta"] = (
+                candidate_pairs["mont_mi_cand"] - candidate_pairs["mont_mi_row"]
+            ).abs()
+            candidate_pairs["__abs_delta"] = candidate_pairs["__abs_delta"].fillna(float("inf"))
+
+            picked = (
+                candidate_pairs.sort_values(["__row_id", "__abs_delta", "__cand_order"])
+                .drop_duplicates(subset=["__row_id"], keep="first")[["__row_id", "id"]]
+            )
+            working = working.merge(
+                picked.rename(columns={"id": "id_multi"}),
+                on="__row_id",
+                how="left",
+            )
+            if "id_multi" not in working.columns:
+                raise ValueError("Falha interna em _attach_ids: merge de candidato multiplo nao retornou coluna id_multi.")
+            working["id"] = working["id"].where(working["id"].notna(), working["id_multi"])
+            working = working.drop(columns=["id_multi"])
+
+    working["id"] = working["id"].apply(_canonical_doc_number)
+    working = working.drop(columns=["__row_id", "id_src", "id_single"], errors="ignore")
     return working
 
 
@@ -594,8 +653,13 @@ def _extract_signaled_models(row: pd.Series) -> list[str]:
             continue
         if col == "atipico":
             continue
-        value = pd.to_numeric(pd.Series([row[col]]), errors="coerce").iloc[0]
-        if pd.notna(value) and int(value) == 1:
+        try:
+            value = float(row[col])
+        except (TypeError, ValueError):
+            continue
+        if math.isnan(value):
+            continue
+        if int(value) == 1:
             models.append(col.replace("atipico_", ""))
     return sorted(models)
 
@@ -650,10 +714,23 @@ def _extract_feature_context(row: pd.Series) -> dict[str, Any]:
 
 
 def _safe_float(value: Any) -> float | None:
-    num = pd.to_numeric(pd.Series([value]), errors="coerce").iloc[0]
-    if pd.isna(num):
+    try:
+        num = float(value)
+    except (TypeError, ValueError):
         return None
-    return float(num)
+    if math.isnan(num):
+        return None
+    return num
+
+
+def _safe_int(value: Any, *, default: int = 0) -> int:
+    try:
+        num = float(value)
+    except (TypeError, ValueError):
+        return default
+    if math.isnan(num):
+        return default
+    return int(num)
 
 
 def _normalize_score_r_pct(value: Any) -> float | None:
@@ -858,7 +935,12 @@ def _build_bedrock_client(region: str) -> Any:
     return boto3.client("bedrock-runtime", region_name=region)
 
 
-def _ensure_proxy_configured_for_bedrock() -> None:
+def _ensure_proxy_configured_for_bedrock(*, non_interactive: bool = False, skip_proxy_setup: bool = False) -> None:
+    logger = get_general_logger(__file__)
+    if skip_proxy_setup or os.getenv("ANALYZE_IA_SKIP_PROXY_SETUP", "").strip().lower() in {"1", "true", "yes", "y"}:
+        logger.info("Proxy setup pulado por configuracao explicita.")
+        return
+
     proxy_keys = ["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy", "ALL_PROXY", "all_proxy"]
     proxy_values = [str(os.getenv(key, "")).strip() for key in proxy_keys]
     proxy_values = [value for value in proxy_values if value]
@@ -872,22 +954,25 @@ def _ensure_proxy_configured_for_bedrock() -> None:
         return
 
     if proxy_values:
-        print("Proxy atual aponta para loopback/localhost; solicitando configuracao valida para Bedrock.")
+        logger.warning("Proxy atual aponta para loopback/localhost; solicitando configuracao valida para Bedrock.")
 
     env_user = os.getenv("PROXY_USER", "").strip()
     env_pass = os.getenv("PROXY_PASSWORD", "").strip()
     if env_user and env_pass:
         proxy_url = proxy_helper.configure_proxy(user_id=env_user, password=env_pass)
-        print(f"Proxy configurado automaticamente via PROXY_USER/PROXY_PASSWORD: {proxy_helper._mask_proxy_url(proxy_url)}")
+        logger.info(
+            "Proxy configurado automaticamente via PROXY_USER/PROXY_PASSWORD: %s",
+            proxy_helper._mask_proxy_url(proxy_url),
+        )
         return
 
-    if not sys.stdin.isatty():
+    if non_interactive or not sys.stdin.isatty():
         raise RuntimeError(
             "Proxy nao configurado e execucao nao-interativa detectada. "
             "Defina HTTP_PROXY/HTTPS_PROXY ou PROXY_USER/PROXY_PASSWORD."
         )
 
-    print("Proxy nao detectado. Iniciando configuracao interativa via proxy.py...")
+    logger.info("Proxy nao detectado. Iniciando configuracao interativa via proxy.py...")
     proxy_helper.configure_proxy_interactive()
 
 

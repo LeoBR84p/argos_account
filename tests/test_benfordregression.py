@@ -397,6 +397,101 @@ class TestBenfordRegression(unittest.TestCase):
                 self.assertAlmostEqual(sum(meta["benford_universal_1d"]), 1.0, places=8)
                 self.assertAlmostEqual(sum(meta["benford_universal_2d"]), 1.0, places=8)
 
+    def test_postprocess_freq_raises_on_invalid_dimension(self):
+        with self.assertRaises(ValueError):
+            br._postprocess_freq(np.ones((2, 8), dtype=np.float64), expected_dim=9)
+
+    def test_predict_fallback_freq_precedence(self):
+        fallback = {
+            "account_dept": {"12345|ADM": {"1d": br.BENFORD_UNIVERSAL_1D.tolist(), "2d": br.BENFORD_UNIVERSAL_2D.tolist()}},
+            "account_1d": {"1": {"1d": (np.ones(9) / 9.0).tolist(), "2d": (np.ones(10) / 10.0).tolist()}},
+            "global": {"1d": (np.ones(9) / 9.0).tolist(), "2d": (np.ones(10) / 10.0).tolist()},
+        }
+        out = br._predict_fallback_freq(
+            no_conta_5d="12345",
+            area_depto="ADM",
+            no_conta_1d="1",
+            fallback_dict=fallback,
+            test_name="1d",
+        )
+        self.assertEqual(out.shape[0], 9)
+        self.assertAlmostEqual(float(out.sum()), 1.0, places=8)
+
+    def test_main_smoke_with_mocked_pipeline(self):
+        class _DummyTqdm:
+            def __init__(self, *args, **kwargs):
+                _ = args, kwargs
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc, tb):
+                _ = exc_type, exc, tb
+                return False
+
+            def update(self, n):
+                _ = n
+
+        train_df = pd.DataFrame(
+            {
+                "id": ["1"],
+                "emp": ["E1"],
+                "no_doc": ["D1"],
+                "tipo_doc": ["A"],
+                "no_conta_5d": ["12345"],
+                "area_depto": ["ADM"],
+                "data_lancto": pd.to_datetime(["2025-01-01"]),
+                "tipo_doc_hot": [0],
+                "mont_mi": [10.0],
+                "mont_mi_z": [0.1],
+            }
+        )
+        dataset = {
+            "X_df": pd.DataFrame([{k: 0.0 for k in br.FEATURE_NAMES}]),
+            "y_1d": np.ones((1, 9), dtype=np.float64) / 9.0,
+            "y_2d": np.ones((1, 10), dtype=np.float64) / 10.0,
+            "keys_df": pd.DataFrame(
+                [{"no_conta_5d": "12345", "area_depto": "ADM", "no_conta_1d": "1", "ano_mes": "score_full", "total_validos": 5}]
+            ),
+        }
+        score_groups = pd.DataFrame(
+            [
+                {
+                    "no_conta_5d": "12345",
+                    "area_depto": "ADM",
+                    "atipico": 1,
+                    "atipico_degree": 1.5,
+                    "mad_1d": 0.1,
+                    "mad_2d": 0.1,
+                    "mad_1d_norm": 1.2,
+                    "mad_2d_norm": 1.1,
+                    "is_fallback": False,
+                    "is_new_account": False,
+                }
+            ]
+        )
+
+        with (
+            patch.object(br, "tqdm", _DummyTqdm),
+            patch.object(br, "_load_panels", return_value=(train_df.copy(), train_df.copy(), train_df.copy())),
+            patch.object(br, "_validate_required_columns"),
+            patch.object(br, "_prepare_reference_keys", side_effect=lambda x: x.copy()),
+            patch.object(br, "_build_label_encoders", return_value=({"ADM": 0}, {str(i): i - 1 for i in range(1, 10)})),
+            patch.object(br, "_build_periods_history_map", return_value={("12345", "ADM"): 2}),
+            patch.object(br, "_build_regression_dataset", side_effect=[dataset, dataset, dataset]),
+            patch.object(br, "_build_fallback_dict", return_value={"account_dept": {}, "account_1d": {}, "global": {"1d": br.BENFORD_UNIVERSAL_1D.tolist(), "2d": br.BENFORD_UNIVERSAL_2D.tolist()}}),
+            patch.object(br, "_train_and_select", side_effect=[(None, "fallback_mean", -1.0, -1.0), (None, "fallback_mean", -1.0, -1.0)]),
+            patch.object(br, "_compute_residual_mad", return_value=np.array([0.2], dtype=np.float64)),
+            patch.object(br, "_score_groups", return_value=score_groups),
+            patch.object(br, "_load_iqr_dictionary", return_value=(pd.DataFrame([{"no_conta_5d": "12345", "area_depto": "ADM", "sign": "positive", "avg": 10.0, "median": 10.0}]), pd.DataFrame([{"no_conta_1d": "1", "sign": "positive", "avg": 10.0, "median": 10.0}]))),
+            patch.object(br, "_enrich_with_reference_stats", side_effect=lambda result_df, *args, **kwargs: result_df.assign(avg=10.0, median=10.0)),
+            patch.object(br, "_persist_model"),
+            patch.object(br, "_save_outputs"),
+            patch.object(br, "log_drift_event"),
+            patch.object(br, "log_execution_event"),
+        ):
+            br.main()
+
 
 if __name__ == "__main__":
     __import__("helpers").run_logged_unittest_main(module_name=__name__, module_file=__file__)
