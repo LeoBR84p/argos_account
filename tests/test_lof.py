@@ -3,6 +3,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from typing import Any, cast
 from unittest.mock import patch
 
 import numpy as np
@@ -202,11 +203,13 @@ class TestLofAdditionalBranches(unittest.TestCase):
 
         with patch("models._lof.LocalOutlierFactor", _DummyLOF), patch("models._lof.LOF_ALGORITHM", 2):
             model = lof._fit_lof(np.zeros((3, 2), dtype=np.float32))
-            self.assertIn("leaf_size", model.kwargs)
+            model_any = cast(Any, model)
+            self.assertIn("leaf_size", model_any.kwargs)
 
         with patch("models._lof.LocalOutlierFactor", _DummyLOF), patch("models._lof.LOF_ALGORITHM", 3):
             model = lof._fit_lof(np.zeros((3, 2), dtype=np.float32))
-            self.assertNotIn("leaf_size", model.kwargs)
+            model_any = cast(Any, model)
+            self.assertNotIn("leaf_size", model_any.kwargs)
 
     def test_predict_lof_threshold_and_labels(self):
         df = self._base_df().loc[np.arange(1).repeat(3)].reset_index(drop=True)
@@ -222,7 +225,7 @@ class TestLofAdditionalBranches(unittest.TestCase):
                 _ = X
                 return np.array([-0.1, -0.8, -0.6], dtype=np.float64)
 
-        out, thr = lof._predict_lof(_Model(), df.copy(), account_dict, unit_dict, scaler)
+        out, thr = lof._predict_lof(cast(Any, _Model()), df.copy(), account_dict, unit_dict, scaler)
         self.assertAlmostEqual(thr, 0.5, places=6)
         self.assertEqual(out["atipico"].tolist(), [0, 1, 1])
 

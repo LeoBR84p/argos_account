@@ -3,6 +3,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from typing import Any, cast
 from unittest.mock import patch
 
 import numpy as np
@@ -227,7 +228,7 @@ class TestEIF(unittest.TestCase):
         )
         account = {"embedding_dim": 1, "category_to_vector": {"OOV": [0.0], "AUTO": [0.0], "10000": [0.1]}}
         unit = {"embedding_dim": 1, "category_to_vector": {"OOV": [0.0], "AUTO": [0.0], "ADM": [0.1]}}
-        thr, n, rate = eif._calibrate_threshold_test(_Model(), test_df, account, unit)
+        thr, n, rate = eif._calibrate_threshold_test(cast(Any, _Model()), test_df, account, unit)
         self.assertEqual(thr, 0.0)
         self.assertEqual(n, 0)
         self.assertEqual(rate, 0.0)

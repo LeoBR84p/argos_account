@@ -4,6 +4,7 @@ import tempfile
 import types
 import unittest
 from pathlib import Path
+from typing import Any, cast
 from unittest.mock import patch
 
 import numpy as np
@@ -332,9 +333,10 @@ class TestKnnAdditionalBranches(unittest.TestCase):
 
         with patch("models._knn.KNN", _FakeKNN):
             model = knn._fit_knn(np.zeros((4, 3), dtype=np.float32))
-        self.assertIn("n_neighbors", model.kwargs)
-        self.assertIn("contamination", model.kwargs)
-        self.assertIn("algorithm", model.kwargs)
+        model_any = cast(Any, model)
+        self.assertIn("n_neighbors", model_any.kwargs)
+        self.assertIn("contamination", model_any.kwargs)
+        self.assertIn("algorithm", model_any.kwargs)
 
     def test_load_panels_success(self):
         with tempfile.TemporaryDirectory() as tmpdir:
