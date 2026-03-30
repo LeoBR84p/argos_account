@@ -10,6 +10,7 @@ import logging
 import os
 import random
 import sys
+import time
 
 _THIS = Path(__file__).resolve()
 SRC_DIR = _THIS.parents[1]
@@ -1179,7 +1180,17 @@ def _train_model(
 		CHECKPOINT_PATH.parent.mkdir(parents=True, exist_ok=True)
 		temp_checkpoint_path = CHECKPOINT_PATH.with_suffix(CHECKPOINT_PATH.suffix + ".tmp")
 		torch.save(checkpoint_payload, temp_checkpoint_path)
-		os.replace(temp_checkpoint_path, CHECKPOINT_PATH)
+		last_exc: PermissionError | None = None
+		for attempt in range(5):
+			try:
+				os.replace(temp_checkpoint_path, CHECKPOINT_PATH)
+				last_exc = None
+				break
+			except PermissionError as exc:
+				last_exc = exc
+				time.sleep(0.2 * float(attempt + 1))
+		if last_exc is not None:
+			raise last_exc
 
 	optimizer = AdamW(model.parameters(), lr=cfg.learning_rate, weight_decay=cfg.weight_decay)
 	scheduler = ReduceLROnPlateau(

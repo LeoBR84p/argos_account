@@ -1215,6 +1215,8 @@ def _collect_scores(
 def _build_scores_frame(score_df: pd.DataFrame, all_scores: dict[str, dict[str, Any]]) -> pd.DataFrame:
 	out = score_df[["id", "no_conta_5d", "area_depto"]].copy()
 	n_rows = len(out)
+	if n_rows == 0:
+		return out
 
 	for model_name, data in all_scores.items():
 		if not data.get("aligned", False):

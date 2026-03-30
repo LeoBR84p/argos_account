@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 from dataclasses import dataclass
+import os
 from pathlib import Path
 from typing import Any, Iterable
 import re
@@ -11,7 +12,11 @@ import pandas as pd
 import pyarrow.parquet as pq
 
 
-ROOT_DIR = Path(__file__).resolve().parents[1]
+_RUNTIME_ROOT = os.getenv("CONTABIL_RUNTIME_ROOT", "").strip()
+if _RUNTIME_ROOT:
+    ROOT_DIR = Path(_RUNTIME_ROOT).resolve()
+else:
+    ROOT_DIR = Path(__file__).resolve().parents[1]
 OUTPUT_DIR = ROOT_DIR / "output"
 SCORE_PATH = ROOT_DIR / "input" / "processed" / "painel_score.parquet"
 MIN_MODELS_FOR_ANALYZE_IA = 13
