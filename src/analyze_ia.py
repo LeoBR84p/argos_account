@@ -496,7 +496,7 @@ def _load_input_csv(csv_path: Path) -> pd.DataFrame:
     out["data_lancto_key"] = _norm_date_ddmmyyyy(out["data_lancto"])
     if "score_r_pct" not in out.columns:
         out["score_r_pct"] = None
-    out["score_r_pct"] = out["score_r_pct"].apply(_parse_brl_number)
+    out["score_r_pct"] = out["score_r_pct"].apply(_normalize_score_r_pct)
     out = out.dropna(subset=["data_lancto_key"]).copy()
     return out
 
@@ -654,6 +654,15 @@ def _safe_float(value: Any) -> float | None:
     if pd.isna(num):
         return None
     return float(num)
+
+
+def _normalize_score_r_pct(value: Any) -> float | None:
+    num = _parse_brl_number(value)
+    if num is None:
+        return None
+    if 0.0 <= num <= 1.0:
+        num *= 100.0
+    return max(0.0, min(100.0, float(num)))
 
 
 def _models_context_for_prompt() -> str:
@@ -913,7 +922,7 @@ def _render_html(rows: list[dict[str, Any]], csv_name: str, parquet_name: str) -
         motivo = str(group_rows[0].get("motivo_atipicidade", ""))
         confianca = group_rows[0].get("confianca_ia")
         conf_text = "" if confianca is None else f"{float(confianca):.1f}%"
-        score_r_val = _safe_float(group_rows[0].get("score_r_pct"))
+        score_r_val = _normalize_score_r_pct(group_rows[0].get("score_r_pct"))
         score_r_text = "" if score_r_val is None else f"{score_r_val:.2f}%"
 
         modelos_set: set[str] = set()
@@ -1034,7 +1043,7 @@ def _to_export_dataframe(records_out: list[dict[str, Any]]) -> pd.DataFrame:
     out["conta_contr"] = df["conta_contr"].astype("string")
     out["mont_mi"] = pd.to_numeric(df["mont_mi_original"], errors="coerce")
     score_r_col = df["score_r_pct"] if "score_r_pct" in df.columns else pd.Series([None] * len(df))
-    out["score_r_pct"] = pd.to_numeric(score_r_col, errors="coerce")
+    out["score_r_pct"] = score_r_col.apply(_normalize_score_r_pct)
     out["n_modelos_sinalizado"] = pd.to_numeric(df["n_modelos_sinalizado"], errors="coerce").fillna(0).astype("int64")
     out["media"] = pd.to_numeric(df["avg"], errors="coerce")
     out["mediana"] = pd.to_numeric(df["median"], errors="coerce")
