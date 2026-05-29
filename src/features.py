@@ -221,6 +221,7 @@ def _save_iqr_dictionary(path: Path, df: pd.DataFrame, multiplier: float) -> Non
         "rows": rows,
         "rows_no_conta_1d": rows_1d,
     }
+    path.parent.mkdir(parents=True, exist_ok=True)
     with open(path, "w", encoding="utf-8") as fp:
         json.dump(payload, fp, ensure_ascii=True, indent=2)
 
