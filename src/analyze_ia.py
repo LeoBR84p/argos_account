@@ -20,7 +20,7 @@ from tqdm import tqdm
 
 from helpers import get_general_logger, log_execution_event
 
-from paths import ANALYZE_DIR, AWS_KEY_PATH, OUTPUT_DIR, RAW_LEDGER_PATH
+from paths import ANALYZE_DIR, AWS_KEY_PATH, OUTPUT_DIR, PANEL_SCORE_PATH, RAW_LEDGER_PATH
 
 DEFAULT_MODEL_ID = "mistral.mistral-large-3-675b-instruct"
 DEFAULT_REGION = "sa-east-1"
@@ -60,16 +60,19 @@ def main() -> None:
             raise FileNotFoundError(f"CSV nao encontrado: {csv_path}")
 
         parquet_path = _make_input_parquet_path(csv_path, args.parquet)
-        if not parquet_path.exists():
-            raise FileNotFoundError(f"Parquet nao encontrado: {parquet_path}")
+        use_score_fallback = not parquet_path.exists()
 
         output_html, output_csv, output_parquet = _resolve_output_paths(csv_path, args.output_stem)
-        _log_step(1, "resolver caminhos", step_start, f"csv={csv_path.name}; parquet={parquet_path.name}")
+        analysis_source_label = parquet_path.name if not use_score_fallback else f"{PANEL_SCORE_PATH.name} (fallback)"
+        _log_step(1, "resolver caminhos", step_start, f"csv={csv_path.name}; parquet={analysis_source_label}")
         pbar.update(1)
 
         step_start = datetime.now()
         input_df = _load_input_csv(csv_path)
-        analysis_df = _load_analysis_parquet(parquet_path)
+        if use_score_fallback:
+            analysis_df = _load_analysis_from_score_panel(PANEL_SCORE_PATH, input_df)
+        else:
+            analysis_df = _load_analysis_parquet(parquet_path)
         _log_step(2, "carregar csv e parquet", step_start, f"csv_rows={len(input_df)}; parquet_rows={len(analysis_df)}")
         pbar.update(1)
 
@@ -86,7 +89,7 @@ def main() -> None:
 
         if matched.empty:
             step_start = datetime.now()
-            html = _render_html([], csv_path.name, parquet_path.name)
+            html = _render_html([], csv_path.name, analysis_source_label)
             _save_outputs(
                 html=html,
                 rows=[],
@@ -256,7 +259,7 @@ def main() -> None:
         pbar.update(1)
 
         step_start = datetime.now()
-        html = _render_html(rows, csv_path.name, parquet_path.name)
+        html = _render_html(rows, csv_path.name, analysis_source_label)
         _save_outputs(
             html=html,
             rows=rows,
@@ -516,6 +519,21 @@ def _load_input_csv(csv_path: Path) -> pd.DataFrame:
     out["score_r_pct"] = out["score_r_pct"].apply(_normalize_score_r_pct)
     out = out.dropna(subset=["data_lancto_key"]).copy()
     return out
+
+
+def _load_analysis_from_score_panel(panel_score_path: Path, input_df: pd.DataFrame) -> pd.DataFrame:
+    if not panel_score_path.exists():
+        raise FileNotFoundError(
+            f"Parquet de analise nao encontrado e painel_score tambem ausente: {panel_score_path}"
+        )
+    cols_needed = ["id", "emp", "data_lancto", "no_doc", "no_conta_5d", "area_depto", "mont_mi"]
+    score_df = pd.read_parquet(panel_score_path, engine="pyarrow", columns=cols_needed)
+    score_df["emp_key"] = _norm_emp(score_df["emp"])
+    score_df["no_doc_key"] = _norm_no_doc(score_df["no_doc"])
+    score_df["data_lancto_key"] = _norm_date_any(score_df["data_lancto"])
+    score_df = score_df.dropna(subset=["data_lancto_key"]).copy()
+    keys = input_df[["emp_key", "no_doc_key", "data_lancto_key"]].drop_duplicates()
+    return score_df.merge(keys, on=["emp_key", "no_doc_key", "data_lancto_key"], how="inner")
 
 
 def _load_analysis_parquet(parquet_path: Path) -> pd.DataFrame:

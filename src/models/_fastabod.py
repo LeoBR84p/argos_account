@@ -11,6 +11,8 @@ SRC_DIR = _THIS.parents[1]
 if str(SRC_DIR) not in sys.path:
 	sys.path.insert(0, str(SRC_DIR))
 
+import warnings
+
 import joblib
 import numpy as np
 import pandas as pd
@@ -419,7 +421,10 @@ def _fit_fabod(X_train: np.ndarray) -> ABOD:
 		n_jobs=int(FABOD_N_JOBS),
 		leaf_size=int(FABOD_LEAF_SIZE),
 	)
-	model.fit(X_train)
+	with warnings.catch_warnings():
+		warnings.filterwarnings("ignore", category=RuntimeWarning, message="Degrees of freedom")
+		warnings.filterwarnings("ignore", category=RuntimeWarning, message="invalid value encountered")
+		model.fit(X_train)
 	return model
 
 
@@ -437,7 +442,10 @@ def _predict_fabod(
 		stop = min(start + FABOD_SCORE_BATCH_SIZE, len(out))
 		chunk = out.iloc[start:stop]
 		X_chunk, _ = _prepare_scalar_matrix(chunk)
-		decision = np.asarray(model.decision_function(X_chunk), dtype=np.float32)
+		with warnings.catch_warnings():
+			warnings.filterwarnings("ignore", category=RuntimeWarning, message="Degrees of freedom")
+			warnings.filterwarnings("ignore", category=RuntimeWarning, message="invalid value encountered")
+			decision = np.asarray(model.decision_function(X_chunk), dtype=np.float32)
 		degrees[start:stop] = decision
 		predictions[start:stop] = (decision > threshold_train_model).astype(np.int8)
 
@@ -451,7 +459,15 @@ def _calibrate_threshold_test(model: Any, test_df: pd.DataFrame) -> tuple[float,
 		return 0.0, 0, 0.0
 
 	X_test, _ = _prepare_scalar_matrix(test_df)
-	scores = np.asarray(model.decision_function(X_test), dtype=np.float64)
+	scores_parts: list[np.ndarray] = []
+	with warnings.catch_warnings():
+		warnings.filterwarnings("ignore", category=RuntimeWarning, message="Degrees of freedom")
+		warnings.filterwarnings("ignore", category=RuntimeWarning, message="invalid value encountered")
+		for start in range(0, len(X_test), FABOD_SCORE_BATCH_SIZE):
+			stop = min(start + FABOD_SCORE_BATCH_SIZE, len(X_test))
+			chunk = np.asarray(model.decision_function(X_test[start:stop]), dtype=np.float64)
+			scores_parts.append(chunk)
+	scores = np.concatenate(scores_parts) if scores_parts else np.empty(0, dtype=np.float64)
 	scores = scores[np.isfinite(scores)]
 	n_test_calibrated = int(scores.size)
 	if n_test_calibrated == 0:
