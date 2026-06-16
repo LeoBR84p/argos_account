@@ -521,19 +521,158 @@ def _load_input_csv(csv_path: Path) -> pd.DataFrame:
     return out
 
 
+_AE_SHAP_COLS: list[str] = [
+    "shap_mont_mi_z", "shap_tipo_doc_hot", "shap_sin_data", "shap_cos_data",
+    "shap_dias_ultimo", "shap_e_primeiro", "shap_log1p_var_median_3m",
+]
+_TCN_SHAP_COLS: list[str] = [
+    "shap_peak_timestep", "shap_peak_contribution", "shap_mont_mi_z",
+    "shap_tipo_doc_hot", "shap_sin_data", "shap_cos_data",
+    "shap_dias_ultimo", "shap_e_primeiro", "shap_log1p_var_median_3m",
+]
+_ENSEMBLE_MODELS: list[str] = [
+    "isoforest", "lof", "autoencoder", "tcnautoencoder", "ecod", "hbos", "copod",
+    "benfordregression", "kdeadaptive", "eif", "knn", "fastabod", "mcd", "gmm",
+]
+
+
+def _load_model_for_ensemble(
+    path: Path,
+    target_ids: set[str],
+    extra_cols: list[str] | None = None,
+) -> tuple[pd.DataFrame, float]:
+    """Load a model output parquet filtered to *target_ids*.
+
+    Returns ``(filtered_df, max_atipico_degree)``.  The returned DataFrame has
+    an ``_id_key`` column added and is deduplicated on it.  When the file is
+    missing or unreadable, returns ``(empty_df, 1.0)``.
+    """
+    if not path.exists():
+        return pd.DataFrame(), 1.0
+    try:
+        df = pd.read_parquet(path, engine="pyarrow")
+    except Exception:
+        return pd.DataFrame(), 1.0
+
+    max_deg = 1.0
+    if "atipico_degree" in df.columns:
+        raw_max = float(df["atipico_degree"].abs().max())
+        if raw_max > 0:
+            max_deg = raw_max
+
+    want = ["id"]
+    for c in (["atipico", "atipico_degree"] + (extra_cols or [])):
+        if c in df.columns and c not in want:
+            want.append(c)
+
+    df = df[want].copy()
+    df["_id_key"] = df["id"].apply(_canonical_doc_number)
+    df = df[df["_id_key"].isin(target_ids)].drop_duplicates(subset=["_id_key"]).copy()
+    return df, max_deg
+
+
 def _load_analysis_from_score_panel(panel_score_path: Path, input_df: pd.DataFrame) -> pd.DataFrame:
+    """Build analysis_df from painel_score + all model output parquets.
+
+    Assembles on-the-fly the same dataset that ``analise_[period].parquet``
+    provides, using only the artifacts already present in ``output/`` and
+    ``input/processed/``.  Falls back gracefully when individual model files
+    are absent.
+    """
     if not panel_score_path.exists():
         raise FileNotFoundError(
             f"Parquet de analise nao encontrado e painel_score tambem ausente: {panel_score_path}"
         )
-    cols_needed = ["id", "emp", "data_lancto", "no_doc", "no_conta_5d", "area_depto", "mont_mi"]
-    score_df = pd.read_parquet(panel_score_path, engine="pyarrow", columns=cols_needed)
+
+    # -- 1. Load painel_score filtered to keys from the input CSV -------------------------
+    _BASE_COLS = [
+        "id", "emp", "data_lancto", "no_doc", "no_conta_5d", "mont_mi",
+        "tipo_doc", "tipo_doc_hot", "area_depto", "dias_ultimo", "e_primeiro",
+    ]
+    score_df = pd.read_parquet(panel_score_path, engine="pyarrow", columns=_BASE_COLS)
     score_df["emp_key"] = _norm_emp(score_df["emp"])
     score_df["no_doc_key"] = _norm_no_doc(score_df["no_doc"])
     score_df["data_lancto_key"] = _norm_date_any(score_df["data_lancto"])
     score_df = score_df.dropna(subset=["data_lancto_key"]).copy()
+
     keys = input_df[["emp_key", "no_doc_key", "data_lancto_key"]].drop_duplicates()
-    return score_df.merge(keys, on=["emp_key", "no_doc_key", "data_lancto_key"], how="inner")
+    out = score_df.merge(keys, on=["emp_key", "no_doc_key", "data_lancto_key"], how="inner").copy()
+    if out.empty:
+        return out
+
+    out["_id_key"] = out["id"].apply(_canonical_doc_number)
+    target_ids: set[str] = set(out["_id_key"])
+
+    # -- 2. IQR: upper_bound, lower_bound, avg, median, signal, atipico_iqr ---------------
+    iqr_df, _ = _load_model_for_ensemble(
+        OUTPUT_DIR / "iqr.parquet", target_ids,
+        extra_cols=["upper_bound", "lower_bound", "avg", "median"],
+    )
+    if not iqr_df.empty:
+        iqr_df = iqr_df.rename(columns={"atipico": "atipico_iqr"})
+        iqr_df["signal"] = iqr_df["atipico_iqr"]
+        iqr_merge = [c for c in ["_id_key", "upper_bound", "lower_bound", "avg", "median", "signal", "atipico_iqr"] if c in iqr_df.columns]
+        out = out.merge(iqr_df[iqr_merge], on="_id_key", how="left")
+    else:
+        for c in ["upper_bound", "lower_bound", "avg", "median"]:
+            out[c] = None
+        out["signal"] = 0
+        out["atipico_iqr"] = 0
+    out["atipico_iqr"] = pd.to_numeric(out["atipico_iqr"], errors="coerce").fillna(0).astype("int8")
+    out["signal"] = pd.to_numeric(out["signal"], errors="coerce").fillna(0).astype("int8")
+    out["atipico_degree_iqr"] = 0.0
+    out["atipico_degree_iqr_pct"] = 0.0
+
+    # -- 3. All other models: atipico flag, degree, and SHAP where available --------------
+    for model in _ENSEMBLE_MODELS:
+        extra: list[str] = (
+            _AE_SHAP_COLS if model == "autoencoder"
+            else (_TCN_SHAP_COLS if model == "tcnautoencoder" else [])
+        )
+        m_df, max_deg = _load_model_for_ensemble(OUTPUT_DIR / f"{model}.parquet", target_ids, extra)
+
+        atipico_col = f"atipico_{model}"
+        degree_col = f"atipico_degree_{model}"
+        pct_col = f"atipico_degree_{model}_pct"
+
+        if not m_df.empty:
+            rename_map: dict[str, str] = {}
+            if "atipico" in m_df.columns:
+                rename_map["atipico"] = atipico_col
+            if "atipico_degree" in m_df.columns:
+                rename_map["atipico_degree"] = degree_col
+            # TCN SHAP: rename shap_X → shap_tcn_X
+            if model == "tcnautoencoder":
+                for c in _TCN_SHAP_COLS:
+                    if c in m_df.columns:
+                        rename_map[c] = "shap_tcn_" + c[5:]
+            m_df = m_df.rename(columns=rename_map)
+            if degree_col in m_df.columns:
+                m_df[pct_col] = (m_df[degree_col].abs() / max_deg).clip(0, 1)
+
+            keep = ["_id_key"]
+            for c in [atipico_col, degree_col, pct_col]:
+                if c in m_df.columns:
+                    keep.append(c)
+            if model == "autoencoder":
+                keep += [c for c in _AE_SHAP_COLS if c in m_df.columns]
+            elif model == "tcnautoencoder":
+                keep += [f"shap_tcn_{c[5:]}" for c in _TCN_SHAP_COLS if f"shap_tcn_{c[5:]}" in m_df.columns]
+            out = out.merge(m_df[keep], on="_id_key", how="left")
+
+        # Ensure columns exist and nulls are filled
+        if atipico_col not in out.columns:
+            out[atipico_col] = 0
+        if degree_col not in out.columns:
+            out[degree_col] = 0.0
+        if pct_col not in out.columns:
+            out[pct_col] = 0.0
+        out[atipico_col] = pd.to_numeric(out[atipico_col], errors="coerce").fillna(0).astype("int8")
+        out[degree_col] = pd.to_numeric(out[degree_col], errors="coerce").fillna(0.0)
+        out[pct_col] = pd.to_numeric(out[pct_col], errors="coerce").fillna(0.0)
+
+    out = out.drop(columns=["_id_key"])
+    return out
 
 
 def _load_analysis_parquet(parquet_path: Path) -> pd.DataFrame:
