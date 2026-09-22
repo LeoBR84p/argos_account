@@ -19,12 +19,11 @@ if str(SRC) not in sys.path:
 sys.modules.setdefault("shap", MagicMock())
 from models import _tcnautoencoder as tcn
 class TestTcnAutoencoder(unittest.TestCase):
-    def test_normalize_category(self):
-        """Verifica mapeamento de categoria nula e vazia para AUTO/OOV no TCN."""
-        self.assertEqual(tcn._normalize_category(None, True), "AUTO")
-        self.assertEqual(tcn._normalize_category(None, False), "OOV")
-        self.assertEqual(tcn._normalize_category(" ", True), "AUTO")
-        self.assertEqual(tcn._normalize_category(" AB ", False), "AB")
+    def test_normalize_series(self):
+        """Verifica mapeamento vetorizado de categoria nula e vazia para AUTO/OOV no TCN."""
+        s = pd.Series([None, " ", " AB ", np.nan])
+        self.assertEqual(tcn._normalize_series(s, True).tolist(), ["AUTO", "AUTO", "AB", "AUTO"])
+        self.assertEqual(tcn._normalize_series(s, False).tolist(), ["OOV", "OOV", "AB", "OOV"])
 
     def test_to_float32_feature(self):
         """Verifica limpeza de NaN e infinitos em vetor float32 no TCN."""
@@ -207,6 +206,7 @@ class TestTcnAutoencoder(unittest.TestCase):
         @dataclass(frozen=True)
         class FakeCfg:
             sequence_length: int = 12
+            standardize_features: bool = True
 
         with tempfile.TemporaryDirectory() as tmpdir:
             tp = Path(tmpdir)
@@ -228,6 +228,14 @@ class TestTcnAutoencoder(unittest.TestCase):
                 cfg2 = FakeCfg(sequence_length=24)
                 fp3 = tcn._compute_data_fingerprint(cfg2)
                 self.assertNotEqual(fp1, fp3, "fingerprint deve mudar com sequence_length diferente")
+
+                cfg3 = FakeCfg(sequence_length=12, standardize_features=False)
+                fp4 = tcn._compute_data_fingerprint(cfg3)
+                self.assertNotEqual(fp1, fp4, "fingerprint deve mudar com standardize_features diferente")
+
+                with patch.object(tcn, "FEATURE_ABS_CLIP", 12345.0):
+                    fp5 = tcn._compute_data_fingerprint(cfg)
+                self.assertNotEqual(fp1, fp5, "fingerprint deve mudar com FEATURE_ABS_CLIP diferente")
 
     def test_save_and_load_preproc_cache_roundtrip(self):
         """Verifica round-trip completo do cache de preprocessamento."""
@@ -757,6 +765,10 @@ class TestTcnAutoencoder(unittest.TestCase):
             "global_median": 9.75,
             "reference_base_column": "mont_mi_w",
             "training_period": {"start": "2024-01-01T00:00:00", "end": "2025-12-31T00:00:00"},
+            "feature_mean": np.array([1.5, -2.0], dtype=np.float32),
+            "feature_std": np.array([2.0, 1.0], dtype=np.float32),
+            "standardize_features": True,
+            "scalar_source_columns": {"train": "mont_mi_wz", "test": "mont_mi_wz", "score": "mont_mi_z"},
         }
         with tempfile.TemporaryDirectory() as tmpdir:
             tmp = Path(tmpdir)
@@ -776,10 +788,20 @@ class TestTcnAutoencoder(unittest.TestCase):
                     training_meta=training_meta,
                     shap_background=background,
                 )
+                with self.assertRaises(ValueError):
+                    tcn._persist_model(model=model, feature_names=["f1", "f2"], threshold=float("inf"), cfg=tcn.TCN_AUTOENCODER_CONFIG, train_history={})
             payload = tcn.torch.load(model_path, map_location="cpu", weights_only=False)
             meta = json.loads(meta_path.read_text(encoding="utf-8"))
 
-        self.assertEqual(payload["score_only_schema_version"], 1)
+        self.assertEqual(payload["score_only_schema_version"], tcn.SCORE_ONLY_SCHEMA_VERSION)
+        self.assertGreaterEqual(payload["score_only_schema_version"], 2)
+        assert_array_almost_equal(payload["feature_mean"], np.array([1.5, -2.0], dtype=np.float32), decimal=6)
+        assert_array_almost_equal(payload["feature_std"], np.array([2.0, 1.0], dtype=np.float32), decimal=6)
+        self.assertTrue(payload["standardize_features"])
+        self.assertEqual(payload["scalar_source_columns"]["score"], "mont_mi_z")
+        self.assertEqual(meta["feature_mean"], [1.5, -2.0])
+        self.assertEqual(meta["feature_std"], [2.0, 1.0])
+        self.assertEqual(meta["scalar_source_columns"]["train"], "mont_mi_wz")
         self.assertAlmostEqual(payload["global_avg"], 12.5)
         self.assertAlmostEqual(payload["global_median"], 9.75)
         self.assertEqual(payload["reference_base_column"], "mont_mi_w")
@@ -788,7 +810,7 @@ class TestTcnAutoencoder(unittest.TestCase):
         self.assertEqual(payload["shap_background"].shape, (3, 3, model.input_dim))
         self.assertEqual(payload["shap_background"].dtype, np.float32)
 
-        self.assertEqual(meta["score_only_schema_version"], 1)
+        self.assertEqual(meta["score_only_schema_version"], tcn.SCORE_ONLY_SCHEMA_VERSION)
         self.assertAlmostEqual(meta["global_avg"], 12.5)
         self.assertAlmostEqual(meta["global_median"], 9.75)
         self.assertEqual(meta["reference_base_column"], "mont_mi_w")
@@ -809,7 +831,7 @@ class TestTcnAutoencoder(unittest.TestCase):
             for p in (model_path, iqr_path, score_path, acc_path, unit_path):
                 p.write_bytes(b"x")
             meta_path.write_text(
-                json.dumps({"model_type": "TcnAutoencoder", "threshold": 0.5, "global_avg": 1.0, "global_median": 1.0}),
+                json.dumps({"model_type": "TcnAutoencoder", "threshold": 0.5, "global_avg": 1.0, "global_median": 1.0, "feature_mean": [0.0], "feature_std": [1.0]}),
                 encoding="utf-8",
             )
             with (
@@ -859,6 +881,302 @@ class TestTcnAutoencoder(unittest.TestCase):
             tcn.main()
             train_mock.assert_called_once_with()
             score_mock.assert_not_called()
+
+
+    # ------------------------------------------------------------------
+    # Fase 2: correcoes de codigo, matematica e otimizacao
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _build_sliding_windows_reference(df: pd.DataFrame, sequence_length: int) -> tcn.SlidingWindowSpec:
+        """Implementacao anterior (listas Python via .tolist()) usada como referencia de equivalencia."""
+        import polars as pl
+
+        if len(df) == 0:
+            return tcn.SlidingWindowSpec(
+                sorted_row_idx=np.empty((0,), dtype=np.int64),
+                endpoint_sorted_pos=np.empty((0,), dtype=np.int64),
+                endpoint_row_idx=np.empty((0,), dtype=np.int64),
+                sequence_length=int(sequence_length),
+            )
+        work = pl.DataFrame(
+            {
+                "emp": df["emp"].astype(str).tolist(),
+                "no_conta_5d": df["no_conta_5d"].astype(str).tolist(),
+                "area_depto": df["area_depto"].astype(str).tolist(),
+                "data_lancto": pd.to_datetime(df["data_lancto"], errors="coerce").tolist(),
+                "id": df["id"].astype(str).tolist(),
+                "_row_idx": np.arange(len(df), dtype=np.int64),
+            }
+        )
+        work = work.sort(tcn.GROUP_COLUMNS + ["data_lancto", "id"]).with_row_index("_sorted_pos")
+        work = work.with_columns(pl.int_range(0, pl.len()).over(tcn.GROUP_COLUMNS).alias("_pos_in_group"))
+        endpoints = work.filter(pl.col("_pos_in_group") >= (sequence_length - 1)).select(["_sorted_pos", "_row_idx"])
+        if endpoints.height == 0:
+            return tcn.SlidingWindowSpec(
+                sorted_row_idx=work["_row_idx"].to_numpy().astype(np.int64, copy=False),
+                endpoint_sorted_pos=np.empty((0,), dtype=np.int64),
+                endpoint_row_idx=np.empty((0,), dtype=np.int64),
+                sequence_length=int(sequence_length),
+            )
+        return tcn.SlidingWindowSpec(
+            sorted_row_idx=work["_row_idx"].to_numpy().astype(np.int64, copy=False),
+            endpoint_sorted_pos=endpoints["_sorted_pos"].to_numpy().astype(np.int64, copy=False),
+            endpoint_row_idx=endpoints["_row_idx"].to_numpy().astype(np.int64, copy=False),
+            sequence_length=int(sequence_length),
+        )
+
+    def test_build_sliding_windows_matches_previous_implementation(self):
+        """Verifica que a versao sem .tolist() produz exatamente as mesmas janelas da implementacao anterior."""
+        rng = np.random.default_rng(11)
+        n = 400
+        df = pd.DataFrame(
+            {
+                "id": [str(1000 + i) for i in range(n)],
+                "emp": pd.Categorical(rng.choice(["E1", "E2"], size=n)),
+                "no_conta_5d": pd.Categorical(rng.choice(["11001", "21002", "31003"], size=n)),
+                "area_depto": rng.choice(["ADM", "FIN", "AUTO"], size=n),
+                "data_lancto": pd.to_datetime("2024-01-01") + pd.to_timedelta(rng.integers(0, 60, size=n), unit="D"),
+            }
+        )
+        # Duplicatas de data e NaN na chave de grupo (vira "nan", como antes) para cobrir a ordenacao.
+        df.loc[[3, 7], "area_depto"] = np.nan
+        df = df.sample(frac=1.0, random_state=3).reset_index(drop=True)
+
+        for seq in (3, 24):
+            expected = self._build_sliding_windows_reference(df, seq)
+            actual = tcn._build_sliding_windows(df, seq)
+            assert_array_almost_equal(actual.sorted_row_idx, expected.sorted_row_idx, decimal=0)
+            assert_array_almost_equal(actual.endpoint_sorted_pos, expected.endpoint_sorted_pos, decimal=0)
+            assert_array_almost_equal(actual.endpoint_row_idx, expected.endpoint_row_idx, decimal=0)
+            self.assertEqual(actual.sequence_length, expected.sequence_length)
+
+        # A implementacao anterior falhava com NaT (lista Python de Timestamps/NaT); a nova aceita (NaT -> null).
+        df_nat = df.copy()
+        df_nat.loc[[5, 9], "data_lancto"] = pd.NaT
+        spec_nat = tcn._build_sliding_windows(df_nat, 3)
+        self.assertEqual(len(spec_nat.sorted_row_idx), len(df_nat))
+        self.assertEqual(len(spec_nat.endpoint_sorted_pos), len(spec_nat.endpoint_row_idx))
+        self.assertGreater(spec_nat.count, 0)
+
+    def test_feature_standardization_fit_and_apply(self):
+        """Verifica media/desvio por feature (ddof=0, desvio 0 -> 1), identidade quando desabilitado e aplicacao in place."""
+        m = np.array([[1.0, 5.0, 2.0], [3.0, 5.0, 4.0], [5.0, 5.0, 6.0]], dtype=np.float32)
+        mean, std = tcn._fit_feature_standardization(m, True)
+        assert_array_almost_equal(mean, np.array([3.0, 5.0, 4.0], dtype=np.float32), decimal=5)
+        assert_array_almost_equal(std, np.array([np.sqrt(8.0 / 3.0), 1.0, np.sqrt(8.0 / 3.0)], dtype=np.float32), decimal=5)
+        self.assertEqual(mean.dtype, np.float32)
+
+        mean_off, std_off = tcn._fit_feature_standardization(m, False)
+        assert_array_almost_equal(mean_off, np.zeros(3, dtype=np.float32), decimal=6)
+        assert_array_almost_equal(std_off, np.ones(3, dtype=np.float32), decimal=6)
+
+        out = tcn._standardize_matrix(m.copy(), mean, std)
+        assert_array_almost_equal(out.mean(axis=0), np.zeros(3), decimal=5)
+        assert_array_almost_equal(out[:, 1], np.zeros(3), decimal=6)
+        self.assertEqual(out.dtype, np.float32)
+        with self.assertRaises(ValueError):
+            tcn._standardize_matrix(m.copy(), mean[:2], std[:2])
+
+    def test_prepare_scalar_matrix_prefers_winsorized_column(self):
+        """Verifica que mont_mi_wz e usada quando existe (senao mont_mi_z) e que a coluna fonte e reportada."""
+        base = {
+            "tipo_doc_hot": [1, 0],
+            "sin_data": [0.1, 0.2],
+            "cos_data": [0.3, 0.4],
+            "dias_ultimo": [1, 2],
+            "e_primeiro": [1, 0],
+            "log1p_var_median_3m": [0.5, 0.6],
+        }
+        both = pd.DataFrame({**base, "mont_mi_z": [100.0, 200.0], "mont_mi_wz": [1.0, 2.0]})
+        only_z = pd.DataFrame({**base, "mont_mi_z": [100.0, 200.0]})
+        self.assertEqual(tcn._scalar_source_column(both), "mont_mi_wz")
+        self.assertEqual(tcn._scalar_source_column(only_z), "mont_mi_z")
+        assert_array_almost_equal(tcn._prepare_scalar_matrix(both)[0][:, 0], np.array([1.0, 2.0], dtype=np.float32), decimal=5)
+        assert_array_almost_equal(tcn._prepare_scalar_matrix(only_z)[0][:, 0], np.array([100.0, 200.0], dtype=np.float32), decimal=5)
+
+    def test_count_short_groups_ignores_unobserved_categories(self):
+        """Verifica contagem de grupos observados (sem produto cartesiano de categorias) e de grupos curtos."""
+        df = pd.DataFrame(
+            {
+                "emp": pd.Categorical(["E1", "E1", "E1", "E2"], categories=["E1", "E2", "E3"]),
+                "no_conta_5d": pd.Categorical(["11111", "11111", "11111", "22222"], categories=["11111", "22222", "33333"]),
+                "area_depto": pd.Categorical(["A", "A", "A", "B"], categories=["A", "B", "C"]),
+            }
+        )
+        total, excluded = tcn._count_short_groups(df, 3)
+        self.assertEqual(total, 2)
+        self.assertEqual(excluded, 1)
+        self.assertEqual(tcn._count_short_groups(df.iloc[0:0], 3), (0, 0))
+
+    def test_validate_required_columns_requires_all_scalar_features(self):
+        """Verifica que a validacao exige as 7 features escalares e as colunas de montante."""
+        cols = ["id", "emp", "no_doc", "tipo_doc", "no_conta_5d", "area_depto", "data_lancto",
+                "tipo_doc_hot", "sin_data", "cos_data", "dias_ultimo", "e_primeiro", "log1p_var_median_3m", "mont_mi_z", "mont_mi"]
+        ok = pd.DataFrame({c: [1] for c in cols})
+        tcn._validate_required_columns(ok, "ok")
+        with self.assertRaises(KeyError):
+            tcn._validate_required_columns(ok.drop(columns=["sin_data"]), "x")
+        with self.assertRaises(KeyError):
+            tcn._validate_required_columns(ok.drop(columns=["mont_mi"]), "x")
+        with self.assertRaises(KeyError):
+            tcn._validate_required_columns(ok.drop(columns=["mont_mi_z"]), "x")
+
+    def test_tcn_autoencoder_kernel_size_padding_and_shape_check(self):
+        """Verifica padding derivado de kernel_size (k=5 preserva formas), kernel par rejeitado e encoder_time_steps."""
+        model = tcn.TcnAutoencoder(
+            scalar_dim=2, account_vocab_size=3, unit_vocab_size=3, sequence_length=24,
+            bottleneck_channels=4, bottleneck_time=5, kernel_size=5, dropout=0.0,
+        )
+        self.assertEqual(model.encoder_time_steps, 4)
+        x = tcn.torch.zeros((2, 24, model.input_dim))
+        self.assertEqual(tuple(model.forward_dense(x).shape), (2, 24, 2))
+        with self.assertRaises(ValueError):
+            tcn.TcnAutoencoder(
+                scalar_dim=2, account_vocab_size=3, unit_vocab_size=3, sequence_length=24,
+                bottleneck_channels=4, bottleneck_time=5, kernel_size=4, dropout=0.0,
+            )
+
+    def test_tcn_autoencoder_init_does_not_consume_rng(self):
+        """Verifica que a checagem de forma no __init__ nao altera o estado do RNG do torch (reprodutibilidade do treino)."""
+        tcn.torch.manual_seed(5)
+        tcn.TcnAutoencoder(scalar_dim=2, account_vocab_size=3, unit_vocab_size=3, sequence_length=6, bottleneck_channels=2, bottleneck_time=1, kernel_size=3, dropout=0.1)
+        a = tcn.torch.rand(3)
+        tcn.torch.manual_seed(5)
+        tcn.TcnAutoencoder(scalar_dim=2, account_vocab_size=3, unit_vocab_size=3, sequence_length=6, bottleneck_channels=2, bottleneck_time=1, kernel_size=3, dropout=0.1)
+        b = tcn.torch.rand(3)
+        self.assertTrue(tcn.torch.equal(a, b))
+
+    def test_select_validation_subset_is_fixed_and_bounded(self):
+        """Verifica subconjunto fixo de validacao (mesma seed -> mesmos indices) e retorno do dataset completo quando nao se aplica."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            scalar = np.arange(40, dtype=np.float32).reshape(20, 2)
+            idx = np.arange(20, dtype=np.int64)
+            np.save(tmp / "scalar.npy", scalar)
+            np.save(tmp / "acc.npy", idx)
+            np.save(tmp / "unit.npy", idx)
+            spec = tcn.SlidingWindowSpec(
+                sorted_row_idx=np.arange(20, dtype=np.int64),
+                endpoint_sorted_pos=np.arange(2, 20, dtype=np.int64),
+                endpoint_row_idx=np.arange(2, 20, dtype=np.int64),
+                sequence_length=3,
+            )
+            ds = tcn.SlidingWindowDataset(
+                tcn.DenseMatrixRef(tmp / "scalar.npy", scalar.shape, "float32"),
+                tcn.IndexVectorRef(tmp / "acc.npy", idx.shape, "int64"),
+                tcn.IndexVectorRef(tmp / "unit.npy", idx.shape, "int64"),
+                spec,
+            )
+            sub1 = tcn._select_validation_subset(ds, 5, seed=7)
+            sub2 = tcn._select_validation_subset(ds, 5, seed=7)
+            self.assertEqual(len(sub1), 5)
+            assert_array_almost_equal(sub1.endpoint_sorted_pos, sub2.endpoint_sorted_pos, decimal=0)
+            self.assertTrue(set(sub1.endpoint_sorted_pos.tolist()) <= set(ds.endpoint_sorted_pos.tolist()))
+            self.assertIs(tcn._select_validation_subset(ds, 0, seed=7), ds)
+            self.assertIs(tcn._select_validation_subset(ds, 18, seed=7), ds)
+            self.assertIs(tcn._select_validation_subset(ds, 500, seed=7), ds)
+            s_np, _, _ = sub1.materialize_by_indices(np.array([0], dtype=np.int64))
+            self.assertEqual(s_np.shape, (1, 3, 2))
+            for d in (ds, sub1, sub2):
+                d._scalar_matrix_cache = None
+                d._account_idx_cache = None
+                d._unit_idx_cache = None
+
+    def test_prompt_checkpoint_resume_non_interactive_env(self):
+        """Verifica CONTABIL_TCN_RESUME sem TTY e CONTABIL_NONINTERACTIVE=1 com TTY (sem chamar input())."""
+        import os
+
+        payload = self._checkpoint_payload(epoch=2, lr=1e-3)
+
+        def _no_input(*args, **kwargs):
+            raise AssertionError("input() nao deve ser chamado em modo nao interativo")
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            chkpt_path = self._make_checkpoint_path(tmpdir)
+            with (
+                patch.object(tcn, "CHECKPOINT_PATH", chkpt_path),
+                patch.object(tcn.torch, "load", return_value=payload),
+                patch("builtins.input", _no_input),
+                patch("sys.stdin") as mock_stdin,
+            ):
+                mock_stdin.isatty.return_value = False
+                with patch.dict(os.environ, {"CONTABIL_TCN_RESUME": "0"}, clear=False):
+                    self.assertFalse(tcn._prompt_checkpoint_resume())
+                with patch.dict(os.environ, {"CONTABIL_TCN_RESUME": "1"}, clear=False):
+                    self.assertTrue(tcn._prompt_checkpoint_resume())
+
+                mock_stdin.isatty.return_value = True
+                with patch.dict(os.environ, {"CONTABIL_NONINTERACTIVE": "1", "CONTABIL_TCN_RESUME": "0"}, clear=False):
+                    self.assertFalse(tcn._prompt_checkpoint_resume())
+                with patch.dict(os.environ, {"CONTABIL_NONINTERACTIVE": "1"}, clear=False):
+                    os.environ.pop("CONTABIL_TCN_RESUME", None)
+                    self.assertTrue(tcn._prompt_checkpoint_resume())
+
+    def test_train_model_recovers_from_corrupt_checkpoint(self):
+        """Verifica que falha ao retomar checkpoint reinicia o modelo (sem pesos parciais) e continua o treino."""
+
+        class _TinyDataset:
+            def __len__(self):
+                return 2
+
+            def __getitem__(self, idx):
+                return idx
+
+            def collate_endpoints(self, batch_endpoints):
+                b = len(batch_endpoints)
+                return (
+                    tcn.torch.ones((b, 3, 2), dtype=tcn.torch.float32),
+                    tcn.torch.zeros((b, 3), dtype=tcn.torch.long),
+                    tcn.torch.zeros((b, 3), dtype=tcn.torch.long),
+                )
+
+        class _IterTqdm:
+            def __init__(self, iterable, *args, **kwargs):
+                self._iterable = iterable
+
+            def __iter__(self):
+                return iter(self._iterable)
+
+            def set_postfix_str(self, text):
+                _ = text
+
+        cfg = replace(
+            tcn.TCN_AUTOENCODER_CONFIG,
+            epochs=1, batch_size=2, train_num_workers=0, batch_progress=False, log_epoch_metrics=False,
+            patience=1, scheduler_patience=1,
+        )
+        model = tcn.TcnAutoencoder(scalar_dim=2, account_vocab_size=3, unit_vocab_size=3, sequence_length=3, bottleneck_channels=2, bottleneck_time=1, kernel_size=3, dropout=0.0)
+        initial_state = {k: v.clone() for k, v in model.state_dict().items()}
+        other = tcn.TcnAutoencoder(scalar_dim=2, account_vocab_size=3, unit_vocab_size=3, sequence_length=3, bottleneck_channels=2, bottleneck_time=1, kernel_size=3, dropout=0.0)
+        # optimizer_state_dict invalido: load_state_dict do modelo funciona, o do otimizador falha depois.
+        corrupt_payload = {"epoch": 0, "model_state_dict": other.state_dict(), "optimizer_state_dict": {"state": {}, "param_groups": []}}
+
+        restored: dict = {}
+
+        def _fake_build(*args, **kwargs):
+            _ = args, kwargs
+            restored["state"] = {k: v.clone() for k, v in model.state_dict().items()}
+            raise RuntimeError("otimizador invalido")
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            ckpt = Path(tmpdir) / "checkpoint.pt"
+            ckpt.touch()
+            with (
+                patch("models._tcnautoencoder.CHECKPOINT_PATH", ckpt),
+                patch("models._tcnautoencoder.tqdm", lambda it, *a, **k: _IterTqdm(it)),
+                patch("models._tcnautoencoder.torch.load", return_value=corrupt_payload),
+                patch("models._tcnautoencoder.log_execution_event"),
+                patch.object(tcn.AdamW, "load_state_dict", _fake_build),
+            ):
+                history = tcn._train_model(model, cast(Any, _TinyDataset()), cast(Any, _TinyDataset()), cfg, tcn.torch.device("cpu"), logger=MagicMock(), total_steps=13, resume_from_checkpoint=True)
+
+        # No momento da falha os pesos eram os do checkpoint (parciais); apos a recuperacao o treino
+        # partiu do estado inicial (1 epoca a partir de initial_state, nao de other).
+        self.assertEqual(history["epochs_ran"], 1)
+        self.assertFalse(all(tcn.torch.equal(restored["state"][k], initial_state[k]) for k in initial_state))
+        self.assertEqual(history["nonfinite_train_batches"], 0)
+        self.assertIn("val_subset_windows", history)
 
 
 if __name__ == "__main__":
