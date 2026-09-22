@@ -8,6 +8,7 @@ import json
 import os
 import random
 import sys
+import traceback
 
 _THIS = Path(__file__).resolve()
 SRC_DIR = _THIS.parents[1]
@@ -59,7 +60,12 @@ MODEL_META_PATH = AUTOENCODER_META_PATH
 OUTPUT_CSV_PATH = AUTOENCODER_OUTPUT_CSV_PATH
 OUTPUT_PARQUET_PATH = AUTOENCODER_OUTPUT_PARQUET_PATH
 CHECKPOINT_PATH = MODEL_PATH.with_name(f"{MODEL_PATH.stem}_checkpoint.pt")
-SCORE_ONLY_SCHEMA_VERSION = 1
+# Schema 2: alem das chaves do schema 1, o artefato carrega feature_mean/feature_std (padronizacao por feature).
+SCORE_ONLY_SCHEMA_VERSION = 2
+SHAP_SCOPE_NOTE = (
+    "shap_* cobrem apenas as 7 features escalares, no espaco padronizado (feature_mean/feature_std); "
+    "as contribuicoes dos embeddings de conta/area sao omitidas, logo os valores nao sao aditivos por construcao."
+)
 
 SCALAR_FEATURES = [
     "mont_mi_z",
@@ -148,11 +154,11 @@ class Autoencoder(nn.Module):
         unit_vec = self.unit_embedding(unit_idx)
         return torch.cat([scalar_x, account_vec, unit_vec], dim=1)
 
-    def forward(self, scalar_x: torch.Tensor, account_idx: torch.Tensor, unit_idx: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    def forward(self, scalar_x: torch.Tensor, account_idx: torch.Tensor, unit_idx: torch.Tensor) -> torch.Tensor:
+        # Devolve apenas a reconstrucao; o alvo (entrada limpa) e responsabilidade de quem chama.
         x_full = self.compose_input(scalar_x, account_idx, unit_idx)
         z = self.encoder(x_full)
-        recon = self.decoder(z)
-        return recon, scalar_x
+        return self.decoder(z)
 
     def forward_dense(self, x_full: torch.Tensor) -> torch.Tensor:
         z = self.encoder(x_full)
@@ -180,6 +186,7 @@ def main(score_only: bool = False) -> None:
 def train_pipeline() -> None:
     cfg = AUTOENCODER_CONFIG
     _seed_everything(cfg.random_state)
+    thread_info = _configure_torch_threads(cfg)
     device = torch.device(cfg.device)
     logger = get_general_logger(__file__)
     drift_logger = get_drift_logger()
@@ -226,7 +233,18 @@ def train_pipeline() -> None:
         x_train_scalar, scalar_feature_names = _prepare_scalar_matrix(train_df)
         x_test_scalar, _ = _prepare_scalar_matrix(test_df)
         x_score_scalar, _ = _prepare_scalar_matrix(score_df)
-        _log_step(5, "montar matriz de features", step_start, f"features={len(scalar_feature_names)}")
+        # Padronizacao por feature (media/desvio do treino, apos fill/clip), aplicada a train/test/score
+        # e persistida no .pt para o modo score-only.
+        feature_mean, feature_std = _fit_feature_scaler(x_train_scalar, cfg.standardize_features)
+        x_train_scalar = _apply_feature_scaler(x_train_scalar, feature_mean, feature_std)
+        x_test_scalar = _apply_feature_scaler(x_test_scalar, feature_mean, feature_std)
+        x_score_scalar = _apply_feature_scaler(x_score_scalar, feature_mean, feature_std)
+        _log_step(
+            5,
+            "montar matriz de features",
+            step_start,
+            f"features={len(scalar_feature_names)}; standardize_features={bool(cfg.standardize_features)}",
+        )
         pbar.set_postfix_str(f"scalar_features={len(scalar_feature_names):,}")
         pbar.update(1)
 
@@ -238,6 +256,12 @@ def train_pipeline() -> None:
         train_unit_idx = _map_category_to_index(train_df["area_depto"], unit_vocab, fill_auto=True)
         test_unit_idx = _map_category_to_index(test_df["area_depto"], unit_vocab, fill_auto=True)
         score_unit_idx = _map_category_to_index(score_df["area_depto"], unit_vocab, fill_auto=True)
+        # Estatisticas de referencia calculadas aqui para liberar os paineis de treino/teste antes do treino.
+        global_avg, global_median = _build_global_reference_stats(train_df)
+        reference_base_column = "mont_mi_w" if "mont_mi_w" in train_df.columns else "mont_mi"
+        training_period = _build_training_period(train_df)
+        train_rows, test_rows = len(train_df), len(test_df)
+        del train_df, test_df
         _log_step(6, "mapear categorias para indices", step_start, "mapeamento_ok")
         pbar.update(1)
 
@@ -252,7 +276,13 @@ def train_pipeline() -> None:
         ).to(device)
 
         warm_start_info = _maybe_warm_start(model, MODEL_PATH, cfg.strict_warm_start, cfg.warm_start, device)
-        _log_step(7, "inicializar modelo", step_start, f"warm_start={warm_start_info['warm_start_used']}")
+        _log_step(
+            7,
+            "inicializar modelo",
+            step_start,
+            f"warm_start={warm_start_info['warm_start_used']}; torch_threads={thread_info['num_threads']}; "
+            f"train_rows={train_rows}; test_rows={test_rows}",
+        )
         pbar.set_postfix_str(f"warm_start_used={warm_start_info['warm_start_used']}")
         pbar.update(1)
 
@@ -276,7 +306,9 @@ def train_pipeline() -> None:
             (
                 f"epochs_ran={train_history['epochs_ran']}; "
                 f"best_epoch={train_history['best_epoch']}; "
-                f"best_val_loss={train_history['best_val_loss']:.6f}"
+                f"best_val_loss={train_history['best_val_loss']:.6f}; "
+                f"nonfinite_train_batches={train_history.get('nonfinite_train_batches', 0)}; "
+                f"nonfinite_val_batches={train_history.get('nonfinite_val_batches', 0)}"
             ),
         )
         pbar.update(1)
@@ -343,8 +375,6 @@ def train_pipeline() -> None:
         result_df["atipico_degree"] = score_errors[anomaly_mask]
 
         dict_pair_df, dict_1d_df = _load_iqr_dictionary(DICT_IQR_PATH)
-        global_avg, global_median = _build_global_reference_stats(train_df)
-        reference_base_column = "mont_mi_w" if "mont_mi_w" in train_df.columns else "mont_mi"
         result_df = _enrich_with_reference_stats(result_df, dict_pair_df, dict_1d_df, global_avg, global_median)
         _log_step(11, "enriquecer referencias iqr", step_start, f"registros_saida={len(result_df)}")
         pbar.update(1)
@@ -396,9 +426,13 @@ def train_pipeline() -> None:
             "global_avg": float(global_avg),
             "global_median": float(global_median),
             "reference_base_column": reference_base_column,
-            "training_period": _build_training_period(train_df),
+            "training_period": training_period,
+            "feature_mean": feature_mean,
+            "feature_std": feature_std,
+            "standardize_features": bool(cfg.standardize_features),
             "shap_background": np.asarray(background_np, dtype=np.float32),
             "shap_background_indices": np.asarray(bg_idx, dtype=np.int64),
+            "runtime": {"torch_threads": thread_info, "train_rows": int(train_rows), "test_rows": int(test_rows)},
         }
         _persist_model(model, shap_feature_names, threshold, cfg, train_history, warm_start_info, training_meta=training_meta)
         _save_outputs(result_df)
@@ -418,6 +452,7 @@ def score_pipeline() -> None:
     """Pontua painel_score com o artefato treinado; nao treina nem altera model_artifacts/."""
     cfg = AUTOENCODER_CONFIG
     _seed_everything(cfg.random_state)
+    thread_info = _configure_torch_threads(cfg)
     device = torch.device(cfg.device)
     logger = get_general_logger(__file__)
     drift_logger = get_drift_logger()
@@ -442,12 +477,15 @@ def score_pipeline() -> None:
         payload = torch.load(MODEL_PATH, map_location=device, weights_only=False)
         account_vocab = _load_embedding_vocab(DICT_ACCOUNT_AUTOENCODER_PATH)
         unit_vocab = _load_embedding_vocab(DICT_UNIT_AUTOENCODER_PATH)
-        model, threshold, feature_names = _restore_model_from_payload(payload, account_vocab, unit_vocab, device)
+        model, threshold, feature_names, feature_mean, feature_std = _restore_model_from_payload(payload, account_vocab, unit_vocab, device)
         _log_step(
             1,
             "carregar artefato",
             step_start,
-            f"modelo={MODEL_PATH}; threshold={threshold:.6f}; account_vocab={len(account_vocab)}; unit_vocab={len(unit_vocab)}",
+            (
+                f"modelo={MODEL_PATH}; threshold={threshold:.6f}; account_vocab={len(account_vocab)}; "
+                f"unit_vocab={len(unit_vocab)}; torch_threads={thread_info['num_threads']}"
+            ),
         )
         pbar.set_postfix_str(f"threshold={threshold:.6f}")
         pbar.update(1)
@@ -467,6 +505,7 @@ def score_pipeline() -> None:
                 f"Features do artefato {MODEL_PATH} ({feature_names}) divergem das features atuais "
                 f"({scalar_feature_names}). Reexecute o treino: python src/models/_autoencoder.py"
             )
+        x_score_scalar = _apply_feature_scaler(x_score_scalar, feature_mean, feature_std)
         score_account_idx = _map_category_to_index(score_df["no_conta_5d"], account_vocab, fill_auto=False)
         score_unit_idx = _map_category_to_index(score_df["area_depto"], unit_vocab, fill_auto=True)
         _log_step(3, "montar matriz de features e indices", step_start, f"features={len(scalar_feature_names)}")
@@ -529,14 +568,16 @@ def score_pipeline() -> None:
         shap_feature_names = list(feature_names)
 
         step_start = datetime.now()
-        background_np, background_source = _resolve_shap_background(payload, model, account_vocab, unit_vocab, device)
+        background_np, background_source = _resolve_shap_background(
+            payload, model, account_vocab, unit_vocab, feature_mean, feature_std, device
+        )
         if background_np is None:
             warning = (
-                f"Aviso: artefato {MODEL_PATH} sem shap_background e painel_train ausente em {TRAIN_PATH}; "
-                "explicabilidade SHAP ignorada (colunas shap_* preenchidas com NaN)."
+                f"artefato {MODEL_PATH} sem shap_background e painel_train ausente em {TRAIN_PATH}; "
+                "explicabilidade SHAP ignorada (colunas shap_* preenchidas com NaN)"
             )
-            print(warning)
-            logger.warning(warning)
+            print(f"Aviso: {warning}.")
+            _log_warning(logger, f"score-only 6/{total_steps} - gerar explicabilidade shap", warning)
             for feature_name in shap_feature_names:
                 result_df[f"shap_{feature_name}"] = np.full(len(result_df), np.nan, dtype=np.float32)
         elif anomaly_count > 0:
@@ -581,11 +622,12 @@ def _load_score_only_meta(meta_path: Path) -> dict[str, Any]:
     with open(meta_path, "r", encoding="utf-8-sig") as fp:
         meta = json.load(fp)
     schema_version = int(meta.get("score_only_schema_version", 0) or 0)
-    required = ["global_avg", "global_median", "threshold"]
+    required = ["global_avg", "global_median", "threshold", "feature_mean", "feature_std"]
     missing = [key for key in required if meta.get(key) is None]
     if schema_version < SCORE_ONLY_SCHEMA_VERSION or missing:
         raise RuntimeError(
-            f"Artefato {meta_path} sem suporte a score-only (score_only_schema_version ausente"
+            f"Artefato {meta_path} sem suporte a score-only (score_only_schema_version ausente ou anterior a "
+            f"{SCORE_ONLY_SCHEMA_VERSION}: encontrado {schema_version}"
             f"{'; chaves ausentes: ' + str(missing) if missing else ''}). "
             "Reexecute o treino: python src/models/_autoencoder.py"
         )
@@ -606,7 +648,7 @@ def _restore_model_from_payload(
     account_vocab: dict[str, int],
     unit_vocab: dict[str, int],
     device: torch.device,
-) -> tuple[Autoencoder, float, list[str]]:
+) -> tuple[Autoencoder, float, list[str], np.ndarray, np.ndarray]:
     if not isinstance(payload, dict) or "state_dict" not in payload:
         raise ValueError(f"Artefato {MODEL_PATH} sem state_dict. Reexecute o treino: python src/models/_autoencoder.py")
     state_dict = payload["state_dict"]
@@ -636,7 +678,23 @@ def _restore_model_from_payload(
     model.load_state_dict(state_dict, strict=True)
     model.eval()
     threshold = float(payload["threshold"])
-    return model, threshold, feature_names
+    if not np.isfinite(threshold):
+        raise ValueError(f"threshold nao finito no artefato {MODEL_PATH}: {threshold}. Reexecute o treino: python src/models/_autoencoder.py")
+    if payload.get("feature_mean") is None or payload.get("feature_std") is None:
+        raise RuntimeError(
+            f"Artefato {MODEL_PATH} sem feature_mean/feature_std (padronizacao por feature; score_only_schema_version "
+            f"anterior a {SCORE_ONLY_SCHEMA_VERSION}). Reexecute o treino: python src/models/_autoencoder.py"
+        )
+    feature_mean = np.asarray(payload["feature_mean"], dtype=np.float32).reshape(-1)
+    feature_std = np.asarray(payload["feature_std"], dtype=np.float32).reshape(-1)
+    if feature_mean.shape[0] != scalar_dim or feature_std.shape[0] != scalar_dim:
+        raise ValueError(
+            f"feature_mean/feature_std do artefato {MODEL_PATH} com dimensao {feature_mean.shape[0]}/{feature_std.shape[0]} "
+            f"!= scalar_dim {scalar_dim}. Reexecute o treino: python src/models/_autoencoder.py"
+        )
+    if not (np.isfinite(feature_mean).all() and np.isfinite(feature_std).all() and (feature_std > 0).all()):
+        raise ValueError(f"feature_mean/feature_std invalidos no artefato {MODEL_PATH}. Reexecute o treino: python src/models/_autoencoder.py")
+    return model, threshold, feature_names, feature_mean, feature_std
 
 
 def _resolve_shap_background(
@@ -644,6 +702,8 @@ def _resolve_shap_background(
     model: Autoencoder,
     account_vocab: dict[str, int],
     unit_vocab: dict[str, int],
+    feature_mean: np.ndarray,
+    feature_std: np.ndarray,
     device: torch.device,
 ) -> tuple[np.ndarray | None, str]:
     """Devolve (background, origem). Prioridade: persistido no .pt; senao reconstruido do painel_train; senao None."""
@@ -666,6 +726,7 @@ def _resolve_shap_background(
     _validate_required_columns(train_df, "painel_train")
     train_df = _prepare_reference_keys(train_df)
     x_train_scalar, _ = _prepare_scalar_matrix(train_df)
+    x_train_scalar = _apply_feature_scaler(x_train_scalar, feature_mean, feature_std)
     train_account_idx = _map_category_to_index(train_df["no_conta_5d"], account_vocab, fill_auto=False)
     train_unit_idx = _map_category_to_index(train_df["area_depto"], unit_vocab, fill_auto=True)
     bg_idx = np.random.default_rng(random_state).choice(
@@ -710,6 +771,11 @@ def _validate_required_columns(df: pd.DataFrame, label: str) -> None:
         "no_conta_5d",
         "area_depto",
         "data_lancto",
+        "tipo_doc_hot",
+        "sin_data",
+        "cos_data",
+        "dias_ultimo",
+        "e_primeiro",
         "log1p_var_median_3m",
     ]
     missing = [col for col in required if col not in df.columns]
@@ -718,6 +784,8 @@ def _validate_required_columns(df: pd.DataFrame, label: str) -> None:
 
     if "mont_mi_z" not in df.columns and "mont_mi_wz" not in df.columns:
         raise KeyError(f"Coluna obrigatoria ausente em {label}: esperado 'mont_mi_z' ou 'mont_mi_wz'")
+    if "mont_mi" not in df.columns and "mont_mi_w" not in df.columns:
+        raise KeyError(f"Coluna obrigatoria ausente em {label}: esperado 'mont_mi' ou 'mont_mi_w'")
 
 
 def _normalize_category(value: Any, fill_auto: bool) -> str:
@@ -729,13 +797,22 @@ def _normalize_category(value: Any, fill_auto: bool) -> str:
     return text
 
 
+def _normalize_category_series(series: pd.Series, fill_auto: bool) -> pd.Series:
+    """Versao vetorizada de _normalize_category: NaN/None/vazio -> AUTO ou OOV; demais -> str().strip()."""
+    token = AUTO_TOKEN if fill_auto else OOV_TOKEN
+    text = series.astype("string").str.strip().fillna(token)
+    text = text.mask(text == "", token)
+    return pd.Series(text.to_numpy(dtype=object), index=series.index, name=series.name)
+
+
 def _build_vocabs_from_train(train_df: pd.DataFrame) -> tuple[dict[str, int], dict[str, int]]:
-    account_tokens = train_df["no_conta_5d"].map(lambda x: _normalize_category(x, fill_auto=False)).astype(str)
-    unit_tokens = train_df["area_depto"].map(lambda x: _normalize_category(x, fill_auto=True)).astype(str)
+    account_tokens = _normalize_category_series(train_df["no_conta_5d"], fill_auto=False)
+    unit_tokens = _normalize_category_series(train_df["area_depto"], fill_auto=True)
 
     account_unique = sorted(set(account_tokens.tolist()))
     unit_unique = sorted(set(unit_tokens.tolist()) | {AUTO_TOKEN})
 
+    # OOV sempre no indice 0 (conta/area nao vista ou ausente); AUTO garantido no vocab de area.
     account_vocab = {OOV_TOKEN: 0}
     for idx, token in enumerate(account_unique, start=1):
         if token != OOV_TOKEN:
@@ -750,16 +827,17 @@ def _build_vocabs_from_train(train_df: pd.DataFrame) -> tuple[dict[str, int], di
 
 
 def _map_category_to_index(series: pd.Series, vocab: dict[str, int], fill_auto: bool) -> np.ndarray:
-    normalized = series.map(lambda x: _normalize_category(x, fill_auto=fill_auto)).astype(str)
-    mapped = normalized.map(lambda token: vocab.get(token, vocab[OOV_TOKEN]))
-    return mapped.to_numpy(dtype=np.int64, copy=False)
+    normalized = _normalize_category_series(series, fill_auto=fill_auto)
+    mapped = normalized.map(vocab).fillna(vocab[OOV_TOKEN])
+    return mapped.to_numpy(dtype=np.int64)
 
 
 def _prepare_reference_keys(df: pd.DataFrame) -> pd.DataFrame:
     df = df.copy()
-    df["no_conta_5d"] = df["no_conta_5d"].astype(str)
+    # Conta ausente/vazia vira o token OOV (nunca a string "nan"), coerente com o vocabulario.
+    df["no_conta_5d"] = _normalize_category_series(df["no_conta_5d"], fill_auto=False)
     df["no_conta_1d"] = df["no_conta_5d"].str[0]
-    df["area_depto"] = df["area_depto"].map(lambda x: _normalize_category(x, fill_auto=True))
+    df["area_depto"] = _normalize_category_series(df["area_depto"], fill_auto=True)
     base_col = "mont_mi" if "mont_mi" in df.columns else "mont_mi_w"
     if base_col not in df.columns:
         raise KeyError("Coluna obrigatoria ausente para inferencia de sinal: mont_mi ou mont_mi_w")
@@ -769,9 +847,10 @@ def _prepare_reference_keys(df: pd.DataFrame) -> pd.DataFrame:
 
 
 def _to_float32_feature(series: pd.Series, fill_value: float) -> np.ndarray:
-    values = pd.to_numeric(series, errors="coerce").to_numpy(dtype=np.float64, copy=False)
-    values = np.nan_to_num(values, nan=fill_value, posinf=fill_value, neginf=fill_value)
-    return values.astype(np.float32, copy=False)
+    # Uma unica conversao para float32 (copia propria) e um unico nan_to_num in place.
+    values = pd.to_numeric(series, errors="coerce").to_numpy(dtype=np.float32, na_value=np.nan, copy=True)
+    np.nan_to_num(values, copy=False, nan=fill_value, posinf=fill_value, neginf=fill_value)
+    return values
 
 
 def _prepare_scalar_matrix(df: pd.DataFrame) -> tuple[np.ndarray, list[str]]:
@@ -787,9 +866,73 @@ def _prepare_scalar_matrix(df: pd.DataFrame) -> tuple[np.ndarray, list[str]]:
             _to_float32_feature(df["log1p_var_median_3m"], fill_value=0.0),
         ]
     ).astype(np.float32, copy=False)
-    matrix = np.nan_to_num(matrix, nan=0.0, posinf=0.0, neginf=0.0)
+    # Colunas ja sao finitas (fill em _to_float32_feature); resta apenas o clip in place.
     np.clip(matrix, -FEATURE_ABS_CLIP, FEATURE_ABS_CLIP, out=matrix)
     return matrix, list(SCALAR_FEATURES)
+
+
+def _fit_feature_scaler(x_train: np.ndarray, standardize: bool) -> tuple[np.ndarray, np.ndarray]:
+    """Media e desvio (ddof=0) por feature no treino apos fill/clip; desvio zero ou nao finito -> 1."""
+    n_features = int(x_train.shape[1]) if x_train.ndim == 2 else 0
+    if not standardize or len(x_train) == 0:
+        return np.zeros(n_features, dtype=np.float32), np.ones(n_features, dtype=np.float32)
+    mean = np.asarray(x_train, dtype=np.float64).mean(axis=0)
+    std = np.asarray(x_train, dtype=np.float64).std(axis=0, ddof=0)
+    std = np.where(np.isfinite(std) & (std > 0.0), std, 1.0)
+    mean = np.where(np.isfinite(mean), mean, 0.0)
+    return mean.astype(np.float32), std.astype(np.float32)
+
+
+def _apply_feature_scaler(matrix: np.ndarray, feature_mean: np.ndarray, feature_std: np.ndarray) -> np.ndarray:
+    """Aplica (x - mean) / std in place (float32) e devolve a propria matriz."""
+    if matrix.size == 0:
+        return matrix
+    mean = np.asarray(feature_mean, dtype=np.float32).reshape(1, -1)
+    std = np.asarray(feature_std, dtype=np.float32).reshape(1, -1)
+    np.subtract(matrix, mean, out=matrix)
+    np.divide(matrix, std, out=matrix)
+    return matrix
+
+
+def _configure_torch_threads(cfg: Any) -> dict[str, int]:
+    """Limita threads intra-op ao config e interop a 1 (idempotente dentro do mesmo processo)."""
+    num_threads = max(1, int(getattr(cfg, "torch_num_threads", 1) or 1))
+    torch.set_num_threads(num_threads)
+    try:
+        torch.set_num_interop_threads(1)
+    except RuntimeError:
+        # Ja definido antes neste processo (ou trabalho paralelo ja iniciado): mantem o valor vigente.
+        pass
+    return {"num_threads": int(torch.get_num_threads()), "num_interop_threads": int(torch.get_num_interop_threads())}
+
+
+def _log_warning(logger: Any, process_step: str, message: str, detail: str | None = None) -> None:
+    """Aviso estruturado no pipeline_log.jsonl (o handler grava a mensagem crua; nunca usar logger.warning direto)."""
+    now = datetime.now()
+    result = f"aviso: {message}"
+    if detail:
+        result = f"{result}; detalhe: {detail.strip()}"
+    log_execution_event(
+        logger,
+        executed_file=__file__,
+        process_step=process_step,
+        start_time=now,
+        end_time=now,
+        result=result,
+    )
+
+
+def _build_fixed_noise(n_rows: int, n_features: int, fraction: float, noise_std: float, seed: int) -> torch.Tensor:
+    """Ruido fixo por amostra (noise_resample_each_epoch=False): gerado uma vez com seed, zero fora das linhas sorteadas."""
+    noise = torch.zeros((n_rows, n_features), dtype=torch.float32)
+    if fraction <= 0.0 or noise_std <= 0.0 or n_rows == 0:
+        return noise
+    generator = torch.Generator(device="cpu")
+    generator.manual_seed(int(seed))
+    noise_rows = max(1, int(n_rows * fraction))
+    indices = torch.randperm(n_rows, generator=generator)[:noise_rows]
+    noise[indices] = torch.randn((noise_rows, n_features), generator=generator) * float(noise_std)
+    return noise
 
 
 def _maybe_warm_start(
@@ -843,12 +986,16 @@ def _train_autoencoder(
     device: torch.device,
     logger: Any,
 ) -> dict[str, Any]:
+    shuffle_generator = torch.Generator(device="cpu")
+    shuffle_generator.manual_seed(int(cfg.random_state))
+
     def _capture_rng_state() -> dict[str, Any]:
         return {
             "python_random_state": random.getstate(),
             "numpy_random_state": np.random.get_state(),
             "torch_random_state": torch.get_rng_state(),
             "torch_cuda_random_state_all": torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None,
+            "shuffle_generator_state": shuffle_generator.get_state(),
         }
 
     def _restore_rng_state(rng_state: dict[str, Any] | None) -> None:
@@ -858,6 +1005,7 @@ def _train_autoencoder(
         numpy_state = rng_state.get("numpy_random_state")
         torch_state = rng_state.get("torch_random_state")
         torch_cuda_state_all = rng_state.get("torch_cuda_random_state_all")
+        shuffle_state = rng_state.get("shuffle_generator_state")
         if python_state is not None:
             random.setstate(python_state)
         if numpy_state is not None:
@@ -866,6 +1014,8 @@ def _train_autoencoder(
             torch.set_rng_state(torch_state)
         if torch_cuda_state_all is not None and torch.cuda.is_available():
             torch.cuda.set_rng_state_all(torch_cuda_state_all)
+        if shuffle_state is not None:
+            shuffle_generator.set_state(shuffle_state)
 
     def _save_checkpoint(
         epoch_idx: int,
@@ -877,7 +1027,7 @@ def _train_autoencoder(
     ) -> None:
         checkpoint_payload = {
             "created_at": datetime.now().isoformat(timespec="seconds"),
-            "checkpoint_version": 1,
+            "checkpoint_version": 2,
             "epoch": int(epoch_idx),
             "epochs_target": int(cfg.epochs),
             "best_val_loss": float(best_val_loss),
@@ -888,6 +1038,8 @@ def _train_autoencoder(
             "scheduler_state_dict": scheduler.state_dict(),
             "best_state_dict": best_model_state,
             "history": history_state,
+            "nonfinite_train_batches": int(nonfinite_train_total),
+            "nonfinite_val_batches": int(nonfinite_val_total),
             "config": asdict(cfg),
             "device": str(device),
             "train_rows": int(len(train_scalar)),
@@ -899,6 +1051,30 @@ def _train_autoencoder(
         torch.save(checkpoint_payload, temp_checkpoint_path)
         os.replace(temp_checkpoint_path, CHECKPOINT_PATH)
 
+    def _iter_batches(tensors: tuple[torch.Tensor, ...], batch_size: int, shuffle: bool):
+        """Lotes (scalar, account, unit, row_idx). Com num_workers == 0 fatia tensores residentes no proprio
+        processo (sem DataLoader/IPC); a ordem de embaralhamento nao e a mesma do DataLoader(shuffle=True)."""
+        n_rows = int(len(tensors[0]))
+        num_workers = int(getattr(cfg, "train_num_workers", 0) or 0)
+        if num_workers > 0:
+            loader = DataLoader(
+                TensorDataset(*tensors, torch.arange(n_rows, dtype=torch.long)),
+                batch_size=batch_size,
+                shuffle=shuffle,
+                num_workers=num_workers,
+                generator=shuffle_generator if shuffle else None,
+            )
+            yield from loader
+            return
+        order = torch.randperm(n_rows, generator=shuffle_generator) if shuffle else None
+        for start in range(0, n_rows, batch_size):
+            stop = min(start + batch_size, n_rows)
+            if order is None:
+                yield tuple(t[start:stop] for t in tensors) + (torch.arange(start, stop, dtype=torch.long),)
+            else:
+                row_idx = order[start:stop]
+                yield tuple(t[row_idx] for t in tensors) + (row_idx,)
+
     optimizer = AdamW(model.parameters(), lr=cfg.learning_rate, weight_decay=cfg.weight_decay)
     scheduler = ReduceLROnPlateau(
         optimizer,
@@ -908,26 +1084,25 @@ def _train_autoencoder(
     )
     criterion = nn.MSELoss(reduction="mean")
 
-    train_loader = DataLoader(
-        TensorDataset(
-            torch.from_numpy(train_scalar),
-            torch.from_numpy(train_account_idx),
-            torch.from_numpy(train_unit_idx),
-        ),
-        batch_size=cfg.batch_size,
-        shuffle=True,
-        num_workers=cfg.train_num_workers,
+    train_tensors = (
+        torch.from_numpy(train_scalar),
+        torch.from_numpy(train_account_idx),
+        torch.from_numpy(train_unit_idx),
     )
-    val_loader = DataLoader(
-        TensorDataset(
-            torch.from_numpy(val_scalar),
-            torch.from_numpy(val_account_idx),
-            torch.from_numpy(val_unit_idx),
-        ),
-        batch_size=cfg.batch_size,
-        shuffle=False,
-        num_workers=cfg.train_num_workers,
+    val_tensors = (
+        torch.from_numpy(val_scalar),
+        torch.from_numpy(val_account_idx),
+        torch.from_numpy(val_unit_idx),
     )
+
+    # Denoising: ruido aditivo SO na entrada; o alvo da perda e sempre a entrada limpa.
+    # noise_resample_each_epoch=True -> ruido novo por lote/epoca; False -> ruido fixo por amostra (gerado uma vez com seed).
+    noise_enabled = bool(cfg.noise_fraction_train > 0 and cfg.noise_std > 0)
+    fixed_noise: torch.Tensor | None = None
+    if noise_enabled and not cfg.noise_resample_each_epoch:
+        fixed_noise = _build_fixed_noise(
+            len(train_scalar), train_scalar.shape[1], cfg.noise_fraction_train, cfg.noise_std, cfg.random_state
+        )
 
     best_val = float("inf")
     best_epoch = 0
@@ -935,6 +1110,8 @@ def _train_autoencoder(
     patience_counter = 0
     history: list[dict[str, float]] = []
     start_epoch = 0
+    nonfinite_train_total = 0
+    nonfinite_val_total = 0
 
     if CHECKPOINT_PATH.exists():
         try:
@@ -953,29 +1130,42 @@ def _train_autoencoder(
                 best_state = checkpoint.get("best_state_dict")
                 patience_counter = int(checkpoint.get("patience_counter", 0))
                 history = list(checkpoint.get("history", []))
+                nonfinite_train_total = int(checkpoint.get("nonfinite_train_batches", 0))
+                nonfinite_val_total = int(checkpoint.get("nonfinite_val_batches", 0))
                 _restore_rng_state(checkpoint.get("rng_state"))
                 if start_epoch < cfg.epochs:
                     print(f"Checkpoint carregado de {CHECKPOINT_PATH}. Retomando na epoca {start_epoch + 1}/{cfg.epochs}.")
                 else:
                     print(f"Checkpoint carregado de {CHECKPOINT_PATH}. Treino ja concluiu {start_epoch} epocas alvo.")
-        except Exception as exc:
-            print(f"Falha ao carregar checkpoint {CHECKPOINT_PATH}: {exc}. Iniciando treino do zero.")
+        except Exception as exc:  # noqa: BLE001 - checkpoint corrompido/incompativel: registra e treina do zero
+            message = f"falha ao carregar checkpoint {CHECKPOINT_PATH}: {exc}; iniciando treino do zero"
+            print(f"Aviso: {message}.")
+            _log_warning(logger, "8/13 - treinar autoencoder - checkpoint", message, traceback.format_exc())
+            # Reinstancia otimizador/scheduler para nao continuar com estado parcial.
+            optimizer = AdamW(model.parameters(), lr=cfg.learning_rate, weight_decay=cfg.weight_decay)
+            scheduler = ReduceLROnPlateau(optimizer, mode="min", factor=cfg.scheduler_factor, patience=cfg.scheduler_patience)
             start_epoch = 0
             best_val = float("inf")
             best_epoch = 0
             best_state = None
             patience_counter = 0
             history = []
+            nonfinite_train_total = 0
+            nonfinite_val_total = 0
 
+    n_train_batches = (len(train_scalar) + cfg.batch_size - 1) // cfg.batch_size
+    n_val_batches = (len(val_scalar) + cfg.batch_size - 1) // cfg.batch_size
     epoch_bar = tqdm(range(start_epoch, cfg.epochs), desc="Treinando autoencoder", unit="epoca")
     for epoch in epoch_bar:
         epoch_start = datetime.now()
         model.train()
         train_loss_acc = 0.0
         train_batches = 0
+        epoch_nonfinite_train = 0
 
-        for scalar_x, account_idx, unit_idx in tqdm(
-            train_loader,
+        for scalar_x, account_idx, unit_idx, row_idx in tqdm(
+            _iter_batches(train_tensors, cfg.batch_size, shuffle=True),
+            total=n_train_batches,
             desc=f"Epoch {epoch + 1} treino",
             unit="batch",
             leave=False,
@@ -986,15 +1176,17 @@ def _train_autoencoder(
             unit_idx = unit_idx.to(device)
 
             optimizer.zero_grad(set_to_none=True)
-            if cfg.noise_resample_each_epoch and cfg.noise_fraction_train > 0 and cfg.noise_std > 0:
+            if fixed_noise is not None:
+                noisy_scalar = scalar_x + fixed_noise[row_idx].to(device)
+            elif noise_enabled:
                 noisy_scalar = _apply_noise_on_batch(scalar_x, cfg.noise_fraction_train, cfg.noise_std)
-                recon, clean_target = model(noisy_scalar, account_idx, unit_idx)
-                loss = criterion(recon, clean_target)
             else:
-                recon, clean_target = model(scalar_x, account_idx, unit_idx)
-                loss = criterion(recon, clean_target)
+                noisy_scalar = scalar_x
+            recon = model(noisy_scalar, account_idx, unit_idx)
+            loss = criterion(recon, scalar_x)
 
             if not torch.isfinite(loss):
+                epoch_nonfinite_train += 1
                 continue
             loss.backward()
             optimizer.step()
@@ -1006,9 +1198,11 @@ def _train_autoencoder(
         model.eval()
         val_loss_acc = 0.0
         val_batches = 0
-        with torch.no_grad():
-            for scalar_x, account_idx, unit_idx in tqdm(
-                val_loader,
+        epoch_nonfinite_val = 0
+        with torch.inference_mode():
+            for scalar_x, account_idx, unit_idx, _row_idx in tqdm(
+                _iter_batches(val_tensors, cfg.batch_size, shuffle=False),
+                total=n_val_batches,
                 desc=f"Epoch {epoch + 1} validacao",
                 unit="batch",
                 leave=False,
@@ -1017,14 +1211,17 @@ def _train_autoencoder(
                 scalar_x = scalar_x.to(device)
                 account_idx = account_idx.to(device)
                 unit_idx = unit_idx.to(device)
-                recon, target = model(scalar_x, account_idx, unit_idx)
-                loss = criterion(recon, target)
+                recon = model(scalar_x, account_idx, unit_idx)
+                loss = criterion(recon, scalar_x)
                 if not torch.isfinite(loss):
+                    epoch_nonfinite_val += 1
                     continue
                 val_loss_acc += float(loss.item())
                 val_batches += 1
 
         val_loss = val_loss_acc / max(val_batches, 1)
+        nonfinite_train_total += epoch_nonfinite_train
+        nonfinite_val_total += epoch_nonfinite_val
         scheduler.step(val_loss)
         current_lr = float(optimizer.param_groups[0]["lr"])
 
@@ -1035,6 +1232,7 @@ def _train_autoencoder(
             print(
                 f"Epoch {epoch + 1}/{cfg.epochs} | train_loss={train_loss:.6f} | "
                 f"val_loss={val_loss:.6f} | lr={current_lr:.2e}"
+                + (f" | batches_nao_finitos={epoch_nonfinite_train + epoch_nonfinite_val}" if (epoch_nonfinite_train + epoch_nonfinite_val) else "")
             )
         log_execution_event(
             logger,
@@ -1042,9 +1240,20 @@ def _train_autoencoder(
             process_step=f"8/13 - treinar autoencoder - epoch {epoch + 1}/{cfg.epochs}",
             start_time=epoch_start,
             end_time=datetime.now(),
-            result=f"epoch={epoch + 1}; train_loss={train_loss:.6f}; val_loss={val_loss:.6f}; lr={current_lr:.2e}",
+            result=(
+                f"epoch={epoch + 1}; train_loss={train_loss:.6f}; val_loss={val_loss:.6f}; lr={current_lr:.2e}; "
+                f"nonfinite_train_batches={epoch_nonfinite_train}; nonfinite_val_batches={epoch_nonfinite_val}"
+            ),
         )
-        history.append({"epoch": epoch + 1, "train_loss": train_loss, "val_loss": val_loss})
+        history.append(
+            {
+                "epoch": epoch + 1,
+                "train_loss": train_loss,
+                "val_loss": val_loss,
+                "nonfinite_train_batches": int(epoch_nonfinite_train),
+                "nonfinite_val_batches": int(epoch_nonfinite_val),
+            }
+        )
 
         if val_loss < best_val:
             best_val = val_loss
@@ -1080,6 +1289,12 @@ def _train_autoencoder(
         "best_epoch": int(best_epoch),
         "epochs_ran": int(len(history)),
         "history": history,
+        "nonfinite_train_batches": int(nonfinite_train_total),
+        "nonfinite_val_batches": int(nonfinite_val_total),
+        "noise_mode": (
+            "desligado" if not noise_enabled else ("reamostrado_por_lote" if cfg.noise_resample_each_epoch else "fixo_por_amostra")
+        ),
+        "batch_iteration": "dataloader" if int(getattr(cfg, "train_num_workers", 0) or 0) > 0 else "tensores_residentes",
     }
 
 
@@ -1106,15 +1321,15 @@ def _compute_reconstruction_errors(
 ) -> np.ndarray:
     model.eval()
     errors = np.empty(len(scalar_matrix), dtype=np.float32)
-    with torch.no_grad():
+    with torch.inference_mode():
         for start in tqdm(range(0, len(scalar_matrix), batch_size), desc=progress_desc, unit="lote", leave=False):
             stop = min(start + batch_size, len(scalar_matrix))
             scalar_x = torch.from_numpy(scalar_matrix[start:stop]).to(device)
             account = torch.from_numpy(account_idx[start:stop]).to(device)
             unit = torch.from_numpy(unit_idx[start:stop]).to(device)
-            recon, target = model(scalar_x, account, unit)
-            err = ((recon - target) ** 2).mean(dim=1)
-            errors[start:stop] = err.detach().cpu().numpy().astype(np.float32)
+            recon = model(scalar_x, account, unit)
+            err = ((recon - scalar_x) ** 2).mean(dim=1)
+            errors[start:stop] = err.cpu().numpy().astype(np.float32)
     return errors
 
 
@@ -1128,14 +1343,14 @@ def _compose_dense_numpy(
 ) -> np.ndarray:
     model.eval()
     chunks: list[np.ndarray] = []
-    with torch.no_grad():
+    with torch.inference_mode():
         for start in range(0, len(scalar_matrix), batch_size):
             stop = min(start + batch_size, len(scalar_matrix))
             scalar_x = torch.from_numpy(scalar_matrix[start:stop]).to(device)
             account = torch.from_numpy(account_idx[start:stop]).to(device)
             unit = torch.from_numpy(unit_idx[start:stop]).to(device)
             dense = model.compose_input(scalar_x, account, unit)
-            chunks.append(dense.detach().cpu().numpy().astype(np.float32))
+            chunks.append(np.array(dense.cpu().numpy(), dtype=np.float32, copy=True))
     if not chunks:
         return np.empty((0, model.input_dim), dtype=np.float32)
     return np.concatenate(chunks, axis=0)
@@ -1318,6 +1533,10 @@ def _persist_model(
 ) -> None:
     MODEL_ARTIFACTS_DIR.mkdir(parents=True, exist_ok=True)
 
+    threshold = float(threshold)
+    if not np.isfinite(threshold):
+        raise ValueError(f"threshold nao finito ({threshold}); artefato nao persistido. Verifique o painel_test/erros de validacao.")
+
     payload = {
         "state_dict": model.state_dict(),
         "feature_names": feature_names,
@@ -1328,23 +1547,39 @@ def _persist_model(
         "input_dim": int(model.input_dim),
     }
 
-    # Chaves de suporte ao modo score-only (schema 1): tudo que o score precisa sem reler painel_train.
+    # Chaves de suporte ao modo score-only (schema 2): tudo que o score precisa sem reler painel_train.
     score_only_keys: dict[str, Any] = {}
     shap_background: np.ndarray | None = None
     shap_background_indices: np.ndarray | None = None
+    feature_mean: np.ndarray | None = None
+    feature_std: np.ndarray | None = None
     if training_meta is not None:
+        global_avg = float(training_meta["global_avg"])
+        global_median = float(training_meta["global_median"])
+        if not (np.isfinite(global_avg) and np.isfinite(global_median)):
+            raise ValueError(f"global_avg/global_median nao finitos ({global_avg}, {global_median}); artefato nao persistido.")
+        n_features = int(model.scalar_dim)
+        feature_mean = np.asarray(training_meta.get("feature_mean", np.zeros(n_features)), dtype=np.float32).reshape(-1)
+        feature_std = np.asarray(training_meta.get("feature_std", np.ones(n_features)), dtype=np.float32).reshape(-1)
+        if feature_mean.shape[0] != n_features or feature_std.shape[0] != n_features:
+            raise ValueError(f"feature_mean/feature_std com dimensao {feature_mean.shape[0]}/{feature_std.shape[0]} != scalar_dim {n_features}.")
+        if not (np.isfinite(feature_mean).all() and np.isfinite(feature_std).all() and (feature_std > 0).all()):
+            raise ValueError("feature_mean/feature_std invalidos (nao finitos ou desvio <= 0); artefato nao persistido.")
         score_only_keys = {
             "score_only_schema_version": SCORE_ONLY_SCHEMA_VERSION,
-            "global_avg": float(training_meta["global_avg"]),
-            "global_median": float(training_meta["global_median"]),
+            "global_avg": global_avg,
+            "global_median": global_median,
             "reference_base_column": str(training_meta["reference_base_column"]),
             "training_period": training_meta.get("training_period", {"start": None, "end": None}),
+            "standardize_features": bool(training_meta.get("standardize_features", True)),
         }
         if training_meta.get("shap_background") is not None:
             shap_background = np.asarray(training_meta["shap_background"], dtype=np.float32)
         if training_meta.get("shap_background_indices") is not None:
             shap_background_indices = np.asarray(training_meta["shap_background_indices"], dtype=np.int64)
         payload.update(score_only_keys)
+        payload["feature_mean"] = feature_mean
+        payload["feature_std"] = feature_std
         if shap_background is not None:
             payload["shap_background"] = shap_background
         if shap_background_indices is not None:
@@ -1373,15 +1608,39 @@ def _persist_model(
         "feature_names": feature_names,
         "threshold": float(threshold),
         "threshold_source": "quantil de reconstruction error em painel_test",
+        "loss": "MSE(recon, entrada limpa) nas features escalares padronizadas; ruido aditivo so na entrada (denoising)",
         "train": train_history,
         "warm_start": warm_start_info,
     }
     if training_meta is not None:
         meta.update(score_only_keys)
+        meta["feature_mean"] = [float(v) for v in feature_mean.tolist()] if feature_mean is not None else None
+        meta["feature_std"] = [float(v) for v in feature_std.tolist()] if feature_std is not None else None
         meta["shap_background_rows"] = int(shap_background.shape[0]) if shap_background is not None else 0
+        meta["shap_scope"] = SHAP_SCOPE_NOTE
+        if training_meta.get("runtime") is not None:
+            meta["runtime"] = training_meta["runtime"]
 
+    # Nunca gravar NaN/Infinity no JSON: valores nao finitos do historico viram null; chaves criticas ja foram validadas.
     with open(MODEL_META_PATH, "w", encoding="utf-8") as fp:
-        json.dump(meta, fp, ensure_ascii=True, indent=2)
+        json.dump(_json_safe(meta), fp, ensure_ascii=True, indent=2, allow_nan=False)
+
+
+def _json_safe(value: Any) -> Any:
+    """Converte numpy/float nao finito em tipos JSON validos (nao finito -> None)."""
+    if isinstance(value, dict):
+        return {str(k): _json_safe(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_json_safe(v) for v in value]
+    if isinstance(value, np.ndarray):
+        return _json_safe(value.tolist())
+    if isinstance(value, (bool, np.bool_)):
+        return bool(value)
+    if isinstance(value, (int, np.integer)):
+        return int(value)
+    if isinstance(value, (float, np.floating)):
+        return float(value) if np.isfinite(value) else None
+    return value
 
 
 def _build_training_period(train_df: pd.DataFrame) -> dict[str, str | None]:
