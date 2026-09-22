@@ -27,6 +27,8 @@ from config import (
 	HBOS_SCORE_BATCH_SIZE,
 	HBOS_TRAINING_ROWS_CAP,
 	HBOS_ZERO_VARIANCE_EPSILON,
+	HOLDOUT_DIAGNOSTICS,
+	TEST_HOLDOUT_MONTHS,
 )
 from helpers import get_drift_logger, get_general_logger, log_drift_event, log_execution_event
 from models._scoring_core import HBOSVectorized
@@ -62,6 +64,9 @@ OUTPUT_PARQUET_PATH = HBOS_OUTPUT_PARQUET_PATH
 SCORE_ONLY_SCHEMA_VERSION = 1
 IMPLEMENTATION_NOTE = "HBOSVectorized (pyod HBOS com decision_function vetorizada)"
 BRL_TRANSLATION = str.maketrans({",": ".", ".": ","})
+# TODO(config): mover para config.py como HBOS_THRESHOLD_STABILITY_ALERT.
+HBOS_THRESHOLD_STABILITY_ALERT = 0.10
+HOLDOUT_METHOD_NOTE = "modelo auxiliar ajustado so no painel_train; painel_test = ultimos TEST_HOLDOUT_MONTHS meses"
 
 HBOS_FEATURE_COLUMNS = [
 	"mont_mi_z",
@@ -152,6 +157,8 @@ def train_pipeline() -> None:
 
 		step_start = datetime.now()
 		train_full = pd.concat([train_df, test_df], axis=0, ignore_index=True)
+		# painel_train isolado so e mantido quando o modelo auxiliar dos diagnosticos fora da amostra sera ajustado
+		holdout_train_df = train_df if HOLDOUT_DIAGNOSTICS else None
 		del train_df
 		train_full = _prepare_reference_keys(train_full)
 		score_df = _prepare_reference_keys(score_df)
@@ -226,9 +233,12 @@ def train_pipeline() -> None:
 		pbar.update(1)
 
 		step_start = datetime.now()
-		threshold_test_calibrated = _calibrate_threshold_test(model, test_df, active_features)
-		del test_df
-		_log_step(6, "calibrar threshold no painel_test", step_start, f"threshold_test_calibrated={threshold_test_calibrated:.6f}")
+		if holdout_train_df is not None:
+			holdout = _compute_holdout_diagnostics(holdout_train_df, test_df)
+		else:
+			holdout = _build_holdout_diagnostics(enabled=False)
+		del holdout_train_df, test_df
+		_log_step(6, "diagnosticos fora da amostra (modelo auxiliar)", step_start, _format_holdout_log(holdout))
 		pbar.update(1)
 
 		step_start = datetime.now()
@@ -248,7 +258,13 @@ def train_pipeline() -> None:
 			stats_anomalies=anomaly_stats,
 			extra={
 				"threshold_train_model": threshold_train_model,
-				"threshold_test_calibrated": threshold_test_calibrated,
+				"holdout_diagnostics_enabled": holdout["enabled"],
+				"threshold_train_only": holdout["threshold_train_only"],
+				"threshold_test_calibrated": holdout["threshold_test_calibrated"],
+				"anomaly_rate_test": holdout["anomaly_rate_test"],
+				"threshold_delta_abs": holdout["threshold_delta_abs"],
+				"threshold_delta_rel": holdout["threshold_delta_rel"],
+				"threshold_stability_warning": holdout["threshold_stability_warning"],
 				"contamination": float(HBOS_CONTAMINATION),
 				"score_rows": int(len(result_df)),
 				"anomaly_rows": anomaly_rows,
@@ -285,7 +301,7 @@ def train_pipeline() -> None:
 			feature_variances=feature_variances,
 			training_meta=training_meta,
 			threshold_train_model=threshold_train_model,
-			threshold_test_calibrated=threshold_test_calibrated,
+			holdout=holdout,
 			score_rows=score_rows,
 			anomaly_rows=anomaly_rows,
 			drift_stats_all=all_stats,
@@ -698,16 +714,113 @@ def _extract_bin_counts(model: Any, active_features: list[str]) -> dict[str, int
 	return bins_effective
 
 
-def _calibrate_threshold_test(model: Any, test_df: pd.DataFrame, active_features: list[str]) -> float:
+def _finite_or_none(value: Any) -> float | None:
+	if value is None:
+		return None
+	value = float(value)
+	return value if np.isfinite(value) else None
+
+
+def _build_holdout_diagnostics(
+	*,
+	enabled: bool,
+	threshold_train_only: float | None = None,
+	threshold_test_calibrated: float | None = None,
+	anomaly_rate_test: float | None = None,
+	n_test: int | None = None,
+) -> dict[str, Any]:
+	"""Bloco holdout_diagnostics do meta. Campos ausentes/nao finitos viram None (JSON null)."""
+	threshold_train_only = _finite_or_none(threshold_train_only)
+	threshold_test_calibrated = _finite_or_none(threshold_test_calibrated)
+	anomaly_rate_test = _finite_or_none(anomaly_rate_test)
+	threshold_delta_abs: float | None = None
+	threshold_delta_rel: float | None = None
+	threshold_stability_warning: bool | None = None
+	if threshold_train_only is not None and threshold_test_calibrated is not None:
+		threshold_delta_abs = abs(threshold_train_only - threshold_test_calibrated)
+		denominator = abs(threshold_train_only)
+		threshold_delta_rel = threshold_delta_abs / denominator if denominator > 0.0 else 0.0
+		threshold_stability_warning = bool(threshold_delta_rel > float(HBOS_THRESHOLD_STABILITY_ALERT))
+	return {
+		"enabled": bool(enabled),
+		"method": HOLDOUT_METHOD_NOTE,
+		"holdout_months": int(TEST_HOLDOUT_MONTHS),
+		"threshold_train_only": threshold_train_only,
+		"threshold_test_calibrated": threshold_test_calibrated,
+		"anomaly_rate_test": anomaly_rate_test,
+		"contamination": float(HBOS_CONTAMINATION),
+		"threshold_delta_abs": threshold_delta_abs,
+		"threshold_delta_rel": threshold_delta_rel,
+		"threshold_stability_warning": threshold_stability_warning,
+		"n_test": None if n_test is None else int(n_test),
+	}
+
+
+def _score_holdout_test(model: Any, test_df: pd.DataFrame, active_features: list[str]) -> tuple[float | None, float | None]:
+	"""Graus do painel_test pelo modelo auxiliar (mesma funcao de score do modelo final).
+
+	Retorna (threshold_test_calibrated, anomaly_rate_test): quantil (1 - contamination) dos graus finitos e
+	fracao do painel_test com grau > threshold do auxiliar (NaN nunca conta como atipico).
+	"""
 	if len(test_df) == 0:
-		return 0.0
-	X_test, _ = _prepare_scalar_matrix(test_df, selected_features=active_features)
-	test_scores = np.asarray(model.decision_function(X_test), dtype=np.float64)
-	test_scores = test_scores[np.isfinite(test_scores)]
-	if test_scores.size == 0:
-		return 0.0
+		return None, None
+	# copia rasa: as colunas atipico/atipico_degree nao vazam para o painel_test do chamador
+	scored, _ = _predict_hbos(model, test_df.copy(deep=False), active_features)
+	anomaly_rate_test = float(np.mean(scored["atipico"].to_numpy(dtype=np.float64, copy=False)))
+	degree = scored["atipico_degree"].to_numpy(dtype=np.float64, copy=False)
+	degree = degree[np.isfinite(degree)]
+	if degree.size == 0:
+		return None, anomaly_rate_test
 	quantile = min(max(1.0 - float(HBOS_CONTAMINATION), 0.0), 1.0)
-	return float(np.quantile(test_scores, q=quantile))
+	return float(np.quantile(degree, q=quantile)), anomaly_rate_test
+
+
+def _compute_holdout_diagnostics(train_df: pd.DataFrame, test_df: pd.DataFrame) -> dict[str, Any]:
+	"""Ajusta um HBOS auxiliar SO no painel_train (mesmo preparo, cap, bins e selecao de features do modelo final)
+	e mede no painel_test (ultimos TEST_HOLDOUT_MONTHS meses) a estabilidade do threshold e a taxa de alertas
+	fora da amostra. O auxiliar e descartado; o modelo final e o threshold de decisao nao mudam.
+	"""
+	n_test = int(len(test_df))
+	train_prepared = _prepare_reference_keys(train_df)
+	train_fit_df = _downsample_training_frame(train_prepared)
+	del train_prepared
+	X_all, feature_names = _prepare_scalar_matrix(train_fit_df, selected_features=HBOS_FEATURE_COLUMNS)
+	del train_fit_df
+	X_aux, aux_active_features, _, _, _ = _select_active_features(X_all, feature_names)
+	del X_all
+	if X_aux.shape[0] == 0 or X_aux.shape[1] == 0:
+		return _build_holdout_diagnostics(enabled=True, n_test=n_test)
+	aux_model, _, _ = _fit_hbos(X_aux)
+	del X_aux
+	threshold_train_only = float(getattr(aux_model, "threshold_", 0.0))
+	threshold_test_calibrated, anomaly_rate_test = _score_holdout_test(aux_model, test_df, aux_active_features)
+	return _build_holdout_diagnostics(
+		enabled=True,
+		threshold_train_only=threshold_train_only,
+		threshold_test_calibrated=threshold_test_calibrated,
+		anomaly_rate_test=anomaly_rate_test,
+		n_test=n_test,
+	)
+
+
+def _format_holdout_log(holdout: dict[str, Any]) -> str:
+	if not holdout.get("enabled"):
+		return "diagnosticos desativados (HOLDOUT_DIAGNOSTICS=False)"
+	keys = [
+		"threshold_train_only",
+		"threshold_test_calibrated",
+		"anomaly_rate_test",
+		"contamination",
+		"threshold_delta_abs",
+		"threshold_delta_rel",
+		"threshold_stability_warning",
+		"n_test",
+	]
+	parts = []
+	for key in keys:
+		value = holdout.get(key)
+		parts.append(f"{key}={value:.6f}" if isinstance(value, float) else f"{key}={value}")
+	return "; ".join(parts)
 
 
 def _compute_degree_stats(values: np.ndarray) -> dict[str, float]:
@@ -809,8 +922,9 @@ def _build_global_reference_stats(train_full: pd.DataFrame) -> tuple[float, floa
 	return float(series.mean()), float(series.median())
 
 
-def _require_finite(values: dict[str, float]) -> None:
-	invalid = {key: value for key, value in values.items() if not np.isfinite(float(value))}
+def _require_finite(values: dict[str, float | None]) -> None:
+	# None (diagnostico nao calculado) e aceito e gravado como null
+	invalid = {key: value for key, value in values.items() if value is not None and not np.isfinite(float(value))}
 	if invalid:
 		raise ValueError(f"Valores nao finitos nao podem ser persistidos no meta do HBOS: {invalid}")
 
@@ -825,7 +939,7 @@ def _persist_model(
 	feature_variances: dict[str, float],
 	training_meta: dict[str, Any],
 	threshold_train_model: float,
-	threshold_test_calibrated: float,
+	holdout: dict[str, Any],
 	score_rows: int,
 	anomaly_rows: int,
 	drift_stats_all: dict[str, float],
@@ -839,14 +953,19 @@ def _persist_model(
 ) -> None:
 	MODEL_ARTIFACTS_DIR.mkdir(parents=True, exist_ok=True)
 	threshold_degree = float(threshold_train_model)
-	threshold_test_calibrated = float(threshold_test_calibrated)
+	holdout = dict(holdout)
+	threshold_test_calibrated = holdout.get("threshold_test_calibrated")
 	global_avg = float(training_meta["global_avg"])
 	global_median = float(training_meta["global_median"])
 	reference_base_column = str(training_meta.get("reference_base_column", "mont_mi"))
 	_require_finite(
 		{
 			"threshold_degree": threshold_degree,
+			"threshold_train_only": holdout.get("threshold_train_only"),
 			"threshold_test_calibrated": threshold_test_calibrated,
+			"anomaly_rate_test": holdout.get("anomaly_rate_test"),
+			"threshold_delta_abs": holdout.get("threshold_delta_abs"),
+			"threshold_delta_rel": holdout.get("threshold_delta_rel"),
 			"global_avg": global_avg,
 			"global_median": global_median,
 		}
@@ -861,6 +980,7 @@ def _persist_model(
 		"fill_values": {name: FEATURE_FILL_VALUES[name] for name in HBOS_FEATURE_COLUMNS},
 		"threshold_train_model": threshold_degree,
 		"threshold_test_calibrated": threshold_test_calibrated,
+		"holdout_diagnostics": holdout,
 		"n_bins_effective": n_bins_effective,
 		"bins_out_of_range_warning": bins_out_of_range_warning,
 		"bins_strategy_requested": bins_strategy_requested,
@@ -907,6 +1027,13 @@ def _persist_model(
 			"threshold_train_model": threshold_degree,
 			"threshold_test_calibrated": threshold_test_calibrated,
 		},
+		"threshold_train_model": threshold_degree,
+		"threshold_test_calibrated": threshold_test_calibrated,
+		"threshold_delta_abs": holdout.get("threshold_delta_abs"),
+		"threshold_delta_rel": holdout.get("threshold_delta_rel"),
+		"threshold_stability_warning": holdout.get("threshold_stability_warning"),
+		"holdout_diagnostics": holdout,
+		"threshold_decision_note": "threshold de decisao = threshold do modelo final (painel_train + painel_test); holdout_diagnostics e apenas informativo",
 		"configured_features": feature_names,
 		"feature_exclusion_rationale": FEATURE_EXCLUSION_RATIONALE,
 		"active_features": active_features,

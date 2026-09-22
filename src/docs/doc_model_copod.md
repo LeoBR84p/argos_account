@@ -42,7 +42,7 @@ Como o score depende da ECDF do conjunto processado, a avaliacao em batches pode
 1. Uso de 7 features escalares (sem embeddings).
 2. Inclusao explicita de sin_data/cos_data/e_primeiro por racional de dependencia no código.
 3. Scoring full-batch para manter consistencia do decision_function.
-4. Calibração adicional em painel_test com threshold_delta.
+4. Diagnosticos fora da amostra: COPOD auxiliar ajustado so no painel_train e avaliado no painel_test (ultimos `TEST_HOLDOUT_MONTHS` meses), com threshold_delta e anomaly_rate_test (secao 9.4).
 
 ## 5. Premissas adotadas
 
@@ -95,7 +95,7 @@ As secoes 8.1+ deste arquivo registram os deltas as-is do modelo sobre esse cont
 | output/copod.parquet | Parquet snappy | Registros atipicos com degree |
 | output/copod.csv | CSV BRL | Saída operacional |
 | model_artifacts/copod.joblib | joblib lz4 | Modelo + features ativas |
-| model_artifacts/copod_meta.json | JSON | Thresholds, deltas, n_jobs efetivo e drift |
+| model_artifacts/copod_meta.json | JSON | Thresholds, bloco `holdout_diagnostics` (deltas e anomaly_rate_test fora da amostra), n_jobs efetivo e drift |
 
 ### 8.2 Campos de output
 
@@ -129,7 +129,7 @@ As secoes 8.1+ deste arquivo registram os deltas as-is do modelo sobre esse cont
 2. Prepara treino e aplica cap.
 3. Monta matriz escalar e remove variância zero.
 4. Treina COPOD e calcula threshold_train_model.
-5. Calibra threshold_test_calibrated no painel_test.
+5. Diagnosticos fora da amostra (se `HOLDOUT_DIAGNOSTICS`): ajusta COPOD auxiliar so no painel_train e calcula threshold_train_only, threshold_test_calibrated e anomaly_rate_test no painel_test (secao 9.4).
 6. Pontua score full-batch (sem batch slicing).
 7. Enriquece com dict_iqr, filtra atipicos e persiste artefatos.
 
@@ -137,23 +137,36 @@ As secoes 8.1+ deste arquivo registram os deltas as-is do modelo sobre esse cont
 
 - atipico_degree = decision_function(x)
 - atipico = 1 quando atipico_degree > threshold_train_model
-- threshold_delta_rel monitora estabilidade treino vs test.
+- threshold_delta_rel monitora a estabilidade entre o threshold do auxiliar (so painel_train) e o quantil dos graus do painel_test (fora da amostra); nao altera o threshold de decisao.
 
 ### 9.3 Features utilizadas
 
 - 7 escalares: mont_mi_z/mont_mi_wz, tipo_doc_hot, sin_data, cos_data, dias_ultimo, e_primeiro, log1p_var_median_3m.
 - Sem embeddings.
 
+### 9.4 Diagnosticos fora da amostra (HOLDOUT_DIAGNOSTICS)
+
+- O modelo final continua ajustado em painel_train + painel_test e o threshold de decisao (`threshold_degree` = `threshold_train_model`) e o do modelo final: o score (`atipico`, `atipico_degree`) e identico com a flag ligada ou desligada.
+- Com `HOLDOUT_DIAGNOSTICS = True` (config.py), um COPOD auxiliar e ajustado SO no painel_train, com os mesmos parametros, cap e preparo do modelo final (`_prepare_reference_keys`, `_downsample_training_frame`, `_prepare_scalar_matrix`, `_select_active_features`, `_fit_copod`). O painel_test (ultimos `TEST_HOLDOUT_MONTHS` meses do periodo de treino) e pontuado pelo auxiliar, que depois e descartado (nao e persistido).
+- Bloco `holdout_diagnostics` do meta (as chaves top-level antigas `threshold_test_calibrated`, `threshold_delta_abs`, `threshold_delta_rel`, `threshold_stability_warning` continuam presentes com os mesmos valores):
+  - `threshold_train_only`: threshold do auxiliar (ajustado so no painel_train);
+  - `threshold_test_calibrated`: quantil (1 - contamination) dos graus do painel_test pelo auxiliar;
+  - `anomaly_rate_test`: fracao do painel_test com grau > `threshold_train_only` (NaN nunca conta). E fora da amostra: comparar com `contamination`; valor bem acima indica deriva temporal ou threshold otimista;
+  - `threshold_delta_abs` = |threshold_train_only - threshold_test_calibrated|, `threshold_delta_rel` = delta_abs / |threshold_train_only| (0 quando o denominador e 0) e `threshold_stability_warning` = delta_rel > 0,10 (`COPOD_THRESHOLD_STABILITY_ALERT`, constante do modulo);
+  - `enabled`, `method`, `holdout_months`, `contamination`, `n_test`.
+- Com `HOLDOUT_DIAGNOSTICS = False`: nenhum ajuste extra; os campos de diagnostico ficam `null` no meta e no drift log (`enabled = false`) e o log de execucao registra "diagnosticos desativados".
+- Custo: um ajuste extra do modelo por treino (no maximo `training_rows_cap` linhas do painel_train).
+
 ## 10. Logging e drift
 
 - execution log em 9 etapas.
-- drift log com threshold_train_model, threshold_test_calibrated, threshold_delta_abs/rel, contamination, score_rows e anomaly_rows.
+- drift log com threshold_train_model, holdout_diagnostics_enabled, threshold_train_only, threshold_test_calibrated, anomaly_rate_test, threshold_delta_abs/rel, threshold_stability_warning (null quando `HOLDOUT_DIAGNOSTICS = False`), contamination, score_rows e anomaly_rows.
 
 ## 11. Testes disponiveis
 
 | Arquivo de teste | Número de testes | O que cobre |
 | --- | --- | --- |
-| tests/test_copod.py | 5 | features, exclusao de variância zero, score full-batch, calibração e metadados de threshold |
+| tests/test_copod.py | 20 | features, exclusao de variancia zero, score em lotes, diagnosticos fora da amostra (quantil/taxa do painel_test, deltas com abs no denominador, auxiliar ajustado so no painel_train, flag desligada sem ajuste extra, score identico com a flag ligada ou desligada), metadados de threshold e score-only |
 
 ### 11.1 Como monitorar o desempenho do modelo
 
