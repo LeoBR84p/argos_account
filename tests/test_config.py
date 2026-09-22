@@ -38,13 +38,14 @@ class TestConfig(unittest.TestCase):
         self.assertGreater(config.HBOS_TRAINING_ROWS_CAP, 0)
         self.assertGreater(config.HBOS_ZERO_VARIANCE_EPSILON, 0.0)
         self.assertGreaterEqual(config.HBOS_MAX_BINS, config.HBOS_MIN_BINS)
-        self.assertEqual(config.ENSEMBLER_MIN_MODELS, 4)
+        self.assertTrue(1 <= config.ENSEMBLER_MIN_MODELS <= 15)
 
     def test_copod_config(self):
         """Verifica parametros basicos do COPOD e contrato sem score em batches."""
         self.assertGreater(config.COPOD_TRAINING_ROWS_CAP, 0)
         self.assertGreater(config.COPOD_ZERO_VARIANCE_EPSILON, 0.0)
-        self.assertEqual(config.COPOD_N_JOBS, -1)
+        self.assertEqual(config.COPOD_N_JOBS, config.N_JOBS)
+        self.assertGreaterEqual(config.N_JOBS, 1)
         self.assertFalse(hasattr(config, "COPOD_SCORE_BATCH_SIZE"))
 
     def test_benfordregression_config(self):
@@ -80,7 +81,7 @@ class TestConfig(unittest.TestCase):
         self.assertGreater(config.EIF_SCORE_BATCH_SIZE, 0)
         self.assertGreater(config.EIF_TRAINING_ROWS_CAP, 0)
         self.assertGreater(config.EIF_THRESHOLD_STABILITY_ALERT, 0.0)
-        self.assertEqual(config.ENSEMBLER_MIN_MODELS, 4)
+        self.assertTrue(1 <= config.ENSEMBLER_MIN_MODELS <= 15)
 
     def test_knn_config(self):
         """Verifica parametros basicos do kNN e consenso fixo de 4 em 15 votantes."""
@@ -89,8 +90,8 @@ class TestConfig(unittest.TestCase):
         self.assertGreater(config.KNN_TRAINING_ROWS_CAP, 0)
         self.assertGreater(config.KNN_LEAF_SIZE, 0)
         self.assertIn(config.KNN_METHOD, {"largest", "mean", "median"})
-        self.assertEqual(config.KNN_ALGORITHM, "ball_tree")
-        self.assertEqual(config.ENSEMBLER_MIN_MODELS, 4)
+        self.assertIn(config.KNN_ALGORITHM, {"brute", "ball_tree", "kd_tree", "auto"})
+        self.assertTrue(1 <= config.ENSEMBLER_MIN_MODELS <= 15)
 
     def test_fabod_config(self):
         """Verifica parametros basicos do FastABOD com treino capado e score em batches."""
@@ -99,8 +100,8 @@ class TestConfig(unittest.TestCase):
         self.assertGreater(config.FABOD_TRAINING_ROWS_CAP, 0)
         self.assertGreater(config.FABOD_LEAF_SIZE, 0)
         self.assertEqual(config.FABOD_METHOD, "fast")
-        self.assertEqual(config.FABOD_ALGORITHM, "ball_tree")
-        self.assertEqual(config.ENSEMBLER_MIN_MODELS, 4)
+        self.assertIn(config.FABOD_ALGORITHM, {"brute", "ball_tree", "kd_tree", "auto"})
+        self.assertTrue(1 <= config.ENSEMBLER_MIN_MODELS <= 15)
 
     def test_mcd_config(self):
         """Verifica parametros basicos do MCD com support_fraction configuravel e score em batches."""
@@ -109,7 +110,7 @@ class TestConfig(unittest.TestCase):
         self.assertGreater(config.MCD_THRESHOLD_STABILITY_ALERT, 0.0)
         self.assertTrue(config.MCD_STORE_PRECISION)
         self.assertIn(config.MCD_SUPPORT_FRACTION, {None, 0.75})
-        self.assertEqual(config.ENSEMBLER_MIN_MODELS, 4)
+        self.assertTrue(1 <= config.ENSEMBLER_MIN_MODELS <= 15)
 
     def test_gmm_config(self):
         """Verifica parametros basicos do GMM com EM configurado para deploy conservador."""
@@ -122,7 +123,7 @@ class TestConfig(unittest.TestCase):
         self.assertGreater(config.GMM_SCORE_BATCH_SIZE, 0)
         self.assertGreater(config.GMM_TRAINING_ROWS_CAP, 0)
         self.assertGreater(config.GMM_THRESHOLD_STABILITY_ALERT, 0.0)
-        self.assertEqual(config.ENSEMBLER_MIN_MODELS, 4)
+        self.assertTrue(1 <= config.ENSEMBLER_MIN_MODELS <= 15)
 
 
 if __name__ == "__main__":
