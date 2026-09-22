@@ -1,13 +1,13 @@
 ﻿# doc_model_eif.md
 
-Última versão em: 29/03/2026
+Última versão em: 22/09/2026
 
 ## 1. Identificação
 
-- **Arquivo:** src/models/_eif.py
+- **Arquivo:** src/models/_eif.py (pipeline) + src/models/_eif_core.py (classes EIFTree/ExtendedIsolationForest, picklaveis fora de __main__)
 - **Tipo:** Detector de anomalia por isolamento com hiperplanos aleatorios (EIF)
 - **Posicao no ensemble:** votante 3 de 15 elegiveis (catálogo com 16 modelos; Benford padrão e check estrutural)
-- **Execução típica:** 35 min - calculado pelo log/pipeline_log.jsonl da ultima execução completa (inicio da etapa 1/8 ate fim da etapa 8/8) - AMD Ryzen 5 5600U (6 nucleos e 12 threads), 16 GB de memoria RAM DDR4 de 3200 MHz, placa de video integrada AMD Radeon Graphics e SSD de 238 GB, rodando sistema operacional de 64 bits
+- **Execução típica:** 35 min - calculado pelo log/pipeline_log.jsonl da ultima execução completa (inicio da etapa 1/8 ate fim da etapa 8/8) - AMD Ryzen 3 5400U (4 nucleos e 8 threads), 16 GB de memoria RAM, sem CUDA, rodando sistema operacional de 64 bits
 
 ## 2. Objetivo
 
@@ -16,6 +16,8 @@ Detectar registros raros no espaco de features com uma variante do Isolation For
 ## 3. Fundamentação teórica
 
 O EIF calcula profundidades de isolamento em arvores formadas por cortes em hiperplanos aleatorios. A implementacao usa media de path length por amostra, converte para anomaly score e depois para decision function.
+
+O que esta implementado (variante do EIF de Hariri, Kind e Brunner, 2019, nao uma reproducao fiel do artigo): em cada no sorteia-se um vetor normal gaussiano normalizado e um intercepto uniforme em $[\min, \max]$ da projecao dos pontos do no; folhas em $n \le 1$ ou na profundidade maxima. O comprimento de caminho usa a correcao $c(n)$ de Liu, Ting e Zhou (2008): $c(n)=0$ para $n \le 1$, $c(2)=1$ e $c(n)=2H(n-1)-2(n-1)/n$ para $n>2$ (a versao anterior usava a formula geral tambem em $n=2$, o que inflava o grau de pontos isolados em folhas de 2 pontos).
 
 No código:
 
@@ -44,7 +46,7 @@ Intuição: se um ponto esta "fora da nuvem" em direcoes obliquas, hiperplanos a
 
 ## 4. Adaptações para o contexto BNDES
 
-1. Implementacao propria em Python/NumPy (classe ExtendedIsolationForest + EIFTree), sem dependencia de pacote externo EIF.
+1. Implementacao propria em Python/NumPy (classes ExtendedIsolationForest + EIFTree em src/models/_eif_core.py, importadas e re-exportadas por _eif.py para que o joblib serialize `models._eif_core.*`, nao `__main__.*`), sem dependencia de pacote externo EIF. Artefatos antigos (classes em `__main__`) continuam carregaveis via registro dos simbolos em `__main__`.
 2. Uso de embeddings IK para conta e area combinados com 7 features escalares.
 3. Calibração adicional de threshold no painel_test e alerta de estabilidade relativa.
 4. Enriquecimento de saída com medias/medianas de referência via dict_iqr.
@@ -52,7 +54,7 @@ Intuição: se um ponto esta "fora da nuvem" em direcoes obliquas, hiperplanos a
 ## 5. Premissas adotadas
 
 1. Train/test refletem comportamento normal suficiente para ajuste e calibração.
-2. O valor inicial de contamination e 0,25% (0.0025).
+2. O contamination vigente e EIF_CONTAMINATION = 0.015 (1,5%), recalibrado por elbow.
 3. Tokenizacao OOV/AUTO para embeddings representa categorias novas/ausentes sem quebrar inferencia.
 
 ## 6. Parâmetros configurados
@@ -62,10 +64,11 @@ Intuição: se um ponto esta "fora da nuvem" em direcoes obliquas, hiperplanos a
 | n_estimators | 200 | EIF_N_ESTIMATORS | Estabilidade estatística do ensemble |
 | max_samples | 256 | EIF_MAX_SAMPLES | Custo/robustez por arvore |
 | max_depth | 8 | EIF_MAX_DEPTH | Controle de granularidade de isolamento |
-| contamination | 0.0025 | EIF_CONTAMINATION | Taxa alvo inicial de anomalias |
-| score_batch_size | 250000 | EIF_SCORE_BATCH_SIZE | Controle de memoria no score |
+| contamination | 0.015 | EIF_CONTAMINATION | Taxa alvo de anomalias (recalibrada por analyze_contamination/set_contamination) |
+| score_batch_size | 250000 | EIF_SCORE_BATCH_SIZE | Tamanho do lote no score, no threshold de treino e na calibração |
 | training_rows_cap | 1000000 | EIF_TRAINING_ROWS_CAP | Cap de treino |
-| random_state | 97 | EIF_RANDOM_STATE | Reproducibilidade |
+| random_state | 67 | EIF_RANDOM_STATE (= RANDOM_SEED) | Reproducibilidade |
+| n_jobs | 4 | EIF_N_JOBS no modulo (= N_JOBS, de CONTABIL_N_JOBS) | Threads na soma de caminhos por arvore no decision_function; fit sob threadpool_limits(1) |
 | threshold_stability_alert | 0.10 | EIF_THRESHOLD_STABILITY_ALERT | Alerta de estabilidade |
 
 ## 7. Dados de entrada
@@ -96,7 +99,7 @@ As secoes 8.1+ deste arquivo registram os deltas as-is do modelo sobre esse cont
 | --- | --- | --- |
 | output/eif.parquet | Parquet snappy | Registros atipicos com degree e referências |
 | output/eif.csv | CSV BRL | Versão operacional para análise humana |
-| model_artifacts/eif.joblib | joblib lz4 | Modelo + metadados de features/embeddings |
+| model_artifacts/eif.joblib | joblib lz4 | Modelo + metadados de features/embeddings + threshold_degree, global_avg/global_median, score_only_schema_version |
 | model_artifacts/eif_meta.json | JSON | Parametros, thresholds, drift e notas técnicas |
 
 **Padroes de serializacao aplicados:**
@@ -136,15 +139,15 @@ As secoes 8.1+ deste arquivo registram os deltas as-is do modelo sobre esse cont
 1. Carrega paineis train/test/score.
 2. Valida colunas obrigatorias.
 3. Carrega dicionarios IK.
-4. Prepara treino com downsample quando necessario.
-5. Treina EIF e calcula threshold por quantil de contamination no treino.
-6. Calibra threshold no painel_test e mede delta relativo.
-7. Faz score em lotes no painel_score e gera atipico_degree.
-8. Enriquecimento, filtro de atipicos e persistência de artefatos.
+4. Prepara treino com downsample estratificado (período|no_conta_1d) quando necessario, sem copiar o painel (mesma amostra da versão anterior).
+5. Treina EIF (fit sob threadpool_limits(1)) e calcula threshold por quantil de contamination nos scores de treino, obtidos em lotes de EIF_SCORE_BATCH_SIZE.
+6. Calibra threshold no painel_test (tambem em lotes) e mede delta relativo.
+7. Monta a matriz do score uma vez, pontua em lotes (soma de caminhos paralela por arvore, n_jobs threads) e gera atipico_degree; a comparação com threshold_degree e feita em float64 antes do cast para float32.
+8. Filtro de atipicos, enriquecimento (dict_iqr + global_avg/global_median) e persistência de artefatos.
 
 ### 9.1.1 Fluxo de calibração de contamination na rodada
 
-1. Executar inicialmente com contamination padrão de 0,25% (0.0025).
+1. Executar inicialmente com o contamination vigente em config.py (hoje 0.015).
 2. Rodar src/analyze_contamination.py para avaliar elbow.
 3. Rodar src/set_contamination.py para persistir novo valor.
 4. Reexecutar src/models/_eif.py com contamination recalibrada.
@@ -156,6 +159,7 @@ As secoes 8.1+ deste arquivo registram os deltas as-is do modelo sobre esse cont
 - threshold_decision no treino: quantil de q = EIF_CONTAMINATION.
 - threshold_degree = -threshold_decision.
 - regra final: atipico = 1 quando atipico_degree > threshold_degree.
+- anomaly score por amostra: $s(x)=2^{-\bar{h}(x)/c(\psi)}$ com $\psi$ = max_samples resolvido e $c(\cdot)$ definido na seção 3; decision_function = $-s(x)$.
 
 ### 9.3 Features utilizadas (detalhamento)
 
@@ -205,14 +209,14 @@ Notas operacionais:
 
 ## 10. Logging e drift
 
-1. execution log em 8 etapas, incluindo thresholds e taxas de anomalia.
+1. execution log em 8 etapas no treino (6 etapas prefixadas por "score-only" no modo score-only), incluindo thresholds e taxas de anomalia.
 2. drift log com stats_all/stats_anomalies e campos extra de threshold e contamination.
 
 ## 11. Testes disponiveis
 
 | Arquivo de teste | Número de testes | O que cobre |
 | --- | --- | --- |
-| tests/test_eif.py | 8 | c_factor, arvores EIF, regra de score/threshold, meta obrigatória e consistencia de saída |
+| tests/test_eif.py | 31 | c_factor (incl. c(2)=1), arvores EIF, regra de score/threshold, meta obrigatória, persistência/score-only (schema, dispatch, artefatos legados em __main__, rejeição de NaN) e equivalência bit-idêntica das otimizações com a implementação anterior (floresta paralela vs sequencial, lotes, downsample, embeddings, CSV BRL) |
 
 ### 11.1 Como monitorar o desempenho do modelo
 
@@ -220,3 +224,16 @@ Notas operacionais:
 2. Comparar threshold e percentis de atipico_degree entre rodadas consecutivas para detectar degradacao.
 3. Monitorar variação de volume de atipicos e drift_stats (quando disponivel) por período.
 4. Revisar casos top degree com apoio de avg/median e campos de explicabilidade (quando houver SHAP).
+
+## 12. Modo score-only
+
+`python src/models/_eif.py --score-only` pontua apenas `painel_score.parquet` com o artefato ja treinado, sem treinar e sem ler `painel_train`/`painel_test`:
+
+1. Verifica `eif.joblib`, `eif_meta.json`, `dict_iqr.json`, `painel_score.parquet` e os dicionarios IK (ausente -> `FileNotFoundError`).
+2. Exige `score_only_schema_version >= 1` e `global_avg`, `global_median`, `threshold_degree` no meta; artefato antigo -> `RuntimeError` pedindo retreino (`python src/models/_eif.py`).
+3. Valida `feature_names`, `embedding_sizes` e `scalar_features` do payload contra o painel de score e os dicionarios atuais (divergencia -> `ValueError`).
+4. Pontua com `threshold_degree` do artefato (nunca recalculado), enriquece com `dict_iqr` + `global_avg/global_median` do meta, filtra `atipico == 1` e grava apenas `output/eif.csv|.parquet` e os logs (`pipeline_log.jsonl` com `process_step = "score-only k/6 - ..."`, `drift_monitor.jsonl` com `stage = "score_only"`). Nenhum arquivo de `model_artifacts/` e alterado.
+5. Prints finais iguais ao treino mais a linha `Modo: score-only (artefato: ...; treinado em <created_at>)`.
+
+O treino (`main()` sem flag) persiste tudo que o score-only precisa: `score_only_schema_version`, `threshold_degree` (quantil de treino, tambem no payload), `global_avg`, `global_median` (coluna `mont_mi` de train+test, a mesma usada para `sign`), `reference_base_column`, `training_period` e `training_rows_fit` (tamanho medido apos o downsample). Valores nao finitos abortam a persistencia (`ValueError`; o JSON e gravado com `allow_nan=False`).
+

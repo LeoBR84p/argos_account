@@ -12,6 +12,7 @@ if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
 import joblib
+from joblib import Parallel, delayed
 import numpy as np
 import pandas as pd
 import pyarrow as pa
@@ -58,6 +59,8 @@ OUTPUT_CSV_PATH = ISOFOREST_OUTPUT_CSV_PATH
 OUTPUT_PARQUET_PATH = ISOFOREST_OUTPUT_PARQUET_PATH
 SCORE_ONLY_SCHEMA_VERSION = 1
 RETRAIN_HINT = "Reexecute o treino: python src/models/_isoforest.py"
+# TODO(config): limite de linhas por lote no score_samples (memoria transitoria ~ linhas x n_estimators x 8 bytes).
+ISOFOR_SCORE_MAX_BATCH_ROWS = 125_000
 
 SCALAR_FEATURES = [
     "mont_mi_z",
@@ -96,8 +99,6 @@ LOAD_COLUMNS = sorted(
             "log1p_var_median_3m",
             "mont_mi_w",
             "mont_mi_wz",
-            "sign",
-            "no_conta_1d",
         ]
     )
 )
@@ -171,6 +172,7 @@ def train_pipeline() -> None:
         score_df = _prepare_reference_keys(score_df)
         training_meta = _collect_training_metadata(train_full)
         train_fit_df = _downsample_training_frame(train_full)
+        training_meta["training_rows_fit"] = int(len(train_fit_df))
         del train_df
         del test_df
         del train_full
@@ -229,14 +231,15 @@ def train_pipeline() -> None:
 
         step_start = datetime.now()
         dict_pair_df, dict_1d_df = _load_iqr_dictionary(DICT_IQR_PATH)
+        # Filtra antes dos merges (left many_to_one nao altera a contagem de linhas).
+        result_df = result_df.loc[result_df["atipico"] == 1].copy()
         result_df = _enrich_with_reference_stats(
             result_df,
             dict_pair_df,
             dict_1d_df,
             training_meta["global_avg"],
             training_meta["global_median"],
-        )
-        result_df = result_df.loc[result_df["atipico"] == 1, OUTPUT_COLUMNS].copy()
+        )[OUTPUT_COLUMNS]
         _log_step(8, "enriquecer referencias e filtrar", step_start, f"saida_parquet={len(result_df)}")
         pbar.set_postfix_str(f"saida={len(result_df):,}")
         pbar.update(1)
@@ -354,14 +357,14 @@ def score_pipeline() -> None:
 
         step_start = datetime.now()
         dict_pair_df, dict_1d_df = _load_iqr_dictionary(DICT_IQR_PATH)
+        result_df = result_df.loc[result_df["atipico"] == 1].copy()
         result_df = _enrich_with_reference_stats(
             result_df,
             dict_pair_df,
             dict_1d_df,
             float(meta["global_avg"]),
             float(meta["global_median"]),
-        )
-        result_df = result_df.loc[result_df["atipico"] == 1, OUTPUT_COLUMNS].copy()
+        )[OUTPUT_COLUMNS]
         _log_step(5, "enriquecer referencias e filtrar", step_start, f"saida_parquet={len(result_df)}")
         pbar.set_postfix_str(f"saida={len(result_df):,}")
         pbar.update(1)
@@ -429,7 +432,9 @@ def _validate_score_payload(
     account_dict: dict[str, Any],
     unit_dict: dict[str, Any],
 ) -> None:
-    _, feature_names, embedding_sizes = _prepare_model_matrix(score_df.iloc[:1], account_dict, unit_dict)
+    _ = score_df
+    embedding_sizes = {"no_conta_5d": int(account_dict["embedding_dim"]), "area_depto": int(unit_dict["embedding_dim"])}
+    feature_names = _build_feature_names(embedding_sizes["no_conta_5d"], embedding_sizes["area_depto"])
     if list(payload.get("feature_names", [])) != feature_names:
         raise ValueError(
             "feature_names do artefato divergem das features geradas para painel_score "
@@ -460,6 +465,11 @@ def _validate_required_columns(df: pd.DataFrame, label: str) -> None:
         "no_conta_5d",
         "area_depto",
         "data_lancto",
+        "tipo_doc_hot",
+        "sin_data",
+        "cos_data",
+        "dias_ultimo",
+        "e_primeiro",
         "log1p_var_median_3m",
     ]
     missing = [col for col in required if col not in df.columns]
@@ -468,6 +478,8 @@ def _validate_required_columns(df: pd.DataFrame, label: str) -> None:
 
     if "mont_mi_z" not in df.columns and "mont_mi_wz" not in df.columns:
         raise KeyError(f"Coluna obrigatoria ausente em {label}: esperado 'mont_mi_z' ou 'mont_mi_wz'")
+    if "mont_mi" not in df.columns and "mont_mi_w" not in df.columns:
+        raise KeyError(f"Coluna obrigatoria ausente em {label}: esperado 'mont_mi' ou 'mont_mi_w'")
 
 
 def _normalize_category(value: Any, fill_auto: bool) -> str:
@@ -479,15 +491,22 @@ def _normalize_category(value: Any, fill_auto: bool) -> str:
     return text
 
 
+def _normalize_category_series(series: pd.Series, fill_auto: bool) -> pd.Series:
+    """Equivalente vetorizado de aplicar _normalize_category a cada elemento (NaN/vazio -> AUTO ou OOV)."""
+    fill = AUTO_TOKEN if fill_auto else OOV_TOKEN
+    text = series.astype("string").str.strip()
+    mask = text.isna() | (text == "")
+    return text.mask(mask, fill).astype(object)
+
+
 def _prepare_reference_keys(df: pd.DataFrame) -> pd.DataFrame:
     df = df.copy()
     df["no_conta_5d"] = df["no_conta_5d"].astype(str)
     df["no_conta_1d"] = df["no_conta_5d"].str[0]
-    df["area_depto"] = df["area_depto"].map(lambda x: _normalize_category(x, fill_auto=True))
-    base_col = "mont_mi" if "mont_mi" in df.columns else "mont_mi_w"
-    if base_col not in df.columns:
+    df["area_depto"] = _normalize_category_series(df["area_depto"], fill_auto=True)
+    if "mont_mi" not in df.columns and "mont_mi_w" not in df.columns:
         raise KeyError("Coluna obrigatoria ausente para inferencia de sinal: mont_mi ou mont_mi_w")
-    df["mont_mi"] = pd.to_numeric(df[base_col], errors="coerce")
+    df["mont_mi"] = pd.to_numeric(df[_reference_base_column(df)], errors="coerce")
     df["sign"] = np.where(df["mont_mi"].ge(0) & df["mont_mi"].notna(), "positive", "negative")
     return df
 
@@ -522,22 +541,39 @@ def _downsample_training_frame(train_full: pd.DataFrame) -> pd.DataFrame:
             .reset_index(drop=True)
         )
 
-    work = train_full.copy()
-    work["data_lancto"] = pd.to_datetime(work["data_lancto"], errors="coerce")
-    work["period_ym"] = work["data_lancto"].dt.to_period("M").astype(str)
-    work["no_conta_1d"] = work["no_conta_5d"].astype(str).str[0]
-    work["stratum"] = work["period_ym"].fillna("unknown") + "|" + work["no_conta_1d"].fillna("?")
+    positions = _stratified_sample_positions(train_full, int(ISOFOR_TRAINING_ROWS_CAP), int(ISOFOR_RANDOM_STATE))
+    sampled = train_full.iloc[positions].sort_index(kind="stable").reset_index(drop=True)
+    print(
+        "Treino muito grande para ajuste integral; "
+        f"amostrando {len(sampled):,} de {len(train_full):,} linhas "
+        "com estratificacao proporcional por periodo e no_conta_1d."
+    )
+    return sampled
 
-    total_rows = len(work)
+
+def _stratified_sample_positions(train_full: pd.DataFrame, target: int, random_state: int) -> np.ndarray:
+    """Posicoes amostradas por estrato (periodo|no_conta_1d), sem copiar o DataFrame.
+
+    Reproduz exatamente a amostragem anterior: estratos em ordem de primeira aparicao, quota
+    proporcional com distribuicao do resto por fracao/tamanho, e RandomState(random_state).choice
+    por estrato (o mesmo que DataFrame.sample(n, random_state) sobre o grupo).
+    """
+    dates = pd.to_datetime(train_full["data_lancto"], errors="coerce")
+    period_ym = dates.dt.to_period("M").astype(str)
+    no_conta_1d = train_full["no_conta_5d"].astype(str).str[0]
+    stratum = (period_ym.fillna("unknown") + "|" + no_conta_1d.fillna("?")).to_numpy(dtype=object)
+    total_rows = int(stratum.size)
     if total_rows == 0:
-        return work
+        return np.empty((0,), dtype=np.int64)
 
-    by_stratum = work.groupby("stratum", sort=False).size().reset_index(name="n")
-    target = int(ISOFOR_TRAINING_ROWS_CAP)
+    codes, uniques = pd.factorize(stratum, sort=False)
+    n_strata = int(len(uniques))
+    counts = np.bincount(codes, minlength=n_strata).astype(np.int64)
+
+    by_stratum = pd.DataFrame({"code": np.arange(n_strata, dtype=np.int64), "n": counts})
     by_stratum["quota_float"] = by_stratum["n"] * (target / total_rows)
     by_stratum["quota"] = np.floor(by_stratum["quota_float"]).astype(int)
     by_stratum["quota"] = by_stratum[["quota", "n"]].min(axis=1)
-
     allocated = int(by_stratum["quota"].sum())
     remainder = max(target - allocated, 0)
 
@@ -554,34 +590,29 @@ def _downsample_training_frame(train_full: pd.DataFrame) -> pd.DataFrame:
                 remainder -= 1
         by_stratum["quota"] = quota_arr
 
-    quota_map = dict(
-        zip(
-            by_stratum["stratum"].astype(str).tolist(),
-            by_stratum["quota"].to_numpy(dtype=np.int64, copy=False).tolist(),
-        )
-    )
-    parts: list[pd.DataFrame] = []
-    for stratum, grp in work.groupby("stratum", sort=False):
-        n_take = quota_map.get(str(stratum), 0)
+    quota_by_code = np.zeros((n_strata,), dtype=np.int64)
+    quota_by_code[by_stratum["code"].to_numpy(dtype=np.int64)] = by_stratum["quota"].to_numpy(dtype=np.int64)
+
+    order = np.argsort(codes, kind="stable")
+    ends = np.cumsum(counts)
+    starts = ends - counts
+    parts: list[np.ndarray] = []
+    for code in range(n_strata):
+        pos = order[starts[code]:ends[code]]
+        n_take = int(quota_by_code[code])
         if n_take <= 0:
             continue
-        if n_take >= len(grp):
-            parts.append(grp)
+        if n_take >= pos.size:
+            parts.append(pos)
         else:
-            parts.append(grp.sample(n=n_take, random_state=ISOFOR_RANDOM_STATE))
+            chosen = np.random.RandomState(random_state).choice(pos.size, size=n_take, replace=False)
+            parts.append(pos[chosen])
 
-    sampled = pd.concat(parts, axis=0, ignore_index=False) if parts else work.iloc[0:0].copy()
-    if len(sampled) > target:
-        sampled = sampled.sample(n=target, random_state=ISOFOR_RANDOM_STATE)
-    sampled = sampled.sort_index(kind="stable").reset_index(drop=True)
-    sampled = sampled.drop(columns=["period_ym", "stratum"], errors="ignore")
-
-    print(
-        "Treino muito grande para ajuste integral; "
-        f"amostrando {len(sampled):,} de {len(train_full):,} linhas "
-        "com estratificacao proporcional por periodo e no_conta_1d."
-    )
-    return sampled
+    sampled = np.concatenate(parts) if parts else np.empty((0,), dtype=np.int64)
+    if sampled.size > target:
+        chosen = np.random.RandomState(random_state).choice(sampled.size, size=target, replace=False)
+        sampled = sampled[chosen]
+    return sampled.astype(np.int64, copy=False)
 
 
 def _to_float32_feature(series: pd.Series, fill_value: float) -> np.ndarray:
@@ -590,36 +621,57 @@ def _to_float32_feature(series: pd.Series, fill_value: float) -> np.ndarray:
     return values.astype(np.float32, copy=False)
 
 
+def _build_embedding_lookup(category_to_vector: dict[str, list[float]], embedding_dim: int) -> tuple[pd.Index, np.ndarray]:
+    """Tokens (pd.Index) e matriz (n_cat, dim) float32 para lookup vetorizado por get_indexer."""
+    if OOV_TOKEN not in category_to_vector:
+        raise KeyError(f"Token obrigatorio '{OOV_TOKEN}' ausente no dicionario de embeddings.")
+    tokens = pd.Index([str(token) for token in category_to_vector.keys()], dtype=object)
+    if not tokens.is_unique:
+        raise ValueError("Tokens duplicados no dicionario de embeddings.")
+    matrix = np.asarray([category_to_vector[token] for token in tokens], dtype=np.float32)
+    if matrix.ndim != 2 or matrix.shape[1] != int(embedding_dim):
+        found = matrix.shape[1] if matrix.ndim == 2 else "irregular"
+        raise ValueError(f"Dimensao de embedding invalida: esperado {embedding_dim}, recebido {found}")
+    return tokens, matrix
+
+
+def _embedding_lookup(embedding: dict[str, Any]) -> tuple[pd.Index, np.ndarray]:
+    if "tokens" in embedding and "matrix" in embedding:
+        return embedding["tokens"], embedding["matrix"]
+    return _build_embedding_lookup(embedding["category_to_vector"], int(embedding["embedding_dim"]))
+
+
 def _extract_embedding_matrix(
     series: pd.Series,
-    category_to_vector: dict[str, list[float]],
-    embedding_dim: int,
+    tokens: pd.Index,
+    matrix: np.ndarray,
     fill_auto: bool,
+    normalize: bool = True,
 ) -> np.ndarray:
-    fallback_oov = np.asarray(category_to_vector[OOV_TOKEN], dtype=np.float32)
-    if fallback_oov.shape[0] != embedding_dim:
-        raise ValueError(
-            f"Dimensao de embedding invalida para token='{OOV_TOKEN}': esperado {embedding_dim}, recebido {fallback_oov.shape[0]}"
-        )
+    """Linhas de `matrix` para cada categoria da serie; categoria desconhecida -> vetor OOV.
 
-    normalized = series.map(lambda raw: _normalize_category(raw, fill_auto=fill_auto)).astype(str)
-    mapped = normalized.map(category_to_vector)
-    values = mapped.to_numpy(dtype=object)
-    missing_mask = mapped.isna().to_numpy()
+    Com normalize=False a serie deve vir de _prepare_reference_keys (ja normalizada); nesse caso
+    apenas valores nulos recebem o token de preenchimento (AUTO se fill_auto, senao OOV).
+    """
+    oov_idx = int(tokens.get_loc(OOV_TOKEN))
+    fallback_token = AUTO_TOKEN if fill_auto else OOV_TOKEN
+    fallback_idx = int(tokens.get_loc(fallback_token)) if fallback_token in tokens else oov_idx
+    if normalize:
+        values = _normalize_category_series(series, fill_auto).to_numpy(dtype=object)
+        idx = tokens.get_indexer(values)
+    else:
+        values = series.to_numpy(dtype=object)
+        idx = tokens.get_indexer(values)
+        idx = np.where(pd.isna(values), fallback_idx, idx)
+    idx = np.where(idx < 0, oov_idx, idx)
+    return matrix[idx]
 
-    rows = np.empty((len(series), embedding_dim), dtype=np.float32)
-    rows[missing_mask] = fallback_oov
 
-    if (~missing_mask).any():
-        valid_vectors = values[~missing_mask]
-        stacked = np.vstack([np.asarray(v, dtype=np.float32) for v in valid_vectors.tolist()]).astype(np.float32, copy=False)
-        if stacked.shape[1] != embedding_dim:
-            raise ValueError(
-                f"Dimensao de embedding invalida em mapeamento vetorizado: esperado {embedding_dim}, recebido {stacked.shape[1]}"
-            )
-        rows[~missing_mask] = stacked
-
-    return rows
+def _build_feature_names(account_dim: int, unit_dim: int) -> list[str]:
+    feature_names = list(SCALAR_FEATURES)
+    feature_names.extend([f"no_conta_5d_emb_{idx}" for idx in range(int(account_dim))])
+    feature_names.extend([f"area_depto_emb_{idx}" for idx in range(int(unit_dim))])
+    return feature_names
 
 
 def _prepare_model_matrix(
@@ -642,27 +694,17 @@ def _prepare_model_matrix(
 
     account_dim = int(account_dict["embedding_dim"])
     unit_dim = int(unit_dict["embedding_dim"])
-    account_embeddings = _extract_embedding_matrix(
-        df["no_conta_5d"],
-        account_dict["category_to_vector"],
-        account_dim,
-        fill_auto=False,
-    )
-    unit_embeddings = _extract_embedding_matrix(
-        df["area_depto"],
-        unit_dict["category_to_vector"],
-        unit_dim,
-        fill_auto=True,
-    )
+    account_tokens, account_matrix = _embedding_lookup(account_dict)
+    unit_tokens, unit_matrix = _embedding_lookup(unit_dict)
+    account_embeddings = _extract_embedding_matrix(df["no_conta_5d"], account_tokens, account_matrix, fill_auto=False)
+    # area_depto ja vem normalizada de _prepare_reference_keys: nao normaliza duas vezes.
+    unit_embeddings = _extract_embedding_matrix(df["area_depto"], unit_tokens, unit_matrix, fill_auto=True, normalize=False)
 
     matrix = np.concatenate([base, account_embeddings, unit_embeddings], axis=1).astype(np.float32, copy=False)
-    matrix = np.nan_to_num(matrix, nan=0.0, posinf=0.0, neginf=0.0)
+    np.nan_to_num(matrix, copy=False, nan=0.0, posinf=0.0, neginf=0.0)
     np.clip(matrix, -FEATURE_ABS_CLIP, FEATURE_ABS_CLIP, out=matrix)
 
-    feature_names = list(SCALAR_FEATURES)
-    feature_names.extend([f"no_conta_5d_emb_{idx}" for idx in range(account_dim)])
-    feature_names.extend([f"area_depto_emb_{idx}" for idx in range(unit_dim)])
-
+    feature_names = _build_feature_names(account_dim, unit_dim)
     embedding_sizes = {
         "no_conta_5d": account_dim,
         "area_depto": unit_dim,
@@ -683,6 +725,33 @@ def _fit_isolation_forest(X_train: np.ndarray) -> tuple[IsolationForest, int]:
     return model, int(model.max_samples_)
 
 
+def _score_samples_batched(model: Any, X: np.ndarray, batch_size: int, n_jobs: int) -> np.ndarray:
+    """score_samples por lotes em threads; resultado identico ao integral (linhas independentes).
+
+    O paralelismo fica no nivel dos lotes; dentro de cada lote as arvores sao percorridas com
+    n_jobs=1 (atributo restaurado ao final) para nao empilhar threads do sklearn sobre as do joblib.
+    """
+    n_rows = int(X.shape[0])
+    if n_rows == 0:
+        return np.empty((0,), dtype=np.float64)
+    step = max(1, min(int(batch_size), ISOFOR_SCORE_MAX_BATCH_ROWS))
+    bounds = [(start, min(start + step, n_rows)) for start in range(0, n_rows, step)]
+    workers = max(1, min(int(n_jobs), len(bounds)))
+    has_n_jobs = hasattr(model, "n_jobs")
+    previous_n_jobs = getattr(model, "n_jobs", None)
+    if has_n_jobs and workers > 1:
+        model.n_jobs = 1
+    try:
+        results = Parallel(n_jobs=workers, prefer="threads", return_as="generator")(
+            delayed(model.score_samples)(X[start:stop]) for start, stop in bounds
+        )
+        chunks = list(tqdm(results, total=len(bounds), desc="Aplicando score", unit="lote", leave=False))
+    finally:
+        if has_n_jobs and workers > 1:
+            model.n_jobs = previous_n_jobs
+    return np.concatenate([np.asarray(chunk, dtype=np.float64) for chunk in chunks])
+
+
 def _predict_isolation_forest(
     model: IsolationForest,
     score_df: pd.DataFrame,
@@ -690,21 +759,16 @@ def _predict_isolation_forest(
     unit_dict: dict[str, Any],
     threshold_degree: float | None = None,
 ) -> tuple[pd.DataFrame, float]:
-    predictions = np.empty(len(score_df), dtype=np.int8)
-    atipico_degree = np.empty(len(score_df), dtype=np.float32)
+    """Pontua score_df in place (colunas atipico/atipico_degree) e devolve (df, threshold_degree)."""
     # No score-only o threshold vem do artefato; no treino e derivado do offset_ do modelo.
     threshold_degree = float(-model.offset_) if threshold_degree is None else float(threshold_degree)
-
-    for start in tqdm(range(0, len(score_df), ISOFOR_SCORE_BATCH_SIZE), desc="Aplicando score", unit="lote", leave=False):
-        stop = min(start + ISOFOR_SCORE_BATCH_SIZE, len(score_df))
-        chunk = score_df.iloc[start:stop]
-        X_chunk, _, _ = _prepare_model_matrix(chunk, account_dict, unit_dict)
-        chunk_degree = (-model.score_samples(X_chunk)).astype(np.float32)
-        atipico_degree[start:stop] = chunk_degree
-        predictions[start:stop] = (chunk_degree > threshold_degree).astype(np.int8)
-
-    score_df["atipico"] = predictions
-    score_df["atipico_degree"] = atipico_degree
+    X_score, _, _ = _prepare_model_matrix(score_df, account_dict, unit_dict)
+    scores = _score_samples_batched(model, X_score, ISOFOR_SCORE_BATCH_SIZE, ISOFOR_N_JOBS)
+    del X_score
+    degree64 = -scores
+    # Comparacao em float64 antes do cast para float32 da saida.
+    score_df["atipico"] = (degree64 > threshold_degree).astype(np.int8)
+    score_df["atipico_degree"] = degree64.astype(np.float32)
     return score_df, threshold_degree
 
 
@@ -767,11 +831,14 @@ def _load_embedding_dictionary(path: Path, field_name: str) -> dict[str, Any]:
                 f"Dimensoes inconsistentes em {path}: token='{token}' tem {len(vec)}, esperado {embedding_dim}."
             )
 
+    tokens, matrix = _build_embedding_lookup(category_to_vector, embedding_dim)
     return {
         "field": field_name,
         "embedding_dim": embedding_dim,
         "total_categories": len(category_to_vector),
         "category_to_vector": category_to_vector,
+        "tokens": tokens,
+        "matrix": matrix,
     }
 
 
@@ -833,7 +900,8 @@ def _enrich_with_reference_stats(
 
 
 def _reference_base_column(df: pd.DataFrame) -> str:
-    return "mont_mi_w" if "mont_mi_w" in df.columns else "mont_mi"
+    # Mesma coluna que _prepare_reference_keys usa para mont_mi/sign: fallback global na escala da saida.
+    return "mont_mi" if "mont_mi" in df.columns else "mont_mi_w"
 
 
 def _build_global_reference_stats(train_full: pd.DataFrame) -> tuple[float, float]:
@@ -842,6 +910,13 @@ def _build_global_reference_stats(train_full: pd.DataFrame) -> tuple[float, floa
     if series.empty:
         return 0.0, 0.0
     return float(series.mean()), float(series.median())
+
+
+def _require_finite(name: str, value: float) -> float:
+    out = float(value)
+    if not np.isfinite(out):
+        raise ValueError(f"Valor nao finito para '{name}' ({value!r}); artefato nao persistido.")
+    return out
 
 
 def _persist_model(
@@ -853,9 +928,9 @@ def _persist_model(
     embedding_meta: dict[str, Any],
 ) -> None:
     MODEL_ARTIFACTS_DIR.mkdir(parents=True, exist_ok=True)
-    threshold_degree = float(-model.offset_)
-    global_avg = float(training_meta["global_avg"])
-    global_median = float(training_meta["global_median"])
+    threshold_degree = _require_finite("threshold_degree", -model.offset_)
+    global_avg = _require_finite("global_avg", training_meta["global_avg"])
+    global_median = _require_finite("global_median", training_meta["global_median"])
     reference_base_column = str(training_meta["reference_base_column"])
     payload = {
         "score_only_schema_version": SCORE_ONLY_SCHEMA_VERSION,
@@ -929,7 +1004,7 @@ def _persist_model(
             "auto_token": AUTO_TOKEN,
         },
         "training_rows": training_meta["training_rows_total"],
-        "training_rows_fit": min(training_meta["training_rows_total"], ISOFOR_TRAINING_ROWS_CAP),
+        "training_rows_fit": int(training_meta["training_rows_fit"]),
         "training_period": {
             "start": training_meta["training_period_start"],
             "end": training_meta["training_period_end"],
@@ -943,7 +1018,7 @@ def _persist_model(
         "output_filter": "apenas registros com atipico = 1",
     }
     with open(MODEL_META_PATH, "w", encoding="utf-8") as fp:
-        json.dump(meta, fp, ensure_ascii=True, indent=2)
+        json.dump(meta, fp, ensure_ascii=True, indent=2, allow_nan=False)
 
 
 def _save_outputs(df: pd.DataFrame) -> None:
@@ -960,9 +1035,19 @@ def _save_parquet(df: pd.DataFrame, path: Path) -> None:
 def _save_csv_brl(df: pd.DataFrame, path: Path) -> None:
     csv_df = df.copy()
     csv_df["data_lancto"] = pd.to_datetime(csv_df["data_lancto"], errors="coerce").dt.strftime("%d/%m/%Y")
-    for col in tqdm(["mont_mi", "mont_mi_z", "atipico_degree", "avg", "median"], desc="Formatando CSV BRL", unit="coluna", leave=False):
-        csv_df[col] = csv_df[col].apply(_format_brl_number)
+    for col in ["mont_mi", "mont_mi_z", "atipico_degree", "avg", "median"]:
+        csv_df[col] = _format_brl_series(csv_df[col])
     csv_df.to_csv(path, sep=";", encoding="utf-8", index=False)
+
+
+_BRL_TRANSLATION = str.maketrans({",": ".", ".": ","})
+
+
+def _format_brl_series(series: pd.Series) -> pd.Series:
+    """Equivalente vetorizado de series.apply(_format_brl_number)."""
+    values = pd.to_numeric(series, errors="coerce").astype(np.float64)
+    formatted = values.map("{:,.2f}".format, na_action="ignore").str.translate(_BRL_TRANSLATION)
+    return formatted.fillna("").astype(object)
 
 
 def _format_brl_number(value: Any) -> str:
