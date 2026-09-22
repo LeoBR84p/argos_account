@@ -22,7 +22,7 @@ Set-ExecutionPolicy -ExecutionPolicy RemoteSigned -Scope CurrentUser
         - python src/analyze_embedding.py
 
     > observar recomendação no output IK_EMBEDDING_DIM
-    > alterar arquivo em src/analyze/embedding_decisions_template_DATA_HORA.json
+    > alterar arquivo em output/analyze/embedding_decisions_template_DATA_HORA.json
 
         - analyst: seu LOGIN
         - decision_data: data
@@ -73,9 +73,9 @@ Set-ExecutionPolicy -ExecutionPolicy RemoteSigned -Scope CurrentUser
 
         - python src/analyze_contamination.py
 
-    > Verificar src/analyze/contamination_elbow_report_DATA_HORA.html
+    > Verificar output/analyze/contamination_elbow_report_DATA_HORA.html
     Sugestão de usar a mediana dos valores de contamination, excluindo modelos que não convergiram (pode ocorrer com KDE e KNN pode ficar near cap)
-    > Preencher src/analyze/contamination_decisions_template_DATA_HORA.json
+    > Preencher output/analyze/contamination_decisions_template_DATA_HORA.json
         - analyst: seu LOGIN
         - decision_date: data
         - justification: medianda dos valores de contamination
@@ -179,4 +179,4 @@ Set-ExecutionPolicy -ExecutionPolicy RemoteSigned -Scope CurrentUser
 17) Extra
 
     > Executar testes
-        - python -m pytesst --cov=src --cov-branch
+        - python -m pytest --cov=src --cov-branch

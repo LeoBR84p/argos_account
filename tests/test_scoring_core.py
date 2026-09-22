@@ -23,14 +23,21 @@ if str(SRC) not in sys.path:
 
 
 def _pyod_is_real() -> bool:
-    mod = sys.modules.get("pyod")
-    if mod is None:
-        try:
-            import pyod  # noqa: F401
-        except ImportError:
+    """True so quando o pacote pyod e TODOS os submodulos usados sao os reais (com __file__).
+
+    Outros arquivos de teste injetam fakes via sys.modules.setdefault: o pacote `pyod` pode ser o
+    real (importado antes) enquanto `pyod.models.ecod` e um ModuleType sem __file__ com ECOD=object.
+    """
+    names = ("pyod", "pyod.models", "pyod.models.ecod", "pyod.models.copod", "pyod.models.hbos")
+    for name in names:
+        mod = sys.modules.get(name)
+        if mod is not None and getattr(mod, "__file__", None) is None:
             return False
-        mod = sys.modules["pyod"]
-    return getattr(mod, "__file__", None) is not None
+    try:
+        import pyod  # noqa: F401
+    except ImportError:
+        return False
+    return getattr(sys.modules["pyod"], "__file__", None) is not None
 
 
 def _make_train(seed: int = 3, n: int = 4000) -> np.ndarray:
