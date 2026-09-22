@@ -132,7 +132,7 @@ Princípio: **4 workers = núcleos físicos**. SMT rende pouco em GEMM/argsort/c
 | Componente | Hoje | Recomendação |
 |---|---|---|
 | `ISOFOR_N_JOBS`, `KNN_N_JOBS`, `FABOD_N_JOBS`, `LOF_N_JOBS`, `ECOD_N_JOBS`, `COPOD_N_JOBS` | −1 (= 8) | **4**. `n_jobs=-1` com ball_tree usa `Parallel(prefer="threads")` (sem BLAS, sem oversubscription, mas 8 threads em 4 núcleos rende pouco). ECOD/COPOD abrem **7 processos loky** (um por feature) para 7 `argsort` memory-bound em 4 núcleos, com `verbose=True` hard-coded no pyod poluindo o stderr. |
-| `LOF_ALGORITHM`, `KNN_ALGORITHM` | ball_tree | **Benchmarkar `brute`** (ArgKmin OpenMP, chunked, sem matriz N×N) para d = 27; a heurística do próprio sklearn escolhe brute quando `n_features > 15`. Com brute o paralelismo é OpenMP: `OMP_NUM_THREADS=4` e **não** empilhar `joblib.Parallel` por chunk. Exige refit. |
+| `LOF_ALGORITHM`, `KNN_ALGORITHM` | ball_tree | **Aplicado: `brute`** (benchmark sintético 200k×27, 4 threads, resultados idênticos: LOF fit 1115 s → 36 s, score 50k 341 s → 9,7 s; kNN fit+query 50k 343 s → 21 s). Justificativa original: `brute` (ArgKmin OpenMP, chunked, sem matriz N×N) para d = 27; a heurística do próprio sklearn escolhe brute quando `n_features > 15`. Com brute o paralelismo é OpenMP: `OMP_NUM_THREADS=4` e **não** empilhar `joblib.Parallel` por chunk. Exige refit. |
 | `LOF_TRAINING_ROWS_CAP` | 1.000.000 | É o driver de custo (KNN com 200k gasta 1/10). Decisão de modelagem; exige refit. |
 | Workers de processo para LOF/KNN | — | **Não usar**: cada processo desserializa `_fit_X` (1M × 27) + árvore + distâncias ≈ 400 MB; threads nogil já ocupam os núcleos. |
 | `torch.set_num_threads` (AE) | ausente (default 8) | **4** + `set_num_interop_threads(1)`; `OMP_NUM_THREADS=4`. |
