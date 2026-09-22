@@ -45,12 +45,14 @@ def _persist_minimal_model(tmp: Path, threshold: float = 1.2) -> tuple[Path, Pat
             threshold_delta_abs=0.15,
             threshold_delta_rel=0.125,
             threshold_stability_warning=False,
-            n_kde_models_trained=1,
-            n_kde_models_fallback=0,
-            score_groups_individual=1,
+            kde_models_trained=1,
+            train_groups_fallback=0,
             n_train_distribution={"p25": 10.0, "p50": 20.0, "p75": 30.0, "max": 200.0},
             score_groups=1,
+            score_groups_with_model=1,
             score_groups_fallback=0,
+            score_groups_small=0,
+            score_groups_no_valid_rows=0,
             score_rows=10,
             score_rows_after_merge=10,
             anomaly_rows=1,
@@ -205,12 +207,14 @@ class TestKDEAdaptive(unittest.TestCase):
                     threshold_delta_abs=0.15,
                     threshold_delta_rel=0.125,
                     threshold_stability_warning=True,
-                    n_kde_models_trained=7,
-                    n_kde_models_fallback=3,
-                    score_groups_individual=7,
+                    kde_models_trained=7,
+                    train_groups_fallback=2,
                     n_train_distribution={"p25": 10.0, "p50": 20.0, "p75": 30.0, "max": 200.0},
                     score_groups=10,
+                    score_groups_with_model=7,
                     score_groups_fallback=3,
+                    score_groups_small=1,
+                    score_groups_no_valid_rows=0,
                     score_rows=1000,
                     score_rows_after_merge=1000,
                     anomaly_rows=80,
@@ -225,10 +229,18 @@ class TestKDEAdaptive(unittest.TestCase):
                 self.assertEqual(meta["model_type"], "KDEAdaptive")
                 self.assertTrue(bool(meta["threshold_stability_warning"]))
                 self.assertEqual(meta["freq_postprocessing"], "nao_aplicavel_kde_nao_usa_predicao_de_frequencias")
-                self.assertEqual(int(meta["n_kde_models_trained"]) + int(meta["n_kde_models_fallback"]), int(meta["score_groups"]))
-                self.assertEqual(int(meta["score_groups_individual"]), 7)
+                self.assertEqual(int(meta["score_groups_with_model"]) + int(meta["score_groups_fallback"]), int(meta["score_groups"]))
+                self.assertEqual(int(meta["score_groups_with_model"]), 7)
+                self.assertEqual(int(meta["kde_models_trained"]), 7)
+                self.assertEqual(int(meta["train_groups_fallback"]), 2)
+                self.assertEqual(int(meta["score_groups_small"]), 1)
                 self.assertTrue(bool(meta["thresholds_by_size"]["enabled"]))
                 self.assertIn("size_bucket_q1", meta["parameters"])
+                self.assertEqual(int(meta["parameters"]["random_state"]), int(kde.KDEADAPTIVE_RANDOM_STATE))
+                self.assertIn("score_chunk_size", meta["parameters"])
+                self.assertIn("scale_epsilon", meta["parameters"])
+                self.assertIn(str(float(kde.KDEADAPTIVE_ALPHA)), meta["bandwidth_strategy"])
+                self.assertNotIn("n_kde_models_trained", meta)
 
     def test_stream_group_scores_returns_valid_arrays(self):
         """Verifica que _stream_group_scores retorna 3 arrays coerentes sem materializar DataFrame."""
@@ -522,6 +534,338 @@ class TestKdeadaptiveScoreOnly(unittest.TestCase):
             kde.main()
             train_mock.assert_called_once_with()
             score_mock.assert_not_called()
+
+
+# ---------------------------------------------------------------------------
+# Implementacoes anteriores (pre-vetorizacao), copiadas como referencia de equivalencia.
+# ---------------------------------------------------------------------------
+def _legacy_sample_group_indices(indices, data_lancto_series, sign_series, cap, random_state):
+    idx = np.asarray(indices, dtype=np.int64)
+    if cap <= 0 or idx.size <= int(cap):
+        return idx.copy()
+    rng = np.random.default_rng(int(random_state))
+    data_lancto_arr = pd.to_datetime(data_lancto_series, errors="coerce").to_numpy(copy=False)
+    sign_arr = sign_series.fillna("unknown").astype(str).to_numpy(copy=False)
+    dates_sub = data_lancto_arr[idx]
+    months = dates_sub.astype("datetime64[M]")
+    months_code = months.astype(np.int64, copy=False)
+    sign_code = np.where(sign_arr[idx] == "positive", 1, 0).astype(np.int64, copy=False)
+    with np.errstate(over="ignore"):
+        stratum_code = (months_code * 3) + sign_code
+    _, inverse, counts = np.unique(stratum_code, return_inverse=True, return_counts=True)
+    total_rows = int(idx.size)
+    quota_float = counts.astype(np.float64) * (float(cap) / float(total_rows))
+    quota = np.floor(quota_float).astype(np.int64)
+    quota = np.minimum(quota, counts)
+    allocated = int(quota.sum())
+    remainder = max(int(cap) - allocated, 0)
+    if remainder > 0:
+        frac = quota_float - np.floor(quota_float)
+        order = np.lexsort((-counts, -frac))
+        for i in order:
+            if remainder <= 0:
+                break
+            if quota[i] < counts[i]:
+                quota[i] += 1
+                remainder -= 1
+    parts = []
+    for stratum_i in range(len(counts)):
+        n_take = int(quota[stratum_i])
+        if n_take <= 0:
+            continue
+        members = idx[inverse == stratum_i]
+        if n_take >= members.size:
+            parts.append(members)
+        else:
+            pick = rng.choice(members.size, size=n_take, replace=False)
+            parts.append(members[pick])
+    if not parts:
+        return np.empty((0,), dtype=np.int64)
+    selected = np.concatenate(parts).astype(np.int64, copy=False)
+    if selected.size > int(cap):
+        pick = rng.choice(selected.size, size=int(cap), replace=False)
+        selected = selected[pick]
+    selected.sort(kind="stable")
+    return selected
+
+
+def _legacy_train_kde_models(train_full):
+    kde_models = {}
+    n_train_values = []
+    train_groups_fallback = 0
+    work = train_full.reset_index(drop=True)
+    X_all_raw, valid_all = kde._extract_kde_features(work, kde.KDE_FEATURE_COLUMNS)
+    for (no_conta_5d, area_depto), grp in work.groupby(["no_conta_5d", "area_depto"], sort=False):
+        grp_idx = grp.index.to_numpy(dtype=np.int64, copy=False)
+        grp_valid_idx = grp_idx[valid_all[grp_idx]]
+        if grp_valid_idx.size < int(kde.KDEADAPTIVE_MIN_LANCAMENTOS):
+            train_groups_fallback += 1
+            continue
+        sampled_idx = _legacy_sample_group_indices(
+            grp_valid_idx,
+            data_lancto_series=work["data_lancto"],
+            sign_series=work["sign"],
+            cap=int(kde.KDEADAPTIVE_TRAIN_CAP_PER_ACCOUNT),
+            random_state=int(kde.KDEADAPTIVE_RANDOM_STATE),
+        )
+        X_sample = X_all_raw[sampled_idx, :]
+        X_scaled, h_local, scaler_mean, scaler_scale, h_global = kde._fit_kde_account(
+            X_sample,
+            alpha=float(kde.KDEADAPTIVE_ALPHA),
+            h_clip_min=float(kde.KDEADAPTIVE_H_CLIP_MIN),
+            h_clip_max=float(kde.KDEADAPTIVE_H_CLIP_MAX),
+        )
+        kde_models[f"{str(no_conta_5d)}|{str(area_depto)}"] = {
+            "X_train_scaled": X_scaled,
+            "h_local": h_local,
+            "scaler_mean": scaler_mean,
+            "scaler_scale": scaler_scale,
+            "n_train": int(X_sample.shape[0]),
+            "h_global": float(h_global),
+        }
+        n_train_values.append(int(X_sample.shape[0]))
+    X_raw, valid_mask = kde._extract_kde_features(train_full, kde.KDE_FEATURE_COLUMNS)
+    valid_idx = np.flatnonzero(valid_mask).astype(np.int64, copy=False)
+    sampled_idx = _legacy_sample_group_indices(
+        valid_idx,
+        data_lancto_series=train_full["data_lancto"],
+        sign_series=train_full["sign"],
+        cap=int(kde.KDEADAPTIVE_GLOBAL_TRAIN_CAP),
+        random_state=int(kde.KDEADAPTIVE_RANDOM_STATE),
+    )
+    X_sample = X_raw[sampled_idx, :]
+    X_scaled, h_local, scaler_mean, scaler_scale, h_global = kde._fit_kde_account(
+        X_sample,
+        alpha=float(kde.KDEADAPTIVE_ALPHA),
+        h_clip_min=float(kde.KDEADAPTIVE_H_CLIP_MIN),
+        h_clip_max=float(kde.KDEADAPTIVE_H_CLIP_MAX),
+    )
+    global_kde = {
+        "X_train_scaled": X_scaled,
+        "h_local": h_local,
+        "scaler_mean": scaler_mean,
+        "scaler_scale": scaler_scale,
+        "n_train": int(X_sample.shape[0]),
+        "h_global": float(h_global),
+    }
+    stats = {
+        "kde_models_trained": int(len(kde_models)),
+        "train_groups_fallback": int(train_groups_fallback),
+        "n_train_distribution": kde._compute_n_train_distribution(np.asarray(n_train_values, dtype=np.float64)),
+    }
+    return kde_models, global_kde, stats
+
+
+def _legacy_stream_group_scores(df, *, kde_models, global_kde):
+    score_raw_list, is_fallback_list, n_train_list = [], [], []
+    work = df.reset_index(drop=True)
+    X_all_raw, valid_all = kde._extract_kde_features(work, kde.KDE_FEATURE_COLUMNS)
+    for (no_conta_5d, area_depto), grp in work.groupby(["no_conta_5d", "area_depto"], sort=False):
+        grp_idx = grp.index.to_numpy(dtype=np.int64, copy=False)
+        X_grp_raw = X_all_raw[grp_idx, :]
+        grp_valid_mask = valid_all[grp_idx]
+        X_score = X_grp_raw[grp_valid_mask, :] if np.any(grp_valid_mask) else X_grp_raw
+        key = f"{str(no_conta_5d)}|{str(area_depto)}"
+        is_fallback = key not in kde_models
+        kde_entry = kde_models.get(key, global_kde)
+        n_train = int(kde_entry.get("n_train", 0)) if isinstance(kde_entry, dict) else 0
+        score_raw_list.append(float(kde._score_group(X_score, kde_entry)))
+        is_fallback_list.append(bool(is_fallback))
+        n_train_list.append(int(n_train))
+    return np.array(score_raw_list, dtype=np.float64), np.array(is_fallback_list, dtype=bool), np.array(n_train_list, dtype=np.int64)
+
+
+def _legacy_build_score_groups(df, *, kde_models, global_kde, threshold, threshold_global, thresholds_by_size=None):
+    rows = []
+    work = df.reset_index(drop=True)
+    X_all_raw, valid_all = kde._extract_kde_features(work, kde.KDE_FEATURE_COLUMNS)
+    for (no_conta_5d, area_depto), grp in work.groupby(["no_conta_5d", "area_depto"], sort=False):
+        grp_idx = grp.index.to_numpy(dtype=np.int64, copy=False)
+        X_grp_raw = X_all_raw[grp_idx, :]
+        grp_valid_mask = valid_all[grp_idx]
+        X_score = X_grp_raw[grp_valid_mask, :] if np.any(grp_valid_mask) else X_grp_raw
+        key = f"{str(no_conta_5d)}|{str(area_depto)}"
+        is_new_account = bool(key not in kde_models)
+        is_fallback = is_new_account
+        kde_entry = kde_models.get(key, global_kde)
+        n_train = int(kde_entry.get("n_train", 0)) if isinstance(kde_entry, dict) else 0
+        size_bucket = kde._size_bucket_for_n_train(n_train, thresholds_by_size)
+        raw_score = kde._score_group(X_score, kde_entry)
+        if is_fallback:
+            threshold_used = float(threshold_global)
+        else:
+            threshold_used = float(kde._threshold_for_size_bucket(size_bucket, threshold, thresholds_by_size))
+        atipico_degree = float(raw_score / max(threshold_used, 1e-12))
+        rows.append(
+            {
+                "no_conta_5d": str(no_conta_5d),
+                "area_depto": str(area_depto),
+                "atipico": int(atipico_degree > 1.0),
+                "atipico_degree": atipico_degree,
+                "score_raw": float(raw_score),
+                "n_train": int(n_train),
+                "size_bucket": str(size_bucket),
+                "threshold_used": float(threshold_used),
+                "is_fallback": bool(is_fallback),
+                "is_new_account": bool(is_new_account),
+            }
+        )
+    return pd.DataFrame(rows)
+
+
+def _synthetic_panel(n_rows: int = 600, seed: int = 7, with_nat: bool = True) -> pd.DataFrame:
+    """Painel sintetico ja no formato pos-_prepare_reference_keys (todas as linhas com features finitas)."""
+    rng = np.random.default_rng(seed)
+    contas = rng.choice(["10000", "20000", "30000", "40000", "50000", "60000", "70000", "80000"], size=n_rows)
+    areas = rng.choice(["ADM", "FIN"], size=n_rows)
+    dates = pd.to_datetime("2025-01-01") + pd.to_timedelta(rng.integers(0, 365, size=n_rows), unit="D")
+    df = pd.DataFrame(
+        {
+            "no_conta_5d": contas,
+            "area_depto": areas,
+            "data_lancto": dates,
+            "mont_mi": rng.normal(100.0, 50.0, size=n_rows),
+            "mont_mi_z": rng.normal(0.0, 1.0, size=n_rows),
+            "log1p_var_median_3m": np.abs(rng.normal(0.0, 0.5, size=n_rows)),
+            "dias_ultimo": rng.integers(0, 60, size=n_rows).astype(np.float64),
+            "sin_data": rng.uniform(-1.0, 1.0, size=n_rows),
+            "cos_data": rng.uniform(-1.0, 1.0, size=n_rows),
+        }
+    )
+    if with_nat:
+        df.loc[df.index[:25], "data_lancto"] = pd.NaT
+    df["sign"] = np.where(df["mont_mi"] >= 0, "positive", "negative")
+    return df
+
+
+def _assert_kde_entries_equal(test: unittest.TestCase, left: dict, right: dict) -> None:
+    test.assertEqual(set(left.keys()), set(right.keys()))
+    for key in ["X_train_scaled", "h_local", "scaler_mean", "scaler_scale"]:
+        np.testing.assert_array_equal(np.asarray(left[key]), np.asarray(right[key]))
+    test.assertEqual(int(left["n_train"]), int(right["n_train"]))
+    test.assertEqual(float(left["h_global"]), float(right["h_global"]))
+
+
+class TestKdeadaptiveVectorizedEquivalence(unittest.TestCase):
+    """Vetorizacoes/paralelismo devem reproduzir exatamente a implementacao anterior."""
+
+    def _train_patches(self):
+        return (
+            patch("models._kdeadaptive.KDEADAPTIVE_MIN_LANCAMENTOS", 10),
+            patch("models._kdeadaptive.KDEADAPTIVE_TRAIN_CAP_PER_ACCOUNT", 20),
+            patch("models._kdeadaptive.KDEADAPTIVE_GLOBAL_TRAIN_CAP", 60),
+            patch("models._kdeadaptive.KDEADAPTIVE_RANDOM_STATE", 13),
+        )
+
+    def test_sample_group_indices_matches_legacy_including_nat(self):
+        df = _synthetic_panel(n_rows=400, seed=3, with_nat=True)
+        idx_all = np.arange(len(df), dtype=np.int64)
+        months_code, sign_code = kde._stratum_codes(df["data_lancto"], df["sign"])
+        for cap, rs in [(50, 1), (123, 7), (399, 11), (7, 0)]:
+            expected = _legacy_sample_group_indices(idx_all, df["data_lancto"], df["sign"], cap, rs)
+            got_wrapper = kde._sample_group_indices(idx_all, df["data_lancto"], df["sign"], cap, rs)
+            got_coded = kde._sample_group_indices_coded(idx_all, months_code, sign_code, cap=cap, random_state=rs)
+            np.testing.assert_array_equal(got_wrapper, expected)
+            np.testing.assert_array_equal(got_coded, expected)
+            self.assertEqual(len(expected), min(cap, len(idx_all)))
+        # subconjunto contendo linhas NaT e cap menor que o subconjunto
+        subset = np.concatenate([idx_all[:25], idx_all[100:180]])
+        expected = _legacy_sample_group_indices(subset, df["data_lancto"], df["sign"], 30, 5)
+        np.testing.assert_array_equal(kde._sample_group_indices_coded(subset, months_code, sign_code, cap=30, random_state=5), expected)
+
+    def test_stratum_codes_mark_nat_as_unknown(self):
+        df = _synthetic_panel(n_rows=50, seed=1, with_nat=True)
+        months_code, sign_code = kde._stratum_codes(df["data_lancto"], df["sign"])
+        self.assertTrue(np.all(months_code[:25] == kde._STRATUM_UNKNOWN_MONTH))
+        self.assertTrue(np.all(months_code[25:] != kde._STRATUM_UNKNOWN_MONTH))
+        self.assertEqual(set(np.unique(sign_code).tolist()) - {0, 1}, set())
+
+    def test_train_kde_models_matches_legacy(self):
+        train_full = _synthetic_panel(n_rows=700, seed=21, with_nat=True)
+        with self._train_patches()[0], self._train_patches()[1], self._train_patches()[2], self._train_patches()[3]:
+            kde_models, global_kde, stats = kde._train_kde_models(train_full)
+            legacy_models, legacy_global, legacy_stats = _legacy_train_kde_models(train_full)
+        self.assertEqual(set(kde_models.keys()), set(legacy_models.keys()))
+        for key in legacy_models:
+            _assert_kde_entries_equal(self, kde_models[key], legacy_models[key])
+        _assert_kde_entries_equal(self, global_kde, legacy_global)
+        self.assertEqual(stats, legacy_stats)
+
+    def test_build_score_groups_and_stream_scores_match_legacy(self):
+        train_full = _synthetic_panel(n_rows=700, seed=21, with_nat=False)
+        with self._train_patches()[0], self._train_patches()[1], self._train_patches()[2], self._train_patches()[3]:
+            kde_models, global_kde, _ = kde._train_kde_models(train_full)
+        # remove alguns modelos para forcar fallback global em parte dos grupos
+        for key in list(kde_models.keys())[:3]:
+            kde_models.pop(key)
+        score_df = _synthetic_panel(n_rows=500, seed=99, with_nat=False)
+        score_df.loc[score_df.index[:40], "no_conta_5d"] = "99999"  # conta nova -> fallback
+
+        scores, is_fallback, n_train = kde._stream_group_scores(score_df, kde_models=kde_models, global_kde=global_kde, n_jobs=1)
+        l_scores, l_is_fallback, l_n_train = _legacy_stream_group_scores(score_df, kde_models=kde_models, global_kde=global_kde)
+        np.testing.assert_allclose(scores, l_scores, rtol=1e-9, atol=1e-12)
+        np.testing.assert_array_equal(is_fallback, l_is_fallback)
+        np.testing.assert_array_equal(n_train, l_n_train)
+
+        thresholds_by_size = kde._compute_thresholds_by_size_from_arrays(scores, is_fallback, n_train, contamination=0.1)
+        got = kde._build_score_groups(
+            score_df, kde_models=kde_models, global_kde=global_kde, threshold=1.5, threshold_global=1.7, thresholds_by_size=thresholds_by_size, n_jobs=1
+        )
+        expected = _legacy_build_score_groups(
+            score_df, kde_models=kde_models, global_kde=global_kde, threshold=1.5, threshold_global=1.7, thresholds_by_size=thresholds_by_size
+        )
+        self.assertEqual(got[["no_conta_5d", "area_depto"]].values.tolist(), expected[["no_conta_5d", "area_depto"]].values.tolist())
+        for col in ["score_raw", "atipico_degree", "threshold_used"]:
+            np.testing.assert_allclose(got[col].to_numpy(dtype=np.float64), expected[col].to_numpy(dtype=np.float64), rtol=1e-9, atol=1e-12)
+        for col in ["atipico", "n_train", "size_bucket", "is_fallback", "is_new_account"]:
+            self.assertEqual(got[col].tolist(), expected[col].tolist())
+        self.assertTrue(bool(got["is_fallback"].any()) and not bool(got["is_fallback"].all()))
+        self.assertEqual(got["n_rows_group"].sum(), len(score_df))
+        self.assertEqual(got["n_rows_valid"].tolist(), got["n_rows_group"].tolist())
+
+    def test_score_panel_groups_parallel_matches_sequential(self):
+        train_full = _synthetic_panel(n_rows=700, seed=21, with_nat=False)
+        with self._train_patches()[0], self._train_patches()[1], self._train_patches()[2], self._train_patches()[3]:
+            kde_models, global_kde, _ = kde._train_kde_models(train_full)
+        self.assertGreaterEqual(len(kde_models), 6)
+        score_df = _synthetic_panel(n_rows=400, seed=5, with_nat=False)
+        with patch("models._kdeadaptive.KDEADAPTIVE_PARALLEL_BATCH_GROUPS", 2):
+            sequential = kde._score_panel_groups(score_df, kde_models=kde_models, global_kde=global_kde, n_jobs=1)
+            parallel = kde._score_panel_groups(score_df, kde_models=kde_models, global_kde=global_kde, n_jobs=2)
+        for key in sequential:
+            np.testing.assert_array_equal(sequential[key], parallel[key])
+
+    def test_group_without_valid_rows_is_fallback_and_not_scored(self):
+        train_full = _synthetic_panel(n_rows=300, seed=2, with_nat=False)
+        with self._train_patches()[0], self._train_patches()[1], self._train_patches()[2], self._train_patches()[3]:
+            kde_models, global_kde, _ = kde._train_kde_models(train_full)
+        score_df = _synthetic_panel(n_rows=120, seed=8, with_nat=False)
+        target_key = next(iter(kde_models.keys()))
+        conta, area = target_key.split("|")
+        mask = (score_df["no_conta_5d"] == conta) & (score_df["area_depto"] == area)
+        self.assertGreater(int(mask.sum()), 0)
+        score_df.loc[mask, "mont_mi_z"] = np.nan
+        out = kde._build_score_groups(score_df, kde_models=kde_models, global_kde=global_kde, threshold=1.0, threshold_global=1.0, n_jobs=1)
+        row = out.loc[(out["no_conta_5d"] == conta) & (out["area_depto"] == area)].iloc[0]
+        self.assertTrue(bool(row["is_fallback"]))
+        self.assertFalse(bool(row["is_new_account"]))
+        self.assertTrue(np.isnan(float(row["score_raw"])))
+        self.assertEqual(int(row["atipico"]), 0)
+        self.assertEqual(int(row["n_rows_valid"]), 0)
+        self.assertGreater(int(row["n_rows_group"]), 0)
+        small, no_valid = kde._count_small_groups(out)
+        self.assertEqual(no_valid, 1)
+        self.assertGreaterEqual(small, 1)
+        others = out.loc[~((out["no_conta_5d"] == conta) & (out["area_depto"] == area))]
+        self.assertTrue(np.all(np.isfinite(others["score_raw"].to_numpy(dtype=np.float64))))
+
+    def test_count_small_groups_without_columns_returns_zero(self):
+        self.assertEqual(kde._count_small_groups(pd.DataFrame({"atipico": [1]})), (0, 0))
+
+    def test_persist_model_rejects_non_finite_threshold(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            with self.assertRaises(ValueError):
+                _persist_minimal_model(Path(tmpdir), threshold=float("nan"))
 
 
 if __name__ == "__main__":

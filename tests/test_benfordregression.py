@@ -64,7 +64,8 @@ def _persist_minimal_model(tmp: Path) -> tuple[Path, Path]:
             train_rows_total=12000,
             drift_stats_all={"count": 3.0, "p95": 1.8},
             drift_stats_anomalies={"count": 1.0, "p95": 2.5},
-            feature_names=br.FEATURE_NAMES,
+            feature_names=br._build_feature_names({"ADM": 0, "FIN": 1}, {str(d): d - 1 for d in range(1, 10)}),
+            score_groups_below_min=0,
             area_encoder={"ADM": 0, "FIN": 1},
             no_conta_1d_map={str(d): d - 1 for d in range(1, 10)},
             periods_map={("12345", "ADM"): 10, ("54321", "FIN"): 3},
@@ -435,7 +436,8 @@ class TestBenfordRegression(unittest.TestCase):
                     train_rows_total=12000,
                     drift_stats_all={"count": 30.0, "p95": 1.8},
                     drift_stats_anomalies={"count": 6.0, "p95": 2.5},
-                    feature_names=br.FEATURE_NAMES,
+                    feature_names=br._build_feature_names({"ADM": 0}, {"1": 0}),
+                    score_groups_below_min=4,
                     area_encoder={"ADM": 0},
                     no_conta_1d_map={"1": 0},
                     periods_map={("12345", "ADM"): 10},
@@ -459,13 +461,21 @@ class TestBenfordRegression(unittest.TestCase):
                 self.assertIn(meta["model_2d_selected"], ["ridge", "random_forest", "fallback_mean"])
                 self.assertEqual(int(meta["score_groups_fallback"]), 5)
                 self.assertEqual(int(meta["score_groups_zero_validos"]), 2)
+                self.assertEqual(int(meta["score_groups_below_min"]), 4)
                 self.assertEqual(int(meta["score_rows_after_merge"]), int(meta["score_rows"]))
                 self.assertEqual(
                     meta["freq_postprocessing"],
                     "clip[0,1]_renormalize_row_uniform_on_non_positive_or_non_finite_sum",
                 )
-                self.assertAlmostEqual(sum(meta["benford_universal_1d"]), 1.0, places=8)
-                self.assertAlmostEqual(sum(meta["benford_universal_2d"]), 1.0, places=8)
+                self.assertNotIn("threshold_combined", meta)
+                self.assertNotIn("benford_universal_1d", meta)
+                self.assertEqual(meta["feature_names"], br._build_feature_names({"ADM": 0}, {"1": 0}))
+                self.assertEqual(int(meta["parameters"]["min_lancamentos_score"]), int(br.BENFORDREGRESSION_MIN_LANCAMENTOS))
+                payload = joblib.load(model_path)
+                self.assertNotIn("threshold_combined", payload)
+                self.assertAlmostEqual(sum(payload["benford_universal_1d"]), 1.0, places=8)
+                self.assertAlmostEqual(sum(payload["benford_universal_2d"]), 1.0, places=8)
+                self.assertAlmostEqual(sum(payload["fallback_dict"]["global"]["1d"]), 1.0, places=8)
 
     def test_postprocess_freq_raises_on_invalid_dimension(self):
         with self.assertRaises(ValueError):
@@ -599,7 +609,7 @@ class TestBenfordRegressionScoreOnly(unittest.TestCase):
             ):
                 payload, meta = br._load_score_artifacts()
         self.assertEqual(payload["periods_map"], {("12345", "ADM"): 10, ("54321", "FIN"): 3})
-        self.assertEqual(payload["feature_names"], br.FEATURE_NAMES)
+        self.assertEqual(payload["feature_names"], br._build_feature_names({"ADM": 0, "FIN": 1}, {str(d): d - 1 for d in range(1, 10)}))
         self.assertEqual(int(meta["score_only_schema_version"]), 1)
 
     def test_score_pipeline_raises_runtime_error_without_schema_version(self):
