@@ -29,8 +29,10 @@ from config import (
 	EIF_THRESHOLD_STABILITY_ALERT,
 	EIF_TRAINING_ROWS_CAP,
 	FEATURE_ABS_CLIP,
+	HOLDOUT_DIAGNOSTICS,
 	N_JOBS,
 	OOV_TOKEN,
+	TEST_HOLDOUT_MONTHS,
 )
 from helpers import get_drift_logger, get_general_logger, log_drift_event, log_execution_event
 # EIFTree/ExtendedIsolationForest/_c_factor sao re-exportados (analyze_contamination, artefatos e testes usam models._eif.*).
@@ -61,6 +63,7 @@ OUTPUT_PARQUET_PATH = EIF_OUTPUT_PARQUET_PATH
 SCORE_ONLY_SCHEMA_VERSION = 1
 RETRAIN_HINT = "Reexecute o treino: python src/models/_eif.py"
 EIF_N_JOBS = N_JOBS  # TODO(config): threads para a soma de caminhos por arvore no decision_function
+HOLDOUT_METHOD = "modelo auxiliar ajustado so no painel_train; painel_test = ultimos TEST_HOLDOUT_MONTHS meses"
 
 SCALAR_FEATURES = [
 	"mont_mi_z",
@@ -114,7 +117,7 @@ def main(score_only: bool = False) -> None:
 
 
 def train_pipeline() -> None:
-	"""Treina EIF com train+test, calibra threshold e aplica no score."""
+	"""Treina EIF com train+test (threshold no treino) e aplica no score; diagnostico fora da amostra opcional."""
 	logger = get_general_logger(__file__)
 	drift_logger = get_drift_logger()
 	total_steps = 8
@@ -163,11 +166,9 @@ def train_pipeline() -> None:
 		train_full = pd.concat([train_df, test_df], axis=0, ignore_index=True)
 		train_full = _prepare_reference_keys(train_full)
 		score_df = _prepare_reference_keys(score_df)
-		test_df = _prepare_reference_keys(test_df)
 		training_meta = _collect_training_metadata(train_full)
 		train_fit_df = _downsample_training_frame(train_full)
 		training_meta["training_rows_fit"] = int(len(train_fit_df))
-		del train_df
 		del train_full
 		_log_step(
 			4,
@@ -177,53 +178,39 @@ def train_pipeline() -> None:
 		)
 		pbar.update(1)
 
+		# Antes do ajuste final: o auxiliar e descartado aqui, entao nunca ha duas florestas em memoria.
+		step_start = datetime.now()
+		if HOLDOUT_DIAGNOSTICS:
+			holdout = _compute_holdout_diagnostics(
+				_prepare_reference_keys(train_df),
+				_prepare_reference_keys(test_df),
+				account_dict,
+				unit_dict,
+			)
+			holdout_result = _format_holdout_log(holdout)
+		else:
+			holdout = _holdout_diagnostics_block(enabled=False)
+			holdout_result = "diagnosticos desativados (HOLDOUT_DIAGNOSTICS=False)"
+		del train_df
+		del test_df
+		_log_step(5, "diagnosticos fora da amostra (eif auxiliar so no painel_train)", step_start, holdout_result)
+		pbar.update(1)
+
 		step_start = datetime.now()
 		X_train, feature_names, embedding_sizes = _prepare_model_matrix(train_fit_df, account_dict, unit_dict)
-		model = ExtendedIsolationForest(
-			n_estimators=EIF_N_ESTIMATORS,
-			max_samples=EIF_MAX_SAMPLES,
-			max_depth=EIF_MAX_DEPTH,
-			contamination=EIF_CONTAMINATION,
-			random_state=EIF_RANDOM_STATE,
-			n_jobs=EIF_N_JOBS,
-		)
-		model.fit(X_train)
 		del train_fit_df
-		train_scores_decision = decision_function_batched(model, X_train, EIF_SCORE_BATCH_SIZE)
+		model = _fit_eif(X_train)
+		threshold_decision, anomaly_rate_train = _train_threshold_decision(model, X_train)
 		del X_train
-		threshold_decision = float(np.quantile(train_scores_decision.astype(np.float64), q=float(EIF_CONTAMINATION)))
 		threshold_degree = float(-threshold_decision)
-		anomaly_rate_train = float((train_scores_decision < threshold_decision).mean())
 		_log_step(
-			5,
-			"treinar eif",
+			6,
+			"treinar eif final (train+test)",
 			step_start,
 			(
 				f"max_samples_resolvido={model.max_samples_resolved}; "
 				f"threshold_degree={threshold_degree:.6f}; "
 				f"anomaly_rate_train={anomaly_rate_train:.6f}"
-			),
-		)
-		pbar.update(1)
-
-		step_start = datetime.now()
-		threshold_test_decision, n_test_calibrated, anomaly_rate_test = _calibrate_threshold_test(model, test_df, account_dict, unit_dict)
-		del test_df
-		threshold_test_calibrated_decision = float(threshold_test_decision)
-		threshold_test_calibrated_degree = float(-threshold_test_decision)
-		threshold_delta_abs = abs(threshold_degree - threshold_test_calibrated_degree)
-		threshold_delta_rel = threshold_delta_abs / threshold_degree if abs(threshold_degree) > 0.0 else 0.0
-		threshold_stability_warning = bool(threshold_delta_rel > float(EIF_THRESHOLD_STABILITY_ALERT))
-		_log_step(
-			6,
-			"calibrar threshold no painel_test",
-			step_start,
-			(
-				f"threshold_test_calibrated_degree={threshold_test_calibrated_degree:.6f}; "
-				f"n_test_calibrated={n_test_calibrated}; "
-				f"anomaly_rate_test={anomaly_rate_test:.6f}; "
-				f"threshold_delta_rel={threshold_delta_rel:.6f}; "
-				f"threshold_stability_warning={threshold_stability_warning}"
 			),
 		)
 		pbar.update(1)
@@ -250,11 +237,14 @@ def train_pipeline() -> None:
 			extra={
 				"threshold_degree": threshold_degree,
 				"threshold_decision": threshold_decision,
-				"threshold_test_calibrated_decision": threshold_test_calibrated_decision,
-				"threshold_test_calibrated_degree": threshold_test_calibrated_degree,
 				"anomaly_rate_train": anomaly_rate_train,
-				"anomaly_rate_test": anomaly_rate_test,
-				"n_test_calibrated": n_test_calibrated,
+				"holdout_diagnostics_enabled": bool(holdout["enabled"]),
+				"threshold_train_only": holdout["threshold_train_only"],
+				"threshold_test_calibrated": holdout["threshold_test_calibrated"],
+				"anomaly_rate_test": holdout["anomaly_rate_test"],
+				"threshold_delta_rel": holdout["threshold_delta_rel"],
+				"threshold_stability_warning": holdout["threshold_stability_warning"],
+				"n_test": holdout["n_test"],
 				"contamination": float(EIF_CONTAMINATION),
 				"score_rows": int(len(result_df)),
 				"anomaly_rows": int((result_df["atipico"] == 1).sum()),
@@ -292,14 +282,8 @@ def train_pipeline() -> None:
 			training_meta=training_meta,
 			threshold_degree=threshold_degree,
 			threshold_decision=threshold_decision,
-			threshold_test_calibrated_decision=threshold_test_calibrated_decision,
-			threshold_test_calibrated_degree=threshold_test_calibrated_degree,
-			threshold_delta_abs=threshold_delta_abs,
-			threshold_delta_rel=threshold_delta_rel,
-			threshold_stability_warning=threshold_stability_warning,
 			anomaly_rate_train=anomaly_rate_train,
-			anomaly_rate_test=anomaly_rate_test,
-			n_test_calibrated=n_test_calibrated,
+			holdout_diagnostics=holdout,
 			score_rows=int(len(score_df)),
 			anomaly_rows=anomaly_rows,
 			drift_stats_all=all_stats,
@@ -785,12 +769,42 @@ def _predict_eif(
 	return score_df
 
 
+def _fit_eif(X_train: np.ndarray) -> ExtendedIsolationForest:
+	"""Ajusta o EIF com os parametros do config (usado no modelo final e no auxiliar do diagnostico)."""
+	model = ExtendedIsolationForest(
+		n_estimators=EIF_N_ESTIMATORS,
+		max_samples=EIF_MAX_SAMPLES,
+		max_depth=EIF_MAX_DEPTH,
+		contamination=EIF_CONTAMINATION,
+		random_state=EIF_RANDOM_STATE,
+		n_jobs=EIF_N_JOBS,
+	)
+	model.fit(X_train)
+	return model
+
+
+def _train_threshold_decision(model: ExtendedIsolationForest, X_train: np.ndarray) -> tuple[float, float]:
+	"""(threshold_decision = quantil contamination de decision_function no ajuste, anomaly_rate no ajuste)."""
+	train_scores_decision = np.asarray(decision_function_batched(model, X_train, EIF_SCORE_BATCH_SIZE), dtype=np.float64)
+	if train_scores_decision.size == 0:
+		return 0.0, 0.0
+	threshold_decision = float(np.quantile(train_scores_decision, q=float(EIF_CONTAMINATION)))
+	anomaly_rate_train = float((train_scores_decision < threshold_decision).mean())
+	return threshold_decision, anomaly_rate_train
+
+
 def _calibrate_threshold_test(
 	model: ExtendedIsolationForest,
 	test_df: pd.DataFrame,
 	account_dict: dict[str, Any],
 	unit_dict: dict[str, Any],
+	threshold_reference_decision: float,
 ) -> tuple[float, int, float]:
+	"""Painel_test pelo modelo informado (auxiliar so no painel_train, no diagnostico fora da amostra).
+
+	Retorna (quantil contamination de decision_function, n de scores finitos,
+	fracao com decision < threshold_reference_decision, i.e. atipico_degree > -threshold_reference_decision).
+	"""
 	if len(test_df) == 0:
 		return 0.0, 0, 0.0
 	X_test, _, _ = _prepare_model_matrix(test_df, account_dict, unit_dict)
@@ -801,8 +815,80 @@ def _calibrate_threshold_test(
 	if n_test_calibrated == 0:
 		return 0.0, 0, 0.0
 	threshold_test_decision = float(np.quantile(scores, q=float(EIF_CONTAMINATION)))
-	anomaly_rate_test = float((scores < threshold_test_decision).mean())
+	anomaly_rate_test = float((scores < float(threshold_reference_decision)).mean())
 	return threshold_test_decision, n_test_calibrated, anomaly_rate_test
+
+
+def _holdout_diagnostics_block(
+	*,
+	enabled: bool,
+	threshold_train_only: float | None = None,
+	threshold_test_calibrated: float | None = None,
+	anomaly_rate_test: float | None = None,
+	n_test: int | None = None,
+) -> dict[str, Any]:
+	"""Bloco holdout_diagnostics do meta (thresholds na escala de atipico_degree); None quando desativado/indefinido."""
+	threshold_delta_abs: float | None = None
+	threshold_delta_rel: float | None = None
+	threshold_stability_warning: bool | None = None
+	if threshold_train_only is not None and threshold_test_calibrated is not None:
+		threshold_delta_abs = float(abs(float(threshold_train_only) - float(threshold_test_calibrated)))
+		denominator = abs(float(threshold_train_only))
+		threshold_delta_rel = float(threshold_delta_abs / denominator) if denominator > 0.0 else 0.0
+		threshold_stability_warning = bool(threshold_delta_rel > float(EIF_THRESHOLD_STABILITY_ALERT))
+	return {
+		"enabled": bool(enabled),
+		"method": HOLDOUT_METHOD,
+		"holdout_months": int(TEST_HOLDOUT_MONTHS),
+		"threshold_train_only": None if threshold_train_only is None else float(threshold_train_only),
+		"threshold_test_calibrated": None if threshold_test_calibrated is None else float(threshold_test_calibrated),
+		"anomaly_rate_test": None if anomaly_rate_test is None else float(anomaly_rate_test),
+		"contamination": float(EIF_CONTAMINATION),
+		"threshold_delta_abs": threshold_delta_abs,
+		"threshold_delta_rel": threshold_delta_rel,
+		"threshold_stability_warning": threshold_stability_warning,
+		"n_test": None if n_test is None else int(n_test),
+	}
+
+
+def _format_holdout_log(holdout: dict[str, Any]) -> str:
+	parts = []
+	for key in ["threshold_train_only", "threshold_test_calibrated", "anomaly_rate_test", "threshold_delta_rel"]:
+		value = holdout.get(key)
+		parts.append(f"{key}={'None' if value is None else f'{float(value):.6f}'}")
+	parts.append(f"threshold_stability_warning={holdout.get('threshold_stability_warning')}")
+	parts.append(f"n_test={holdout.get('n_test')}")
+	return "; ".join(parts)
+
+
+def _compute_holdout_diagnostics(
+	train_df: pd.DataFrame,
+	test_df: pd.DataFrame,
+	account_dict: dict[str, Any],
+	unit_dict: dict[str, Any],
+) -> dict[str, Any]:
+	"""Ajusta um EIF auxiliar SO no painel_train (mesmos parametros, cap e preparo) e mede o painel_test fora da amostra.
+
+	Thresholds reportados na escala de atipico_degree (= -decision_function). O auxiliar e descartado ao final.
+	"""
+	aux_fit_df = _downsample_training_frame(train_df)
+	X_aux, _, _ = _prepare_model_matrix(aux_fit_df, account_dict, unit_dict)
+	del aux_fit_df
+	aux_model = _fit_eif(X_aux)
+	threshold_train_only_decision, _ = _train_threshold_decision(aux_model, X_aux)
+	del X_aux
+	threshold_test_decision, n_test, anomaly_rate_test = _calibrate_threshold_test(
+		aux_model, test_df, account_dict, unit_dict, threshold_train_only_decision
+	)
+	del aux_model
+	has_test = int(n_test) > 0
+	return _holdout_diagnostics_block(
+		enabled=True,
+		threshold_train_only=float(-threshold_train_only_decision),
+		threshold_test_calibrated=float(-threshold_test_decision) if has_test else None,
+		anomaly_rate_test=float(anomaly_rate_test) if has_test else None,
+		n_test=int(n_test),
+	)
 
 
 def _compute_degree_stats(values: np.ndarray) -> dict[str, float]:
@@ -953,14 +1039,8 @@ def _persist_model(
 	training_meta: dict[str, Any],
 	threshold_degree: float,
 	threshold_decision: float,
-	threshold_test_calibrated_decision: float,
-	threshold_test_calibrated_degree: float,
-	threshold_delta_abs: float,
-	threshold_delta_rel: float,
-	threshold_stability_warning: bool,
 	anomaly_rate_train: float,
-	anomaly_rate_test: float,
-	n_test_calibrated: int,
+	holdout_diagnostics: dict[str, Any],
 	score_rows: int,
 	anomaly_rows: int,
 	drift_stats_all: dict[str, float],
@@ -969,12 +1049,13 @@ def _persist_model(
 	MODEL_ARTIFACTS_DIR.mkdir(parents=True, exist_ok=True)
 	threshold_degree = _require_finite("threshold_degree", threshold_degree)
 	threshold_decision = _require_finite("threshold_decision", threshold_decision)
-	threshold_test_calibrated_decision = _require_finite("threshold_test_calibrated_decision", threshold_test_calibrated_decision)
-	threshold_test_calibrated_degree = _require_finite("threshold_test_calibrated_degree", threshold_test_calibrated_degree)
-	threshold_delta_abs = _require_finite("threshold_delta_abs", threshold_delta_abs)
-	threshold_delta_rel = _require_finite("threshold_delta_rel", threshold_delta_rel)
 	anomaly_rate_train = _require_finite("anomaly_rate_train", anomaly_rate_train)
-	anomaly_rate_test = _require_finite("anomaly_rate_test", anomaly_rate_test)
+	holdout_diagnostics = dict(holdout_diagnostics)
+	for key in ["threshold_train_only", "threshold_test_calibrated", "anomaly_rate_test", "threshold_delta_abs", "threshold_delta_rel"]:
+		if holdout_diagnostics.get(key) is not None:
+			holdout_diagnostics[key] = _require_finite(f"holdout_diagnostics.{key}", holdout_diagnostics[key])
+	threshold_test_calibrated_degree = holdout_diagnostics.get("threshold_test_calibrated")
+	threshold_test_calibrated_decision = None if threshold_test_calibrated_degree is None else float(-threshold_test_calibrated_degree)
 	global_avg = _require_finite("global_avg", training_meta["global_avg"])
 	global_median = _require_finite("global_median", training_meta["global_median"])
 	reference_base_column = str(training_meta["reference_base_column"])
@@ -1052,14 +1133,16 @@ def _persist_model(
 		},
 		"threshold_degree": float(threshold_degree),
 		"threshold_decision": float(threshold_decision),
-		"threshold_test_calibrated_decision": float(threshold_test_calibrated_decision),
-		"threshold_test_calibrated_degree": float(threshold_test_calibrated_degree),
-		"threshold_delta_abs": float(threshold_delta_abs),
-		"threshold_delta_rel": float(threshold_delta_rel),
-		"threshold_stability_warning": bool(threshold_stability_warning),
 		"anomaly_rate_train": float(anomaly_rate_train),
-		"anomaly_rate_test": float(anomaly_rate_test),
-		"n_test_calibrated": int(n_test_calibrated),
+		"holdout_diagnostics": holdout_diagnostics,
+		# Chaves top-level mantidas por compatibilidade (mesmos valores de holdout_diagnostics; None se desativado).
+		"threshold_test_calibrated_decision": threshold_test_calibrated_decision,
+		"threshold_test_calibrated_degree": threshold_test_calibrated_degree,
+		"threshold_delta_abs": holdout_diagnostics.get("threshold_delta_abs"),
+		"threshold_delta_rel": holdout_diagnostics.get("threshold_delta_rel"),
+		"threshold_stability_warning": holdout_diagnostics.get("threshold_stability_warning"),
+		"anomaly_rate_test": holdout_diagnostics.get("anomaly_rate_test"),
+		"n_test_calibrated": holdout_diagnostics.get("n_test"),
 		"training_rows": int(training_meta["training_rows_total"]),
 		"training_rows_fit": int(training_meta["training_rows_fit"]),
 		"training_period": {
@@ -1103,6 +1186,9 @@ _BRL_TRANSLATION = str.maketrans({",": ".", ".": ","})
 
 def _format_brl_series(series: pd.Series) -> pd.Series:
 	"""Equivalente vetorizado de series.apply(_format_brl_number)."""
+	# Serie vazia ou sem valores numericos: o acessor .str falharia em dtype nao-string.
+	if not pd.to_numeric(series, errors="coerce").notna().any():
+		return pd.Series("", index=series.index, dtype=object)
 	values = pd.to_numeric(series, errors="coerce").astype(np.float64)
 	formatted = values.map("{:,.2f}".format, na_action="ignore").str.translate(_BRL_TRANSLATION)
 	return formatted.fillna("").astype(object)

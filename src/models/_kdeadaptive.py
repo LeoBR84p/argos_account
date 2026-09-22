@@ -22,6 +22,7 @@ from threadpoolctl import threadpool_limits
 from tqdm import tqdm
 
 from config import (
+	HOLDOUT_DIAGNOSTICS,
 	KDEADAPTIVE_ALPHA,
 	KDEADAPTIVE_CONTAMINATION,
 	KDEADAPTIVE_GLOBAL_TRAIN_CAP,
@@ -39,6 +40,7 @@ from config import (
 	KDEADAPTIVE_THRESHOLD_STABILITY_ALERT,
 	KDEADAPTIVE_TRAIN_CAP_PER_ACCOUNT,
 	N_JOBS,
+	TEST_HOLDOUT_MONTHS,
 )
 from helpers import get_drift_logger, get_general_logger, log_drift_event, log_execution_event
 from paths import (
@@ -75,6 +77,7 @@ KDEADAPTIVE_PARALLEL_BATCH_GROUPS = 64
 _INT64_MIN = int(np.iinfo(np.int64).min)
 # Codigo de mes reservado para data_lancto NaT (estrato "unknown" na amostragem estratificada).
 _STRATUM_UNKNOWN_MONTH = _INT64_MIN
+HOLDOUT_METHOD = "modelo auxiliar ajustado so no painel_train; painel_test = ultimos TEST_HOLDOUT_MONTHS meses"
 
 OUTPUT_COLUMNS = [
 	"id",
@@ -161,16 +164,27 @@ def train_pipeline() -> None:
 		test_df = _prepare_reference_keys(test_df)
 		score_df = _prepare_reference_keys(score_df)
 		train_full = pd.concat([train_df, test_df], axis=0, ignore_index=True)
-		del train_df
 		train_rows_total = int(len(train_full))
 		_log_step(3, "preparar chaves de referencia", step_start, f"train_rows_total={train_rows_total}")
+		pbar.update(1)
+
+		# Antes do ajuste final: os KDEs auxiliares sao descartados aqui (nunca ha dois conjuntos em memoria).
+		step_start = datetime.now()
+		if HOLDOUT_DIAGNOSTICS:
+			holdout = _compute_holdout_diagnostics(train_df, test_df)
+			holdout_result = _format_holdout_log(holdout)
+		else:
+			holdout = _holdout_diagnostics_block(enabled=False)
+			holdout_result = "diagnosticos desativados (HOLDOUT_DIAGNOSTICS=False)"
+		del train_df, test_df
+		_log_step(4, "diagnosticos fora da amostra (kdes auxiliares so no painel_train)", step_start, holdout_result)
 		pbar.update(1)
 
 		step_start = datetime.now()
 		kde_models, global_kde, train_stats = _train_kde_models(train_full)
 		_log_step(
-			4,
-			"treinar kdes por conta e global",
+			5,
+			"treinar kdes por conta e global (train+test)",
 			step_start,
 			(
 				f"kde_models={train_stats['kde_models_trained']}; "
@@ -181,24 +195,11 @@ def train_pipeline() -> None:
 		pbar.update(1)
 
 		step_start = datetime.now()
-		_stream_scores, _stream_is_fallback, _stream_n_train = _stream_group_scores(
+		threshold, threshold_global, thresholds_by_size, train_groups_count = _compute_decision_thresholds(
 			train_full, kde_models=kde_models, global_kde=global_kde
 		)
-		individual_scores = _stream_scores[~_stream_is_fallback]
-		individual_scores = individual_scores[np.isfinite(individual_scores)]
-		global_scores = _stream_scores[_stream_is_fallback]
-		global_scores = global_scores[np.isfinite(global_scores)]
-		all_scores = _stream_scores[np.isfinite(_stream_scores)]
-
-		threshold = _quantile_threshold(individual_scores if individual_scores.size > 0 else all_scores, KDEADAPTIVE_CONTAMINATION)
-		threshold_global = _quantile_threshold(global_scores if global_scores.size > 0 else all_scores, KDEADAPTIVE_CONTAMINATION)
-		thresholds_by_size = _compute_thresholds_by_size_from_arrays(
-			_stream_scores, _stream_is_fallback, _stream_n_train, KDEADAPTIVE_CONTAMINATION
-		)
-		train_groups_count = int(len(_stream_scores))
-		del _stream_scores, _stream_is_fallback, _stream_n_train
 		_log_step(
-			5,
+			6,
 			"calcular thresholds",
 			step_start,
 			(
@@ -208,36 +209,6 @@ def train_pipeline() -> None:
 				f"train_groups={train_groups_count}"
 			),
 		)
-		pbar.update(1)
-
-		step_start = datetime.now()
-		test_groups_scored = _build_score_groups(
-			test_df,
-			kde_models=kde_models,
-			global_kde=global_kde,
-			threshold=threshold,
-			threshold_global=threshold_global,
-			thresholds_by_size=thresholds_by_size,
-		)
-		threshold_test_calibrated = _quantile_threshold(
-			pd.to_numeric(test_groups_scored["score_raw"], errors="coerce").to_numpy(dtype=np.float64, copy=False),
-			KDEADAPTIVE_CONTAMINATION,
-		)
-		threshold_delta_abs = abs(threshold - threshold_test_calibrated)
-		threshold_delta_rel = threshold_delta_abs / threshold if abs(threshold) > 0.0 else 0.0
-		threshold_stability_warning = bool(threshold_delta_rel > float(KDEADAPTIVE_THRESHOLD_STABILITY_ALERT))
-		_log_step(
-			6,
-			"calibrar threshold no painel_test",
-			step_start,
-			(
-				f"threshold_test_calibrated={threshold_test_calibrated:.6f}; "
-				f"threshold_delta_abs={threshold_delta_abs:.6f}; "
-				f"threshold_delta_rel={threshold_delta_rel:.6f}; "
-				f"threshold_stability_warning={threshold_stability_warning}"
-			),
-		)
-		del test_df
 		pbar.update(1)
 
 		step_start = datetime.now()
@@ -318,7 +289,13 @@ def train_pipeline() -> None:
 				"thresholds_by_size_enabled": bool(thresholds_by_size.get("enabled", False)),
 				"thresholds_by_size": thresholds_by_size.get("thresholds", {}),
 				"size_bucket_cuts": thresholds_by_size.get("cuts", {}),
-				"threshold_test_calibrated": threshold_test_calibrated,
+				"holdout_diagnostics_enabled": bool(holdout["enabled"]),
+				"threshold_train_only": holdout["threshold_train_only"],
+				"threshold_test_calibrated": holdout["threshold_test_calibrated"],
+				"anomaly_rate_test": holdout["anomaly_rate_test"],
+				"threshold_delta_rel": holdout["threshold_delta_rel"],
+				"threshold_stability_warning": holdout["threshold_stability_warning"],
+				"n_test": holdout["n_test"],
 				"score_rows": int(len(score_df)),
 				"anomaly_rows": anomaly_rows_before_filter,
 				"score_groups": score_groups,
@@ -335,10 +312,7 @@ def train_pipeline() -> None:
 			threshold=threshold,
 			threshold_global=threshold_global,
 			thresholds_by_size=thresholds_by_size,
-			threshold_test_calibrated=threshold_test_calibrated,
-			threshold_delta_abs=threshold_delta_abs,
-			threshold_delta_rel=threshold_delta_rel,
-			threshold_stability_warning=threshold_stability_warning,
+			holdout_diagnostics=holdout,
 			kde_models_trained=int(train_stats["kde_models_trained"]),
 			train_groups_fallback=int(train_stats["train_groups_fallback"]),
 			n_train_distribution=train_stats["n_train_distribution"],
@@ -1102,6 +1076,119 @@ def _build_score_groups(
 	)
 
 
+def _compute_decision_thresholds(
+	df: pd.DataFrame,
+	*,
+	kde_models: dict[str, dict[str, Any]],
+	global_kde: dict[str, Any],
+) -> tuple[float, float, dict[str, Any], int]:
+	"""Thresholds de decisao sobre os grupos do proprio painel de ajuste (modelo final ou auxiliar).
+
+	threshold: quantil 1-contamination dos grupos com modelo proprio (todos, se nao houver);
+	threshold_global: idem para os grupos em fallback; thresholds_by_size por faixa de n_train.
+	Retorna (threshold, threshold_global, thresholds_by_size, n_grupos).
+	"""
+	stream_scores, stream_is_fallback, stream_n_train = _stream_group_scores(df, kde_models=kde_models, global_kde=global_kde)
+	individual_scores = stream_scores[~stream_is_fallback]
+	individual_scores = individual_scores[np.isfinite(individual_scores)]
+	global_scores = stream_scores[stream_is_fallback]
+	global_scores = global_scores[np.isfinite(global_scores)]
+	all_scores = stream_scores[np.isfinite(stream_scores)]
+
+	threshold = _quantile_threshold(individual_scores if individual_scores.size > 0 else all_scores, KDEADAPTIVE_CONTAMINATION)
+	threshold_global = _quantile_threshold(global_scores if global_scores.size > 0 else all_scores, KDEADAPTIVE_CONTAMINATION)
+	thresholds_by_size = _compute_thresholds_by_size_from_arrays(
+		stream_scores, stream_is_fallback, stream_n_train, KDEADAPTIVE_CONTAMINATION
+	)
+	return threshold, threshold_global, thresholds_by_size, int(len(stream_scores))
+
+
+def _holdout_diagnostics_block(
+	*,
+	enabled: bool,
+	threshold_train_only: float | None = None,
+	threshold_test_calibrated: float | None = None,
+	anomaly_rate_test: float | None = None,
+	n_test: int | None = None,
+) -> dict[str, Any]:
+	"""Bloco holdout_diagnostics do meta (escala de score_raw, grupos); None quando desativado/indefinido."""
+	threshold_delta_abs: float | None = None
+	threshold_delta_rel: float | None = None
+	threshold_stability_warning: bool | None = None
+	if threshold_train_only is not None and threshold_test_calibrated is not None:
+		threshold_delta_abs = float(abs(float(threshold_train_only) - float(threshold_test_calibrated)))
+		denominator = abs(float(threshold_train_only))
+		threshold_delta_rel = float(threshold_delta_abs / denominator) if denominator > 0.0 else 0.0
+		threshold_stability_warning = bool(threshold_delta_rel > float(KDEADAPTIVE_THRESHOLD_STABILITY_ALERT))
+	return {
+		"enabled": bool(enabled),
+		"method": HOLDOUT_METHOD,
+		"holdout_months": int(TEST_HOLDOUT_MONTHS),
+		"threshold_train_only": None if threshold_train_only is None else float(threshold_train_only),
+		"threshold_test_calibrated": None if threshold_test_calibrated is None else float(threshold_test_calibrated),
+		"anomaly_rate_test": None if anomaly_rate_test is None else float(anomaly_rate_test),
+		"contamination": float(KDEADAPTIVE_CONTAMINATION),
+		"threshold_delta_abs": threshold_delta_abs,
+		"threshold_delta_rel": threshold_delta_rel,
+		"threshold_stability_warning": threshold_stability_warning,
+		"n_test": None if n_test is None else int(n_test),
+		"granularity": (
+			"grupos (no_conta_5d, area_depto) do painel_test; thresholds na escala de score_raw "
+			"(threshold dos grupos com modelo proprio); anomaly_rate_test = fracao de grupos com atipico_degree > 1 "
+			"pelos thresholds do auxiliar (por faixa de n_train e global)"
+		),
+	}
+
+
+def _format_holdout_log(holdout: dict[str, Any]) -> str:
+	parts = []
+	for key in ["threshold_train_only", "threshold_test_calibrated", "anomaly_rate_test", "threshold_delta_rel"]:
+		value = holdout.get(key)
+		parts.append(f"{key}={'None' if value is None else f'{float(value):.6f}'}")
+	parts.append(f"threshold_stability_warning={holdout.get('threshold_stability_warning')}")
+	parts.append(f"n_test={holdout.get('n_test')}")
+	return "; ".join(parts)
+
+
+def _compute_holdout_diagnostics(train_df: pd.DataFrame, test_df: pd.DataFrame) -> dict[str, Any]:
+	"""Ajusta KDEs auxiliares SO no painel_train (mesmos parametros e caps) e mede o painel_test fora da amostra.
+
+	Os grupos do painel_test sao pontuados por _build_score_groups (mesma funcao do score) com os thresholds
+	do auxiliar. O auxiliar e descartado ao final; o modelo final e seus thresholds nao dependem dele.
+	"""
+	aux_models, aux_global_kde, _ = _train_kde_models(train_df)
+	threshold_train_only, threshold_global_aux, thresholds_by_size_aux, _ = _compute_decision_thresholds(
+		train_df, kde_models=aux_models, global_kde=aux_global_kde
+	)
+	test_groups = _build_score_groups(
+		test_df,
+		kde_models=aux_models,
+		global_kde=aux_global_kde,
+		threshold=threshold_train_only,
+		threshold_global=threshold_global_aux,
+		thresholds_by_size=thresholds_by_size_aux,
+	)
+	del aux_models, aux_global_kde
+	score_raw = pd.to_numeric(test_groups["score_raw"], errors="coerce").to_numpy(dtype=np.float64)
+	finite = np.isfinite(score_raw)
+	n_test = int(finite.sum())
+	if n_test == 0:
+		return _holdout_diagnostics_block(enabled=True, threshold_train_only=threshold_train_only, n_test=0)
+	is_fallback = test_groups["is_fallback"].to_numpy(dtype=bool)
+	individual = score_raw[finite & ~is_fallback]
+	# Mesma convencao de threshold: grupos com modelo proprio; todos quando nao houver nenhum.
+	threshold_test_calibrated = _quantile_threshold(individual if individual.size > 0 else score_raw[finite], KDEADAPTIVE_CONTAMINATION)
+	atipico = pd.to_numeric(test_groups["atipico"], errors="coerce").fillna(0).to_numpy(dtype=np.int64)
+	anomaly_rate_test = float((atipico[finite] == 1).mean())
+	return _holdout_diagnostics_block(
+		enabled=True,
+		threshold_train_only=threshold_train_only,
+		threshold_test_calibrated=threshold_test_calibrated,
+		anomaly_rate_test=anomaly_rate_test,
+		n_test=n_test,
+	)
+
+
 def _count_small_groups(score_groups_df: pd.DataFrame) -> tuple[int, int]:
 	"""(grupos com menos de KDEADAPTIVE_MIN_LANCAMENTOS linhas validas, grupos sem linha valida)."""
 	if len(score_groups_df) == 0 or "n_rows_valid" not in score_groups_df.columns:
@@ -1340,10 +1427,7 @@ def _persist_model(
 	threshold: float,
 	threshold_global: float,
 	thresholds_by_size: dict[str, Any],
-	threshold_test_calibrated: float,
-	threshold_delta_abs: float,
-	threshold_delta_rel: float,
-	threshold_stability_warning: bool,
+	holdout_diagnostics: dict[str, Any],
 	kde_models_trained: int,
 	train_groups_fallback: int,
 	n_train_distribution: dict[str, float],
@@ -1365,7 +1449,11 @@ def _persist_model(
 		{
 			"threshold": threshold,
 			"threshold_global": threshold_global,
-			"threshold_test_calibrated": threshold_test_calibrated,
+			**{
+				f"holdout_diagnostics.{key}": holdout_diagnostics.get(key)
+				for key in ["threshold_train_only", "threshold_test_calibrated", "anomaly_rate_test", "threshold_delta_abs", "threshold_delta_rel"]
+				if holdout_diagnostics.get(key) is not None
+			},
 			"global_avg": training_meta["global_avg"],
 			"global_median": training_meta["global_median"],
 			**{f"thresholds_by_size.{k}": v for k, v in (thresholds_by_size.get("thresholds") or {}).items()},
@@ -1432,10 +1520,12 @@ def _persist_model(
 		"threshold_global": float(threshold_global),
 		"thresholds_by_size": thresholds_by_size,
 		"threshold_degree": float(threshold),
-		"threshold_test_calibrated": float(threshold_test_calibrated),
-		"threshold_delta_abs": float(threshold_delta_abs),
-		"threshold_delta_rel": float(threshold_delta_rel),
-		"threshold_stability_warning": bool(threshold_stability_warning),
+		"holdout_diagnostics": dict(holdout_diagnostics),
+		# Chaves top-level mantidas por compatibilidade (mesmos valores de holdout_diagnostics; None se desativado).
+		"threshold_test_calibrated": holdout_diagnostics.get("threshold_test_calibrated"),
+		"threshold_delta_abs": holdout_diagnostics.get("threshold_delta_abs"),
+		"threshold_delta_rel": holdout_diagnostics.get("threshold_delta_rel"),
+		"threshold_stability_warning": holdout_diagnostics.get("threshold_stability_warning"),
 		"score_groups": int(score_groups),
 		"score_groups_with_model": int(score_groups_with_model),
 		"score_groups_fallback": int(score_groups_fallback),

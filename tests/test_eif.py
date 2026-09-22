@@ -168,14 +168,8 @@ class TestEIF(unittest.TestCase):
                     training_meta={"training_rows_total": 1000, "training_period_start": "2024-01-01", "training_period_end": "2025-09-30", "global_avg": 10.0, "global_median": 9.0, "reference_base_column": "mont_mi_w", "training_rows_fit": 64},
                     threshold_degree=0.45,
                     threshold_decision=-0.45,
-                    threshold_test_calibrated_decision=-0.50,
-                    threshold_test_calibrated_degree=0.50,
-                    threshold_delta_abs=0.05,
-                    threshold_delta_rel=0.11,
-                    threshold_stability_warning=True,
                     anomaly_rate_train=0.0025,
-                    anomaly_rate_test=0.0030,
-                    n_test_calibrated=400,
+                    holdout_diagnostics=eif._holdout_diagnostics_block(enabled=True, threshold_train_only=0.40, threshold_test_calibrated=0.50, anomaly_rate_test=0.0030, n_test=400),
                     score_rows=500,
                     anomaly_rows=12,
                     drift_stats_all={"count": 500.0, "p95": 0.9},
@@ -191,7 +185,10 @@ class TestEIF(unittest.TestCase):
             self.assertNotIn("threshold_test_calibrated", meta)
             self.assertEqual(meta["configured_features"], eif.EIF_FEATURE_COLUMNS)
             self.assertEqual(meta["training_rows_fit"], 64)
-            self.assertTrue(bool(meta["threshold_stability_warning"]))
+            self.assertTrue(bool(meta["threshold_stability_warning"]))  # |0.40 - 0.50| / 0.40 = 0.25
+            self.assertTrue(meta["holdout_diagnostics"]["enabled"])
+            self.assertAlmostEqual(float(meta["holdout_diagnostics"]["threshold_train_only"]), 0.40, places=6)
+            self.assertAlmostEqual(float(meta["threshold_delta_rel"]), 0.25, places=6)
             self.assertAlmostEqual(float(meta["threshold_degree"]), 0.45, places=6)
             self.assertAlmostEqual(float(meta["threshold_decision"]), -0.45, places=6)
             self.assertAlmostEqual(float(meta["threshold_test_calibrated_decision"]), -0.50, places=6)
@@ -238,7 +235,7 @@ class TestEIF(unittest.TestCase):
         )
         account = {"embedding_dim": 1, "category_to_vector": {"OOV": [0.0], "AUTO": [0.0], "10000": [0.1]}}
         unit = {"embedding_dim": 1, "category_to_vector": {"OOV": [0.0], "AUTO": [0.0], "ADM": [0.1]}}
-        thr, n, rate = eif._calibrate_threshold_test(cast(Any, _Model()), test_df, account, unit)
+        thr, n, rate = eif._calibrate_threshold_test(cast(Any, _Model()), test_df, account, unit, -0.5)
         self.assertEqual(thr, 0.0)
         self.assertEqual(n, 0)
         self.assertEqual(rate, 0.0)
@@ -365,14 +362,8 @@ class TestEifScoreOnly(unittest.TestCase):
             },
             threshold_degree=0.45,
             threshold_decision=-0.45,
-            threshold_test_calibrated_decision=-0.50,
-            threshold_test_calibrated_degree=0.50,
-            threshold_delta_abs=0.05,
-            threshold_delta_rel=0.11,
-            threshold_stability_warning=False,
             anomaly_rate_train=0.0025,
-            anomaly_rate_test=0.0030,
-            n_test_calibrated=400,
+            holdout_diagnostics=eif._holdout_diagnostics_block(enabled=True, threshold_train_only=0.48, threshold_test_calibrated=0.50, anomaly_rate_test=0.0030, n_test=400),
             score_rows=500,
             anomaly_rows=12,
             drift_stats_all={"count": 500.0, "p95": 0.9},
@@ -785,6 +776,136 @@ class TestEifEquivalence(unittest.TestCase):
         self.assertAlmostEqual(avg, 2.0)
         self.assertAlmostEqual(med, 2.0)
         self.assertEqual(eif._reference_base_column(df.drop(columns=["mont_mi"])), "mont_mi_w")
+
+
+def _pipeline_panel(n: int, start: str, end: str, seed: int) -> pd.DataFrame:
+    rng = np.random.default_rng(seed)
+    dates = pd.to_datetime(rng.integers(pd.Timestamp(start).value // 10**9, pd.Timestamp(end).value // 10**9, size=n), unit="s").normalize()
+    mont = rng.normal(100.0, 30.0, size=n)
+    return pd.DataFrame(
+        {
+            "id": [f"{seed}-{i}" for i in range(n)],
+            "emp": ["E1"] * n,
+            "no_doc": [f"D{i}" for i in range(n)],
+            "tipo_doc": ["AA"] * n,
+            "no_conta_5d": rng.choice(["10000", "20000"], size=n),
+            "area_depto": rng.choice(["ADM", "FIN"], size=n),
+            "data_lancto": dates,
+            "mont_mi": mont,
+            "mont_mi_z": (mont - 100.0) / 30.0,
+            "tipo_doc_hot": rng.integers(0, 2, size=n),
+            "sin_data": np.sin(np.arange(n)),
+            "cos_data": np.cos(np.arange(n)),
+            "dias_ultimo": rng.integers(1, 30, size=n).astype(float),
+            "e_primeiro": rng.integers(0, 2, size=n),
+            "log1p_var_median_3m": rng.normal(0.0, 0.2, size=n),
+        }
+    )
+
+
+class TestEifFormatBrlEmpty(unittest.TestCase):
+    def test_format_brl_series_empty_or_all_nan(self):
+        """Execucao sem atipicos: serie vazia ou so NaN nao quebra o CSV BRL."""
+        self.assertEqual(eif._format_brl_series(pd.Series([], dtype=float)).tolist(), [])
+        self.assertEqual(eif._format_brl_series(pd.Series([np.nan, None], dtype=object)).tolist(), ["", ""])
+
+
+class TestEifHoldoutDiagnostics(unittest.TestCase):
+    """Diagnostico fora da amostra: auxiliar so no painel_train, final em train+test, score independente da flag."""
+
+    def test_calibrate_threshold_test_rate_uses_reference_threshold(self):
+        class _Model:
+            def decision_function(self, X):
+                return np.linspace(-1.0, 1.0, len(X))
+
+        test_df = _pipeline_panel(11, "2025-10-01", "2025-12-31", seed=5)
+        test_df["no_conta_1d"] = "1"
+        account = {"embedding_dim": 1, "category_to_vector": {"OOV": [0.0], "AUTO": [0.0]}}
+        unit = {"embedding_dim": 1, "category_to_vector": {"OOV": [0.0], "AUTO": [0.0]}}
+        thr, n, rate = eif._calibrate_threshold_test(cast(Any, _Model()), test_df, account, unit, -0.5)
+        scores = np.linspace(-1.0, 1.0, 11)
+        self.assertEqual(n, 11)
+        self.assertAlmostEqual(thr, float(np.quantile(scores, float(eif.EIF_CONTAMINATION))), places=6)
+        self.assertAlmostEqual(rate, float((scores < -0.5).mean()), places=12)
+
+    def _run(self, holdout_enabled: bool) -> tuple[list[int], dict, pd.DataFrame]:
+        train = _pipeline_panel(80, "2025-01-01", "2025-09-30", seed=1)
+        test = _pipeline_panel(30, "2025-10-01", "2025-12-31", seed=2)
+        score = _pipeline_panel(40, "2026-01-01", "2026-03-31", seed=3)
+        emb = {"OOV": [0.0, 0.0], "AUTO": [0.0, 0.0], "10000": [0.3, -0.2], "20000": [-0.1, 0.4], "ADM": [0.2, 0.1], "FIN": [-0.3, 0.2]}
+        fit_rows: list[int] = []
+        real_fit = eif._fit_eif
+
+        def _spy_fit(X):
+            fit_rows.append(int(X.shape[0]))
+            return real_fit(X)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            dict_path = tmp / "emb.json"
+            dict_path.write_text(json.dumps({"category_to_vector": emb}), encoding="utf-8")
+            iqr_path = tmp / "dict_iqr.json"
+            iqr_path.write_text(
+                json.dumps(
+                    {
+                        "rows": [{"no_conta_5d": "10000", "area_depto": "ADM", "sign": "positive", "avg": 100.0, "median": 99.0}],
+                        "rows_no_conta_1d": [{"no_conta_1d": "1", "sign": "positive", "avg": 90.0, "median": 91.0}],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            with (
+                patch.object(eif, "_load_panels", return_value=(train.copy(), test.copy(), score.copy())),
+                patch.object(eif, "_fit_eif", side_effect=_spy_fit),
+                patch.object(eif, "HOLDOUT_DIAGNOSTICS", holdout_enabled),
+                patch.object(eif, "EIF_TRAINING_ROWS_CAP", 0),
+                patch.object(eif, "EIF_N_ESTIMATORS", 16),
+                patch.object(eif, "EIF_MAX_SAMPLES", 32),
+                patch.object(eif, "EIF_CONTAMINATION", 0.05),
+                patch.object(eif, "DICT_ACCOUNT_IK_PATH", dict_path),
+                patch.object(eif, "DICT_UNIT_IK_PATH", dict_path),
+                patch.object(eif, "DICT_IQR_PATH", iqr_path),
+                patch.object(eif, "MODEL_ARTIFACTS_DIR", tmp),
+                patch.object(eif, "MODEL_PATH", tmp / "eif.joblib"),
+                patch.object(eif, "MODEL_META_PATH", tmp / "eif_meta.json"),
+                patch.object(eif, "OUTPUT_DIR", tmp),
+                patch.object(eif, "OUTPUT_CSV_PATH", tmp / "eif.csv"),
+                patch.object(eif, "OUTPUT_PARQUET_PATH", tmp / "eif.parquet"),
+                patch.object(eif, "get_general_logger"),
+                patch.object(eif, "get_drift_logger"),
+                patch.object(eif, "log_execution_event"),
+                patch.object(eif, "log_drift_event"),
+            ):
+                eif.train_pipeline()
+            meta = json.loads((tmp / "eif_meta.json").read_text(encoding="utf-8"))
+            output = pd.read_parquet(tmp / "eif.parquet")
+        return fit_rows, meta, output
+
+    def test_auxiliary_fit_uses_only_train_rows_and_final_uses_train_plus_test(self):
+        fit_rows, meta, _ = self._run(holdout_enabled=True)
+        self.assertEqual(fit_rows, [80, 110])  # auxiliar (so painel_train) e final (train+test)
+        block = meta["holdout_diagnostics"]
+        self.assertTrue(block["enabled"])
+        self.assertEqual(block["n_test"], 30)
+        for key in ["threshold_train_only", "threshold_test_calibrated", "anomaly_rate_test", "threshold_delta_abs", "threshold_delta_rel"]:
+            self.assertIsNotNone(block[key])
+        self.assertAlmostEqual(meta["threshold_test_calibrated_degree"], block["threshold_test_calibrated"], places=12)
+        self.assertAlmostEqual(meta["threshold_test_calibrated_decision"], -block["threshold_test_calibrated"], places=12)
+
+    def test_disabled_skips_auxiliary_fit_and_records_disabled_block(self):
+        fit_rows, meta, _ = self._run(holdout_enabled=False)
+        self.assertEqual(fit_rows, [110])
+        self.assertFalse(meta["holdout_diagnostics"]["enabled"])
+        self.assertIsNone(meta["holdout_diagnostics"]["threshold_train_only"])
+        self.assertIsNone(meta["threshold_test_calibrated_degree"])
+        self.assertIsNone(meta["anomaly_rate_test"])
+
+    def test_score_is_identical_with_flag_on_or_off(self):
+        _, meta_on, out_on = self._run(holdout_enabled=True)
+        _, meta_off, out_off = self._run(holdout_enabled=False)
+        self.assertEqual(meta_on["threshold_degree"], meta_off["threshold_degree"])
+        self.assertGreater(len(out_on), 0)
+        pd.testing.assert_frame_equal(out_on.reset_index(drop=True), out_off.reset_index(drop=True))
 
 
 if __name__ == "__main__":

@@ -24,6 +24,7 @@ from tqdm import tqdm
 from config import (
 	AUTO_TOKEN,
 	FEATURE_ABS_CLIP,
+	HOLDOUT_DIAGNOSTICS,
 	KNN_ALGORITHM,
 	KNN_CONTAMINATION,
 	KNN_LEAF_SIZE,
@@ -35,6 +36,7 @@ from config import (
 	KNN_THRESHOLD_STABILITY_ALERT,
 	KNN_TRAINING_ROWS_CAP,
 	OOV_TOKEN,
+	TEST_HOLDOUT_MONTHS,
 )
 from helpers import get_drift_logger, get_general_logger, log_drift_event, log_execution_event
 from paths import (
@@ -102,6 +104,7 @@ LOAD_COLUMNS = sorted(
 	)
 )
 _BRL_TRANSLATION = str.maketrans({",": ".", ".": ","})
+HOLDOUT_METHOD = "modelo auxiliar ajustado so no painel_train; painel_test = ultimos TEST_HOLDOUT_MONTHS meses"
 
 
 def main(score_only: bool = False) -> None:
@@ -160,11 +163,9 @@ def train_pipeline() -> None:
 		train_full = pd.concat([train_df, test_df], axis=0, ignore_index=True)
 		train_full = _prepare_reference_keys(train_full)
 		score_df = _prepare_reference_keys(score_df)
-		test_df = _prepare_reference_keys(test_df)
 		training_meta = _collect_training_metadata(train_full)
 		train_fit_df = _downsample_training_frame(train_full)
 		training_meta["training_rows_fit"] = int(len(train_fit_df))
-		del train_df
 		del train_full
 		_log_step(
 			4,
@@ -172,6 +173,24 @@ def train_pipeline() -> None:
 			step_start,
 			f"treino_total={training_meta['training_rows_total']}; ajuste={len(train_fit_df)}",
 		)
+		pbar.update(1)
+
+		# Antes do ajuste final: o auxiliar e descartado aqui, entao nunca ha dois modelos em memoria.
+		step_start = datetime.now()
+		if HOLDOUT_DIAGNOSTICS:
+			holdout = _compute_holdout_diagnostics(
+				_prepare_reference_keys(train_df),
+				_prepare_reference_keys(test_df),
+				account_dict,
+				unit_dict,
+			)
+			holdout_result = _format_holdout_log(holdout)
+		else:
+			holdout = _holdout_diagnostics_block(enabled=False)
+			holdout_result = "diagnosticos desativados (HOLDOUT_DIAGNOSTICS=False)"
+		del train_df
+		del test_df
+		_log_step(5, "diagnosticos fora da amostra (knn auxiliar so no painel_train)", step_start, holdout_result)
 		pbar.update(1)
 
 		step_start = datetime.now()
@@ -183,32 +202,13 @@ def train_pipeline() -> None:
 		threshold_train_model = float(getattr(model, "threshold_", 0.0))
 		anomaly_rate_train = float((train_scores > threshold_train_model).mean()) if train_scores.size > 0 else 0.0
 		_log_step(
-			5,
-			"treinar knn",
+			6,
+			"treinar knn final (train+test)",
 			step_start,
 			(
 				f"threshold_train_model={threshold_train_model:.6f}; "
 				f"anomaly_rate_train={anomaly_rate_train:.6f}; "
 				f"n_neighbors={KNN_N_NEIGHBORS}"
-			),
-		)
-		pbar.update(1)
-
-		step_start = datetime.now()
-		threshold_test_calibrated, n_test_calibrated = _calibrate_threshold_test(model, test_df, account_dict, unit_dict)
-		del test_df
-		threshold_delta_abs = abs(threshold_train_model - threshold_test_calibrated)
-		threshold_delta_rel = threshold_delta_abs / threshold_train_model if threshold_train_model > 0.0 else 0.0
-		threshold_stability_warning = bool(threshold_delta_rel > float(KNN_THRESHOLD_STABILITY_ALERT))
-		_log_step(
-			6,
-			"calibrar threshold no painel_test",
-			step_start,
-			(
-				f"threshold_test_calibrated={threshold_test_calibrated:.6f}; "
-				f"n_test_calibrated={n_test_calibrated}; "
-				f"threshold_delta_rel={threshold_delta_rel:.6f}; "
-				f"threshold_stability_warning={threshold_stability_warning}"
 			),
 		)
 		pbar.update(1)
@@ -234,10 +234,15 @@ def train_pipeline() -> None:
 			stats_anomalies=anomaly_stats,
 			extra={
 				"threshold_train_model": threshold_train_model,
-				"threshold_test_calibrated": threshold_test_calibrated,
 				"contamination": float(KNN_CONTAMINATION),
 				"anomaly_rate_train": anomaly_rate_train,
-				"n_test_calibrated": n_test_calibrated,
+				"holdout_diagnostics_enabled": bool(holdout["enabled"]),
+				"threshold_train_only": holdout["threshold_train_only"],
+				"threshold_test_calibrated": holdout["threshold_test_calibrated"],
+				"anomaly_rate_test": holdout["anomaly_rate_test"],
+				"threshold_delta_rel": holdout["threshold_delta_rel"],
+				"threshold_stability_warning": holdout["threshold_stability_warning"],
+				"n_test": holdout["n_test"],
 				"score_rows": int(len(result_df)),
 				"anomaly_rows": int((result_df["atipico"] == 1).sum()),
 			},
@@ -273,12 +278,8 @@ def train_pipeline() -> None:
 			embedding_meta=embedding_meta,
 			training_meta=training_meta,
 			threshold_train_model=threshold_train_model,
-			threshold_test_calibrated=threshold_test_calibrated,
-			n_test_calibrated=n_test_calibrated,
 			anomaly_rate_train=anomaly_rate_train,
-			threshold_delta_abs=threshold_delta_abs,
-			threshold_delta_rel=threshold_delta_rel,
-			threshold_stability_warning=threshold_stability_warning,
+			holdout_diagnostics=holdout,
 			score_rows=int(len(score_df)),
 			anomaly_rows=anomaly_rows,
 			drift_stats_all=all_stats,
@@ -738,27 +739,107 @@ def _predict_knn(
 	return score_df
 
 
-def _calibrate_threshold_test(
+def _holdout_diagnostics_block(
+	*,
+	enabled: bool,
+	threshold_train_only: float | None = None,
+	threshold_test_calibrated: float | None = None,
+	anomaly_rate_test: float | None = None,
+	n_test: int | None = None,
+) -> dict[str, Any]:
+	"""Bloco holdout_diagnostics do meta; campos de diagnostico ficam None quando desativados ou indefinidos."""
+	threshold_delta_abs: float | None = None
+	threshold_delta_rel: float | None = None
+	threshold_stability_warning: bool | None = None
+	if threshold_train_only is not None and threshold_test_calibrated is not None:
+		threshold_delta_abs = float(abs(float(threshold_train_only) - float(threshold_test_calibrated)))
+		denominator = abs(float(threshold_train_only))
+		threshold_delta_rel = float(threshold_delta_abs / denominator) if denominator > 0.0 else 0.0
+		threshold_stability_warning = bool(threshold_delta_rel > float(KNN_THRESHOLD_STABILITY_ALERT))
+	return {
+		"enabled": bool(enabled),
+		"method": HOLDOUT_METHOD,
+		"holdout_months": int(TEST_HOLDOUT_MONTHS),
+		"threshold_train_only": None if threshold_train_only is None else float(threshold_train_only),
+		"threshold_test_calibrated": None if threshold_test_calibrated is None else float(threshold_test_calibrated),
+		"anomaly_rate_test": None if anomaly_rate_test is None else float(anomaly_rate_test),
+		"contamination": float(KNN_CONTAMINATION),
+		"threshold_delta_abs": threshold_delta_abs,
+		"threshold_delta_rel": threshold_delta_rel,
+		"threshold_stability_warning": threshold_stability_warning,
+		"n_test": None if n_test is None else int(n_test),
+	}
+
+
+def _format_holdout_log(holdout: dict[str, Any]) -> str:
+	parts = []
+	for key in ["threshold_train_only", "threshold_test_calibrated", "anomaly_rate_test", "threshold_delta_rel"]:
+		value = holdout.get(key)
+		parts.append(f"{key}={'None' if value is None else f'{float(value):.6f}'}")
+	parts.append(f"threshold_stability_warning={holdout.get('threshold_stability_warning')}")
+	parts.append(f"n_test={holdout.get('n_test')}")
+	return "; ".join(parts)
+
+
+def _evaluate_holdout_panel(
 	model: Any,
 	test_df: pd.DataFrame,
 	account_dict: dict[str, Any],
 	unit_dict: dict[str, Any],
-) -> tuple[float, int]:
-	"""Quantil 1-contamination dos scores do painel_test (in-sample, so para monitorar estabilidade)."""
+	threshold_reference: float,
+) -> tuple[float | None, int, float | None]:
+	"""Graus do painel_test pelo modelo auxiliar (mesma funcao de score do modulo).
+
+	Retorna (quantil 1-contamination dos graus, n de graus finitos, fracao com grau > threshold_reference).
+	"""
 	if len(test_df) == 0:
-		return 0.0, 0
-
-	X_test, _, _ = _prepare_model_matrix(test_df, account_dict, unit_dict)
-	scores = _decision_function_batched(model, X_test)
-	del X_test
-	scores = scores[np.isfinite(scores)]
-	n_test_calibrated = int(scores.size)
-	if n_test_calibrated == 0:
-		return 0.0, 0
-
+		return None, 0, None
+	scored = _predict_knn(
+		model=model,
+		score_df=test_df,
+		account_dict=account_dict,
+		unit_dict=unit_dict,
+		threshold_train_model=float(threshold_reference),
+	)
+	degrees = pd.to_numeric(scored["atipico_degree"], errors="coerce").to_numpy(dtype=np.float64)
+	finite = np.isfinite(degrees)
+	n_test = int(finite.sum())
+	if n_test == 0:
+		return None, 0, None
 	quantile = min(max(1.0 - float(KNN_CONTAMINATION), 0.0), 1.0)
-	threshold_test = float(np.quantile(scores, q=quantile))
-	return threshold_test, n_test_calibrated
+	threshold_test_calibrated = float(np.quantile(degrees[finite], q=quantile))
+	flags = pd.to_numeric(scored["atipico"], errors="coerce").fillna(0).to_numpy(dtype=np.int64)
+	anomaly_rate_test = float((flags[finite] == 1).mean())
+	return threshold_test_calibrated, n_test, anomaly_rate_test
+
+
+def _compute_holdout_diagnostics(
+	train_df: pd.DataFrame,
+	test_df: pd.DataFrame,
+	account_dict: dict[str, Any],
+	unit_dict: dict[str, Any],
+) -> dict[str, Any]:
+	"""Ajusta um kNN auxiliar SO no painel_train (mesmos parametros, cap e preparo) e mede o painel_test fora da amostra.
+
+	O auxiliar e descartado ao final; o modelo final (train+test) e o threshold de decisao nao dependem dele.
+	"""
+	aux_fit_df = _downsample_training_frame(train_df)
+	X_aux, _, _ = _prepare_model_matrix(aux_fit_df, account_dict, unit_dict)
+	del aux_fit_df
+	aux_model = _fit_knn(X_aux)
+	del X_aux
+	threshold_train_only = float(getattr(aux_model, "threshold_", 0.0))
+	threshold_test_calibrated, n_test, anomaly_rate_test = _evaluate_holdout_panel(
+		aux_model, test_df, account_dict, unit_dict, threshold_train_only
+	)
+	del aux_model
+	return _holdout_diagnostics_block(
+		enabled=True,
+		threshold_train_only=threshold_train_only,
+		threshold_test_calibrated=threshold_test_calibrated,
+		anomaly_rate_test=anomaly_rate_test,
+		n_test=n_test,
+	)
 
 
 def _compute_degree_stats(values: np.ndarray) -> dict[str, float]:
@@ -898,12 +979,8 @@ def _persist_model(
 	embedding_meta: dict[str, int],
 	training_meta: dict[str, Any],
 	threshold_train_model: float,
-	threshold_test_calibrated: float,
-	n_test_calibrated: int,
 	anomaly_rate_train: float,
-	threshold_delta_abs: float,
-	threshold_delta_rel: float,
-	threshold_stability_warning: bool,
+	holdout_diagnostics: dict[str, Any],
 	score_rows: int,
 	anomaly_rows: int,
 	drift_stats_all: dict[str, float],
@@ -917,9 +994,13 @@ def _persist_model(
 	for name, value in (
 		("threshold_degree", threshold_degree),
 		("threshold_train_model", threshold_train_model),
-		("threshold_test_calibrated", threshold_test_calibrated),
 		("global_avg", global_avg),
 		("global_median", global_median),
+		*[
+			(f"holdout_diagnostics.{key}", holdout_diagnostics.get(key))
+			for key in ["threshold_train_only", "threshold_test_calibrated", "anomaly_rate_test", "threshold_delta_abs", "threshold_delta_rel"]
+			if holdout_diagnostics.get(key) is not None
+		],
 	):
 		if not np.isfinite(float(value)):
 			raise ValueError(f"Valor nao finito em {name}={value}; artefato nao persistido.")
@@ -991,13 +1072,19 @@ def _persist_model(
 			"unit_categories": embedding_meta["unit_categories"],
 		},
 		"threshold_train_model": float(threshold_train_model),
-		"threshold_test_calibrated": float(threshold_test_calibrated),
-		"n_test_calibrated": int(n_test_calibrated),
 		"anomaly_rate_train": float(anomaly_rate_train),
-		"threshold_delta_abs": float(threshold_delta_abs),
-		"threshold_delta_rel": float(threshold_delta_rel),
-		"threshold_stability_warning": bool(threshold_stability_warning),
-		"threshold_test_note": "painel_test entra no fit (nao e hold-out); threshold_test_calibrated e o quantil 1-contamination in-sample, usado so para monitorar estabilidade",
+		"holdout_diagnostics": dict(holdout_diagnostics),
+		# Chaves top-level mantidas por compatibilidade (mesmos valores de holdout_diagnostics; None se desativado).
+		"threshold_test_calibrated": holdout_diagnostics.get("threshold_test_calibrated"),
+		"n_test_calibrated": holdout_diagnostics.get("n_test"),
+		"anomaly_rate_test": holdout_diagnostics.get("anomaly_rate_test"),
+		"threshold_delta_abs": holdout_diagnostics.get("threshold_delta_abs"),
+		"threshold_delta_rel": holdout_diagnostics.get("threshold_delta_rel"),
+		"threshold_stability_warning": holdout_diagnostics.get("threshold_stability_warning"),
+		"threshold_test_note": (
+			"threshold_test_calibrated = quantil 1-contamination dos graus do painel_test pelo kNN auxiliar ajustado so "
+			"no painel_train (fora da amostra); a decisao usa threshold_degree do modelo final (train+test)"
+		),
 		"training_rows": int(training_meta["training_rows_total"]),
 		"training_rows_fit": int(training_meta["training_rows_fit"]),
 		"training_period": {
@@ -1037,6 +1124,9 @@ def _save_csv_brl(df: pd.DataFrame, path: Path) -> None:
 
 def _format_brl_series(series: pd.Series) -> pd.Series:
 	"""Formata numeros no padrao brasileiro (1.234,56) de forma vetorizada; NaN -> ''."""
+	# Serie vazia ou sem valores numericos: o acessor .str falharia em dtype nao-string.
+	if not pd.to_numeric(series, errors="coerce").notna().any():
+		return pd.Series("", index=series.index, dtype=object)
 	values = pd.to_numeric(series, errors="coerce").astype(np.float64)
 	formatted = pd.Series("", index=series.index, dtype=object)
 	valid = values.notna()

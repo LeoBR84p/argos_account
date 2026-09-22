@@ -48,7 +48,7 @@ Intuição: se um ponto esta "fora da nuvem" em direcoes obliquas, hiperplanos a
 
 1. Implementacao propria em Python/NumPy (classes ExtendedIsolationForest + EIFTree em src/models/_eif_core.py, importadas e re-exportadas por _eif.py para que o joblib serialize `models._eif_core.*`, nao `__main__.*`), sem dependencia de pacote externo EIF. Artefatos antigos (classes em `__main__`) continuam carregaveis via registro dos simbolos em `__main__`.
 2. Uso de embeddings IK para conta e area combinados com 7 features escalares.
-3. Calibração adicional de threshold no painel_test e alerta de estabilidade relativa.
+3. Diagnostico fora da amostra (HOLDOUT_DIAGNOSTICS = True): um EIF auxiliar, com os mesmos parametros, cap e preparo (`_fit_eif`), e ajustado SO no painel_train (painel_test = ultimos TEST_HOLDOUT_MONTHS meses do treino). Com ele: threshold_train_only (threshold do auxiliar), threshold_test_calibrated (quantil dos graus do painel_test pelo auxiliar), anomaly_rate_test (fracao do painel_test com grau > threshold_train_only, comparavel com contamination) e delta/alerta de estabilidade. Thresholds na escala de atipico_degree (= -decision_function). O auxiliar e descartado; o modelo final continua ajustado em train+test e a decisao usa threshold_degree do modelo final (o score nao muda com a flag).
 4. Enriquecimento de saída com medias/medianas de referência via dict_iqr.
 
 ## 5. Premissas adotadas
@@ -69,13 +69,15 @@ Intuição: se um ponto esta "fora da nuvem" em direcoes obliquas, hiperplanos a
 | training_rows_cap | 1000000 | EIF_TRAINING_ROWS_CAP | Cap de treino |
 | random_state | 67 | EIF_RANDOM_STATE (= RANDOM_SEED) | Reproducibilidade |
 | n_jobs | 4 | EIF_N_JOBS no modulo (= N_JOBS, de CONTABIL_N_JOBS) | Threads na soma de caminhos por arvore no decision_function; fit sob threadpool_limits(1) |
-| threshold_stability_alert | 0.10 | EIF_THRESHOLD_STABILITY_ALERT | Alerta de estabilidade |
+| threshold_stability_alert | 0.10 | EIF_THRESHOLD_STABILITY_ALERT | Alerta de estabilidade: abs(threshold_train_only - threshold_test_calibrated) / abs(threshold_train_only) |
+| holdout_diagnostics | True | HOLDOUT_DIAGNOSTICS | Ajusta o EIF auxiliar so no painel_train (um ajuste extra); False = diagnosticos None |
+| holdout_months | 3 | TEST_HOLDOUT_MONTHS | Tamanho do painel_test (ultimos meses do treino) usado no diagnostico |
 
 ## 7. Dados de entrada
 
 | Dataset | Colunas utilizadas | Motivo |
 | --- | --- | --- |
-| painel_train.parquet + painel_test.parquet | mont_mi_z/mont_mi_wz, tipo_doc_hot, sin_data, cos_data, dias_ultimo, e_primeiro, log1p_var_median_3m, no_conta_5d, area_depto | Treino e calibração de threshold |
+| painel_train.parquet + painel_test.parquet | mont_mi_z/mont_mi_wz, tipo_doc_hot, sin_data, cos_data, dias_ultimo, e_primeiro, log1p_var_median_3m, no_conta_5d, area_depto | Treino do modelo final (train+test); diagnostico fora da amostra (auxiliar so no painel_train, avaliado no painel_test) |
 | painel_score.parquet | mesmas features + campos base | Inferencia |
 | dict_account_ik.json / dict_unit_ik.json | category_to_vector | Embeddings IK |
 | dict_iqr.json | avg/median por grupo/fallback | Contexto de referência |
@@ -140,8 +142,8 @@ As secoes 8.1+ deste arquivo registram os deltas as-is do modelo sobre esse cont
 2. Valida colunas obrigatorias.
 3. Carrega dicionarios IK.
 4. Prepara treino com downsample estratificado (período|no_conta_1d) quando necessario, sem copiar o painel (mesma amostra da versão anterior).
-5. Treina EIF (fit sob threadpool_limits(1)) e calcula threshold por quantil de contamination nos scores de treino, obtidos em lotes de EIF_SCORE_BATCH_SIZE.
-6. Calibra threshold no painel_test (tambem em lotes) e mede delta relativo.
+5. Diagnostico fora da amostra: com HOLDOUT_DIAGNOSTICS, ajusta o EIF auxiliar so no painel_train, calcula seu threshold (mesmo quantil), pontua o painel_test em lotes e mede threshold_test_calibrated, anomaly_rate_test e delta relativo; o auxiliar e descartado antes do ajuste final. Com False, loga "diagnosticos desativados" e nao ajusta nada extra.
+6. Treina o EIF final em train+test (fit sob threadpool_limits(1)) e calcula threshold por quantil de contamination nos scores de treino, obtidos em lotes de EIF_SCORE_BATCH_SIZE.
 7. Monta a matriz do score uma vez, pontua em lotes (soma de caminhos paralela por arvore, n_jobs threads) e gera atipico_degree; a comparação com threshold_degree e feita em float64 antes do cast para float32.
 8. Filtro de atipicos, enriquecimento (dict_iqr + global_avg/global_median) e persistência de artefatos.
 
@@ -204,19 +206,21 @@ Notas operacionais:
 ### 9.6 Threshold
 
 - **Treino:** quantil dos scores de treino com contamination.
-- **Calibração:** threshold_test_calibrated no painel_test.
-- **Alerta:** threshold_delta_rel > EIF_THRESHOLD_STABILITY_ALERT.
+- **Diagnostico fora da amostra:** threshold_train_only (auxiliar so no painel_train) vs threshold_test_calibrated (graus do painel_test pelo auxiliar); anomaly_rate_test = fracao do painel_test com grau > threshold_train_only.
+- **Alerta:** threshold_delta_rel = abs(threshold_train_only - threshold_test_calibrated) / abs(threshold_train_only) > EIF_THRESHOLD_STABILITY_ALERT.
+- **Decisao:** sempre threshold_degree do modelo final (train+test); o diagnostico nao altera o score.
 
 ## 10. Logging e drift
 
 1. execution log em 8 etapas no treino (6 etapas prefixadas por "score-only" no modo score-only), incluindo thresholds e taxas de anomalia.
-2. drift log com stats_all/stats_anomalies e campos extra de threshold e contamination.
+2. drift log com stats_all/stats_anomalies e campos extra de threshold, contamination e diagnostico (holdout_diagnostics_enabled, threshold_train_only, threshold_test_calibrated, anomaly_rate_test, threshold_delta_rel, threshold_stability_warning, n_test; None quando desativado).
+3. Meta: bloco `holdout_diagnostics = {enabled, method, holdout_months, threshold_train_only, threshold_test_calibrated, anomaly_rate_test, contamination, threshold_delta_abs, threshold_delta_rel, threshold_stability_warning, n_test}`; as chaves top-level antigas (`threshold_test_calibrated_degree/_decision`, `threshold_delta_abs/_rel`, `threshold_stability_warning`, `anomaly_rate_test`, `n_test_calibrated`) repetem os valores do bloco (None quando desativado).
 
 ## 11. Testes disponiveis
 
 | Arquivo de teste | Número de testes | O que cobre |
 | --- | --- | --- |
-| tests/test_eif.py | 31 | c_factor (incl. c(2)=1), arvores EIF, regra de score/threshold, meta obrigatória, persistência/score-only (schema, dispatch, artefatos legados em __main__, rejeição de NaN) e equivalência bit-idêntica das otimizações com a implementação anterior (floresta paralela vs sequencial, lotes, downsample, embeddings, CSV BRL) |
+| tests/test_eif.py | 36 | c_factor (incl. c(2)=1), arvores EIF, regra de score/threshold, meta obrigatória, diagnostico fora da amostra (auxiliar ajustado so com as linhas do painel_train e final com train+test; flag False sem ajuste extra e `holdout_diagnostics.enabled = false`; score identico com a flag True/False; anomaly_rate_test contra o threshold do auxiliar), persistência/score-only (schema, dispatch, artefatos legados em __main__, rejeição de NaN) e equivalência bit-idêntica das otimizações com a implementação anterior (floresta paralela vs sequencial, lotes, downsample, embeddings, CSV BRL) |
 
 ### 11.1 Como monitorar o desempenho do modelo
 

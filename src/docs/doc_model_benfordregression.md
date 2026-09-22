@@ -54,9 +54,10 @@ Intuição: o modelo separa "desvio estrutural" (mudanca real de padrão) de "de
 
 1. Treino por grupos conta/area com agregação mensal e mínimo de lancamentos.
 2. Duplo alvo (1d e 2d) para capturar padroes distintos de desvio.
-3. Seleção automática entre Ridge e Random Forest por R2 em teste.
+3. Selecao Ridge vs Random Forest fora da amostra: ambos sao ajustados SO no dataset do painel_train (encoders de area_depto e historico de periodos tambem so do painel_train) e comparados por R2 no dataset do painel_test (ultimos TEST_HOLDOUT_MONTHS meses do treino); o tipo escolhido (R2 >= 0; empate favorece RF; R2 < 0 nos dois -> fallback_mean) e REAJUSTADO no dataset de train+test (modelo final, com encoders/historico de train+test). Sem grupos no painel_train ou no painel_test nao ha evidencia fora da amostra: fallback_mean com R2 = -1. A selecao independe de HOLDOUT_DIAGNOSTICS.
 4. Fallback hierarquico (conta+area -> conta_1d -> global) para cobertura total.
 5. Flag explicita is_new_account no output final.
+6. Diagnostico fora da amostra (HOLDOUT_DIAGNOSTICS = True): usa os proprios modelos da selecao (tipo escolhido, ajustado so no painel_train; nenhum ajuste extra) para medir, por teste (1d, 2d), threshold_train_only (quantil 1-contamination do MAD de residuos no painel_train) e threshold_test_calibrated (idem no painel_test), anomaly_rate_test (fracao de grupos do painel_test com mean(mad_1d / threshold_train_only_1d, mad_2d / threshold_train_only_2d) > 1, a mesma regra de decisao do score) e delta/alerta de estabilidade. Com fallback_mean, as frequencias de fallback do diagnostico vem so do painel_train. Os thresholds de decisao continuam os residuos do modelo final em train+test (o score nao muda com a flag).
 
 ## 5. Premissas adotadas
 
@@ -75,7 +76,9 @@ Intuição: o modelo separa "desvio estrutural" (mudanca real de padrão) de "de
 | rf_max_depth | 8 | BENFORDREGRESSION_RF_MAX_DEPTH | controle de complexidade |
 | rf_min_samples_leaf | 5 | BENFORDREGRESSION_RF_MIN_SAMPLES_LEAF | robustez em grupos pequenos |
 | random_state | 83 | BENFORDREGRESSION_RANDOM_STATE | reproducibilidade |
-| threshold_stability_alert | 0.10 | BENFORDREGRESSION_THRESHOLD_STABILITY_ALERT | monitoramento de drift |
+| threshold_stability_alert | 0.10 | BENFORDREGRESSION_THRESHOLD_STABILITY_ALERT | alerta se abs(threshold_train_only - threshold_test_calibrated) / abs(threshold_train_only) passar do limite em 1d ou 2d |
+| holdout_diagnostics | True | HOLDOUT_DIAGNOSTICS | calcula os residuos dos modelos da selecao no painel_train/painel_test; False = diagnosticos None (a selecao fora da amostra continua) |
+| holdout_months | 3 | TEST_HOLDOUT_MONTHS | tamanho do painel_test (ultimos meses do treino) usado na selecao e no diagnostico |
 
 ### 6.1 Fluxo de calibração de contamination na rodada
 
@@ -88,7 +91,7 @@ Intuição: o modelo separa "desvio estrutural" (mudanca real de padrão) de "de
 
 | Dataset | Colunas utilizadas | Motivo |
 | --- | --- | --- |
-| painel_train.parquet + painel_test.parquet | id, emp, no_doc, tipo_doc, no_conta_5d, area_depto, data_lancto, mont_mi/mont_mi_w, mont_mi_z/mont_mi_wz, tipo_doc_hot | treino e calibração |
+| painel_train.parquet + painel_test.parquet | id, emp, no_doc, tipo_doc, no_conta_5d, area_depto, data_lancto, mont_mi/mont_mi_w, mont_mi_z/mont_mi_wz, tipo_doc_hot | modelo final (train+test); selecao Ridge vs RF e diagnostico fora da amostra (ajuste so no painel_train, avaliacao no painel_test) |
 | painel_score.parquet | mesmas + chaves para merge por grupo | inferencia |
 | dict_iqr.json | avg/median por grupo/fallback | enriquecimento de saída |
 
@@ -145,15 +148,15 @@ As secoes 8.1+ deste arquivo registram os deltas as-is do modelo sobre esse cont
 
 1. Carrega paineis e valida schema.
 2. Prepara chaves e padroniza colunas monetarias.
-3. Construi datasets de regressao (train/test) por grupo.
-4. Treina modelos 1d e 2d (Ridge vs RF) e seleciona por R2.
-5. Calibra thresholds por quantil em train e mede estabilidade em test.
+3. Constroi o dataset de regressao do modelo final (train+test, encoders e historico de train+test) e os datasets da selecao (painel_train e painel_test, encoders e historico so do painel_train).
+4. Seleciona Ridge vs RF fora da amostra para 1d e 2d (`_train_and_select`: ajuste no painel_train, R2 no painel_test) e reajusta o tipo escolhido em train+test (`_fit_regressor`); thresholds de decisao = quantil 1-contamination do MAD de residuos do modelo final em train+test.
+5. Diagnostico fora da amostra com os modelos da selecao (HOLDOUT_DIAGNOSTICS); com False, loga "diagnosticos desativados".
 6. Calcula score por grupo no painel_score e propaga para linhas.
 7. Enriquece com dict_iqr, filtra atipicos e persiste artefatos.
 
 ### 9.2 Sinal e threshold
 
-- atipico_degree = max(mad_1d / threshold_1d, mad_2d / threshold_2d)
+- atipico_degree = mean(mad_1d / threshold_1d, mad_2d / threshold_2d) (media, como em `_score_groups` e `score_combination` no meta)
 - atipico = 1 quando atipico_degree > 1.0
 
 ### 9.3 Features utilizadas
@@ -170,13 +173,14 @@ As secoes 8.1+ deste arquivo registram os deltas as-is do modelo sobre esse cont
 ## 10. Logging e drift
 
 - execution log em 10 etapas com grupos de treino/teste/score e estabilidade de threshold.
-- drift log com threshold_1d/2d, score_rows, anomaly_rows, score_groups e score_groups_fallback.
+- drift log com threshold_1d/2d, holdout_diagnostics_enabled, threshold_train_only, threshold_test_calibrated, anomaly_rate_test, threshold_delta_rel, threshold_stability_warning, n_test, score_rows, anomaly_rows, score_groups e score_groups_fallback (campos de diagnostico None quando desativados).
+- meta: `r2_1d_ridge_holdout`, `r2_1d_rf_holdout`, `r2_2d_ridge_holdout`, `r2_2d_rf_holdout` (as chaves antigas `r2_*` repetem os mesmos valores), `model_selection`, `selection_train_groups`, `test_groups` (grupos do painel_test da selecao) e o bloco `holdout_diagnostics = {enabled, method, holdout_months, threshold_train_only, threshold_test_calibrated, anomaly_rate_test, contamination, threshold_delta_abs, threshold_delta_rel, threshold_stability_warning, n_test, granularity}` com thresholds e deltas por teste (`{"1d": ..., "2d": ...}`); as chaves top-level antigas (`threshold_test_calibrated_1d/2d`, `threshold_delta_abs_1d/2d`, `threshold_delta_rel_1d/2d`, `threshold_stability_warning`) repetem os valores do bloco (None quando desativado).
 
 ## 11. Testes disponiveis
 
 | Arquivo de teste | Número de testes | O que cobre |
 | --- | --- | --- |
-| tests/test_benfordregression.py | 7 | vetores universais, fallback, regra de atipico, integridade de merge e metadados obrigatorios |
+| tests/test_benfordregression.py | 28 | vetores universais, fallback, regra de atipico, integridade de merge, metadados obrigatorios, selecao fora da amostra (Ridge e RF ajustados so com o dataset do painel_train, tipo escolhido reajustado em train+test), diagnostico (flag False sem ajuste extra e `holdout_diagnostics.enabled = false`; score identico com a flag True/False) |
 
 ### 11.1 Como monitorar o desempenho do modelo
 

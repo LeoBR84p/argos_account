@@ -56,6 +56,7 @@ Assim, degree > 1 significa exceder o limite de raridade daquele contexto.
 3. Threshold duplo: threshold local e threshold_global.
 4. Propagacao de score por grupo para linhas do painel_score.
 5. Campo adicional is_new_account no output final.
+6. Diagnostico fora da amostra (HOLDOUT_DIAGNOSTICS = True): KDEs auxiliares (`_train_kde_models`, mesmos parametros e caps) sao ajustados SO no painel_train (painel_test = ultimos TEST_HOLDOUT_MONTHS meses do treino), com seus proprios thresholds (mesma regra do modelo final). Os grupos (no_conta_5d, area_depto) do painel_test sao pontuados por `_build_score_groups` (a mesma funcao do score) com os KDEs e thresholds auxiliares: threshold_train_only (threshold dos grupos com modelo proprio do auxiliar), threshold_test_calibrated (quantil 1-contamination de score_raw dos grupos do painel_test com modelo proprio; todos, se nao houver), anomaly_rate_test (fracao de grupos do painel_test com atipico_degree > 1 pelos thresholds do auxiliar, comparavel com contamination) e delta/alerta de estabilidade. O auxiliar e descartado; o modelo final continua ajustado em train+test e os thresholds de decisao sao os do modelo final (o score nao muda com a flag).
 
 ## 5. Premissas adotadas
 
@@ -77,7 +78,9 @@ Assim, degree > 1 significa exceder o limite de raridade daquele contexto.
 | scale_epsilon | 1e-12 | KDEADAPTIVE_SCALE_EPSILON | robustez numerica |
 | score_chunk_size | 2048 | KDEADAPTIVE_SCORE_CHUNK_SIZE | controle de memoria |
 | random_state | 89 | KDEADAPTIVE_RANDOM_STATE | reproducibilidade |
-| threshold_stability_alert | 0.10 | KDEADAPTIVE_THRESHOLD_STABILITY_ALERT | monitoramento |
+| threshold_stability_alert | 0.10 | KDEADAPTIVE_THRESHOLD_STABILITY_ALERT | alerta: abs(threshold_train_only - threshold_test_calibrated) / abs(threshold_train_only) |
+| holdout_diagnostics | True | HOLDOUT_DIAGNOSTICS | ajusta os KDEs auxiliares so no painel_train (um treino extra); False = diagnosticos None |
+| holdout_months | 3 | TEST_HOLDOUT_MONTHS | tamanho do painel_test (ultimos meses do treino) usado no diagnostico |
 
 ### 6.1 Fluxo de calibração de contamination na rodada
 
@@ -90,7 +93,7 @@ Assim, degree > 1 significa exceder o limite de raridade daquele contexto.
 
 | Dataset | Colunas utilizadas | Motivo |
 | --- | --- | --- |
-| painel_train.parquet + painel_test.parquet | mont_mi_z/mont_mi_wz, log1p_var_median_3m, dias_ultimo, sin_data, cos_data, no_conta_5d, area_depto | Treino por grupo |
+| painel_train.parquet + painel_test.parquet | mont_mi_z/mont_mi_wz, log1p_var_median_3m, dias_ultimo, sin_data, cos_data, no_conta_5d, area_depto | Treino por grupo do modelo final (train+test); diagnostico fora da amostra (auxiliar so no painel_train, avaliado no painel_test) |
 | painel_score.parquet | mesmas + campos base | Inferencia |
 | dict_iqr.json | avg/median por grupo/fallback | Enriquecimento |
 
@@ -147,9 +150,9 @@ As secoes 8.1+ deste arquivo registram os deltas as-is do modelo sobre esse cont
 
 1. Carrega paineis e valida colunas.
 2. Prepara chaves e base de treino combinada.
-3. Treina KDE por grupo e KDE global.
-4. Calcula threshold e threshold_global por quantil de contamination.
-5. Calibra threshold_test_calibrated no painel_test.
+3. Diagnostico fora da amostra: com HOLDOUT_DIAGNOSTICS, treina os KDEs auxiliares so no painel_train, calcula seus thresholds (`_compute_decision_thresholds`) e pontua os grupos do painel_test; os auxiliares sao descartados antes do treino final. Com False, loga "diagnosticos desativados" e nao treina nada extra.
+4. Treina KDE por grupo e KDE global em train+test.
+5. Calcula threshold, threshold_global e thresholds por faixa de n_train por quantil de contamination (`_compute_decision_thresholds`).
 6. Pontua grupos do painel_score (score_raw, atipico_degree, atipico).
 7. Propaga score de grupo para linhas, enriquece com dict_iqr e filtra atipicos.
 8. Persiste modelo/meta/saídas.
@@ -168,13 +171,14 @@ As secoes 8.1+ deste arquivo registram os deltas as-is do modelo sobre esse cont
 ## 10. Logging e drift
 
 - execution log em 9 etapas, incluindo contagens de grupos e fallback.
-- drift log com threshold, threshold_global, threshold_test_calibrated, score_rows, anomaly_rows, score_groups e score_groups_fallback.
+- drift log com threshold, threshold_global, holdout_diagnostics_enabled, threshold_train_only, threshold_test_calibrated, anomaly_rate_test, threshold_delta_rel, threshold_stability_warning, n_test, score_rows, anomaly_rows, score_groups e score_groups_fallback (campos de diagnostico None quando desativados).
+- meta: bloco `holdout_diagnostics = {enabled, method, holdout_months, threshold_train_only, threshold_test_calibrated, anomaly_rate_test, contamination, threshold_delta_abs, threshold_delta_rel, threshold_stability_warning, n_test, granularity}` (n_test em grupos); as chaves top-level antigas (`threshold_test_calibrated`, `threshold_delta_abs`, `threshold_delta_rel`, `threshold_stability_warning`) repetem os valores do bloco (None quando desativado).
 
 ## 11. Testes disponiveis
 
 | Arquivo de teste | Número de testes | O que cobre |
 | --- | --- | --- |
-| tests/test_kdeadaptive.py | 7 | estabilidade numerica, fallback de conta nova, regra atipico_degree>1, integridade do merge e metadados obrigatorios |
+| tests/test_kdeadaptive.py | 36 | estabilidade numerica, fallback de conta nova, regra atipico_degree>1, integridade do merge, metadados obrigatorios, equivalencia com a implementacao anterior e diagnostico fora da amostra (KDEs auxiliares treinados so com as linhas do painel_train e finais com train+test; flag False sem treino extra e `holdout_diagnostics.enabled = false`; score identico com a flag True/False) |
 
 ### 11.1 Como monitorar o desempenho do modelo
 
