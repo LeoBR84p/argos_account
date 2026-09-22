@@ -2,8 +2,9 @@
   "_meta": {
     "generator": "convert_config2json.py",
     "source": "config.py",
-    "generated_at": "2026-03-28T11:25:45",
-    "description": "Parametros globais e por modelo extraidos de config.py"
+    "generated_at": "2026-09-22T16:54:59",
+    "description": "Parametros globais e por modelo extraidos de config.py",
+    "config_sha256": "620166306b73e21709e91fba7c83604c586bff0f059b9304fb719c5a82b0e832"
   },
   "globals": {
     "auto_token": "AUTO",
@@ -230,14 +231,17 @@
       "ZV"
     ],
     "embedding_dim": 10,
-    "end_score": "2026-01-31",
+    "end_score": "2026-04-30",
     "end_train": "2025-12-31",
     "feature_abs_clip": 1000000.0,
     "iqr_multiplier": 3.0,
+    "n_jobs": 4,
     "oov_token": "OOV",
-    "start_score": "2026-01-01",
+    "random_seed": 67,
+    "start_score": "2026-04-01",
     "start_train": "2024-01-01",
     "test_to_train_ratio": 0.2,
+    "torch_num_threads": 4,
     "totally_atypical": true
   },
   "models": {
@@ -246,7 +250,8 @@
       "random_state": 67,
       "score_batch_size": 32768,
       "shap_sample": 200,
-      "train_num_workers": 4,
+      "train_num_workers": 0,
+      "torch_num_threads": 4,
       "batch_progress": false,
       "log_epoch_metrics": true,
       "warm_start": false,
@@ -267,6 +272,7 @@
         8
       ],
       "bottleneck_dim": 6,
+      "standardize_features": true,
       "anomaly_significance_level": 0.005
     },
     "benford": {
@@ -319,12 +325,17 @@
             "resultado": "Atenção"
           }
         ]
+      },
+      "min_n": {
+        "tipo_teste_1": 300,
+        "tipo_teste_2": 300,
+        "tipo_teste_12": 1000
       }
     },
     "benfordregression": {
-      "contamination": 0.009,
+      "contamination": 0.0078,
       "min_lancamentos": 30,
-      "random_state": 83,
+      "random_state": 67,
       "rf_max_depth": 8,
       "rf_min_samples_leaf": 5,
       "rf_n_estimators": 200,
@@ -332,14 +343,14 @@
       "threshold_stability_alert": 0.1
     },
     "copod": {
-      "contamination": 0.009,
-      "n_jobs": -1,
-      "random_state": 79,
+      "contamination": 0.0071,
+      "n_jobs": 4,
+      "random_state": 67,
       "training_rows_cap": 1000000,
       "zero_variance_epsilon": 1e-12
     },
     "ecod": {
-      "contamination": 0.009,
+      "contamination": 0.0111,
       "feature_columns": [
         "mont_mi_z",
         "tipo_doc_hot",
@@ -349,45 +360,45 @@
         "e_primeiro",
         "log1p_var_median_3m"
       ],
-      "n_jobs": -1,
-      "random_state": 71,
+      "n_jobs": 4,
+      "random_state": 67,
       "score_batch_size": 250000,
       "training_rows_cap": 1000000,
       "zero_variance_epsilon": 1e-12
     },
     "eif": {
-      "contamination": 0.009,
+      "contamination": 0.015,
       "max_depth": 8,
       "max_samples": 256,
       "n_estimators": 200,
-      "random_state": 97,
+      "random_state": 67,
       "score_batch_size": 250000,
       "threshold_stability_alert": 0.1,
       "training_rows_cap": 1000000
     },
     "ensembler": {
       "enable_degree_percentiles": true,
-      "min_models": 4
+      "min_models": 14
     },
     "fastabod": {
-      "algorithm": "ball_tree",
-      "contamination": 0.009,
+      "algorithm": "brute",
+      "contamination": 0.0085,
       "leaf_size": 30,
       "method": "fast",
-      "n_jobs": -1,
+      "n_jobs": 4,
       "n_neighbors": 10,
-      "random_state": 107,
+      "random_state": 67,
       "score_batch_size": 250000,
       "threshold_stability_alert": 0.1,
       "training_rows_cap": 20000
     },
     "gmm": {
-      "contamination": 0.009,
+      "contamination": 0.0242,
       "covariance_type": "full",
       "max_iter": 100,
       "n_components": 1,
       "n_init": 1,
-      "random_state": 117,
+      "random_state": 67,
       "reg_covar": 1e-06,
       "score_batch_size": 250000,
       "threshold_stability_alert": 0.1,
@@ -395,11 +406,11 @@
       "training_rows_cap": 100000
     },
     "hbos": {
-      "contamination": 0.009,
+      "contamination": 0.0032,
       "fallback_bins": 10,
       "max_bins": 100,
       "min_bins": 5,
-      "random_state": 42,
+      "random_state": 67,
       "score_batch_size": 250000,
       "training_rows_cap": 1000000,
       "zero_variance_epsilon": 1e-12
@@ -409,11 +420,11 @@
       "min_lancamentos": 30,
       "n_estimators": 200,
       "psi": 0.0025,
-      "random_state": 42
+      "random_state": 67
     },
     "isofor": {
       "bootstrap": false,
-      "contamination": 0.009,
+      "contamination": 0.0054,
       "feature_columns": [
         "mont_mi_z",
         "tipo_doc_hot",
@@ -427,20 +438,20 @@
       ],
       "max_samples": 100000,
       "n_estimators": 200,
-      "n_jobs": -1,
-      "random_state": 42,
+      "n_jobs": 4,
+      "random_state": 67,
       "score_batch_size": 250000,
       "training_rows_cap": 1000000
     },
     "kdeadaptive": {
       "alpha": 0.5,
-      "contamination": 0.009,
+      "contamination": 0.044,
       "global_train_cap": 10000,
       "h_clip_max": 10.0,
       "h_clip_min": 0.1,
       "h_global_min": 0.001,
       "min_lancamentos": 30,
-      "random_state": 89,
+      "random_state": 67,
       "scale_epsilon": 1e-12,
       "score_chunk_size": 2048,
       "size_buckets_enabled": true,
@@ -451,24 +462,24 @@
       "train_cap_per_account": 200
     },
     "knn": {
-      "algorithm": "ball_tree",
-      "contamination": 0.009,
+      "algorithm": "brute",
+      "contamination": 0.0261,
       "leaf_size": 30,
       "method": "largest",
-      "n_jobs": -1,
+      "n_jobs": 4,
       "n_neighbors": 20,
-      "random_state": 103,
+      "random_state": 67,
       "score_batch_size": 250000,
       "threshold_stability_alert": 0.1,
       "training_rows_cap": 200000
     },
     "lof": {
-      "algorithm": 2,
-      "contamination": 0.009,
+      "algorithm": 3,
+      "contamination": 0.0352,
       "leaf_size": 50,
       "metric": "minkowski",
       "novelty": true,
-      "n_jobs": -1,
+      "n_jobs": 4,
       "n_neighbors": 20,
       "p": 2,
       "random_state": 67,
@@ -476,8 +487,8 @@
       "training_rows_cap": 1000000
     },
     "mcd": {
-      "contamination": 0.009,
-      "random_state": 113,
+      "contamination": 0.0045,
+      "random_state": 67,
       "score_batch_size": 250000,
       "store_precision": true,
       "support_fraction": null,
@@ -489,7 +500,8 @@
       "random_state": 67,
       "score_batch_size": 32768,
       "shap_sample": 200,
-      "train_num_workers": 4,
+      "train_num_workers": 0,
+      "torch_num_threads": 4,
       "batch_progress": false,
       "log_epoch_metrics": true,
       "sequence_length": 24,
@@ -502,9 +514,11 @@
       "learning_rate": 0.0007,
       "scheduler_factor": 0.3,
       "scheduler_patience": 2,
-      "patience": 6,
+      "patience": 3,
+      "val_subset_windows": 500000,
       "weight_decay": 0.0,
       "gradient_clip": 1.0,
+      "standardize_features": true,
       "anomaly_significance_level": 0.005
     }
   }

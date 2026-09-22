@@ -64,6 +64,153 @@ class TestBenford(unittest.TestCase):
         self.assertEqual(benford._evaluate_mad(0.006, 1), "OK")
 
 
+class TestBenfordDigitExtractionExact(unittest.TestCase):
+	CASES = {
+		0.47: (4, 7, 47),
+		0.57: (5, 7, 57),
+		0.83: (8, 3, 83),
+		10.0: (1, 0, 10),
+		1e16: (1, 0, 10),
+		-45.6: (4, 5, 45),
+		-0.83: (8, 3, 83),
+		123.4: (1, 2, 12),
+		0.001: (1, 0, 10),
+		0.000045: (4, 5, 45),
+		99.99: (9, 9, 99),
+		1234567.89: (1, 2, 12),
+	}
+
+	def test_scalar_extraction_is_exact(self):
+		for value, (d1, d2, d12) in self.CASES.items():
+			self.assertEqual(benford._get_first_digit(value), d1, msg=value)
+			self.assertEqual(benford._get_second_digit(value), d2, msg=value)
+			self.assertEqual(benford._get_first_two_digits(value), d12, msg=value)
+		for invalid in (0, 0.0, -0.0, np.nan, None, np.inf, -np.inf):
+			self.assertIsNone(benford._get_first_digit(invalid), msg=invalid)
+			self.assertIsNone(benford._get_second_digit(invalid), msg=invalid)
+			self.assertIsNone(benford._get_first_two_digits(invalid), msg=invalid)
+
+	def test_vectorized_matches_scalar(self):
+		rng = np.random.default_rng(5)
+		random_values = np.round(rng.normal(0.0, 1000.0, 2000), 2)
+		fixed = np.array(list(self.CASES.keys()) + [0.0, np.nan, np.nan, 5.0, 0.5, -0.5], dtype=np.float64)
+		values = np.concatenate([fixed, random_values])
+		out = benford._extract_digits_vectorized(values)
+		for key, fn in (("first_digit", benford._get_first_digit), ("second_digit", benford._get_second_digit), ("first_two_digits", benford._get_first_two_digits)):
+			expected = np.array([(-1 if fn(v) is None else fn(v)) for v in values], dtype=np.int64)
+			self.assertTrue(np.array_equal(out[key], expected), msg=key)
+		self.assertEqual(len(benford._extract_digits_vectorized(np.array([], dtype=np.float64))["first_digit"]), 0)
+
+
+class TestBenfordGroupStatistics(unittest.TestCase):
+	def test_zeros_and_nan_out_of_denominator_and_n_recorded(self):
+		import pandas as pd
+
+		values = np.array([0.0, np.nan, 12.3, 15.0, 27.0, 0.0, 31.0], dtype=np.float64)
+		digits = benford._extract_digits_vectorized(values)
+		valid = digits["first_digit"] >= 0
+		group_id = np.zeros(values.shape, dtype=np.int64)
+		expected = {
+			1: np.array([benford._benford_first_digit_expected()[d] for d in range(1, 10)]),
+			2: np.array([benford._benford_second_digit_expected()[d] for d in range(0, 10)]),
+			12: np.array([benford._benford_first_second_digits_expected()[d] for d in range(10, 100)]),
+		}
+		stats = benford._compute_group_statistics(group_id=group_id, digits=digits, valid=valid, n_groups=1, expected_by_test=expected)
+		self.assertEqual(int(stats[1]["n"][0]), 4)
+		# 4 valores validos: 1, 1, 2, 3 -> freq(1) = 0.5 (zeros/NaN fora do denominador)
+		self.assertAlmostEqual(float(stats[1]["freq_real"][0, 0]), 0.5)
+		self.assertAlmostEqual(float(stats[1]["freq_real"][0].sum()), 1.0)
+		self.assertAlmostEqual(float(stats[12]["freq_real"][0].sum()), 1.0)
+		keys_df = pd.DataFrame({"emp": ["E1"], "no_conta_1d": ["1"]})
+		frame = benford._build_frequency_frame(keys_df, stats)
+		self.assertEqual(list(frame.columns), ["emp", "no_conta_1d", "tipo_teste", "digito", "freq_real", "freq_esperada", "n"])
+		self.assertEqual(len(frame), 9 + 10 + 90)
+		self.assertEqual(frame["tipo_teste"].tolist()[:9], [1] * 9)
+		self.assertTrue((frame["n"] == 4).all())
+		results = benford._build_results_json(keys_df, stats)
+		block = results["E1_1"][1]
+		self.assertEqual(set(block.keys()), {"tipo_teste", "n", "df", "calc_x2", "x2_0.01", "x2_0.05", "mad", "mad_result"})
+		self.assertEqual(block["mad_result"], "insuficiente")
+
+	def test_group_with_only_zeros_is_not_atypical(self):
+		import pandas as pd
+
+		values = np.array([0.0, 0.0, 0.0], dtype=np.float64)
+		digits = benford._extract_digits_vectorized(values)
+		valid = digits["first_digit"] >= 0
+		expected = {
+			1: np.array([benford._benford_first_digit_expected()[d] for d in range(1, 10)]),
+			2: np.array([benford._benford_second_digit_expected()[d] for d in range(0, 10)]),
+			12: np.array([benford._benford_first_second_digits_expected()[d] for d in range(10, 100)]),
+		}
+		stats = benford._compute_group_statistics(group_id=np.zeros(3, dtype=np.int64), digits=digits, valid=valid, n_groups=1, expected_by_test=expected)
+		self.assertEqual(int(stats[1]["n"][0]), 0)
+		results = benford._build_results_json(pd.DataFrame({"emp": ["E"], "no_conta_1d": ["2"]}), stats)
+		self.assertEqual(results["E_2"][1]["mad_result"], "insuficiente")
+		self.assertNotEqual(results["E_2"][1]["mad_result"], "At\u00edpico")
+
+	def test_evaluate_mad_insufficient_below_min_n(self):
+		from config import BENFORD_MIN_N
+
+		self.assertEqual(benford._evaluate_mad(0.5, 1, n=BENFORD_MIN_N["tipo_teste_1"] - 1), "insuficiente")
+		self.assertEqual(benford._evaluate_mad(0.5, 1, n=BENFORD_MIN_N["tipo_teste_1"]), "At\u00edpico")
+		self.assertEqual(benford._evaluate_mad(0.005, 12, n=BENFORD_MIN_N["tipo_teste_12"]), "OK")
+		self.assertEqual(benford._evaluate_mad(0.005, 1), "OK")
+
+
+class TestBenfordMainEndToEnd(unittest.TestCase):
+	def test_main_writes_outputs_with_n_and_min_n_rule(self):
+		import json
+		import tempfile
+		import pandas as pd
+
+		with tempfile.TemporaryDirectory() as tmpdir:
+			tmp = Path(tmpdir)
+			ledger = tmp / "lanc_contabeis_sap.parquet"
+			rng = np.random.default_rng(1)
+			n_big = 1200
+			big_values = np.round(np.exp(rng.uniform(0.0, 10.0, n_big)), 2)
+			df = pd.DataFrame(
+				{
+					"emp": ["E1"] * n_big + ["E2"] * 5 + ["E3"] * 2,
+					"no_conta": ["11111"] * n_big + ["22222"] * 5 + [None, "  "],
+					"data_lancto": pd.to_datetime(["2025-06-01"] * (n_big + 5) + ["2025-06-02", "2025-06-03"]),
+					"mont_mi": np.concatenate([big_values, np.array([0.47, 0.0, np.nan, 10.0, -3.5]), np.array([1.0, 2.0])]),
+					"extra_col": 1,
+				}
+			)
+			df.to_parquet(ledger, index=False)
+			artifacts = tmp / "model_artifacts"
+			out_dir = tmp / "output"
+			with (
+				patch("models._benford.RAW_LEDGER_PATH", ledger),
+				patch("models._benford.START_TRAIN", "2025-01-01"),
+				patch("models._benford.END_SCORE", "2025-12-31"),
+				patch("models._benford.OUTPUT_DIR", out_dir),
+				patch("models._benford.MODEL_ARTIFACTS_DIR", artifacts),
+				patch("models._benford.BENFORD_OUTPUT_CSV_PATH", out_dir / "benford.csv"),
+				patch("models._benford.BENFORD_OUTPUT_PARQUET_PATH", out_dir / "benford.parquet"),
+				patch("models._benford.BENFORD_RESULT_JSON_PATH", artifacts / "result_benford.json"),
+				patch("models._benford.log_execution_event"),
+			):
+				benford.main()
+
+			self.assertTrue(artifacts.is_dir())
+			parquet = pd.read_parquet(out_dir / "benford.parquet")
+			self.assertEqual(list(parquet.columns), ["emp", "no_conta_1d", "tipo_teste", "digito", "freq_real", "freq_esperada", "n"])
+			# no_conta NA/vazio nao forma grupo: somente E1_1 e E2_2
+			self.assertEqual(sorted(set(zip(parquet["emp"], parquet["no_conta_1d"]))), [("E1", "1"), ("E2", "2")])
+			results = json.loads((artifacts / "result_benford.json").read_text(encoding="utf-8"))
+			self.assertEqual(sorted(results.keys()), ["E1_1", "E2_2"])
+			self.assertEqual(results["E2_2"]["1"]["n"], 3)  # 0.47, 10.0, -3.5 (zero e NaN excluidos)
+			self.assertEqual(results["E2_2"]["1"]["mad_result"], "insuficiente")
+			self.assertEqual(results["E1_1"]["1"]["n"], n_big)
+			self.assertNotEqual(results["E1_1"]["1"]["mad_result"], "insuficiente")
+			self.assertNotEqual(results["E1_1"]["12"]["mad_result"], "insuficiente")
+			csv_text = (out_dir / "benford.csv").read_text(encoding="utf-8").splitlines()[0]
+			self.assertEqual(csv_text, "emp;no_conta_1d;tipo_teste;digito;freq_real;freq_esperada;n")
+
+
 class TestBenfordMainRaisesWhenMissing(unittest.TestCase):
     def test_raises_when_raw_ledger_missing(self):
         with patch("models._benford.RAW_LEDGER_PATH", Path("/nonexistent/ledger.parquet")):

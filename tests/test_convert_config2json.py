@@ -200,17 +200,34 @@ class TestMain(unittest.TestCase):
                 convert_config2json.main()
 
     def test_main_writes_json_file(self):
-        fake_payload = {"_meta": {"generator": "test"}, "globals": {}, "models": {}}
-        m = unittest.mock.mock_open()
         with (
             patch("convert_config2json.CONFIG_PATH") as mock_cfg,
-            patch("convert_config2json.build_json_payload", return_value=fake_payload),
-            patch("builtins.open", m),
-            patch("json.dump"),
+            patch("convert_config2json.write_config_json", return_value=Path("out.json")) as write_mock,
         ):
             mock_cfg.exists.return_value = True
             convert_config2json.main()
-        m.assert_called_once()
+        write_mock.assert_called_once()
+
+    def test_write_config_json_records_sha_next_to_config(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cfg = Path(tmpdir) / "config.py"
+            cfg.write_text("ISOFOR_CONTAMINATION = 0.01\nSEED = 7\n", encoding="utf-8")
+            out = convert_config2json.write_config_json(cfg)
+            self.assertEqual(out, cfg.with_name("config.json"))
+            payload = json.loads(out.read_text(encoding="utf-8"))
+            self.assertEqual(payload["_meta"]["config_sha256"], convert_config2json.config_sha256(cfg))
+            self.assertEqual(len(payload["_meta"]["config_sha256"]), 64)
+            self.assertEqual(payload["models"]["isofor"]["contamination"], 0.01)
+            self.assertEqual(payload["globals"]["seed"], 7)
+
+    def test_config_sha256_missing_file_is_none(self):
+        self.assertIsNone(convert_config2json.config_sha256(Path("/nonexistent/config.py")))
+
+    def test_write_config_json_missing_config_raises(self):
+        with self.assertRaises(FileNotFoundError):
+            convert_config2json.write_config_json(Path("/nonexistent/config.py"))
 
 
 if __name__ == "__main__":

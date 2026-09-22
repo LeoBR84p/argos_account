@@ -101,6 +101,25 @@ class TestNormalizeTextSeries(unittest.TestCase):
         self.assertIsInstance(result.iloc[0], str)
 
 
+class TestCanonicalDocSeries(unittest.TestCase):
+    def test_matches_scalar_function(self):
+        values = ["12345.0", "98765.00", "12345", "ABC-123", "  77 ", "", None, "-5.0", "+3", "1.5", 42, 7.0]
+        series = pd.Series(values, dtype=object)
+        expected = [ordr._canonical_doc_number(v) for v in values]
+        got = ordr._canonical_doc_series(series).tolist()
+        self.assertEqual(got, expected)
+
+    def test_nan_no_doc_excluded_from_counts(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            path = Path(tmpdir) / "model.parquet"
+            pd.DataFrame({"id": ["1", "2", "3"], "no_doc": ["DOC1", None, "DOC2"], "atipico": [1, 1, 1]}).to_parquet(path, index=False)
+            rows, counts, _ids = ordr._load_output_rows_and_no_doc_counts(path)
+        self.assertEqual(rows, 3)
+        self.assertEqual(sorted(counts.index.tolist()), ["DOC1", "DOC2"])
+        self.assertNotIn("nan", counts.index.tolist())
+        self.assertNotIn("<NA>", counts.index.tolist())
+
+
 class TestCanonicalDocNumber(unittest.TestCase):
     def test_none_returns_empty(self):
         self.assertEqual(ordr._canonical_doc_number(None), "")
@@ -190,8 +209,23 @@ class TestComputeModelWiScores(unittest.TestCase):
             models=models, fully_atypical_by_model=fa, coverage_by_model=cov, total_unique_no_doc=2
         )
         self.assertIn("m1", result)
-        self.assertGreaterEqual(result["m1"], 0.0)
-        self.assertLessEqual(result["m1"], 1.0)
+        self.assertEqual(result["m1"], 1.0)
+
+    def test_wi_uses_intersection_with_consensus(self):
+        # m1 alerta d1,d2,d3; consenso (>=2) apenas em d1,d2 -> w1 = 2/3.
+        # m2 alerta d4 sozinho (fora do consenso) -> w2 = 0 (a razao antiga daria min(1, pct_k2/taxa) > 0).
+        models = [ordr.ModelSpec("m1", "_m1.py"), ordr.ModelSpec("m2", "_m2.py"), ordr.ModelSpec("m3", "_m3.py")]
+        idx = ["d1", "d2", "d3", "d4", "d5"]
+        fa = {
+            "m1": pd.Series([True, True, True, False, False], index=idx),
+            "m2": pd.Series([False, False, False, True, False], index=idx),
+            "m3": pd.Series([True, True, False, False, False], index=idx),
+        }
+        cov = sum(s.astype(int) for s in fa.values())
+        result = ordr._compute_model_wi_scores(models=models, fully_atypical_by_model=fa, coverage_by_model=cov, total_unique_no_doc=5)
+        self.assertAlmostEqual(result["m1"], 2 / 3)
+        self.assertEqual(result["m2"], 0.0)
+        self.assertEqual(result["m3"], 1.0)
 
 
 class TestComputeScoreRByNoDoc(unittest.TestCase):
@@ -212,6 +246,47 @@ class TestComputeScoreRByNoDoc(unittest.TestCase):
         wi = {"m1": 0.5}
         result = ordr._compute_score_r_by_no_doc(model_wi=wi, fully_atypical_by_model=fa, phi=0.25)
         self.assertGreater(result.get("d1", 0.0), 0.0)
+        self.assertAlmostEqual(result["d1"], 0.25 * (1 - 0.5))
+        self.assertEqual(result["d2"], 0.0)
+
+    @staticmethod
+    def _score_r_reference_loop(model_wi, fully_atypical_by_model, phi):
+        # Implementacao anterior (laco por doc x modelo), copiada como referencia.
+        phi = ordr._clamp01(phi)
+        score_r = {}
+        if not fully_atypical_by_model:
+            return score_r
+        doc_index = next(iter(fully_atypical_by_model.values())).index
+        for no_doc in doc_index:
+            product_p_err = 1.0
+            has_voter = False
+            for model_name, model_series in fully_atypical_by_model.items():
+                if bool(model_series.get(no_doc, False)):
+                    has_voter = True
+                    wi = ordr._clamp01(model_wi.get(model_name, 0.0))
+                    product_p_err *= 1.0 - wi
+            if not has_voter:
+                score_r[str(no_doc).strip()] = 0.0
+                continue
+            score_r[str(no_doc).strip()] = ordr._clamp01((1.0 - product_p_err) * phi)
+        return score_r
+
+    def test_vectorized_score_r_matches_reference_loop(self):
+        import numpy as np
+
+        rng = np.random.default_rng(11)
+        docs = [f"D{i}" for i in range(200)]
+        models = [f"m{j}" for j in range(6)]
+        fa = {m: pd.Series(rng.random(len(docs)) < 0.3, index=docs) for m in models}
+        wi = {m: float(v) for m, v in zip(models, [0.0, 0.2, 0.5, 0.9, 1.0, 0.33])}
+        got = ordr._compute_score_r_by_no_doc(model_wi=wi, fully_atypical_by_model=fa, phi=0.25)
+        ref = self._score_r_reference_loop(wi, fa, 0.25)
+        self.assertEqual(set(got), set(ref))
+        for key in ref:
+            self.assertAlmostEqual(got[key], ref[key], places=12, msg=key)
+        # w = 1 em um votante -> R = phi exatamente.
+        only_sure = {"m4": pd.Series([True], index=["X"])}
+        self.assertAlmostEqual(ordr._compute_score_r_by_no_doc(model_wi={"m4": 1.0}, fully_atypical_by_model=only_sure, phi=0.25)["X"], 0.25)
 
 
 class TestParseArgsOutcomeReader(unittest.TestCase):
