@@ -1082,6 +1082,9 @@ def _save_parquet(df: pd.DataFrame, path: Path) -> None:
 
 
 def _format_brl_series(series: pd.Series) -> pd.Series:
+	# Serie vazia ou sem valores numericos: o acessor .str falharia em dtype nao-string.
+	if not pd.to_numeric(series, errors="coerce").notna().any():
+		return pd.Series("", index=series.index, dtype=object)
 	values = pd.to_numeric(series, errors="coerce").astype(np.float64)
 	mask = values.notna()
 	out = pd.Series("", index=series.index, dtype=object)

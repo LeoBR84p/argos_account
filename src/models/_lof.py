@@ -1040,6 +1040,9 @@ def _save_csv_brl(df: pd.DataFrame, path: Path) -> None:
 
 def _format_brl_series(series: pd.Series) -> pd.Series:
 	"""Formata numeros no padrao brasileiro (1.234,56) de forma vetorizada; NaN -> ''."""
+	# Serie vazia ou sem valores numericos: o acessor .str falharia em dtype nao-string.
+	if not pd.to_numeric(series, errors="coerce").notna().any():
+		return pd.Series("", index=series.index, dtype=object)
 	values = pd.to_numeric(series, errors="coerce").astype(np.float64)
 	formatted = pd.Series("", index=series.index, dtype=object)
 	valid = values.notna()
