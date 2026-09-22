@@ -150,16 +150,24 @@ Memória: nenhum componente chega perto de 16 GB com 4 workers (pior caso estima
 
 ---
 
-## 4. Ordem sugerida de ação (fora do escopo desta entrega)
+## 4. Status das correções (2026-09-22, branch `claude/nifty-pasteur-af6qkw`)
 
-1. Corrigir polaridade do LOF e a métrica de elbow em `analyze_contamination.py`; rever `LOF_CONTAMINATION`.
-2. Regenerar `config.json` em `set_contamination.py` (ou fazer `probability.py` importar `config.py`); unificar Wi/φ entre `probability.py` e `outcome_reader.py` com derivação documentada.
-3. Autoencoder: alvo limpo no denoising; padronização por feature em AE/TCN.
-4. EIF `c(2) = 1`; FastABOD dedup + `np.isfinite(threshold)`; BenfordRegression `min_lancamentos` no score.
-5. `train_embedding_ik.py`: persistir `psi_eff`, não sobrescrever `AUTO`; `analyze_embedding.py`: usar `_resolve_psi`.
-6. Extrair as 18 funções duplicadas para um módulo comum (pré-requisito para um `score_pipeline()` único).
+Aplicado (com testes de equivalência numérica contra a implementação anterior onde a mudança era só de otimização):
 
----
+- **Score-only** nos 15 modelos (`--score-only`), artefatos com `score_only_schema_version`, `global_avg/median`, threshold, background SHAP e scaler; `features.py --score-only`; teste de ida e volta `tests/test_score_only_roundtrip.py`.
+- **Orquestrador** `src/run_pipeline.py` (modelos em paralelo N×T threads, pipeline completo, logs por script).
+- **Config**: `N_JOBS` por processo (`CONTABIL_N_JOBS`, default 4), `brute` em LOF/kNN/FABOD (benchmark §3.3), `workers=0` + 4 threads nos autoencoders, TCN `patience=3` + validação em subconjunto, `standardize_features`, `BENFORD_MIN_N`.
+- **Matemática**: alvo limpo no denoising do AE; padronização por feature em AE/TCN; `c(2)=1` no EIF; ABOD vetorizado com dedup e threshold finito; ECOD/COPOD com ECDF só do treino (`EcdfOutlierScorer`, consistente por lote); HBOS vetorizado idêntico ao pyod; polaridade do LOF e métrica de elbow invariante a deslocamento em `analyze_contamination`; prefilter fora de kde/benford; `min_lancamentos` no score do BenfordRegression e one-hot no Ridge; Benford sem zeros no denominador e `n` mínimo; `psi_effective` e `AUTO` preservado no IK; SVD centralizada; `analyze_embedding` reusa o treino (psi correto); `Wi` com interseção compartilhado entre `probability` e `outcome_reader`; `config.json` regenerado com sha.
+- **Código/slop**: `MODEL_ARTIFACTS_DIR.mkdir`, classes picláveis fora de `__main__` (`_eif_core`, `_scoring_core`, `_abod_core`), textos fabricados removidos, código morto removido, `allow_nan=False` nos metas, log só JSON no TCN, prompt do TCN não interativo, `ANALYZE_DIR` correto em `set_*`, README.
+- **Otimização**: embeddings por `get_indexer`, matriz de score única por lote, filtro antes do enriquecimento, downsample sem cópia (mesmas linhas), `threadpool_limits`, score paralelo por lotes (IsoForest/EIF), KDE por `groupby.indices` + fallback global em chamada única + `joblib` por grupos, dígitos vetorizados, `features.py` com leitura por colunas/merges por índice/rolling Cython, ingestion sem COUNT/ORDER BY.
+
+Pendente por decisão do usuário ou fora do escopo desta entrega:
+
+- `painel_test` continua entrando no fit (hold-out recusado): `threshold_test_calibrated` e afins seguem sendo métricas in-sample (documentado nos metas/docs).
+- Modelo probabilístico de `k`/φ em `probability.py` (independência entre modelos; direção de φ; incompatibilidade com `ScoreR ≤ φ`): mantido, com hipóteses documentadas e aviso impresso. Exige derivação/decisão de produto.
+- GMM com `n_components = 1` (redundante com MCD) e valores de `*_CONTAMINATION` (em especial `LOF_CONTAMINATION = 0.0352`, derivado da polaridade invertida): rever após reexecutar `analyze_contamination.py` com o código corrigido.
+- `scheduler_patience` vs `early_stopping_patience` no AE (config): não alterado.
+- Todos os artefatos precisam ser **retreinados** (`python src/run_pipeline.py models`) antes de usar `--score-only`: os metas antigos não têm `score_only_schema_version` (AE/TCN exigem versão 2, com scaler).
 
 ## 5. Baseline de testes (antes de qualquer alteração)
 
