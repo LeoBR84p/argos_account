@@ -36,7 +36,7 @@ from paths import (
     DICT_ACCOUNT_AUTOENCODER_PATH,
     DICT_IQR_PATH,
     DICT_UNIT_AUTOENCODER_PATH,
-    MODELS_DIR,
+    MODEL_ARTIFACTS_DIR,
     PANEL_SCORE_PATH,
     PANEL_TEST_PATH,
     PANEL_TRAIN_PATH,
@@ -59,6 +59,7 @@ MODEL_META_PATH = AUTOENCODER_META_PATH
 OUTPUT_CSV_PATH = AUTOENCODER_OUTPUT_CSV_PATH
 OUTPUT_PARQUET_PATH = AUTOENCODER_OUTPUT_PARQUET_PATH
 CHECKPOINT_PATH = MODEL_PATH.with_name(f"{MODEL_PATH.stem}_checkpoint.pt")
+SCORE_ONLY_SCHEMA_VERSION = 1
 
 SCALAR_FEATURES = [
     "mont_mi_z",
@@ -169,7 +170,14 @@ class ReconstructionErrorDenseModel(nn.Module):
         return ((recon - scalar_target) ** 2).mean(dim=1, keepdim=True)
 
 
-def main() -> None:
+def main(score_only: bool = False) -> None:
+    if score_only:
+        score_pipeline()
+        return
+    train_pipeline()
+
+
+def train_pipeline() -> None:
     cfg = AUTOENCODER_CONFIG
     _seed_everything(cfg.random_state)
     device = torch.device(cfg.device)
@@ -336,6 +344,7 @@ def main() -> None:
 
         dict_pair_df, dict_1d_df = _load_iqr_dictionary(DICT_IQR_PATH)
         global_avg, global_median = _build_global_reference_stats(train_df)
+        reference_base_column = "mont_mi_w" if "mont_mi_w" in train_df.columns else "mont_mi"
         result_df = _enrich_with_reference_stats(result_df, dict_pair_df, dict_1d_df, global_avg, global_median)
         _log_step(11, "enriquecer referencias iqr", step_start, f"registros_saida={len(result_df)}")
         pbar.update(1)
@@ -343,20 +352,22 @@ def main() -> None:
         shap_feature_names = list(scalar_feature_names)
 
         step_start = datetime.now()
+        # Background SHAP sempre calculado (mesmo sem atipicos) para ser persistido no artefato
+        # e reutilizado no modo score-only sem reler painel_train.
+        bg_idx = np.random.default_rng(cfg.random_state).choice(
+            len(x_train_scalar),
+            size=min(cfg.shap_sample, len(x_train_scalar)),
+            replace=False,
+        )
+        background_np = _compose_dense_numpy(
+            model,
+            x_train_scalar[bg_idx],
+            train_account_idx[bg_idx],
+            train_unit_idx[bg_idx],
+            cfg.score_batch_size,
+            device,
+        )
         if anomaly_count > 0:
-            bg_idx = np.random.default_rng(cfg.random_state).choice(
-                len(x_train_scalar),
-                size=min(cfg.shap_sample, len(x_train_scalar)),
-                replace=False,
-            )
-            background_np = _compose_dense_numpy(
-                model,
-                x_train_scalar[bg_idx],
-                train_account_idx[bg_idx],
-                train_unit_idx[bg_idx],
-                cfg.score_batch_size,
-                device,
-            )
             target_np = _compose_dense_numpy(
                 model,
                 x_score_scalar[anomaly_mask],
@@ -381,7 +392,15 @@ def main() -> None:
         step_start = datetime.now()
         _save_embedding_dict(DICT_ACCOUNT_AUTOENCODER_PATH, "no_conta_5d", account_vocab, model.account_embedding.weight.detach().cpu().numpy())
         _save_embedding_dict(DICT_UNIT_AUTOENCODER_PATH, "area_depto", unit_vocab, model.unit_embedding.weight.detach().cpu().numpy())
-        _persist_model(model, shap_feature_names, threshold, cfg, train_history, warm_start_info)
+        training_meta = {
+            "global_avg": float(global_avg),
+            "global_median": float(global_median),
+            "reference_base_column": reference_base_column,
+            "training_period": _build_training_period(train_df),
+            "shap_background": np.asarray(background_np, dtype=np.float32),
+            "shap_background_indices": np.asarray(bg_idx, dtype=np.int64),
+        }
+        _persist_model(model, shap_feature_names, threshold, cfg, train_history, warm_start_info, training_meta=training_meta)
         _save_outputs(result_df)
         _log_step(13, "persistir artefatos e saidas", step_start, f"parquet_registros={len(result_df)}")
         pbar.update(1)
@@ -393,6 +412,276 @@ def main() -> None:
     print(f"Dict account salvo: {DICT_ACCOUNT_AUTOENCODER_PATH}")
     print(f"Dict unit salvo: {DICT_UNIT_AUTOENCODER_PATH}")
     print(f"Total de registros atipicos: {len(result_df):,}")
+
+
+def score_pipeline() -> None:
+    """Pontua painel_score com o artefato treinado; nao treina nem altera model_artifacts/."""
+    cfg = AUTOENCODER_CONFIG
+    _seed_everything(cfg.random_state)
+    device = torch.device(cfg.device)
+    logger = get_general_logger(__file__)
+    drift_logger = get_drift_logger()
+    total_steps = 7
+
+    def _log_step(step_idx: int, step_name: str, step_start: datetime, result: str) -> None:
+        log_execution_event(
+            logger,
+            executed_file=__file__,
+            process_step=f"score-only {step_idx}/{total_steps} - {step_name}",
+            start_time=step_start,
+            end_time=datetime.now(),
+            result=result,
+        )
+
+    with tqdm(total=total_steps, desc="Pipeline Autoencoder (score-only)", unit="etapa") as pbar:
+        step_start = datetime.now()
+        for path in [MODEL_PATH, MODEL_META_PATH, DICT_IQR_PATH, SCORE_PATH, DICT_ACCOUNT_AUTOENCODER_PATH, DICT_UNIT_AUTOENCODER_PATH]:
+            if not path.exists():
+                raise FileNotFoundError(f"Arquivo nao encontrado: {path}")
+        meta = _load_score_only_meta(MODEL_META_PATH)
+        payload = torch.load(MODEL_PATH, map_location=device, weights_only=False)
+        account_vocab = _load_embedding_vocab(DICT_ACCOUNT_AUTOENCODER_PATH)
+        unit_vocab = _load_embedding_vocab(DICT_UNIT_AUTOENCODER_PATH)
+        model, threshold, feature_names = _restore_model_from_payload(payload, account_vocab, unit_vocab, device)
+        _log_step(
+            1,
+            "carregar artefato",
+            step_start,
+            f"modelo={MODEL_PATH}; threshold={threshold:.6f}; account_vocab={len(account_vocab)}; unit_vocab={len(unit_vocab)}",
+        )
+        pbar.set_postfix_str(f"threshold={threshold:.6f}")
+        pbar.update(1)
+
+        step_start = datetime.now()
+        score_df = _read_panel(SCORE_PATH)
+        _validate_required_columns(score_df, "painel_score")
+        score_df = _prepare_reference_keys(score_df)
+        _log_step(2, "carregar painel_score", step_start, f"score={len(score_df)}")
+        pbar.set_postfix_str(f"score={len(score_df):,}")
+        pbar.update(1)
+
+        step_start = datetime.now()
+        x_score_scalar, scalar_feature_names = _prepare_scalar_matrix(score_df)
+        if list(scalar_feature_names) != list(feature_names):
+            raise ValueError(
+                f"Features do artefato {MODEL_PATH} ({feature_names}) divergem das features atuais "
+                f"({scalar_feature_names}). Reexecute o treino: python src/models/_autoencoder.py"
+            )
+        score_account_idx = _map_category_to_index(score_df["no_conta_5d"], account_vocab, fill_auto=False)
+        score_unit_idx = _map_category_to_index(score_df["area_depto"], unit_vocab, fill_auto=True)
+        _log_step(3, "montar matriz de features e indices", step_start, f"features={len(scalar_feature_names)}")
+        pbar.update(1)
+
+        step_start = datetime.now()
+        score_errors = _compute_reconstruction_errors(
+            model,
+            x_score_scalar,
+            score_account_idx,
+            score_unit_idx,
+            cfg.score_batch_size,
+            device,
+            "Erro score",
+        )
+        anomaly_mask = score_errors > threshold
+        anomaly_count = int(anomaly_mask.sum())
+        all_stats = _compute_degree_stats(score_errors)
+        anomaly_stats = _compute_degree_stats(score_errors[anomaly_mask])
+        log_drift_event(
+            drift_logger,
+            executed_file=__file__,
+            model_name="autoencoder",
+            stage="score_only",
+            stats_all=all_stats,
+            stats_anomalies=anomaly_stats,
+            extra={
+                "threshold_degree": float(threshold),
+                "score_rows": int(score_errors.shape[0]),
+                "anomaly_rows": int(anomaly_count),
+                "artifact_created_at": meta.get("created_at"),
+            },
+        )
+        _log_step(
+            4,
+            "aplicar score no painel",
+            step_start,
+            (
+                f"atipicos={anomaly_count}; "
+                f"threshold_degree={threshold:.6f}; "
+                f"p50={all_stats['p50']:.6f}; p90={all_stats['p90']:.6f}; "
+                f"p95={all_stats['p95']:.6f}; p99={all_stats['p99']:.6f}; max={all_stats['max']:.6f}"
+            ),
+        )
+        pbar.set_postfix_str(f"atipicos={anomaly_count:,}")
+        pbar.update(1)
+
+        step_start = datetime.now()
+        result_df = score_df.loc[anomaly_mask].copy()
+        result_df["atipico"] = 1
+        result_df["atipico_degree"] = score_errors[anomaly_mask]
+
+        dict_pair_df, dict_1d_df = _load_iqr_dictionary(DICT_IQR_PATH)
+        global_avg = float(meta["global_avg"])
+        global_median = float(meta["global_median"])
+        result_df = _enrich_with_reference_stats(result_df, dict_pair_df, dict_1d_df, global_avg, global_median)
+        _log_step(5, "enriquecer referencias iqr", step_start, f"registros_saida={len(result_df)}")
+        pbar.update(1)
+
+        shap_feature_names = list(feature_names)
+
+        step_start = datetime.now()
+        background_np, background_source = _resolve_shap_background(payload, model, account_vocab, unit_vocab, device)
+        if background_np is None:
+            warning = (
+                f"Aviso: artefato {MODEL_PATH} sem shap_background e painel_train ausente em {TRAIN_PATH}; "
+                "explicabilidade SHAP ignorada (colunas shap_* preenchidas com NaN)."
+            )
+            print(warning)
+            logger.warning(warning)
+            for feature_name in shap_feature_names:
+                result_df[f"shap_{feature_name}"] = np.full(len(result_df), np.nan, dtype=np.float32)
+        elif anomaly_count > 0:
+            target_np = _compose_dense_numpy(
+                model,
+                x_score_scalar[anomaly_mask],
+                score_account_idx[anomaly_mask],
+                score_unit_idx[anomaly_mask],
+                cfg.score_batch_size,
+                device,
+            )
+            shap_values = _compute_shap_values_dense(model, background_np, target_np, cfg.score_batch_size, device)
+            shap_values = shap_values[:, : len(shap_feature_names)]
+            for idx, feature_name in enumerate(shap_feature_names):
+                result_df[f"shap_{feature_name}"] = shap_values[:, idx]
+        else:
+            for feature_name in shap_feature_names:
+                result_df[f"shap_{feature_name}"] = pd.Series(dtype="float32")
+        _log_step(
+            6,
+            "gerar explicabilidade shap",
+            step_start,
+            f"features_shap={len(shap_feature_names)}; atipicos={anomaly_count}; background={background_source}",
+        )
+        pbar.update(1)
+
+        ordered_columns = OUTPUT_BASE_COLUMNS + [f"shap_{name}" for name in shap_feature_names]
+        result_df = result_df.loc[:, [col for col in ordered_columns if col in result_df.columns]].copy()
+
+        step_start = datetime.now()
+        _save_outputs(result_df)
+        _log_step(7, "persistir saidas", step_start, f"parquet_registros={len(result_df)}")
+        pbar.update(1)
+
+    print(f"CSV salvo: {OUTPUT_CSV_PATH}")
+    print(f"Parquet salvo: {OUTPUT_PARQUET_PATH}")
+    print(f"Total de registros atipicos: {len(result_df):,}")
+    print(f"Modo: score-only (artefato: {MODEL_PATH}; treinado em {meta.get('created_at')})")
+
+
+def _load_score_only_meta(meta_path: Path) -> dict[str, Any]:
+    with open(meta_path, "r", encoding="utf-8-sig") as fp:
+        meta = json.load(fp)
+    schema_version = int(meta.get("score_only_schema_version", 0) or 0)
+    required = ["global_avg", "global_median", "threshold"]
+    missing = [key for key in required if meta.get(key) is None]
+    if schema_version < SCORE_ONLY_SCHEMA_VERSION or missing:
+        raise RuntimeError(
+            f"Artefato {meta_path} sem suporte a score-only (score_only_schema_version ausente"
+            f"{'; chaves ausentes: ' + str(missing) if missing else ''}). "
+            "Reexecute o treino: python src/models/_autoencoder.py"
+        )
+    return meta
+
+
+def _load_embedding_vocab(path: Path) -> dict[str, int]:
+    with open(path, "r", encoding="utf-8-sig") as fp:
+        payload = json.load(fp)
+    vocab = payload.get("category_to_index")
+    if not isinstance(vocab, dict) or OOV_TOKEN not in vocab:
+        raise ValueError(f"Dicionario {path} sem category_to_index valido. Reexecute o treino: python src/models/_autoencoder.py")
+    return {str(token): int(idx) for token, idx in vocab.items()}
+
+
+def _restore_model_from_payload(
+    payload: dict[str, Any],
+    account_vocab: dict[str, int],
+    unit_vocab: dict[str, int],
+    device: torch.device,
+) -> tuple[Autoencoder, float, list[str]]:
+    if not isinstance(payload, dict) or "state_dict" not in payload:
+        raise ValueError(f"Artefato {MODEL_PATH} sem state_dict. Reexecute o treino: python src/models/_autoencoder.py")
+    state_dict = payload["state_dict"]
+    feature_names = [str(name) for name in payload.get("feature_names", [])]
+    if feature_names != list(SCALAR_FEATURES):
+        raise ValueError(
+            f"feature_names do artefato {MODEL_PATH} ({feature_names}) divergem de SCALAR_FEATURES "
+            f"({list(SCALAR_FEATURES)}). Reexecute o treino: python src/models/_autoencoder.py"
+        )
+    model_cfg = payload.get("config") or asdict(AUTOENCODER_CONFIG)
+    scalar_dim = int(payload.get("scalar_dim", len(feature_names)))
+    account_vocab_size = int(state_dict["account_embedding.weight"].shape[0])
+    unit_vocab_size = int(state_dict["unit_embedding.weight"].shape[0])
+    if account_vocab_size != len(account_vocab) or unit_vocab_size != len(unit_vocab):
+        raise ValueError(
+            f"Tamanho dos vocabularios ({len(account_vocab)}, {len(unit_vocab)}) diverge dos embeddings do artefato "
+            f"({account_vocab_size}, {unit_vocab_size}). Reexecute o treino: python src/models/_autoencoder.py"
+        )
+    model = Autoencoder(
+        scalar_dim=scalar_dim,
+        account_vocab_size=account_vocab_size,
+        unit_vocab_size=unit_vocab_size,
+        layer_dims=list(model_cfg["layer_dims"]),
+        bottleneck_dim=int(model_cfg["bottleneck_dim"]),
+        dropout_rate=float(model_cfg["dropout_rate"]),
+    ).to(device)
+    model.load_state_dict(state_dict, strict=True)
+    model.eval()
+    threshold = float(payload["threshold"])
+    return model, threshold, feature_names
+
+
+def _resolve_shap_background(
+    payload: dict[str, Any],
+    model: Autoencoder,
+    account_vocab: dict[str, int],
+    unit_vocab: dict[str, int],
+    device: torch.device,
+) -> tuple[np.ndarray | None, str]:
+    """Devolve (background, origem). Prioridade: persistido no .pt; senao reconstruido do painel_train; senao None."""
+    persisted = payload.get("shap_background")
+    if persisted is not None:
+        background_np = np.asarray(persisted, dtype=np.float32)
+        if background_np.ndim == 2 and background_np.shape[1] == int(model.input_dim) and len(background_np) > 0:
+            return background_np, "artefato"
+
+    if not TRAIN_PATH.exists():
+        return None, "ausente"
+
+    # Fallback (artefato antigo sem background): mesma amostragem do treino, com a mesma seed.
+    model_cfg = payload.get("config") or asdict(AUTOENCODER_CONFIG)
+    random_state = int(model_cfg.get("random_state", AUTOENCODER_CONFIG.random_state))
+    shap_sample = int(model_cfg.get("shap_sample", AUTOENCODER_CONFIG.shap_sample))
+    score_batch_size = int(model_cfg.get("score_batch_size", AUTOENCODER_CONFIG.score_batch_size))
+
+    train_df = _read_panel(TRAIN_PATH)
+    _validate_required_columns(train_df, "painel_train")
+    train_df = _prepare_reference_keys(train_df)
+    x_train_scalar, _ = _prepare_scalar_matrix(train_df)
+    train_account_idx = _map_category_to_index(train_df["no_conta_5d"], account_vocab, fill_auto=False)
+    train_unit_idx = _map_category_to_index(train_df["area_depto"], unit_vocab, fill_auto=True)
+    bg_idx = np.random.default_rng(random_state).choice(
+        len(x_train_scalar),
+        size=min(shap_sample, len(x_train_scalar)),
+        replace=False,
+    )
+    background_np = _compose_dense_numpy(
+        model,
+        x_train_scalar[bg_idx],
+        train_account_idx[bg_idx],
+        train_unit_idx[bg_idx],
+        score_batch_size,
+        device,
+    )
+    return background_np, "painel_train"
 
 
 def _load_panels() -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
@@ -948,7 +1237,7 @@ def _save_embedding_dict(path: Path, field: str, vocab: dict[str, int], embeddin
         "vector_to_category": vector_to_category,
     }
 
-    MODELS_DIR.mkdir(parents=True, exist_ok=True)
+    MODEL_ARTIFACTS_DIR.mkdir(parents=True, exist_ok=True)
     with open(path, "w", encoding="utf-8") as fp:
         json.dump(payload, fp, ensure_ascii=True, indent=2)
 
@@ -1025,8 +1314,9 @@ def _persist_model(
     cfg: Any,
     train_history: dict[str, Any],
     warm_start_info: dict[str, Any],
+    training_meta: dict[str, Any] | None = None,
 ) -> None:
-    MODELS_DIR.mkdir(parents=True, exist_ok=True)
+    MODEL_ARTIFACTS_DIR.mkdir(parents=True, exist_ok=True)
 
     payload = {
         "state_dict": model.state_dict(),
@@ -1037,6 +1327,28 @@ def _persist_model(
         "embedding_dim": int(model.embedding_dim),
         "input_dim": int(model.input_dim),
     }
+
+    # Chaves de suporte ao modo score-only (schema 1): tudo que o score precisa sem reler painel_train.
+    score_only_keys: dict[str, Any] = {}
+    shap_background: np.ndarray | None = None
+    shap_background_indices: np.ndarray | None = None
+    if training_meta is not None:
+        score_only_keys = {
+            "score_only_schema_version": SCORE_ONLY_SCHEMA_VERSION,
+            "global_avg": float(training_meta["global_avg"]),
+            "global_median": float(training_meta["global_median"]),
+            "reference_base_column": str(training_meta["reference_base_column"]),
+            "training_period": training_meta.get("training_period", {"start": None, "end": None}),
+        }
+        if training_meta.get("shap_background") is not None:
+            shap_background = np.asarray(training_meta["shap_background"], dtype=np.float32)
+        if training_meta.get("shap_background_indices") is not None:
+            shap_background_indices = np.asarray(training_meta["shap_background_indices"], dtype=np.int64)
+        payload.update(score_only_keys)
+        if shap_background is not None:
+            payload["shap_background"] = shap_background
+        if shap_background_indices is not None:
+            payload["shap_background_indices"] = shap_background_indices
     torch.save(payload, MODEL_PATH)
 
     meta = {
@@ -1064,9 +1376,21 @@ def _persist_model(
         "train": train_history,
         "warm_start": warm_start_info,
     }
+    if training_meta is not None:
+        meta.update(score_only_keys)
+        meta["shap_background_rows"] = int(shap_background.shape[0]) if shap_background is not None else 0
 
     with open(MODEL_META_PATH, "w", encoding="utf-8") as fp:
         json.dump(meta, fp, ensure_ascii=True, indent=2)
+
+
+def _build_training_period(train_df: pd.DataFrame) -> dict[str, str | None]:
+    if "data_lancto" not in train_df.columns:
+        return {"start": None, "end": None}
+    dates = pd.to_datetime(train_df["data_lancto"], errors="coerce").dropna()
+    if dates.empty:
+        return {"start": None, "end": None}
+    return {"start": dates.min().strftime("%Y-%m-%d"), "end": dates.max().strftime("%Y-%m-%d")}
 
 
 def _save_outputs(df: pd.DataFrame) -> None:
@@ -1084,4 +1408,13 @@ def _seed_everything(seed: int) -> None:
 
 
 if __name__ == "__main__":
-    main()
+    import argparse
+
+    parser = argparse.ArgumentParser(description="Autoencoder para deteccao de lancamentos atipicos (treino + score ou score-only).")
+    parser.add_argument(
+        "--score-only",
+        action="store_true",
+        help="Pontua apenas painel_score usando o artefato treinado em model_artifacts/, sem treinar.",
+    )
+    args = parser.parse_args()
+    main(score_only=args.score_only)

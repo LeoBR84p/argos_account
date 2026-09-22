@@ -420,7 +420,7 @@ class TestAutoencoder(unittest.TestCase):
             iqr_path.write_text(json.dumps(payload), encoding="utf-8")
 
             with (
-                patch("models._autoencoder.MODELS_DIR", tmp),
+                patch("models._autoencoder.MODEL_ARTIFACTS_DIR", tmp),
                 patch("models._autoencoder.MODEL_PATH", model_path),
                 patch("models._autoencoder.MODEL_META_PATH", meta_path),
                 patch("models._autoencoder.OUTPUT_DIR", tmp),
@@ -453,6 +453,209 @@ class TestAutoencoder(unittest.TestCase):
                 autoencoder._save_outputs(enriched)
                 self.assertTrue(out_csv.exists())
                 self.assertTrue(out_parquet.exists())
+
+
+class TestAutoencoderScoreOnly(unittest.TestCase):
+    def _small_model(self):
+        return autoencoder.Autoencoder(
+            scalar_dim=len(autoencoder.SCALAR_FEATURES),
+            account_vocab_size=3,
+            unit_vocab_size=3,
+            layer_dims=[4],
+            bottleneck_dim=2,
+            dropout_rate=0.0,
+        )
+
+    def _score_df(self, n: int = 4) -> pd.DataFrame:
+        return pd.DataFrame(
+            {
+                "id": [str(i) for i in range(n)],
+                "emp": ["E1"] * n,
+                "no_doc": [f"D{i}" for i in range(n)],
+                "tipo_doc": ["AA"] * n,
+                "no_conta_5d": ["12345", "12345", "99999", "12345"][:n],
+                "area_depto": ["ADM", None, "ADM", "ZZZ"][:n],
+                "data_lancto": pd.date_range("2026-04-01", periods=n, freq="D"),
+                "mont_mi": [10.0, -5.0, 1e6, 2.0][:n],
+                "mont_mi_z": [0.1, -0.2, 50.0, 0.0][:n],
+                "tipo_doc_hot": [0, 1, 0, 1][:n],
+                "sin_data": [0.1] * n,
+                "cos_data": [0.9] * n,
+                "dias_ultimo": [1.0, np.nan, 3.0, 4.0][:n],
+                "e_primeiro": [0, 1, 0, 0][:n],
+                "log1p_var_median_3m": [0.1] * n,
+            }
+        )
+
+    def test_persist_model_writes_score_only_keys(self):
+        """(a) _persist_model grava as chaves novas no payload (.pt) e no meta."""
+        model = self._small_model()
+        background = np.ones((5, model.input_dim), dtype=np.float32)
+        training_meta = {
+            "global_avg": 12.5,
+            "global_median": 9.0,
+            "reference_base_column": "mont_mi_w",
+            "training_period": {"start": "2024-01-01", "end": "2025-12-31"},
+            "shap_background": background,
+            "shap_background_indices": np.arange(5, dtype=np.int64),
+        }
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            model_path = tmp / "model.pt"
+            meta_path = tmp / "meta.json"
+            with (
+                patch("models._autoencoder.MODEL_ARTIFACTS_DIR", tmp),
+                patch("models._autoencoder.MODEL_PATH", model_path),
+                patch("models._autoencoder.MODEL_META_PATH", meta_path),
+            ):
+                autoencoder._persist_model(
+                    model=model,
+                    feature_names=list(autoencoder.SCALAR_FEATURES),
+                    threshold=0.5,
+                    cfg=autoencoder.AUTOENCODER_CONFIG,
+                    train_history={"epochs_ran": 1},
+                    warm_start_info={"warm_start_used": False},
+                    training_meta=training_meta,
+                )
+            payload = torch.load(model_path, map_location="cpu", weights_only=False)
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+
+        for container in (payload, meta):
+            self.assertEqual(container["score_only_schema_version"], 1)
+            self.assertAlmostEqual(container["global_avg"], 12.5, places=6)
+            self.assertAlmostEqual(container["global_median"], 9.0, places=6)
+            self.assertEqual(container["reference_base_column"], "mont_mi_w")
+            self.assertEqual(container["training_period"], {"start": "2024-01-01", "end": "2025-12-31"})
+            self.assertAlmostEqual(container["threshold"], 0.5, places=6)
+        self.assertEqual(payload["shap_background"].dtype, np.float32)
+        assert_array_almost_equal(payload["shap_background"], background, decimal=6)
+        self.assertEqual(payload["shap_background_indices"].tolist(), list(range(5)))
+        self.assertEqual(meta["shap_background_rows"], 5)
+        self.assertNotIn("shap_background", meta)
+
+    def test_score_pipeline_raises_without_schema_version(self):
+        """(b) score_pipeline levanta RuntimeError quando o meta nao tem score_only_schema_version."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            files = {
+                "model": tmp / "model.pt",
+                "meta": tmp / "meta.json",
+                "iqr": tmp / "iqr.json",
+                "score": tmp / "score.parquet",
+                "acc": tmp / "acc.json",
+                "unit": tmp / "unit.json",
+            }
+            for path in files.values():
+                path.touch()
+            files["meta"].write_text(json.dumps({"threshold": 0.5, "global_avg": 1.0, "global_median": 1.0}), encoding="utf-8")
+            with (
+                patch("models._autoencoder.MODEL_PATH", files["model"]),
+                patch("models._autoencoder.MODEL_META_PATH", files["meta"]),
+                patch("models._autoencoder.DICT_IQR_PATH", files["iqr"]),
+                patch("models._autoencoder.SCORE_PATH", files["score"]),
+                patch("models._autoencoder.DICT_ACCOUNT_AUTOENCODER_PATH", files["acc"]),
+                patch("models._autoencoder.DICT_UNIT_AUTOENCODER_PATH", files["unit"]),
+                patch("models._autoencoder.log_execution_event"),
+            ):
+                with self.assertRaises(RuntimeError) as ctx:
+                    autoencoder.score_pipeline()
+        self.assertIn("score_only_schema_version", str(ctx.exception))
+        self.assertIn("Reexecute o treino", str(ctx.exception))
+
+    def test_score_pipeline_raises_when_artifact_missing(self):
+        """score_pipeline levanta FileNotFoundError com o caminho quando o .pt nao existe."""
+        with patch("models._autoencoder.MODEL_PATH", Path("/nonexistent/autoencoder.pt")):
+            with self.assertRaises(FileNotFoundError) as ctx:
+                autoencoder.score_pipeline()
+        self.assertIn("/nonexistent/autoencoder.pt", str(ctx.exception))
+
+    def test_main_dispatches_to_pipelines(self):
+        """(c) main(score_only=True) chama score_pipeline e main() chama train_pipeline."""
+        with patch("models._autoencoder.score_pipeline") as score_mock, patch("models._autoencoder.train_pipeline") as train_mock:
+            autoencoder.main(score_only=True)
+            score_mock.assert_called_once_with()
+            train_mock.assert_not_called()
+
+        with patch("models._autoencoder.score_pipeline") as score_mock, patch("models._autoencoder.train_pipeline") as train_mock:
+            autoencoder.main()
+            train_mock.assert_called_once_with()
+            score_mock.assert_not_called()
+
+    def test_score_pipeline_rebuilds_model_and_skips_shap_without_background(self):
+        """score_pipeline reconstroi o modelo de um .pt sintetico e pula SHAP sem background nem painel_train."""
+        torch.manual_seed(0)
+        model = self._small_model()
+        account_vocab = {"OOV": 0, "12345": 1, "54321": 2}
+        unit_vocab = {"OOV": 0, "AUTO": 1, "ADM": 2}
+        iqr_payload = {
+            "rows": [{"no_conta_5d": "12345", "area_depto": "ADM", "sign": "positive", "avg": 10.0, "median": 9.0}],
+            "rows_no_conta_1d": [{"no_conta_1d": "1", "sign": "positive", "avg": 8.0, "median": 7.0}],
+        }
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            model_path = tmp / "autoencoder.pt"
+            meta_path = tmp / "autoencoder_meta.json"
+            iqr_path = tmp / "dict_iqr.json"
+            score_path = tmp / "painel_score.parquet"
+            acc_path = tmp / "dict_account.json"
+            unit_path = tmp / "dict_unit.json"
+            out_csv = tmp / "out.csv"
+            out_parquet = tmp / "out.parquet"
+
+            iqr_path.write_text(json.dumps(iqr_payload), encoding="utf-8")
+            self._score_df(4).to_parquet(score_path, index=False)
+            with (
+                patch("models._autoencoder.MODEL_ARTIFACTS_DIR", tmp),
+                patch("models._autoencoder.MODEL_PATH", model_path),
+                patch("models._autoencoder.MODEL_META_PATH", meta_path),
+            ):
+                autoencoder._save_embedding_dict(acc_path, "no_conta_5d", account_vocab, model.account_embedding.weight.detach().numpy())
+                autoencoder._save_embedding_dict(unit_path, "area_depto", unit_vocab, model.unit_embedding.weight.detach().numpy())
+                autoencoder._persist_model(
+                    model=model,
+                    feature_names=list(autoencoder.SCALAR_FEATURES),
+                    threshold=0.0,
+                    cfg=replace(autoencoder.AUTOENCODER_CONFIG, layer_dims=[4], bottleneck_dim=2, dropout_rate=0.0),
+                    train_history={"epochs_ran": 1},
+                    warm_start_info={"warm_start_used": False},
+                    training_meta={"global_avg": 3.0, "global_median": 2.0, "reference_base_column": "mont_mi_w"},
+                )
+            # Remove o background persistido para exercitar o caminho sem SHAP.
+            payload = torch.load(model_path, map_location="cpu", weights_only=False)
+            self.assertNotIn("shap_background", payload)
+
+            shap_mock = MagicMock(side_effect=AssertionError("SHAP nao deveria ser chamado sem background"))
+            with (
+                patch("models._autoencoder.MODEL_PATH", model_path),
+                patch("models._autoencoder.MODEL_META_PATH", meta_path),
+                patch("models._autoencoder.DICT_IQR_PATH", iqr_path),
+                patch("models._autoencoder.SCORE_PATH", score_path),
+                patch("models._autoencoder.TRAIN_PATH", tmp / "painel_train_inexistente.parquet"),
+                patch("models._autoencoder.DICT_ACCOUNT_AUTOENCODER_PATH", acc_path),
+                patch("models._autoencoder.DICT_UNIT_AUTOENCODER_PATH", unit_path),
+                patch("models._autoencoder.OUTPUT_DIR", tmp),
+                patch("models._autoencoder.OUTPUT_CSV_PATH", out_csv),
+                patch("models._autoencoder.OUTPUT_PARQUET_PATH", out_parquet),
+                patch("models._autoencoder._compute_shap_values_dense", shap_mock),
+                patch("models._autoencoder.log_execution_event"),
+                patch("models._autoencoder.log_drift_event"),
+            ):
+                autoencoder.score_pipeline()
+
+            self.assertTrue(out_csv.exists())
+            self.assertTrue(out_parquet.exists())
+            out_df = pd.read_parquet(out_parquet)
+
+        # threshold=0.0 -> todos os registros com erro positivo sao atipicos.
+        self.assertEqual(len(out_df), 4)
+        self.assertTrue((out_df["atipico"] == 1).all())
+        shap_cols = [f"shap_{name}" for name in autoencoder.SCALAR_FEATURES]
+        self.assertEqual(list(out_df.columns), autoencoder.OUTPUT_BASE_COLUMNS + shap_cols)
+        self.assertTrue(out_df[shap_cols].isna().all().all())
+        # Enriquecimento: par conhecido usa dict_iqr; conta desconhecida com sign positive cai no global do meta.
+        self.assertAlmostEqual(float(out_df.loc[out_df["id"] == "0", "avg"].iloc[0]), 10.0, places=6)
+        self.assertAlmostEqual(float(out_df.loc[out_df["id"] == "2", "avg"].iloc[0]), 3.0, places=6)
+        shap_mock.assert_not_called()
 
 
 class TestAutoencoderMainRaisesWhenMissing(unittest.TestCase):
