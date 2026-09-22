@@ -126,7 +126,38 @@ Set-ExecutionPolicy -ExecutionPolicy RemoteSigned -Scope CurrentUser
 
         - python src/proxy.py --run "python src/analyze_ia.py"
 
-15) Extra
+15) Rodar apenas o score (inferencia) com artefatos de um treino anterior
+
+    > Todos os modelos dos passos 8, 9 e 11 aceitam a flag --score-only. Nesse modo o script
+      nao le painel_train/painel_test, nao treina e nao altera nada em model_artifacts/:
+      carrega <modelo>.joblib|.pt + <modelo>_meta.json (e os dicionarios de embedding/dict_iqr),
+      pontua apenas painel_score e grava output/<modelo>.csv|.parquet e os logs.
+    > Pre-requisito: o artefato precisa ter sido gerado por um treino com a versao atual do codigo
+      (meta.json com score_only_schema_version >= 1, global_avg/global_median e threshold). Artefato
+      antigo gera erro pedindo retreino. Rode um treino completo uma vez antes de usar o modo.
+    > O painel_score deve ter sido gerado com o mesmo ruler.json/dict_iqr.json e os mesmos
+      dicionarios IK do treino (nao reexecute features.py/train_embedding_ik.py entre o treino e o score).
+    > IQR nao possui treino neste modulo (usa dict_iqr.json); a flag e aceita por paridade.
+    > Autoencoder/TCN: o background do SHAP e persistido no .pt; se ausente (artefato antigo) e
+      painel_train existir, e reconstruido; caso contrario o SHAP e pulado com aviso.
+
+        - python src/models/_iqr.py --score-only
+        - python src/models/_mcd.py --score-only
+        - python src/models/_copod.py --score-only
+        - python src/models/_gmm.py --score-only
+        - python src/models/_ecod.py --score-only
+        - python src/models/_isoforest.py --score-only
+        - python src/models/_hbos.py --score-only
+        - python src/models/_benfordregression.py --score-only
+        - python src/models/_kdeadaptive.py --score-only
+        - python src/models/_knn.py --score-only
+        - python src/models/_eif.py --score-only
+        - python src/models/_lof.py --score-only
+        - python src/models/_fastabod.py --score-only
+        - python src/models/_autoencoder.py --score-only
+        - python src/models/_tcnautoencoder.py --score-only
+
+16) Extra
 
     > Executar testes
         - python -m pytesst --cov=src --cov-branch

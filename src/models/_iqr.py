@@ -18,8 +18,13 @@ from helpers import get_general_logger, log_execution_event
 from paths import DICT_IQR_PATH, IQR_OUTPUT_CSV_PATH, IQR_OUTPUT_PARQUET_PATH, OUTPUT_DIR, PANEL_SCORE_PATH
 
 
-def main() -> None:
-	"""Gera arquivo de atipicos por IQR com base no dicionario do treino."""
+def main(score_only: bool = False) -> None:
+	"""Gera arquivo de atipicos por IQR com base no dicionario do treino.
+
+	O IQR nao possui etapa de treino neste modulo: os limites vem de dict_iqr.json
+	(gerado por features.py). Logo, `score_only` e aceito apenas por paridade de CLI
+	com os demais modelos e nao altera o comportamento.
+	"""
 	logger = get_general_logger(__file__)
 	total_steps = 6
 	source_path = PANEL_SCORE_PATH
@@ -120,6 +125,8 @@ def main() -> None:
 	print(f"CSV salvo: {out_csv}")
 	print(f"Parquet salvo: {out_parquet}")
 	print(f"Total de registros atipicos: {len(out_df):,}")
+	if score_only:
+		print(f"Modo: score-only (artefato: {dict_path}; o IQR nao possui treino neste modulo)")
 
 
 def _validate_required_columns(df: pd.DataFrame) -> None:
@@ -286,4 +293,13 @@ def _format_brl_number(value: Any) -> str:
 
 
 if __name__ == "__main__":
-	main()
+	import argparse
+
+	parser = argparse.ArgumentParser(description="Aplica o dicionario IQR (dict_iqr.json) ao painel_score.")
+	parser.add_argument(
+		"--score-only",
+		action="store_true",
+		help="Aceito por paridade com os demais modelos; o IQR ja e somente score (limites vem de dict_iqr.json).",
+	)
+	args = parser.parse_args()
+	main(score_only=args.score_only)
