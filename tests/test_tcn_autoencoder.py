@@ -732,6 +732,135 @@ class TestTcnAutoencoder(unittest.TestCase):
                 self.assertTrue(out_parquet.exists())
 
 
+    # ------------------------------------------------------------------
+    # Modo score-only
+    # ------------------------------------------------------------------
+
+    def _make_small_model(self) -> tcn.TcnAutoencoder:
+        return tcn.TcnAutoencoder(
+            scalar_dim=2,
+            account_vocab_size=3,
+            unit_vocab_size=3,
+            sequence_length=3,
+            bottleneck_channels=2,
+            bottleneck_time=1,
+            kernel_size=3,
+            dropout=0.0,
+        )
+
+    def test_persist_model_writes_score_only_keys(self):
+        """Verifica que _persist_model grava as chaves do score-only no payload .pt e no meta.json."""
+        model = self._make_small_model()
+        background = np.zeros((3, 3, model.input_dim), dtype=np.float32)
+        training_meta = {
+            "global_avg": 12.5,
+            "global_median": 9.75,
+            "reference_base_column": "mont_mi_w",
+            "training_period": {"start": "2024-01-01T00:00:00", "end": "2025-12-31T00:00:00"},
+        }
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            model_path = tmp / "model.pt"
+            meta_path = tmp / "meta.json"
+            with (
+                patch("models._tcnautoencoder.MODEL_ARTIFACTS_DIR", tmp),
+                patch("models._tcnautoencoder.MODEL_PATH", model_path),
+                patch("models._tcnautoencoder.MODEL_META_PATH", meta_path),
+            ):
+                tcn._persist_model(
+                    model=model,
+                    feature_names=["f1", "f2"],
+                    threshold=0.5,
+                    cfg=tcn.TCN_AUTOENCODER_CONFIG,
+                    train_history={"epochs_ran": 1},
+                    training_meta=training_meta,
+                    shap_background=background,
+                )
+            payload = tcn.torch.load(model_path, map_location="cpu", weights_only=False)
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+
+        self.assertEqual(payload["score_only_schema_version"], 1)
+        self.assertAlmostEqual(payload["global_avg"], 12.5)
+        self.assertAlmostEqual(payload["global_median"], 9.75)
+        self.assertEqual(payload["reference_base_column"], "mont_mi_w")
+        self.assertEqual(payload["training_period"], training_meta["training_period"])
+        self.assertEqual(payload["threshold"], 0.5)
+        self.assertEqual(payload["shap_background"].shape, (3, 3, model.input_dim))
+        self.assertEqual(payload["shap_background"].dtype, np.float32)
+
+        self.assertEqual(meta["score_only_schema_version"], 1)
+        self.assertAlmostEqual(meta["global_avg"], 12.5)
+        self.assertAlmostEqual(meta["global_median"], 9.75)
+        self.assertEqual(meta["reference_base_column"], "mont_mi_w")
+        self.assertEqual(meta["training_period"], training_meta["training_period"])
+        self.assertEqual(meta["shap_background_rows"], 3)
+        self.assertAlmostEqual(meta["threshold"], 0.5)
+
+    def test_score_pipeline_raises_without_schema_version(self):
+        """Verifica que score_pipeline exige retreino quando o meta nao tem score_only_schema_version."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            model_path = tmp / "model.pt"
+            meta_path = tmp / "meta.json"
+            iqr_path = tmp / "dict_iqr.json"
+            score_path = tmp / "score.parquet"
+            acc_path = tmp / "dict_account.json"
+            unit_path = tmp / "dict_unit.json"
+            for p in (model_path, iqr_path, score_path, acc_path, unit_path):
+                p.write_bytes(b"x")
+            meta_path.write_text(
+                json.dumps({"model_type": "TcnAutoencoder", "threshold": 0.5, "global_avg": 1.0, "global_median": 1.0}),
+                encoding="utf-8",
+            )
+            with (
+                patch("models._tcnautoencoder._configure_torch_threads", return_value={"num_threads": 1, "num_interop_threads": 1}),
+                patch("models._tcnautoencoder._seed_everything"),
+                patch("models._tcnautoencoder.MODEL_PATH", model_path),
+                patch("models._tcnautoencoder.MODEL_META_PATH", meta_path),
+                patch("models._tcnautoencoder.DICT_IQR_PATH", iqr_path),
+                patch("models._tcnautoencoder.SCORE_PATH", score_path),
+                patch("models._tcnautoencoder.DICT_ACCOUNT_TCN_AUTOENCODER_PATH", acc_path),
+                patch("models._tcnautoencoder.DICT_UNIT_TCN_AUTOENCODER_PATH", unit_path),
+            ):
+                with self.assertRaises(RuntimeError) as ctx:
+                    tcn.score_pipeline()
+        self.assertIn("score_only_schema_version", str(ctx.exception))
+        self.assertIn("Reexecute o treino", str(ctx.exception))
+
+    def test_score_pipeline_raises_when_input_missing(self):
+        """Verifica FileNotFoundError com o caminho ausente antes de qualquer processamento."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            missing_model = tmp / "missing_model.pt"
+            with (
+                patch("models._tcnautoencoder._configure_torch_threads", return_value={"num_threads": 1, "num_interop_threads": 1}),
+                patch("models._tcnautoencoder._seed_everything"),
+                patch("models._tcnautoencoder.MODEL_PATH", missing_model),
+                patch("models._tcnautoencoder.MODEL_META_PATH", tmp / "meta.json"),
+            ):
+                with self.assertRaises(FileNotFoundError) as ctx:
+                    tcn.score_pipeline()
+        self.assertIn(str(missing_model), str(ctx.exception))
+
+    def test_main_dispatches_to_pipelines(self):
+        """Verifica que main(score_only=True) chama score_pipeline e main() chama train_pipeline."""
+        with (
+            patch("models._tcnautoencoder.score_pipeline") as score_mock,
+            patch("models._tcnautoencoder.train_pipeline") as train_mock,
+        ):
+            tcn.main(score_only=True)
+            score_mock.assert_called_once_with()
+            train_mock.assert_not_called()
+
+        with (
+            patch("models._tcnautoencoder.score_pipeline") as score_mock,
+            patch("models._tcnautoencoder.train_pipeline") as train_mock,
+        ):
+            tcn.main()
+            train_mock.assert_called_once_with()
+            score_mock.assert_not_called()
+
+
 if __name__ == "__main__":
     __import__("helpers").run_logged_unittest_main(module_name=__name__, module_file=__file__)
 

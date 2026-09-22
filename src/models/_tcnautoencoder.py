@@ -9,7 +9,9 @@ import json
 import logging
 import os
 import random
+import shutil
 import sys
+import tempfile
 import time
 
 _THIS = Path(__file__).resolve()
@@ -36,7 +38,6 @@ from paths import (
 	DICT_IQR_PATH,
 	DICT_UNIT_TCN_AUTOENCODER_PATH,
 	MODEL_ARTIFACTS_DIR,
-	MODELS_DIR,
 	OUTPUT_DIR,
 	PANEL_SCORE_PATH,
 	PANEL_TEST_PATH,
@@ -617,7 +618,15 @@ def _prompt_checkpoint_resume() -> bool:
 	return answer not in ("n", "nao", "no")
 
 
-def main() -> None:
+def main(score_only: bool = False) -> None:
+	"""Ponto de entrada do modulo: treino + score (padrao) ou apenas score do painel_score com o artefato existente."""
+	if score_only:
+		score_pipeline()
+	else:
+		train_pipeline()
+
+
+def train_pipeline() -> None:
 	"""Executa o pipeline completo do TCN Autoencoder: carrega dados, processa painéis, treina o modelo, calibra o threshold, gera scores, calcula SHAP e persiste artefatos."""
 	cfg = TCN_AUTOENCODER_CONFIG
 	thread_info = _configure_torch_threads()
@@ -644,6 +653,10 @@ def main() -> None:
 		train_df, test_df, score_df = _load_panels()
 		_log_step(1, "carregar paineis", step_start, f"train={len(train_df)}; test={len(test_df)}; score={len(score_df)}")
 		pbar.update(1)
+
+		# Metadados persistidos no artefato para o modo score-only (calculados antes de liberar train_df).
+		reference_base_column = _reference_base_column(train_df)
+		training_period = _build_training_period(train_df)
 
 		fingerprint = _compute_data_fingerprint(cfg)
 		preproc_cache: dict[str, Any] | None = _load_preproc_cache(fingerprint) if resume_from_checkpoint else None
@@ -870,28 +883,13 @@ def main() -> None:
 		pbar.update(1)
 
 		step_start = datetime.now()
-		if anomaly_count > 0 and train_windows.count > 0:
-			shap_feature_names = list(scalar_feature_names)
-			bg_idx = _RNG.choice(
-				train_windows.count,
-				size=min(cfg.shap_sample, train_windows.count),
-				replace=False,
-			)
-			bg_scalar, bg_account, bg_unit = train_dataset.materialize_by_indices(bg_idx)
+		shap_feature_names = list(scalar_feature_names)
+		# O background SHAP e amostrado do treino sempre que houver janelas (mesmo sem atipicos)
+		# para ser persistido no artefato e reutilizado pelo modo score-only.
+		bg_x_full = _build_shap_background(model, train_dataset, train_windows.count, cfg.shap_sample, device)
+		if anomaly_count > 0 and bg_x_full is not None:
 			target_idx = np.flatnonzero(score_window_anomaly_mask).astype(np.int64, copy=False)
-			tg_scalar, tg_account, tg_unit = score_dataset.materialize_by_indices(target_idx)
-
-			with torch.no_grad():
-				bg_x_full = model.compose_input(
-					torch.from_numpy(bg_scalar).to(device),
-					torch.from_numpy(bg_account).to(device),
-					torch.from_numpy(bg_unit).to(device),
-				).detach().cpu().numpy().astype(np.float32)
-				tg_x_full = model.compose_input(
-					torch.from_numpy(tg_scalar).to(device),
-					torch.from_numpy(tg_account).to(device),
-					torch.from_numpy(tg_unit).to(device),
-				).detach().cpu().numpy().astype(np.float32)
+			tg_x_full = _compose_windows_input(model, score_dataset, target_idx, device)
 			shap_values, shap_peak_timestep, shap_peak_contribution = _compute_shap_values_temporal(
 				model,
 				bg_x_full,
@@ -899,17 +897,9 @@ def main() -> None:
 				cfg.score_batch_size,
 				device,
 			)
-			shap_values = shap_values[:, : len(shap_feature_names)]
-			result_df["shap_peak_timestep"] = shap_peak_timestep
-			result_df["shap_peak_contribution"] = shap_peak_contribution
-			for idx, feature_name in enumerate(shap_feature_names):
-				result_df[f"shap_{feature_name}"] = shap_values[:, idx]
+			_attach_shap_columns(result_df, shap_feature_names, shap_values, shap_peak_timestep, shap_peak_contribution)
 		else:
-			shap_feature_names = list(scalar_feature_names)
-			result_df["shap_peak_timestep"] = pd.Series(dtype="int32")
-			result_df["shap_peak_contribution"] = pd.Series(dtype="float32")
-			for feature_name in shap_feature_names:
-				result_df[f"shap_{feature_name}"] = pd.Series(dtype="float32")
+			_attach_empty_shap_columns(result_df, shap_feature_names)
 		_log_step(12, "gerar explicabilidade shap", step_start, f"features_shap={len(shap_feature_names)}; atipicos={anomaly_count}")
 		pbar.update(1)
 
@@ -928,7 +918,20 @@ def main() -> None:
 			unit_vocab,
 			model.unit_embedding.weight.detach().cpu().numpy(),
 		)
-		_persist_model(model, shap_feature_names, threshold, cfg, train_history)
+		_persist_model(
+			model,
+			shap_feature_names,
+			threshold,
+			cfg,
+			train_history,
+			training_meta={
+				"global_avg": float(global_avg),
+				"global_median": float(global_median),
+				"reference_base_column": reference_base_column,
+				"training_period": training_period,
+			},
+			shap_background=bg_x_full,
+		)
 		_save_outputs(result_df)
 		_log_step(13, "persistir artefatos e saidas", step_start, f"parquet_registros={len(result_df)}")
 		pbar.update(1)
@@ -938,6 +941,429 @@ def main() -> None:
 	logger.info("Modelo salvo: %s", MODEL_PATH)
 	logger.info("Metadados salvos: %s", MODEL_META_PATH)
 	logger.info("Total de registros atipicos: %d", len(result_df))
+
+
+def score_pipeline() -> None:
+	"""Pontua apenas painel_score com o artefato treinado em model_artifacts/; nao grava nenhum artefato (apenas output/ e logs)."""
+	cfg = TCN_AUTOENCODER_CONFIG
+	thread_info = _configure_torch_threads()
+	_seed_everything(cfg.random_state)
+	device = torch.device(cfg.device)
+	logger = get_general_logger(__file__)
+	drift_logger = get_drift_logger()
+	total_steps = 8
+
+	def _log_step(step_idx: int, step_name: str, step_start: datetime, result: str) -> None:
+		log_execution_event(
+			logger,
+			executed_file=__file__,
+			process_step=f"score-only {step_idx}/{total_steps} - {step_name}",
+			start_time=step_start,
+			end_time=datetime.now(),
+			result=result,
+		)
+
+	# As matrizes densas do score (e do painel_train no fallback do SHAP) sao gravadas em um
+	# diretorio temporario, nunca em model_artifacts/, e removidas ao final da execucao.
+	temp_dir = Path(tempfile.mkdtemp(prefix="tcnautoencoder_score_only_"))
+	datasets: list[SlidingWindowDataset] = []
+	try:
+		with tqdm(total=total_steps, desc="Pipeline TCN Autoencoder (score-only)", unit="etapa") as pbar:
+			step_start = datetime.now()
+			payload, meta = _load_score_artifact()
+			account_vocab = _load_category_to_index(DICT_ACCOUNT_TCN_AUTOENCODER_PATH)
+			unit_vocab = _load_category_to_index(DICT_UNIT_TCN_AUTOENCODER_PATH)
+			model = _build_model_from_payload(payload, cfg).to(device)
+			model.eval()
+			threshold = float(payload["threshold"])
+			sequence_length = int(payload["sequence_length"])
+			global_avg = float(meta["global_avg"])
+			global_median = float(meta["global_median"])
+			_log_step(
+				1,
+				"carregar artefato",
+				step_start,
+				(
+					f"modelo={MODEL_PATH}; treinado_em={meta.get('created_at')}; threshold={threshold:.6f}; "
+					f"input_dim={model.input_dim}; torch_threads={thread_info['num_threads']}; torch_interop={thread_info['num_interop_threads']}"
+				),
+			)
+			pbar.update(1)
+
+			step_start = datetime.now()
+			score_df = _read_panel(SCORE_PATH)
+			_validate_required_columns(score_df, "painel_score")
+			score_df = _prepare_reference_keys(score_df)
+			_log_step(2, "carregar e validar painel_score", step_start, f"score={len(score_df)}")
+			pbar.update(1)
+
+			step_start = datetime.now()
+			x_score_scalar, scalar_feature_names = _prepare_scalar_matrix(score_df)
+			_validate_score_artifact(payload, scalar_feature_names, int(x_score_scalar.shape[1]), account_vocab, unit_vocab)
+			score_account_idx = _map_category_to_index(score_df["no_conta_5d"], account_vocab, fill_auto=False)
+			score_unit_idx = _map_category_to_index(score_df["area_depto"], unit_vocab, fill_auto=True)
+			score_scalar_ref = _write_dense_matrix(temp_dir / f"{_SCORE_SCALAR_NAME}_dense.npy", x_score_scalar)
+			score_account_ref = _write_index_vector(temp_dir / f"{_SCORE_ACCOUNT_NAME}.npy", score_account_idx)
+			score_unit_ref = _write_index_vector(temp_dir / f"{_SCORE_UNIT_NAME}.npy", score_unit_idx)
+			del x_score_scalar, score_account_idx, score_unit_idx
+			_log_step(3, "montar matrizes escalares e indices", step_start, f"features={len(scalar_feature_names)}; tmp_dir={temp_dir}")
+			pbar.update(1)
+
+			step_start = datetime.now()
+			score_group_sizes = score_df.groupby(GROUP_COLUMNS, dropna=False, observed=False).size()
+			score_groups_total = int(score_group_sizes.shape[0])
+			score_groups_excluded = int((score_group_sizes < sequence_length).sum())
+			score_len = len(score_df)
+			score_windows = _build_sliding_windows(score_df, sequence_length)
+			score_dataset = SlidingWindowDataset(score_scalar_ref, score_account_ref, score_unit_ref, score_windows)
+			datasets.append(score_dataset)
+			_log_step(
+				4,
+				"construir janelas temporais",
+				step_start,
+				(
+					f"score_windows={score_windows.count}; "
+					f"{score_groups_excluded} contas excluidas do score TCN por sequencia insuficiente (< {sequence_length} lancamentos) "
+					f"em {score_groups_total} grupos"
+				),
+			)
+			pbar.update(1)
+
+			step_start = datetime.now()
+			score_errors = _compute_reconstruction_errors(model, score_dataset, cfg.score_batch_size, cfg.train_num_workers, device, "Erro score")
+			score_window_anomaly_mask = score_errors > threshold
+			score_window_anomaly_count = int(score_window_anomaly_mask.sum())
+			all_stats = _compute_degree_stats(score_errors)
+			anomaly_stats = _compute_degree_stats(score_errors[score_window_anomaly_mask])
+			log_drift_event(
+				drift_logger,
+				executed_file=__file__,
+				model_name="tcnautoencoder",
+				stage="score_only",
+				stats_all=all_stats,
+				stats_anomalies=anomaly_stats,
+				extra={
+					"threshold_degree": float(threshold),
+					"score_windows": int(score_errors.shape[0]),
+					"anomaly_windows": int(score_window_anomaly_count),
+					"score_rows": int(score_len),
+					"anomaly_rows": int(score_window_anomaly_count),
+					"model_created_at": meta.get("created_at"),
+				},
+			)
+			row_error = np.full(score_len, np.nan, dtype=np.float32)
+			row_error[score_windows.endpoint_row_idx] = score_errors
+			row_anomaly_mask = np.zeros(score_len, dtype=bool)
+			row_anomaly_mask[score_windows.endpoint_row_idx] = score_window_anomaly_mask
+			anomaly_count = int(row_anomaly_mask.sum())
+			_log_step(
+				5,
+				"aplicar score no painel",
+				step_start,
+				(
+					f"atipicos={anomaly_count}; "
+					f"threshold_degree={threshold:.6f}; "
+					f"p50={all_stats['p50']:.6f}; p90={all_stats['p90']:.6f}; "
+					f"p95={all_stats['p95']:.6f}; p99={all_stats['p99']:.6f}; max={all_stats['max']:.6f}"
+				),
+			)
+			pbar.update(1)
+
+			step_start = datetime.now()
+			result_df = score_df.loc[row_anomaly_mask].copy()
+			result_df["atipico"] = 1
+			result_df["atipico_degree"] = row_error[row_anomaly_mask]
+			dict_pair_df, dict_1d_df = _load_iqr_dictionary(DICT_IQR_PATH)
+			result_df = _enrich_with_reference_stats(result_df, dict_pair_df, dict_1d_df, global_avg, global_median)
+			_log_step(6, "enriquecer referencias iqr", step_start, f"registros_saida={len(result_df)}")
+			pbar.update(1)
+
+			step_start = datetime.now()
+			shap_feature_names = list(scalar_feature_names)
+			shap_background = payload.get("shap_background")
+			shap_source = "artefato"
+			if shap_background is not None:
+				shap_background = np.asarray(shap_background, dtype=np.float32)
+			elif anomaly_count > 0:
+				# Artefato antigo sem background persistido: reconstroi do painel_train com a mesma
+				# amostragem do treino (mesma seed); sem painel_train, o SHAP e pulado com aviso.
+				shap_background, train_dataset = _rebuild_shap_background_from_train_panel(
+					model, account_vocab, unit_vocab, sequence_length, cfg, device, temp_dir, logger
+				)
+				if train_dataset is not None:
+					datasets.append(train_dataset)
+				shap_source = "painel_train" if shap_background is not None else "indisponivel"
+			if anomaly_count > 0 and shap_background is not None:
+				target_idx = np.flatnonzero(score_window_anomaly_mask).astype(np.int64, copy=False)
+				tg_x_full = _compose_windows_input(model, score_dataset, target_idx, device)
+				shap_values, shap_peak_timestep, shap_peak_contribution = _compute_shap_values_temporal(
+					model,
+					shap_background,
+					tg_x_full,
+					cfg.score_batch_size,
+					device,
+				)
+				_attach_shap_columns(result_df, shap_feature_names, shap_values, shap_peak_timestep, shap_peak_contribution)
+			else:
+				_attach_empty_shap_columns(result_df, shap_feature_names)
+				if anomaly_count > 0:
+					logger.warning(
+						"SHAP pulado no modo score-only: artefato %s sem shap_background e painel_train ausente em %s. "
+						"Colunas shap_* gravadas vazias (NaN). Reexecute o treino para persistir o background.",
+						MODEL_PATH,
+						TRAIN_PATH,
+					)
+			_log_step(
+				7,
+				"gerar explicabilidade shap",
+				step_start,
+				f"features_shap={len(shap_feature_names)}; atipicos={anomaly_count}; background={shap_source}",
+			)
+			pbar.update(1)
+
+			step_start = datetime.now()
+			ordered_columns = OUTPUT_BASE_COLUMNS + ["shap_peak_timestep", "shap_peak_contribution"] + [f"shap_{name}" for name in shap_feature_names]
+			result_df = result_df.loc[:, [col for col in ordered_columns if col in result_df.columns]].copy()
+			_save_outputs(result_df)
+			_log_step(8, "persistir saidas", step_start, f"parquet_registros={len(result_df)}")
+			pbar.update(1)
+	finally:
+		# Libera os handles mmap antes de remover o diretorio temporario (necessario no Windows).
+		for dataset in datasets:
+			dataset._scalar_matrix_cache = None
+			dataset._account_idx_cache = None
+			dataset._unit_idx_cache = None
+		shutil.rmtree(temp_dir, ignore_errors=True)
+
+	logger.info("CSV salvo: %s", OUTPUT_CSV_PATH)
+	logger.info("Parquet salvo: %s", OUTPUT_PARQUET_PATH)
+	logger.info("Total de registros atipicos: %d", len(result_df))
+	logger.info("Modo: score-only (artefato: %s; treinado em %s)", MODEL_PATH, meta.get("created_at"))
+	print(f"CSV salvo: {OUTPUT_CSV_PATH}")
+	print(f"Parquet salvo: {OUTPUT_PARQUET_PATH}")
+	print(f"Total de registros atipicos: {len(result_df)}")
+	print(f"Modo: score-only (artefato: {MODEL_PATH}; treinado em {meta.get('created_at')})")
+
+
+def _check_score_only_inputs() -> None:
+	"""Garante que todos os arquivos necessarios ao modo score-only existem; levanta ``FileNotFoundError`` com o caminho ausente."""
+	for path in [
+		MODEL_PATH,
+		MODEL_META_PATH,
+		DICT_IQR_PATH,
+		SCORE_PATH,
+		DICT_ACCOUNT_TCN_AUTOENCODER_PATH,
+		DICT_UNIT_TCN_AUTOENCODER_PATH,
+	]:
+		if not path.exists():
+			raise FileNotFoundError(f"Arquivo nao encontrado: {path}")
+
+
+def _load_score_artifact() -> tuple[dict[str, Any], dict[str, Any]]:
+	"""Carrega meta.json e payload .pt do artefato treinado, validando o suporte a score-only."""
+	_check_score_only_inputs()
+	with open(MODEL_META_PATH, "r", encoding="utf-8-sig") as fp:
+		meta: dict[str, Any] = json.load(fp)
+
+	required_meta = ["global_avg", "global_median", "threshold"]
+	if int(meta.get("score_only_schema_version", 0)) < 1 or any(key not in meta for key in required_meta):
+		raise RuntimeError(
+			f"Artefato {MODEL_META_PATH} sem suporte a score-only (score_only_schema_version ausente). "
+			"Reexecute o treino: python src/models/_tcnautoencoder.py"
+		)
+
+	payload: dict[str, Any] = torch.load(MODEL_PATH, map_location="cpu", weights_only=False)
+	required_payload = ["state_dict", "feature_names", "threshold", "scalar_dim", "sequence_length", "bottleneck_channels", "bottleneck_time"]
+	missing_payload = [key for key in required_payload if key not in payload]
+	if missing_payload:
+		raise RuntimeError(
+			f"Artefato {MODEL_PATH} sem chaves obrigatorias para score-only: {missing_payload}. "
+			"Reexecute o treino: python src/models/_tcnautoencoder.py"
+		)
+	return payload, meta
+
+
+def _load_category_to_index(path: Path) -> dict[str, int]:
+	"""Le o vocabulario token->indice (``category_to_index``) de um dicionario de embedding persistido pelo treino."""
+	with open(path, "r", encoding="utf-8-sig") as fp:
+		payload = json.load(fp)
+	vocab = payload.get("category_to_index")
+	if not isinstance(vocab, dict) or OOV_TOKEN not in vocab:
+		raise ValueError(
+			f"Dicionario de embedding {path} sem 'category_to_index' valido (com {OOV_TOKEN}). "
+			"Reexecute o treino: python src/models/_tcnautoencoder.py"
+		)
+	return {str(token): int(idx) for token, idx in vocab.items()}
+
+
+def _build_model_from_payload(payload: dict[str, Any], cfg: Any) -> TcnAutoencoder:
+	"""Reconstroi o ``TcnAutoencoder`` com as dimensoes do payload e carrega os pesos (``strict=True``)."""
+	state_dict = payload["state_dict"]
+	config = dict(payload.get("config") or {})
+	account_vocab_size = int(state_dict["account_embedding.weight"].shape[0])
+	unit_vocab_size = int(state_dict["unit_embedding.weight"].shape[0])
+	embedding_dim = int(state_dict["account_embedding.weight"].shape[1])
+	if embedding_dim != int(EMBEDDING_DIM):
+		raise ValueError(
+			f"embedding_dim do artefato ({embedding_dim}) difere de EMBEDDING_DIM ({EMBEDDING_DIM}). "
+			"Reexecute o treino: python src/models/_tcnautoencoder.py"
+		)
+	model = TcnAutoencoder(
+		scalar_dim=int(payload["scalar_dim"]),
+		account_vocab_size=account_vocab_size,
+		unit_vocab_size=unit_vocab_size,
+		sequence_length=int(payload["sequence_length"]),
+		bottleneck_channels=int(payload["bottleneck_channels"]),
+		bottleneck_time=int(payload["bottleneck_time"]),
+		kernel_size=int(config.get("kernel_size", cfg.kernel_size)),
+		dropout=float(config.get("dropout", cfg.dropout)),
+	)
+	model.load_state_dict(state_dict, strict=True)
+	model.eval()
+	return model
+
+
+def _validate_score_artifact(
+	payload: dict[str, Any],
+	scalar_feature_names: list[str],
+	scalar_dim: int,
+	account_vocab: dict[str, int],
+	unit_vocab: dict[str, int],
+) -> None:
+	"""Confere features escalares e tamanhos de vocabulario do artefato contra o painel_score e os dicionarios; divergencia exige retreino."""
+	retrain = "Reexecute o treino: python src/models/_tcnautoencoder.py"
+	if list(payload["feature_names"]) != list(SCALAR_FEATURES):
+		raise ValueError(f"feature_names do artefato {list(payload['feature_names'])} difere de SCALAR_FEATURES {SCALAR_FEATURES}. {retrain}")
+	if list(payload["feature_names"]) != list(scalar_feature_names):
+		raise ValueError(f"feature_names do artefato {list(payload['feature_names'])} difere das features do painel_score {scalar_feature_names}. {retrain}")
+	if int(payload["scalar_dim"]) != int(scalar_dim):
+		raise ValueError(f"scalar_dim do artefato ({payload['scalar_dim']}) difere da matriz escalar do painel_score ({scalar_dim}). {retrain}")
+	state_dict = payload["state_dict"]
+	embedding_sizes = {
+		"account": int(state_dict["account_embedding.weight"].shape[0]),
+		"unit": int(state_dict["unit_embedding.weight"].shape[0]),
+	}
+	dict_sizes = {"account": len(account_vocab), "unit": len(unit_vocab)}
+	if embedding_sizes != dict_sizes:
+		raise ValueError(f"Tamanhos de embedding do artefato {embedding_sizes} diferem dos dicionarios dict_*_tcnautoencoder.json {dict_sizes}. {retrain}")
+
+
+def _write_dense_matrix(path: Path, matrix: np.ndarray) -> DenseMatrixRef:
+	"""Salva uma matriz densa em ``path`` (fora de model_artifacts/) e retorna o ``DenseMatrixRef`` correspondente."""
+	np.save(path, matrix, allow_pickle=False)
+	return DenseMatrixRef(path=path, shape=(int(matrix.shape[0]), int(matrix.shape[1])), dtype=str(matrix.dtype))
+
+
+def _write_index_vector(path: Path, vector: np.ndarray) -> IndexVectorRef:
+	"""Salva um vetor de indices em ``path`` (fora de model_artifacts/) e retorna o ``IndexVectorRef`` correspondente."""
+	np.save(path, vector, allow_pickle=False)
+	return IndexVectorRef(path=path, shape=(int(vector.shape[0]),), dtype=str(vector.dtype))
+
+
+def _rebuild_shap_background_from_train_panel(
+	model: TcnAutoencoder,
+	account_vocab: dict[str, int],
+	unit_vocab: dict[str, int],
+	sequence_length: int,
+	cfg: Any,
+	device: torch.device,
+	temp_dir: Path,
+	logger: Any,
+) -> tuple[np.ndarray | None, SlidingWindowDataset | None]:
+	"""Fallback para artefatos antigos sem ``shap_background``: reconstroi o background a partir do painel_train como o treino faz."""
+	if not TRAIN_PATH.exists():
+		return None, None
+	logger.warning(
+		"Artefato %s sem shap_background: reconstruindo background SHAP a partir de %s (mesma amostragem do treino).",
+		MODEL_PATH,
+		TRAIN_PATH,
+	)
+	train_df = _read_panel(TRAIN_PATH)
+	_validate_required_columns(train_df, "painel_train")
+	train_df = _prepare_reference_keys(train_df)
+	x_train_scalar, _ = _prepare_scalar_matrix(train_df)
+	train_account_idx = _map_category_to_index(train_df["no_conta_5d"], account_vocab, fill_auto=False)
+	train_unit_idx = _map_category_to_index(train_df["area_depto"], unit_vocab, fill_auto=True)
+	train_scalar_ref = _write_dense_matrix(temp_dir / f"{_TRAIN_SCALAR_NAME}_dense.npy", x_train_scalar)
+	train_account_ref = _write_index_vector(temp_dir / f"{_TRAIN_ACCOUNT_NAME}.npy", train_account_idx)
+	train_unit_ref = _write_index_vector(temp_dir / f"{_TRAIN_UNIT_NAME}.npy", train_unit_idx)
+	del x_train_scalar, train_account_idx, train_unit_idx
+	train_windows = _build_sliding_windows(train_df, sequence_length)
+	del train_df
+	train_dataset = SlidingWindowDataset(train_scalar_ref, train_account_ref, train_unit_ref, train_windows)
+	return _build_shap_background(model, train_dataset, train_windows.count, cfg.shap_sample, device), train_dataset
+
+
+def _compose_windows_input(
+	model: TcnAutoencoder,
+	dataset: SlidingWindowDataset,
+	sample_indices: np.ndarray,
+	device: torch.device,
+) -> np.ndarray:
+	"""Materializa as janelas indicadas e compoe o tensor denso de entrada (escalares + embeddings) como array float32."""
+	scalar_np, account_np, unit_np = dataset.materialize_by_indices(sample_indices)
+	with torch.no_grad():
+		return model.compose_input(
+			torch.from_numpy(scalar_np).to(device),
+			torch.from_numpy(account_np).to(device),
+			torch.from_numpy(unit_np).to(device),
+		).detach().cpu().numpy().astype(np.float32)
+
+
+def _build_shap_background(
+	model: TcnAutoencoder,
+	train_dataset: SlidingWindowDataset,
+	train_windows_count: int,
+	shap_sample: int,
+	device: torch.device,
+) -> np.ndarray | None:
+	"""Amostra ``shap_sample`` janelas de treino via ``_RNG`` e retorna o background denso (n_bg, T, input_dim); ``None`` se nao houver janelas."""
+	if int(train_windows_count) <= 0:
+		return None
+	bg_idx = _RNG.choice(
+		int(train_windows_count),
+		size=min(int(shap_sample), int(train_windows_count)),
+		replace=False,
+	)
+	return _compose_windows_input(model, train_dataset, bg_idx, device)
+
+
+def _attach_shap_columns(
+	result_df: pd.DataFrame,
+	shap_feature_names: list[str],
+	shap_values: np.ndarray,
+	shap_peak_timestep: np.ndarray,
+	shap_peak_contribution: np.ndarray,
+) -> None:
+	"""Adiciona ao DataFrame de resultados as colunas shap_peak_* e shap_<feature> a partir dos valores calculados."""
+	shap_values = shap_values[:, : len(shap_feature_names)]
+	result_df["shap_peak_timestep"] = shap_peak_timestep
+	result_df["shap_peak_contribution"] = shap_peak_contribution
+	for idx, feature_name in enumerate(shap_feature_names):
+		result_df[f"shap_{feature_name}"] = shap_values[:, idx]
+
+
+def _attach_empty_shap_columns(result_df: pd.DataFrame, shap_feature_names: list[str]) -> None:
+	"""Adiciona colunas shap_* vazias (NaN) quando nao ha atipicos ou o SHAP nao pode ser calculado."""
+	result_df["shap_peak_timestep"] = pd.Series(dtype="int32")
+	result_df["shap_peak_contribution"] = pd.Series(dtype="float32")
+	for feature_name in shap_feature_names:
+		result_df[f"shap_{feature_name}"] = pd.Series(dtype="float32")
+
+
+def _reference_base_column(train_df: pd.DataFrame) -> str:
+	"""Nome da coluna base usada por ``_build_global_reference_stats`` (``mont_mi_w`` quando presente, senao ``mont_mi``)."""
+	return "mont_mi_w" if "mont_mi_w" in train_df.columns else "mont_mi"
+
+
+def _build_training_period(train_df: pd.DataFrame) -> dict[str, str | None]:
+	"""Retorna o periodo (data minima e maxima de ``data_lancto``) do painel de treino em formato ISO."""
+	if "data_lancto" not in train_df.columns:
+		return {"start": None, "end": None}
+	dates = pd.to_datetime(train_df["data_lancto"], errors="coerce").dropna()
+	if dates.empty:
+		return {"start": None, "end": None}
+	return {"start": dates.min().isoformat(), "end": dates.max().isoformat()}
 
 
 def _load_panels() -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
@@ -1637,9 +2063,18 @@ def _persist_model(
 	threshold: float,
 	cfg: Any,
 	train_history: dict[str, Any],
+	training_meta: dict[str, Any] | None = None,
+	shap_background: np.ndarray | None = None,
 ) -> None:
-	"""Salva os pesos do modelo (PyTorch), metadados JSON e limiar de anomalia em disco."""
+	"""Salva os pesos do modelo (PyTorch), metadados JSON, limiar de anomalia e tudo que o modo score-only precisa (estatisticas globais, periodo de treino e background SHAP)."""
 	MODEL_ARTIFACTS_DIR.mkdir(parents=True, exist_ok=True)
+
+	training_meta = dict(training_meta or {})
+	global_avg = float(training_meta.get("global_avg", 0.0))
+	global_median = float(training_meta.get("global_median", 0.0))
+	reference_base_column = str(training_meta.get("reference_base_column", "mont_mi_w"))
+	training_period = dict(training_meta.get("training_period") or {"start": None, "end": None})
+	shap_background_np = None if shap_background is None else np.asarray(shap_background, dtype=np.float32)
 
 	payload = {
 		"state_dict": model.state_dict(),
@@ -1653,6 +2088,12 @@ def _persist_model(
 		"sequence_length": int(model.sequence_length),
 		"bottleneck_channels": int(model.bottleneck_channels),
 		"bottleneck_time": int(model.bottleneck_time),
+		"score_only_schema_version": 1,
+		"global_avg": global_avg,
+		"global_median": global_median,
+		"reference_base_column": reference_base_column,
+		"training_period": training_period,
+		"shap_background": shap_background_np,
 	}
 	torch.save(payload, MODEL_PATH)
 
@@ -1679,6 +2120,12 @@ def _persist_model(
 		"threshold": float(threshold),
 		"threshold_source": "quantil de reconstruction error em painel_test",
 		"train": train_history,
+		"score_only_schema_version": 1,
+		"global_avg": global_avg,
+		"global_median": global_median,
+		"reference_base_column": reference_base_column,
+		"training_period": training_period,
+		"shap_background_rows": 0 if shap_background_np is None else int(shap_background_np.shape[0]),
 	}
 
 	with open(MODEL_META_PATH, "w", encoding="utf-8") as fp:
@@ -1720,4 +2167,13 @@ _RNG: np.random.Generator = np.random.default_rng()
 
 
 if __name__ == "__main__":
-	main()
+	import argparse
+
+	parser = argparse.ArgumentParser(description="Pipeline TCN Autoencoder: treino + score (padrao) ou apenas score com artefato existente.")
+	parser.add_argument(
+		"--score-only",
+		action="store_true",
+		help="Pontua apenas painel_score usando o artefato treinado em model_artifacts/, sem treinar.",
+	)
+	args = parser.parse_args()
+	main(score_only=args.score_only)
