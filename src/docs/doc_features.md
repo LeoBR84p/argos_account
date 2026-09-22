@@ -1,12 +1,12 @@
 ﻿# doc_features.md
 
-Última versão em: 29/03/2026
+Última versão em: 22/09/2026
 
 ## 1. Identificação
 
 - **Arquivo:** src/features.py
 - **Tipo:** Pipeline de engenharia de features
-- **Tempo de execução (benchmark):** 34 min - calculado pelo log/pipeline_log.jsonl da ultima execução completa (inicio da etapa 1/5 ate fim da etapa 5/5) - AMD Ryzen 5 5600U (6 nucleos e 12 threads), 16 GB de memoria RAM DDR4 de 3200 MHz, placa de video integrada AMD Radeon Graphics e SSD de 238 GB, rodando sistema operacional de 64 bits
+- **Tempo de execução (benchmark):** 4-6 min - medido no log/pipeline_log.jsonl das execucoes completas desde 26/03/2026 (inicio da etapa 1/5 ate fim da etapa 5/5), antes das otimizacoes de 22/09/2026 (leitura so das colunas usadas, lookups por alinhamento de indice e groupby.rolling) - AMD Ryzen 3 5400U (4 nucleos e 8 threads), 16 GB de memoria RAM, sem CUDA
 
 ## 2. Objetivo
 
@@ -29,27 +29,31 @@ Dependencias anteriores: input/lanc_contabeis_sap.parquet disponivel.
 | Arquivo | Conteúdo |
 | --- | --- |
 | input/processed/painel_train.parquet | Painel de treino com mont_mi_w/mont_mi_wz e features finais |
-| input/processed/painel_test.parquet | Holdout local estratificado por no_conta_1d |
+| input/processed/painel_test.parquet | Particao de teste estratificada por no_conta_1d (entra no fit dos modelos junto com o treino; nao e hold-out) |
 | input/processed/painel_score.parquet | Painel de score com mont_mi_z e mesmas features de inferencia |
-| model_artifacts/dict_iqr.json | Limites IQR por (no_conta_5d, area_depto, sign) + fallback por no_conta_1d |
+| model_artifacts/dict_iqr.json | Limites IQR por (no_conta_5d, area_depto, sign) + fallback por no_conta_1d; cada linha traz n, q1, q3, iqr, lower_bound, upper_bound, avg, median |
 | model_artifacts/ruler.json | Regua de padronizacao (mean/std do treino winsorizado) |
 
 ## 6. Funcionamento
 
-1. Carrega base parquet de entrada.
+1. Carrega base parquet de entrada lendo apenas as colunas usadas (LOAD_COLUMNS) e normaliza area_depto uma unica vez (nulo/vazio -> AUTO, mantendo o dtype category em memoria; nos paineis gravados area_depto continua string).
 2. Construi lookup de dias_ultimo/e_primeiro por (area_depto, no_conta_5d).
-3. Construi lookup log1p_var_median_3m por janela movel de 92 dias no mesmo agrupamento.
+3. Construi lookup log1p_var_median_3m por janela movel de 92 dias no mesmo agrupamento (groupby.rolling("92D") na ordem data_lancto, no_doc; datas duplicadas incluem apenas as linhas anteriores na ordem).
 4. Build train/test:
-   - filtra START_TRAIN..END_TRAIN
+   - filtra START_TRAIN..END_TRAIN e anexa os lookups por alinhamento de indice (equivalente ao merge por id, que e unico)
    - aplica winsorizacao por primeiro digito de conta
-   - salva dict_iqr.json
-   - faz split estratificado por no_conta_1d com TEST_TO_TRAIN_RATIO
+   - salva dict_iqr.json (no_conta_1d derivado de no_conta_5d, a mesma regra do score em _iqr.py; chave ausente vira null)
+   - faz split estratificado por no_conta_1d com TEST_TO_TRAIN_RATIO (permutacao por estrato com RANDOM_SEED, corte das ultimas int(n*ratio) linhas)
    - gera mont_mi_wz e salva ruler.json
 5. Build score:
-   - filtra START_SCORE..END_SCORE
+   - filtra START_SCORE..END_SCORE e anexa os lookups
    - usa mont_mi bruto e padroniza com ruler do treino para gerar mont_mi_z
-6. Aplica features finais (sin_data, cos_data, tipo_doc_hot, area_depto normalizado) e grava paineis parquet.
-7. Loga cada etapa no pipeline_log.jsonl.
+6. Aplica features finais (sin_data, cos_data, tipo_doc_hot) e grava paineis parquet.
+7. Loga cada etapa no pipeline_log.jsonl (contagens via metadata do parquet).
+
+## 6.1 Modo score-only
+
+`python src/features.py --score-only` (ou `main(score_only=True)`) executa apenas as etapas 1, 2, 3 e 5: gera `painel_score.parquet` com o `ruler.json` existente em `model_artifacts/`, sem recalcular `ruler.json` nem `dict_iqr.json` e sem reescrever `painel_train`/`painel_test`. Se `ruler.json` nao existir, falha com `FileNotFoundError` antes de ler a base. Os lookups continuam calculados na base completa porque `dias_ultimo` e `log1p_var_median_3m` dependem do historico anterior ao periodo de score. E o modo a usar para pontuar um periodo novo com modelos ja treinados (`src/models/_<m>.py --score-only`).
 
 ## 7. Parâmetros relevantes
 
@@ -316,4 +320,4 @@ Conclusão pratica:
 
 | Arquivo de teste | Cobertura principal |
 | --- | --- |
-| tests/test_features.py | Normalização, codificacao ciclica, split, winsorizacao, lookups e serializacao de artefatos |
+| tests/test_features.py (26 testes) | Normalização, codificacao ciclica, winsorizacao, lookups, serializacao de artefatos, modo score-only e testes de equivalencia contra as implementacoes anteriores (rolling por grupo, alinhamento vs merge, split estratificado e dict_iqr com valores identicos) |

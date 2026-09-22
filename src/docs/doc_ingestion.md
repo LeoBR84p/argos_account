@@ -1,12 +1,12 @@
 ﻿# doc_ingestion.md
 
-Última versão em: 29/03/2026
+Última versão em: 22/09/2026
 
 ## 1. Identificação
 
 - **Arquivo:** src/ingestion.py
 - **Tipo:** Pipeline de ingestao
-- **Tempo de execução (benchmark):** 50 min - AMD Ryzen 5 5600U (6 nucleos e 12 threads), 16 GB de memoria RAM DDR4 de 3200 MHz, placa de video integrada AMD Radeon Graphics e SSD de 238 GB, rodando sistema operacional de 64 bits
+- **Tempo de execução (benchmark):** 4-6 min - medido no log/pipeline_log.jsonl das execucoes desde 26/03/2026, antes da remocao do COUNT(*) e do ORDER BY (22/09/2026) - AMD Ryzen 3 5400U (4 nucleos e 8 threads), 16 GB de memoria RAM, sem CUDA
 
 ## 2. Objetivo
 
@@ -28,7 +28,7 @@ Dependencias anteriores: nenhuma no pipeline de dados; requer apenas arquivo SQL
 
 | Arquivo | Conteúdo |
 | --- | --- |
-| input/lanc_contabeis_sap.parquet | Base filtrada e ordenada com colunas selecionadas e colunas derivadas (no_conta_5d, conta_contr_5d, area_depto) |
+| input/lanc_contabeis_sap.parquet | Base filtrada (sem ordenacao: features.py reordena por grupo/data onde a ordem importa) com colunas selecionadas e colunas derivadas (no_conta_5d, conta_contr_5d, area_depto) |
 
 ## 6. Funcionamento
 
@@ -43,7 +43,7 @@ Dependencias anteriores: nenhuma no pipeline de dados; requer apenas arquivo SQL
    - cl em ('40','50')
    - estorno nulo ou vazio
 6. Gera colunas derivadas no proprio SQL para evitar pos-processamento pesado em Python.
-7. Le em chunks (default 200000), converte tipos, aplica schema fixo Arrow e grava parquet incremental com compressão snappy.
+7. Le em chunks (default 1.000.000) com uma unica consulta, sem COUNT(*) previo (evita um segundo full-scan; o tqdm nao exibe total) e sem ORDER BY; converte tipos, aplica schema fixo Arrow e grava parquet incremental com compressão snappy.
 8. Registra eventos de execução em pipeline_log.jsonl (etapas 1/2 e 2/2).
 
 ## 7. Parâmetros relevantes
@@ -61,4 +61,4 @@ Dependencias anteriores: nenhuma no pipeline de dados; requer apenas arquivo SQL
 
 | Arquivo de teste | Cobertura principal |
 | --- | --- |
-| tests/test_ingestion.py | Criação de diretorios e leitura em chunks com mocks (sem IO real) |
+| tests/test_ingestion.py (11 testes) | Criação de diretorios, leitura em chunks com mocks (sem IO real), ausencia de COUNT/ORDER BY na consulta e funcoes puras (_to_iso, _build_derived_clause, _upgrade_dict_indices, _prepare_chunk) |

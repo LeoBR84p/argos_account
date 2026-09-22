@@ -15,32 +15,31 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
-import pyarrow.parquet as pq
 from sklearn.decomposition import TruncatedSVD
 from sklearn.neighbors import NearestNeighbors
 
 from config import IK_MIN_LANCAMENTOS, IK_N_ESTIMATORS, IK_PSI, IK_RANDOM_STATE
 from helpers import get_general_logger, log_execution_event
 from paths import ANALYZE_DIR, PANEL_TRAIN_PATH
+# Mesmas funcoes do treino (perfis, feature map, psi, chaves, centralizacao e limiares):
+# a analise avalia exatamente o mapa que train_embedding_ik.py comprime.
+from train_embedding_ik import (
+    CUMVAR_MIN,
+    OVERLAP_MIN,
+    SCALAR_FEATURES,
+    SVD_CENTERED,
+    _build_ik_feature_map,
+    _center_feature_map,
+    _compute_entity_profiles,
+    _prepare_reference_keys,
+    _resolve_psi,
+)
 
-
-_THIS = Path(__file__).resolve()
-SRC_DIR = _THIS.parent
 
 KNN_SAMPLE_SIZE = 2_000
 KNN_NEIGHBORS = 10
 K_CANDIDATES = [3, 5, 7, 10, 12, 15, 20, 25, 30]
 OUTPUT_DIR = ANALYZE_DIR
-
-SCALAR_FEATURES = [
-    "mont_mi_z",
-    "tipo_doc_hot",
-    "sin_data",
-    "cos_data",
-    "dias_ultimo",
-    "e_primeiro",
-    "log1p_var_median_3m",
-]
 
 
 def main() -> None:
@@ -63,16 +62,20 @@ def main() -> None:
         min_lancamentos=IK_MIN_LANCAMENTOS,
     )
 
+    # psi resolvido por tipo de entidade, como no treino (fracao de n -> inteiro)
+    psi_acc = _resolve_psi(IK_PSI, len(ids_acc))
+    psi_unit = _resolve_psi(IK_PSI, len(ids_unit))
+
     fm_account, partitions_account = _build_ik_feature_map(
         profiles=profiles_account,
         n_estimators=IK_N_ESTIMATORS,
-        psi=IK_PSI,
+        psi=psi_acc,
         random_state=IK_RANDOM_STATE,
     )
     fm_unit, partitions_unit = _build_ik_feature_map(
         profiles=profiles_unit,
         n_estimators=IK_N_ESTIMATORS,
-        psi=IK_PSI,
+        psi=psi_unit,
         random_state=IK_RANDOM_STATE,
     )
 
@@ -130,17 +133,17 @@ def main() -> None:
     rec_ov_unit = _get_metric_at_k(units_block["criterion_knn_overlap"], "overlap_at_10", recommended_k)
 
     acceptance_criteria_met = bool(
-        (rec_cum_acc is not None and rec_ov_acc is not None and rec_cum_acc >= 0.55 and rec_ov_acc >= 0.40)
-        and (rec_cum_unit is not None and rec_ov_unit is not None and rec_cum_unit >= 0.55 and rec_ov_unit >= 0.40)
+        (rec_cum_acc is not None and rec_ov_acc is not None and rec_cum_acc >= CUMVAR_MIN and rec_ov_acc >= OVERLAP_MIN)
+        and (rec_cum_unit is not None and rec_ov_unit is not None and rec_cum_unit >= CUMVAR_MIN and rec_ov_unit >= OVERLAP_MIN)
     )
 
-    if rec_cum_acc is not None and rec_cum_acc < 0.55:
+    if rec_cum_acc is not None and rec_cum_acc < CUMVAR_MIN:
         print(f"WARNING: contas cumvar abaixo do limiar no k recomendado ({recommended_k}): {rec_cum_acc:.4f}")
-    if rec_ov_acc is not None and rec_ov_acc < 0.40:
+    if rec_ov_acc is not None and rec_ov_acc < OVERLAP_MIN:
         print(f"WARNING: contas overlap@10 abaixo do limiar no k recomendado ({recommended_k}): {rec_ov_acc:.4f}")
-    if rec_cum_unit is not None and rec_cum_unit < 0.55:
+    if rec_cum_unit is not None and rec_cum_unit < CUMVAR_MIN:
         print(f"WARNING: areas cumvar abaixo do limiar no k recomendado ({recommended_k}): {rec_cum_unit:.4f}")
-    if rec_ov_unit is not None and rec_ov_unit < 0.40:
+    if rec_ov_unit is not None and rec_ov_unit < OVERLAP_MIN:
         print(f"WARNING: areas overlap@10 abaixo do limiar no k recomendado ({recommended_k}): {rec_ov_unit:.4f}")
 
     deg_acc = int(sum(1 for _, _, ref_side in partitions_account if int(ref_side) == -1))
@@ -152,9 +155,14 @@ def main() -> None:
         "n_lancamentos_treino": int(len(df)),
         "params": {
             "ik_n_estimators": IK_N_ESTIMATORS,
-            "ik_psi": IK_PSI,
+            "psi_config": float(IK_PSI),
+            "psi_effective_accounts": int(psi_acc),
+            "psi_effective_units": int(psi_unit),
             "ik_random_state": IK_RANDOM_STATE,
             "ik_min_lancamentos": IK_MIN_LANCAMENTOS,
+            "svd_centered": bool(SVD_CENTERED),
+            "cumvar_min": float(CUMVAR_MIN),
+            "overlap_min": float(OVERLAP_MIN),
             "knn_sample_size": KNN_SAMPLE_SIZE,
             "knn_neighbors": KNN_NEIGHBORS,
             "k_candidates": K_CANDIDATES,
@@ -198,134 +206,6 @@ def _load_panel(path: Path) -> pd.DataFrame:
     if not path.exists():
         raise FileNotFoundError(f"Arquivo nao encontrado: {path}")
     return pd.read_parquet(path, engine="pyarrow")
-
-
-def _prepare_reference_keys(df: pd.DataFrame) -> pd.DataFrame:
-    out = df.copy()
-    out["no_conta_5d"] = out["no_conta_5d"].astype(str)
-    out["area_depto"] = out["area_depto"].astype(object)
-    out["area_depto"] = out["area_depto"].where(out["area_depto"].notna(), "AUTO")
-    out["area_depto"] = out["area_depto"].astype(str).str.strip().replace("", "AUTO")
-
-    if "mont_mi_z" not in out.columns and "mont_mi_wz" in out.columns:
-        out["mont_mi_z"] = pd.to_numeric(out["mont_mi_wz"], errors="coerce")
-
-    if "data_lancto" in out.columns:
-        out["data_lancto"] = pd.to_datetime(out["data_lancto"], errors="coerce")
-
-    if "sin_data" not in out.columns or "cos_data" not in out.columns:
-        if "data_lancto" not in out.columns:
-            raise KeyError("Coluna data_lancto obrigatoria para derivar sin_data/cos_data")
-        day_of_year = out["data_lancto"].dt.day_of_year.astype("float64")
-        angle = 2.0 * np.pi * day_of_year / 365.0
-        if "sin_data" not in out.columns:
-            out["sin_data"] = np.sin(angle)
-        if "cos_data" not in out.columns:
-            out["cos_data"] = np.cos(angle)
-
-    if "dias_ultimo" not in out.columns or "e_primeiro" not in out.columns:
-        if "data_lancto" not in out.columns:
-            raise KeyError("Coluna data_lancto obrigatoria para derivar dias_ultimo/e_primeiro")
-        sort_cols = ["area_depto", "no_conta_5d", "data_lancto"]
-        if "no_doc" in out.columns:
-            sort_cols.append("no_doc")
-        ref = out[["area_depto", "no_conta_5d", "data_lancto"] + (["no_doc"] if "no_doc" in out.columns else [])].copy()
-        ref = ref.sort_values(sort_cols, kind="stable")
-        prev_date = ref.groupby(["area_depto", "no_conta_5d"], sort=False)["data_lancto"].shift(1)
-        if "dias_ultimo" not in out.columns:
-            out.loc[ref.index, "dias_ultimo"] = (ref["data_lancto"] - prev_date).dt.days
-        if "e_primeiro" not in out.columns:
-            out.loc[ref.index, "e_primeiro"] = prev_date.isna().astype(np.int8)
-
-    if "log1p_var_median_3m" not in out.columns:
-        # Fallback conservador para analise exploratoria quando painel nao traz a feature pronta.
-        out["log1p_var_median_3m"] = 0.0
-        print("WARNING: log1p_var_median_3m ausente; usando fallback constante 0.0")
-
-    for col in SCALAR_FEATURES:
-        if col not in out.columns:
-            raise KeyError(f"Coluna obrigatoria ausente apos preparo: {col}")
-        out[col] = pd.to_numeric(out[col], errors="coerce")
-
-    return out
-
-
-def _compute_entity_profiles(
-    df: pd.DataFrame,
-    group_col: str,
-    scalar_features: list[str],
-    min_lancamentos: int,
-) -> tuple[np.ndarray, list[str], list[str]]:
-    grouped = df.groupby(group_col, sort=False, dropna=False)
-
-    included_vectors: list[np.ndarray] = []
-    included_ids: list[str] = []
-    excluded_ids: list[str] = []
-
-    for entity, grp in grouped:
-        entity_id = str(entity)
-        n = int(len(grp))
-        if n < int(min_lancamentos):
-            excluded_ids.append(entity_id)
-            continue
-
-        X = grp[scalar_features].to_numpy(dtype=np.float64, copy=False)
-        means = np.mean(X, axis=0)
-        stds = np.std(X, axis=0, ddof=0)
-        if n < 2:
-            stds = np.zeros_like(stds, dtype=np.float64)
-        freq = np.array([np.log1p(float(n))], dtype=np.float64)
-        profile = np.concatenate([means, stds, freq], axis=0)
-        profile = np.nan_to_num(profile, nan=0.0, posinf=0.0, neginf=0.0)
-
-        included_vectors.append(profile.astype(np.float32, copy=False))
-        included_ids.append(entity_id)
-
-    if included_vectors:
-        profiles = np.vstack(included_vectors).astype(np.float32, copy=False)
-    else:
-        profiles = np.empty((0, len(scalar_features) * 2 + 1), dtype=np.float32)
-
-    return profiles, included_ids, excluded_ids
-
-
-def _build_ik_feature_map(
-    profiles: np.ndarray,
-    n_estimators: int,
-    psi: float,
-    random_state: int,
-) -> tuple[np.ndarray, list[tuple[int, float, int]]]:
-    n_entities, d_profile = profiles.shape
-    if n_entities == 0:
-        return np.empty((0, int(n_estimators)), dtype=np.float32), []
-
-    rng = np.random.default_rng(int(random_state))
-    feature_map = np.empty((n_entities, int(n_estimators)), dtype=np.float32)
-    partitions: list[tuple[int, float, int]] = []
-    psi_int = max(1, int(round(float(psi))))
-
-    for t in range(int(n_estimators)):
-        replace = n_entities < psi_int
-        ref_idx = rng.choice(n_entities, size=psi_int, replace=replace)
-        ref = profiles[ref_idx, :]
-
-        axis = int(rng.integers(0, d_profile))
-        ref_axis = ref[:, axis]
-        lo = float(np.min(ref_axis))
-        hi = float(np.max(ref_axis))
-
-        if hi == lo:
-            feature_map[:, t] = 0.5
-            partitions.append((axis, lo, -1))
-            continue
-
-        threshold = float(rng.uniform(lo, hi))
-        ref_side = int(np.mean(ref_axis <= threshold) >= 0.5)
-        side = (profiles[:, axis] <= threshold).astype(np.int8)
-        feature_map[:, t] = (side == ref_side).astype(np.float32)
-        partitions.append((axis, threshold, ref_side))
-
-    return feature_map, partitions
 
 
 def _effective_k_candidates(k_candidates: list[int], n_entities: int, n_estimators: int) -> list[int]:
@@ -374,7 +254,8 @@ def _criterion_variance(
             category=RuntimeWarning,
             module=r"sklearn\.decomposition\._truncated_svd",
         )
-        svd.fit(feature_map)
+        # Mesmo pre-processamento do treino (centralizacao -> PCA).
+        svd.fit(_center_feature_map(feature_map) if SVD_CENTERED else feature_map)
 
     explained = np.asarray(svd.explained_variance_ratio_, dtype=np.float64)
     explained = np.nan_to_num(explained, nan=0.0, posinf=0.0, neginf=0.0)
@@ -389,9 +270,13 @@ def _criterion_variance(
         singular_norm = singular / sv0
 
     if singular_norm.size >= 4:
+        # Joelho = ponto de maxima curvatura da queda dos singulares normalizados
+        # (curva decrescente e convexa: 2a diferenca positiva; o maximo marca a
+        # transicao entre a queda rapida e a cauda plana). d2[i] esta centrado na
+        # componente i+1 (0-based), ou seja, k = i+2 componentes.
         d2 = np.diff(np.diff(singular_norm))
         window = min(len(d2), 35)
-        elbow_raw = int(np.argmin(d2[:window]) + 2)
+        elbow_raw = int(np.argmax(d2[:window]) + 2)
     else:
         elbow_raw = int(max_k)
 
@@ -450,6 +335,8 @@ def _criterion_knn_overlap(
     sample_size_used = min(int(sample_size), n_entities)
     sample_idx = rng.choice(n_entities, size=sample_size_used, replace=False)
     X = feature_map[sample_idx, :]
+    # SVD sobre o mapa centralizado, como no treino (vizinhanca original em X).
+    X_svd = _center_feature_map(X) if SVD_CENTERED else X
 
     n_neighbors_eff = min(int(n_neighbors), sample_size_used - 1)
     if n_neighbors_eff != int(n_neighbors):
@@ -469,7 +356,7 @@ def _criterion_knn_overlap(
 
     for k in k_candidates:
         svd = TruncatedSVD(n_components=int(k), random_state=int(random_state))
-        Z = svd.fit_transform(X)
+        Z = svd.fit_transform(X_svd)
         nn_k = NearestNeighbors(n_neighbors=n_neighbors_eff + 1, metric="euclidean")
         nn_k.fit(Z)
         idx_k_raw = nn_k.kneighbors(Z, return_distance=False)
@@ -544,7 +431,7 @@ def _plot_variance_panel(entity_label: str, criterion: dict[str, Any]) -> str:
         ax2.bar(ks, delta, color="#999999", alpha=0.35, width=1.2, label="delta")
         if elbow_k is not None:
             ax1.axvline(float(elbow_k), color="#d62728", linestyle="--", linewidth=1.5)
-        ax1.axhline(0.55, color="#2ca02c", linestyle="--", linewidth=1.2)
+        ax1.axhline(CUMVAR_MIN, color="#2ca02c", linestyle="--", linewidth=1.2)
 
     ax1.set_title(f"{entity_label} - Criterio 1 (Variancia)")
     ax1.set_xlabel("k")
@@ -572,7 +459,7 @@ def _plot_knn_panel(entity_label: str, criterion: dict[str, Any]) -> str:
         ax.plot(ks, ov1, color="#2ca02c", marker="o", linewidth=1.2, label="overlap@1")
         if elbow_k is not None:
             ax.axvline(float(elbow_k), color="#d62728", linestyle="--", linewidth=1.5)
-        ax.axhline(0.40, color="#2ca02c", linestyle="--", linewidth=1.2)
+        ax.axhline(OVERLAP_MIN, color="#2ca02c", linestyle="--", linewidth=1.2)
 
     ax.set_title(f"{entity_label} - Criterio 2 (kNN overlap)")
     ax.set_xlabel("k")
@@ -668,8 +555,8 @@ def _generate_html_report(analysis: dict[str, Any], timestamp: str) -> Path:
 
   <h2>Notas Metodologicas</h2>
   <ul>
-    <li>Feature map do IK e binario com particoes aleatorias; colunas degeneradas recebem 0.5.</li>
-    <li>Criterio 1 avalia compressao por variancia acumulada da SVD.</li>
+    <li>Feature map e binario: um corte alinhado a um eixo por estimador (psi define o intervalo do limiar); colunas degeneradas recebem 0.5.</li>
+    <li>Criterio 1 avalia compressao por variancia acumulada da SVD sobre o mapa centralizado (PCA), como no treino.</li>
     <li>Criterio 2 avalia preservacao de vizinhanca no espaco comprimido.</li>
     <li>Recomendacao final usa k global conservador: max(elbow_contas, elbow_areas).</li>
   </ul>
@@ -692,9 +579,11 @@ def _save_decisions_template(analysis: dict[str, Any], timestamp: str) -> Path:
     acc_cumvar_text = f"{float(acc_cumvar):.2f}" if acc_cumvar is not None else "n/a"
     acc_overlap10_text = f"{float(acc_overlap10):.2f}" if acc_overlap10 is not None else "n/a"
 
+    # Caminho absoluto: set_embedding compara com o arquivo selecionado por caminho canonico.
+    analysis_file = (OUTPUT_DIR / f"embedding_size_analysis_{timestamp}.json").resolve()
     payload = {
         "_metadata": {
-            "analysis_file": f"output/analyze/embedding_size_analysis_{timestamp}.json",
+            "analysis_file": str(analysis_file),
             "analyst": "<PREENCHER>",
             "decision_date": "<PREENCHER>",
             "justification": "<PREENCHER>",
@@ -730,8 +619,8 @@ def _build_entity_block(
     quality_ok = bool(
         (cum_at_k is not None)
         and (ov10_at_k is not None)
-        and (float(cum_at_k) >= 0.55)
-        and (float(ov10_at_k) >= 0.40)
+        and (float(cum_at_k) >= CUMVAR_MIN)
+        and (float(ov10_at_k) >= OVERLAP_MIN)
     )
 
     return {

@@ -1,6 +1,6 @@
 ﻿# doc_train_embedding_ik.md
 
-Última versão em: 29/03/2026
+Última versão em: 22/09/2026
 
 ## 1. Identificação
 

@@ -138,6 +138,9 @@ class TestEmbeddingSize(unittest.TestCase):
 			payload = __import__("json").loads(path.read_text(encoding="utf-8-sig"))
 			self.assertEqual(payload["ik_embedding_dim"], 15)
 			self.assertEqual(payload["_metadata"]["approved"], False)
+			analysis_file = Path(payload["_metadata"]["analysis_file"])
+			self.assertTrue(analysis_file.is_absolute())
+			self.assertEqual(analysis_file, (tmp / "embedding_size_analysis_20260315_120000.json").resolve())
 			self.assertIn("cumvar=0.66", payload["justification"])
 			self.assertIn("overlap@10=0.51", payload["justification"])
 
@@ -160,20 +163,44 @@ class TestEmbeddingSize(unittest.TestCase):
 		# None-like values replaced with "AUTO"
 		self.assertNotIn(None, out["area_depto"].tolist())
 
-	def test_prepare_reference_keys_derives_sine_cosine_when_absent(self):
-		df = self._sample_df().drop(columns=["sin_data", "cos_data"])
-		out = emb._prepare_reference_keys(df)
-		self.assertIn("sin_data", out.columns)
-		self.assertIn("cos_data", out.columns)
-		self.assertTrue(out["sin_data"].notna().all())
+	def test_shared_functions_come_from_train_embedding_ik(self):
+		"""Verifica que a analise usa exatamente as funcoes e limiares do treino (sem duplicacao)."""
+		import train_embedding_ik as trn
 
-	def test_prepare_reference_keys_adds_log1p_fallback_when_absent(self):
+		self.assertIs(emb._prepare_reference_keys, trn._prepare_reference_keys)
+		self.assertIs(emb._compute_entity_profiles, trn._compute_entity_profiles)
+		self.assertIs(emb._build_ik_feature_map, trn._build_ik_feature_map)
+		self.assertIs(emb._resolve_psi, trn._resolve_psi)
+		self.assertIs(emb._center_feature_map, trn._center_feature_map)
+		self.assertEqual(emb.SCALAR_FEATURES, trn.SCALAR_FEATURES)
+		self.assertEqual(emb.CUMVAR_MIN, trn.CUMVAR_MIN)
+		self.assertEqual(emb.OVERLAP_MIN, trn.OVERLAP_MIN)
+
+	def test_prepare_reference_keys_raises_when_feature_missing(self):
+		"""Verifica que painel sem feature obrigatoria falha (sem fallback silencioso)."""
 		df = self._sample_df().drop(columns=["log1p_var_median_3m"])
-		captured = []
-		with __import__("unittest.mock", fromlist=["patch"]).patch("builtins.print", side_effect=lambda *a, **kw: captured.append(str(a[0]) if a else "")):
-			out = emb._prepare_reference_keys(df)
-		self.assertIn("log1p_var_median_3m", out.columns)
-		self.assertTrue(any("fallback" in msg.lower() for msg in captured))
+		with self.assertRaises(KeyError):
+			emb._prepare_reference_keys(df)
+
+	def test_criterion_variance_elbow_is_max_curvature(self):
+		"""Verifica que o elbow por variancia usa argmax da 2a diferenca (joelho da curva)."""
+		singular = np.array([1.0, 0.95, 0.90, 0.30, 0.28, 0.26, 0.24, 0.22, 0.20, 0.18], dtype=np.float64)
+
+		class _FakeSVD:
+			def __init__(self, n_components, random_state=None):
+				self.n = int(n_components)
+
+			def fit(self, X):
+				self.singular_values_ = singular[: self.n]
+				ratio = singular[: self.n] ** 2
+				self.explained_variance_ratio_ = ratio / ratio.sum()
+				return self
+
+		ks = [3, 4, 5, 7, 10]
+		with patch.object(emb, "TruncatedSVD", _FakeSVD):
+			out = emb._criterion_variance(np.ones((20, 10), dtype=np.float32), ks, random_state=42)
+		# d2 = diff(diff(s)) e maximo em i=2 -> k = 4 (queda 0.90 -> 0.30)
+		self.assertEqual(out["elbow_k"], 4)
 
 	def test_moving_average_3_empty_returns_empty(self):
 		result = emb._moving_average_3(np.array([], dtype=np.float64))
@@ -370,5 +397,13 @@ class TestEmbeddingSize(unittest.TestCase):
 			):
 				emb.main()
 
-			self.assertTrue(any(p.name.startswith("embedding_size_analysis_") for p in tmp.iterdir()))
+			analysis_files = [p for p in tmp.iterdir() if p.name.startswith("embedding_size_analysis_")]
+			self.assertEqual(len(analysis_files), 1)
+			analysis = __import__("json").loads(analysis_files[0].read_text(encoding="utf-8"))
+			params = analysis["params"]
+			# psi resolvido por tipo de entidade: 2 contas e 2 areas incluidas -> _resolve_psi(IK_PSI, 2)
+			self.assertEqual(params["psi_effective_accounts"], emb._resolve_psi(emb.IK_PSI, 2))
+			self.assertEqual(params["psi_effective_units"], emb._resolve_psi(emb.IK_PSI, 2))
+			self.assertEqual(params["psi_config"], float(emb.IK_PSI))
+			self.assertTrue(params["svd_centered"])
 

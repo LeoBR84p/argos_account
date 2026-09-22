@@ -169,32 +169,349 @@ class TestFeatures(unittest.TestCase):
         fake_df = pd.DataFrame({"id": [1, 2], "emp": ["E1", "E2"]})
         fake_table = MagicMock()
         fake_table.to_pandas.return_value = fake_df
-        with patch("features.pq.read_table", return_value=fake_table):
+        fake_schema = MagicMock()
+        fake_schema.names = ["id", "emp", "coluna_nao_usada"]
+        with (
+            patch("features.pq.read_schema", return_value=fake_schema),
+            patch("features.pq.read_table", return_value=fake_table) as read_mock,
+        ):
             result = features.load_data(Path("dummy.parquet"))
         self.assertIsInstance(result, pd.DataFrame)
         self.assertEqual(list(result.columns), ["id", "emp"])
+        # So as colunas de LOAD_COLUMNS presentes no arquivo sao pedidas ao pyarrow.
+        self.assertEqual(read_mock.call_args.kwargs["columns"], ["id", "emp"])
 
-    def test_filter_and_save(self):
-        """Verifica que _filter_and_save filtra pelo periodo e grava parquet."""
+    def test_load_data_real_parquet_selects_only_load_columns(self):
+        """Verifica que load_data le apenas LOAD_COLUMNS de um parquet real."""
+        import tempfile
+
+        df = pd.DataFrame({c: [1, 2] for c in features.LOAD_COLUMNS})
+        df["nome"] = ["x", "y"]
+        with tempfile.TemporaryDirectory() as tmpdir:
+            p = Path(tmpdir) / "raw.parquet"
+            df.to_parquet(p)
+            out = features.load_data(p)
+        self.assertEqual(list(out.columns), features.LOAD_COLUMNS)
+
+    def test_count_parquet_rows(self):
+        """Verifica contagem de linhas pelo metadata e 0 para arquivo ausente."""
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            p = Path(tmpdir) / "x.parquet"
+            pd.DataFrame({"a": range(7)}).to_parquet(p)
+            self.assertEqual(features._count_parquet_rows(p), 7)
+            self.assertEqual(features._count_parquet_rows(Path(tmpdir) / "nao_existe.parquet"), 0)
+
+    def test_fill_area_depto_keeps_category(self):
+        """Verifica que area_depto category continua category, com vazio/nulo mapeado para AUTO."""
+        df = pd.DataFrame({"area_depto": pd.Categorical(["FIN", "", "  ", None, "AUTO"])})
+        out = features._fill_area_depto(df)
+        self.assertIsInstance(out["area_depto"].dtype, pd.CategoricalDtype)
+        self.assertEqual(out["area_depto"].astype(str).tolist(), ["FIN", "AUTO", "AUTO", "AUTO", "AUTO"])
+        self.assertNotIn("", list(out["area_depto"].cat.categories))
+
+    # ------------------------------------------------------------------
+    # Testes de equivalencia contra as implementacoes anteriores (copiadas).
+    # ------------------------------------------------------------------
+
+    def _make_synthetic_ledger(self, seed: int = 3) -> pd.DataFrame:
+        """Base sintetica com datas duplicadas, grupos pequenos, NaN em mont_mi e ids unicos."""
+        rng = np.random.default_rng(seed)
+        n = 400
+        dates = pd.to_datetime("2024-01-01") + pd.to_timedelta(rng.integers(0, 400, n), unit="D")
         df = pd.DataFrame(
             {
-                "id": ["1", "2", "3"],
-                "data_lancto": pd.to_datetime(["2024-01-01", "2024-06-01", "2024-12-31"]),
-                "emp": ["E"] * 3,
+                "id": np.arange(1000, 1000 + n),
+                "emp": ["E"] * n,
+                "data_lancto": dates,
+                "no_doc": rng.integers(1, 60, n),
+                "no_conta_5d": pd.Categorical(rng.choice(["11111", "12222", "23333", "24444", "31111", "45555", "49999"], n)),
+                "mont_mi": np.round(rng.normal(0, 1000, n), 2),
+                "tipo_doc": rng.choice(["AB", "RP", "D0"], n),
+                "conta_contr_5d": [None] * n,
+                "area_depto": pd.Categorical(rng.choice(["FIN", "OPS", "ADM"], n)),
             }
         )
-        with (
-            patch("features.PROCESSED_DIR", Path("/tmp/test_features")),
-            patch("features.pq.write_table"),
-        ):
-            result = features._filter_and_save(
-                df,
-                "2024-01-01",
-                "2024-06-30",
-                ["id", "data_lancto", "emp"],
-                "test_out.parquet",
+        # grupo pequeno (1 linha), datas repetidas no mesmo grupo, NaN em mont_mi
+        df.loc[0, "no_conta_5d"] = "49999"
+        df.loc[[5, 6, 7], "data_lancto"] = pd.Timestamp("2024-03-01")
+        df.loc[[5, 6, 7], "no_conta_5d"] = "11111"
+        df.loc[[5, 6, 7], "area_depto"] = "FIN"
+        df.loc[[6, 7], "no_doc"] = 9
+        df.loc[[10, 11], "mont_mi"] = np.nan
+        df.loc[[20, 21], "mont_mi"] = 0.0
+        df = features._fill_area_depto(df)
+        return df
+
+    @staticmethod
+    def _old_build_log1p_var_median_3m_lookup(df: pd.DataFrame) -> pd.DataFrame:
+        """Implementacao anterior (groupby.apply por grupo) copiada como referencia."""
+        ref = df[["id", "area_depto", "no_conta_5d", "data_lancto", "no_doc", "mont_mi"]].copy()
+        ref["data_lancto"] = pd.to_datetime(ref["data_lancto"])
+
+        def _calc_group_variation(grp: pd.DataFrame) -> pd.DataFrame:
+            g = grp.sort_values(["data_lancto", "no_doc"]).copy()
+            g["mont_mi"] = pd.to_numeric(g["mont_mi"], errors="coerce")
+            rolling_median = (
+                g.set_index("data_lancto")["mont_mi"]
+                .rolling(window="92D", min_periods=1)
+                .median()
             )
-        self.assertIsInstance(result, Path)
+            rolling_values = rolling_median.to_numpy(dtype=np.float64, copy=False)
+            mont_values = g["mont_mi"].to_numpy(dtype=np.float64, copy=False)
+            denom = np.where(rolling_values == 0.0, np.nan, rolling_values)
+            ratio = mont_values / denom
+            g["log1p_var_median_3m"] = np.sign(ratio) * np.log1p(np.abs(ratio))
+            return g[["id", "log1p_var_median_3m"]]
+
+        grouped = ref.groupby(["area_depto", "no_conta_5d"], dropna=False, sort=False, observed=False)[
+            ["id", "data_lancto", "no_doc", "mont_mi"]
+        ]
+        var_lookup = grouped.apply(_calc_group_variation)
+        if isinstance(var_lookup, pd.DataFrame):
+            var_lookup = var_lookup.reset_index(drop=True)
+        else:
+            var_lookup = pd.DataFrame(columns=["id", "log1p_var_median_3m"])
+        return var_lookup
+
+    def test_log1p_var_median_3m_lookup_matches_old_apply_implementation(self):
+        """Verifica que groupby.rolling reproduz a versao apply em dados com datas duplicadas."""
+        df = self._make_synthetic_ledger()
+        new = features._build_log1p_var_median_3m_lookup(df).sort_values("id").reset_index(drop=True)
+        old = self._old_build_log1p_var_median_3m_lookup(df).sort_values("id").reset_index(drop=True)
+        self.assertEqual(len(new), len(df))
+        self.assertEqual(new["id"].tolist(), old["id"].tolist())
+        np.testing.assert_array_equal(
+            new["log1p_var_median_3m"].to_numpy(dtype=np.float64),
+            old["log1p_var_median_3m"].to_numpy(dtype=np.float64),
+        )
+        # NaN de mont_mi permanece NaN na feature
+        self.assertTrue(np.isnan(new.loc[new["id"].isin([1010, 1011]), "log1p_var_median_3m"]).all())
+
+    def test_lookup_alignment_matches_merge_by_id(self):
+        """Verifica que anexar lookups por indice equivale ao merge left por id."""
+        df = self._make_synthetic_ledger()
+        dias_lookup = features._build_days_since_last_lookup(df)
+        var_lookup = features._build_log1p_var_median_3m_lookup(df)
+        mask = df["data_lancto"] >= pd.Timestamp("2024-06-01")
+
+        old = df.loc[mask].reset_index(drop=True)
+        old = old.merge(dias_lookup, on="id", how="left")
+        old = old.merge(var_lookup, on="id", how="left")
+
+        new = df.loc[mask]
+        new = features._attach_lookup(new, dias_lookup, ["dias_ultimo", "e_primeiro"])
+        new = features._attach_lookup(new, var_lookup, ["log1p_var_median_3m"])
+        new = new.reset_index(drop=True)
+
+        self.assertEqual(list(new.columns), list(old.columns))
+        self.assertEqual(new["id"].tolist(), old["id"].tolist())
+        pd.testing.assert_series_equal(new["dias_ultimo"].astype("Int64"), old["dias_ultimo"].astype("Int64"))
+        pd.testing.assert_series_equal(new["e_primeiro"].astype("Int64"), old["e_primeiro"].astype("Int64"))
+        np.testing.assert_array_equal(
+            new["log1p_var_median_3m"].to_numpy(dtype=np.float64),
+            old["log1p_var_median_3m"].to_numpy(dtype=np.float64),
+        )
+
+    @staticmethod
+    def _old_split(train_df: pd.DataFrame, ratio: float, random_state: int) -> tuple[pd.DataFrame, pd.DataFrame]:
+        """Split anterior (groupby + sample + iloc + concat) copiado como referencia."""
+        train_df = train_df.copy()
+        train_df["no_conta_1d"] = train_df["no_conta_5d"].astype(str).str[0]
+        train_parts: list[pd.DataFrame] = []
+        test_parts: list[pd.DataFrame] = []
+        grouped = train_df.groupby("no_conta_1d", sort=True)
+        for _no_conta_1d, grp in grouped:
+            grp = grp.sample(frac=1.0, random_state=random_state).reset_index(drop=True)
+            grp_n = len(grp)
+            grp_test_size = int(grp_n * ratio)
+            if grp_test_size <= 0 and grp_n > 1:
+                grp_test_size = 1
+            if grp_test_size >= grp_n and grp_n > 1:
+                grp_test_size = grp_n - 1
+            if grp_test_size > 0:
+                grp_train = grp.iloc[:-grp_test_size].copy()
+                grp_test = grp.iloc[-grp_test_size:].copy()
+            else:
+                grp_train = grp.copy()
+                grp_test = grp.iloc[0:0].copy()
+            train_parts.append(grp_train)
+            test_parts.append(grp_test)
+        train_split_df = pd.concat(train_parts, axis=0, ignore_index=True)
+        test_split_df = pd.concat(test_parts, axis=0, ignore_index=True)
+        train_split_df = train_split_df.drop(columns=["no_conta_1d"], errors="ignore")
+        test_split_df = test_split_df.drop(columns=["no_conta_1d"], errors="ignore")
+        return train_split_df, test_split_df
+
+    def test_stratified_split_matches_old_implementation(self):
+        """Verifica que o split por posicoes produz exatamente as mesmas linhas e ordem."""
+        df = self._make_synthetic_ledger().reset_index(drop=True)
+        for ratio in (0.2, 0.5, 0.0):
+            old_train, old_test = self._old_split(df, ratio, 67)
+            no_conta_1d = df["no_conta_5d"].astype(str).str[0]
+            train_pos, test_pos, summary = features._stratified_split_positions(no_conta_1d, ratio, 67)
+            new_train = df.iloc[train_pos].reset_index(drop=True)
+            new_test = df.iloc[test_pos].reset_index(drop=True)
+            pd.testing.assert_frame_equal(new_train, old_train)
+            pd.testing.assert_frame_equal(new_test, old_test)
+            self.assertEqual(len(train_pos) + len(test_pos), len(df))
+            self.assertEqual(sorted(k for k, _, _, _ in summary), ["1", "2", "3", "4"])
+
+    @staticmethod
+    def _old_iqr_rows(df: pd.DataFrame, multiplier: float) -> tuple[list[dict], list[dict]]:
+        """Implementacao anterior de _save_iqr_dictionary (lambda quantile + iterrows) copiada."""
+        ref = df[["no_conta", "no_conta_5d", "area_depto", "mont_mi_w"]].copy()
+        ref["no_conta_5d"] = ref["no_conta_5d"].astype(str)
+        ref["no_conta_1d"] = ref["no_conta"].astype(str).str[0]
+        ref["area_depto"] = ref["area_depto"].astype(str)
+        ref["mont_mi_w"] = pd.to_numeric(ref["mont_mi_w"], errors="coerce")
+        ref = ref.dropna(subset=["mont_mi_w"])
+        ref["sign"] = ref["mont_mi_w"].apply(lambda x: "positive" if x >= 0 else "negative")
+
+        grouped = ref.groupby(["no_conta_5d", "area_depto", "sign"], dropna=False, observed=False)["mont_mi_w"]
+        stats_df = grouped.agg(
+            q1=lambda s: s.quantile(0.25),
+            q3=lambda s: s.quantile(0.75),
+            avg="mean",
+            median="median",
+        ).reset_index()
+        stats_df["iqr"] = stats_df["q3"] - stats_df["q1"]
+        stats_df["lower_bound"] = stats_df["q1"] - (float(multiplier) * stats_df["iqr"])
+        stats_df["upper_bound"] = stats_df["q3"] + (float(multiplier) * stats_df["iqr"])
+
+        grouped_1d = ref.groupby(["no_conta_1d", "sign"], dropna=False, observed=False)["mont_mi_w"]
+        stats_1d_df = grouped_1d.agg(
+            q1=lambda s: s.quantile(0.25),
+            q3=lambda s: s.quantile(0.75),
+            avg="mean",
+            median="median",
+        ).reset_index()
+        stats_1d_df["iqr"] = stats_1d_df["q3"] - stats_1d_df["q1"]
+        stats_1d_df["lower_bound"] = stats_1d_df["q1"] - (float(multiplier) * stats_1d_df["iqr"])
+        stats_1d_df["upper_bound"] = stats_1d_df["q3"] + (float(multiplier) * stats_1d_df["iqr"])
+
+        rows = [
+            {
+                "no_conta_5d": row["no_conta_5d"],
+                "area_depto": row["area_depto"],
+                "sign": row["sign"],
+                "iqr": float(row["iqr"]),
+                "lower_bound": float(row["lower_bound"]),
+                "upper_bound": float(row["upper_bound"]),
+                "avg": float(row["avg"]),
+                "median": float(row["median"]),
+            }
+            for _, row in stats_df.iterrows()
+        ]
+        rows_1d = [
+            {
+                "no_conta_1d": row["no_conta_1d"],
+                "sign": row["sign"],
+                "iqr": float(row["iqr"]),
+                "lower_bound": float(row["lower_bound"]),
+                "upper_bound": float(row["upper_bound"]),
+                "avg": float(row["avg"]),
+                "median": float(row["median"]),
+            }
+            for _, row in stats_1d_df.iterrows()
+        ]
+        return rows, rows_1d
+
+    def test_save_iqr_dictionary_matches_old_implementation(self):
+        """Verifica linhas e valores identicos ao dict_iqr anterior; novas chaves n, q1, q3."""
+        df = self._make_synthetic_ledger()
+        df = features._add_winsorized_column(df, column="mont_mi")
+        df = df.dropna(subset=["mont_mi_w"]).reset_index(drop=True)
+        df["no_conta"] = df["no_conta_5d"].astype(str) + "00001"
+        old_rows, old_rows_1d = self._old_iqr_rows(df, 3.0)
+
+        with patch("features.open", mock_open()), patch("features.json.dump") as dump_mock:
+            features._save_iqr_dictionary(Path("dummy.json"), df, 3.0)
+        payload = dump_mock.call_args[0][0]
+        self.assertFalse(dump_mock.call_args.kwargs["allow_nan"])
+
+        def _key(row: dict, cols: list[str]) -> tuple:
+            return tuple(row[c] for c in cols)
+
+        for new_rows, old, cols in (
+            (payload["rows"], old_rows, ["no_conta_5d", "area_depto", "sign"]),
+            (payload["rows_no_conta_1d"], old_rows_1d, ["no_conta_1d", "sign"]),
+        ):
+            self.assertEqual(len(new_rows), len(old))
+            old_by_key = {_key(r, cols): r for r in old}
+            self.assertEqual(sorted(_key(r, cols) for r in new_rows), sorted(old_by_key))
+            for row in new_rows:
+                ref = old_by_key[_key(row, cols)]
+                for field in ("iqr", "lower_bound", "upper_bound", "avg", "median"):
+                    self.assertEqual(row[field], ref[field], msg=f"{cols} {field}")
+                    self.assertIsInstance(row[field], float)
+                self.assertIsInstance(row["n"], int)
+                self.assertGreaterEqual(row["n"], 1)
+                self.assertEqual(row["iqr"], row["q3"] - row["q1"])
+        # n por linha soma o total de linhas validas
+        self.assertEqual(sum(r["n"] for r in payload["rows"]), len(df))
+        self.assertEqual(sum(r["n"] for r in payload["rows_no_conta_1d"]), len(df))
+
+    def test_save_iqr_dictionary_na_key_is_json_null(self):
+        """Verifica que no_conta_5d ausente gera chave null (nao 'nan') e nao exige no_conta."""
+        df = pd.DataFrame(
+            {
+                "no_conta_5d": pd.array(["12345", "12345", None, None], dtype="string"),
+                "area_depto": ["A", "A", "B", "B"],
+                "mont_mi_w": [10.0, 20.0, -10.0, -20.0],
+            }
+        )
+        with patch("features.open", mock_open()), patch("features.json.dump") as dump_mock:
+            features._save_iqr_dictionary(Path("dummy.json"), df, 3.0)
+        payload = dump_mock.call_args[0][0]
+        keys_5d = {r["no_conta_5d"] for r in payload["rows"]}
+        keys_1d = {r["no_conta_1d"] for r in payload["rows_no_conta_1d"]}
+        self.assertEqual(keys_5d, {"12345", None})
+        self.assertEqual(keys_1d, {"1", None})
+        json.dumps(payload, allow_nan=False)
+
+    def test_main_score_only_runs_only_build_score(self):
+        """Verifica que main(score_only=True) nao chama build_train e nao recalcula ruler/dict_iqr."""
+        from unittest.mock import MagicMock as MM
+        fake_df = self._make_train_df()
+        fake_dias = pd.DataFrame({"id": fake_df["id"], "dias_ultimo": [None] * len(fake_df), "e_primeiro": [1] * len(fake_df)})
+        fake_var = pd.DataFrame({"id": fake_df["id"], "log1p_var_median_3m": [0.0] * len(fake_df)})
+        with (
+            patch("features.get_general_logger", return_value=MM()),
+            patch("features.log_execution_event") as log_mock,
+            patch("features.load_data", return_value=fake_df),
+            patch("features._build_days_since_last_lookup", return_value=fake_dias),
+            patch("features._build_log1p_var_median_3m_lookup", return_value=fake_var),
+            patch("features.build_train") as build_train_mock,
+            patch("features.build_score", return_value=Path("score.parquet")) as build_score_mock,
+            patch("features._save_iqr_dictionary") as iqr_mock,
+            patch("features._save_standardization_ruler") as ruler_mock,
+            patch("features._count_parquet_rows", return_value=1),
+            patch("features.RULER_PATH") as ruler_path,
+        ):
+            ruler_path.exists.return_value = True
+            features.main(score_only=True)
+        build_train_mock.assert_not_called()
+        build_score_mock.assert_called_once()
+        iqr_mock.assert_not_called()
+        ruler_mock.assert_not_called()
+        steps = [c.kwargs["process_step"] for c in log_mock.call_args_list]
+        self.assertEqual(len(steps), 4)
+        self.assertTrue(steps[-1].startswith("4/4 - gerar score (score-only)"))
+
+    def test_main_score_only_raises_when_ruler_missing(self):
+        """Verifica erro claro no modo score-only sem ruler.json."""
+        from unittest.mock import MagicMock as MM
+        with (
+            patch("features.get_general_logger", return_value=MM()),
+            patch("features.load_data") as load_mock,
+            patch("features.RULER_PATH") as ruler_path,
+        ):
+            ruler_path.exists.return_value = False
+            with self.assertRaises(FileNotFoundError):
+                features.main(score_only=True)
+        load_mock.assert_not_called()
 
     def _make_train_df(self):
         """Cria um DataFrame de treino minimo compativel com build_train."""
@@ -272,14 +589,8 @@ class TestFeatures(unittest.TestCase):
             patch("features._build_log1p_var_median_3m_lookup", return_value=fake_var),
             patch("features.build_train", return_value=Path("train.parquet")),
             patch("features.build_score", return_value=Path("score.parquet")),
-            patch("features.PANEL_TRAIN_PATH") as ptp,
-            patch("features.PANEL_TEST_PATH") as ptest,
-            patch("features.PANEL_SCORE_PATH") as psp,
-            patch("features.pd.read_parquet", return_value=pd.DataFrame({"id": [1]})),
+            patch("features._count_parquet_rows", return_value=1),
         ):
-            ptp.exists.return_value = True
-            ptest.exists.return_value = True
-            psp.exists.return_value = True
             features.main()
 
 

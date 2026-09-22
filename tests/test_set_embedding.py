@@ -327,10 +327,26 @@ class TestEmbeddingCliFlows(unittest.TestCase):
 			bad = tmp / "audit" / "embedding_decisions.json"
 			good.write_text("{}", encoding="utf-8")
 			bad.write_text("{}", encoding="utf-8")
-			with patch.object(embs, "PROJ_DIR", tmp):
+			(tmp / "embedding_size_analysis_x.json").write_text("{}", encoding="utf-8")
+			with patch.object(embs, "ANALYSIS_DIR", tmp):
 				res = embs._collect_decision_candidates()
-		self.assertIn(good, res)
+		self.assertEqual(res, [good])
 		self.assertNotIn(bad, res)
+
+	def test_analysis_dir_is_paths_analyze_dir(self):
+		"""Verifica que o modo interativo procura em output/analyze (paths.ANALYZE_DIR)."""
+		import paths
+
+		self.assertEqual(embs.ANALYSIS_DIR, paths.ANALYZE_DIR)
+		self.assertEqual(embs.ANALYSIS_DIR.name, "analyze")
+		self.assertEqual(embs.ANALYSIS_DIR.parent.name, "output")
+
+	def test_update_config_value_accepts_float_current_value(self):
+		"""Verifica que valor atual float (10.0 / 1e1) e substituido por inteiro preservando comentario."""
+		out = embs._update_config_value("IK_EMBEDDING_DIM = 10.0  # c\n", embs.CONFIG_KEY, 15)
+		self.assertEqual(out, "IK_EMBEDDING_DIM = 15  # c\n")
+		out = embs._update_config_value("IK_EMBEDDING_DIM = 1e1\n", embs.CONFIG_KEY, 12)
+		self.assertEqual(out, "IK_EMBEDDING_DIM = 12\n")
 
 	def test_run_interactive_returns_1_when_analysis_missing(self):
 		with tempfile.TemporaryDirectory() as tmpdir:
