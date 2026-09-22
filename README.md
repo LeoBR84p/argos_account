@@ -157,7 +157,26 @@ Set-ExecutionPolicy -ExecutionPolicy RemoteSigned -Scope CurrentUser
         - python src/models/_autoencoder.py --score-only
         - python src/models/_tcnautoencoder.py --score-only
 
-16) Extra
+16) Execucao paralela / orquestrada (src/run_pipeline.py)
+
+    > Roda os scripts em processos separados, cada um gerando seus artefatos e outputs como hoje.
+      Default para a maquina alvo (4 nucleos / 8 threads / 16 GB): 2 processos x 2 threads
+      (CONTABIL_N_JOBS, OMP/OPENBLAS/MKL_NUM_THREADS e LOKY_MAX_CPU_COUNT sao definidos por processo).
+      Logs individuais em log/run/<timestamp>/<script>.log e resumo em summary.json.
+
+        - python src/run_pipeline.py plan                                  (mostra o plano)
+        - python src/run_pipeline.py models                                (15 modelos, 2x2)
+        - python src/run_pipeline.py models --score-only                   (so inferencia)
+        - python src/run_pipeline.py models --models lof,knn --workers 1 --threads-per-worker 4
+        - python src/run_pipeline.py full                                  (ingestion -> ... -> outcome_reader)
+        - python src/run_pipeline.py full --from models --to analyze_contamination
+        - python src/run_pipeline.py full --decisions-embedding <json> --decisions-contamination <json>
+
+    > As etapas set_embedding e set_contamination exigem decisao humana: sem --decisions-* o modo full
+      para antes delas com instrucoes. Modelos que precisam dos dicionarios IK (isoforest, eif, knn, lof)
+      falham cedo se dict_account_ik.json/dict_unit_ik.json nao existirem.
+
+17) Extra
 
     > Executar testes
         - python -m pytesst --cov=src --cov-branch
