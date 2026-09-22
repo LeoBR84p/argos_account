@@ -7,7 +7,7 @@
 - **Arquivo:** src/models/_lof.py
 - **Tipo:** Detector de anomalia por densidade local relativa (LOF)
 - **Posicao no ensemble:** votante 4 de 15 elegiveis (catálogo com 16 modelos; Benford padrão e check estrutural)
-- **Execução típica:** 35 min - calculado pelo log/pipeline_log.jsonl da ultima execução completa (inicio da etapa 1/9 ate fim da etapa 9/9) - AMD Ryzen 5 5600U (6 nucleos e 12 threads), 16 GB de memoria RAM DDR4 de 3200 MHz, placa de video integrada AMD Radeon Graphics e SSD de 238 GB, rodando sistema operacional de 64 bits
+- **Execução típica:** 35 min - calculado pelo log/pipeline_log.jsonl da ultima execução completa (inicio da etapa 1/9 ate fim da etapa 9/9), medido ainda com algorithm=ball_tree (antes da migracao para brute e do lookup vetorizado de embeddings; nao remedido) - AMD Ryzen 5 5400U (4 nucleos e 8 threads), 16 GB de memoria RAM DDR4 de 3200 MHz, placa de video integrada AMD Radeon Graphics e SSD de 238 GB, rodando sistema operacional de 64 bits
 
 ## 2. Objetivo
 
@@ -57,22 +57,24 @@ Se $LOF\_k(p)\gg 1$, o ponto e localmente anomalo. No projeto, esse conceito e c
 ## 5. Premissas adotadas
 
 1. Estrutura de vizinhanca local e informativa para anomalia no painel.
-2. Valor inicial de contamination e 0,25%.
+2. Valor inicial de contamination e 0,25% (0.0025); o valor vigente em config.py (0.0352) resulta da calibração por elbow (secao 9.1.1).
 3. Robusteza em log1p_var_median_3m melhora estabilidade local de distância.
+4. painel_train e painel_test entram juntos no fit (painel_test nao e hold-out).
 
 ## 6. Parâmetros configurados
 
 | Parametro | Valor | Localizacao em config.py | Justificativa |
 | --- | --- | --- | --- |
 | n_neighbors | 20 | LOF_N_NEIGHBORS | Escala local de densidade |
-| contamination | 0.0025 | LOF_CONTAMINATION | Calibração inicial de offset |
-| novelty | True | LOF_NOVELTY | Inferencia em painel_score |
+| contamination | 0.0352 | LOF_CONTAMINATION | Calibrado por elbow (valor inicial 0.0025) |
+| novelty | True | LOF_NOVELTY | Inferencia em painel_score; False faz o fit falhar com ValueError |
 | metric/p | minkowski / 2 | LOF_METRIC, LOF_P | Distância euclidiana |
-| algorithm | 2 (ball_tree) | LOF_ALGORITHM | Busca eficiente de vizinhos |
-| n_jobs | -1 | LOF_N_JOBS | Paralelismo |
-| leaf_size | 50 | LOF_LEAF_SIZE | Ajuste do ball_tree |
+| algorithm | 3 (brute) | LOF_ALGORITHM | Exato; ArgKmin do sklearn em lotes (d=27 > 15); codigo fora de {1,2,3} gera ValueError |
+| n_jobs | N_JOBS (CONTABIL_N_JOBS, padrao 4) | LOF_N_JOBS | Limite de threads OpenMP/BLAS via threadpoolctl no fit e no score |
+| leaf_size | 50 | LOF_LEAF_SIZE | So passado ao sklearn com algorithm auto/ball_tree; ignorado com brute |
 | training_rows_cap | 1000000 | LOF_TRAINING_ROWS_CAP | Controle de custo |
-| score_batch_size | 250000 | LOF_SCORE_BATCH_SIZE | Controle de memoria |
+| score_batch_size | 250000 | LOF_SCORE_BATCH_SIZE | Controle de memoria (matriz do score montada uma vez e fatiada) |
+| random_state | 67 | LOF_RANDOM_STATE (= RANDOM_SEED) | Reprodutibilidade do downsample |
 
 ## 7. Dados de entrada
 
@@ -146,8 +148,17 @@ As secoes 8.1+ deste arquivo registram os deltas as-is do modelo sobre esse cont
 5. Treina LOF.
 6. Aplica score em lotes no painel_score.
 7. Registra drift stats e threshold_degree.
-8. Enriquece com referências e filtra atipicos.
+8. Filtra atipicos e enriquece com referências (dict_iqr; fallback final = media/mediana globais do treino, na mesma coluna usada para mont_mi/sign).
 9. Persiste modelo/meta/saídas.
+
+### 9.1.2 Modo score-only
+
+- Execução: `python src/models/_lof.py --score-only` (sem a flag, `main()` executa treino + score como antes).
+- Le SOMENTE painel_score, model_artifacts/lof.joblib, lof_meta.json, dict_iqr.json e os dicionarios IK; nao le painel_train/painel_test e nao recalcula threshold nem scaler.
+- Exige artefato treinado com `score_only_schema_version >= 1` (payload e meta com `threshold_degree = -offset_`, `global_avg`, `global_median`, `reference_base_column`, `training_rows_fit`); artefato antigo gera `RuntimeError` pedindo retreino. Divergencia de `feature_names`, `embedding_sizes` ou `scalar_features` entre artefato e painel/dicionarios gera `ValueError`.
+- Nao altera nada em model_artifacts/; grava apenas output/lof.csv, output/lof.parquet, pipeline_log.jsonl (etapas `score-only k/6 - ...`) e drift_monitor.jsonl (`stage = "score_only"`).
+- Prints finais: CSV/Parquet salvos, total de atipicos e `Modo: score-only (artefato: ...; treinado em <created_at>)`.
+- Valores nao finitos em threshold/estatisticas globais/scaling fazem o treino falhar antes de persistir (meta gravado com `allow_nan=False`).
 
 ### 9.1.1 Fluxo de calibração de contamination na rodada
 
@@ -205,7 +216,7 @@ Notas operacionais:
 
 | Arquivo de teste | Número de testes | O que cobre |
 | --- | --- | --- |
-| tests/test_lof.py | 8 | normalização, embeddings, scaler robusto, algoritmo, downsample e estatísticas |
+| tests/test_lof.py | 31 | normalização (escalar e vetorizada), embeddings (lookup vetorizado vs implementacao anterior), scaler robusto, algoritmo, downsample (identico a implementacao anterior), score em lotes, CSV BRL, persistencia (chaves score-only, rejeicao de valores nao finitos), score_pipeline e despacho de main |
 
 ### 11.1 Como monitorar o desempenho do modelo
 

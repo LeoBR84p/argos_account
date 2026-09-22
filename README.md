@@ -22,7 +22,7 @@ Set-ExecutionPolicy -ExecutionPolicy RemoteSigned -Scope CurrentUser
         - python src/analyze_embedding.py
 
     > observar recomendação no output IK_EMBEDDING_DIM
-    > alterar arquivo em src/analyze/embedding_decisions_template_DATA_HORA.json
+    > alterar arquivo em output/analyze/embedding_decisions_template_DATA_HORA.json
 
         - analyst: seu LOGIN
         - decision_data: data
@@ -73,9 +73,9 @@ Set-ExecutionPolicy -ExecutionPolicy RemoteSigned -Scope CurrentUser
 
         - python src/analyze_contamination.py
 
-    > Verificar src/analyze/contamination_elbow_report_DATA_HORA.html
+    > Verificar output/analyze/contamination_elbow_report_DATA_HORA.html
     Sugestão de usar a mediana dos valores de contamination, excluindo modelos que não convergiram (pode ocorrer com KDE e KNN pode ficar near cap)
-    > Preencher src/analyze/contamination_decisions_template_DATA_HORA.json
+    > Preencher output/analyze/contamination_decisions_template_DATA_HORA.json
         - analyst: seu LOGIN
         - decision_date: data
         - justification: medianda dos valores de contamination
@@ -126,7 +126,57 @@ Set-ExecutionPolicy -ExecutionPolicy RemoteSigned -Scope CurrentUser
 
         - python src/proxy.py --run "python src/analyze_ia.py"
 
-15) Extra
+15) Rodar apenas o score (inferencia) com artefatos de um treino anterior
+
+    > Todos os modelos dos passos 8, 9 e 11 aceitam a flag --score-only. Nesse modo o script
+      nao le painel_train/painel_test, nao treina e nao altera nada em model_artifacts/:
+      carrega <modelo>.joblib|.pt + <modelo>_meta.json (e os dicionarios de embedding/dict_iqr),
+      pontua apenas painel_score e grava output/<modelo>.csv|.parquet e os logs.
+    > Pre-requisito: o artefato precisa ter sido gerado por um treino com a versao atual do codigo
+      (meta.json com score_only_schema_version >= 1, global_avg/global_median e threshold). Artefato
+      antigo gera erro pedindo retreino. Rode um treino completo uma vez antes de usar o modo.
+    > O painel_score deve ter sido gerado com o mesmo ruler.json/dict_iqr.json e os mesmos
+      dicionarios IK do treino (nao reexecute features.py/train_embedding_ik.py entre o treino e o score).
+    > IQR nao possui treino neste modulo (usa dict_iqr.json); a flag e aceita por paridade.
+    > Autoencoder/TCN: o background do SHAP e persistido no .pt; se ausente (artefato antigo) e
+      painel_train existir, e reconstruido; caso contrario o SHAP e pulado com aviso.
+
+        - python src/models/_iqr.py --score-only
+        - python src/models/_mcd.py --score-only
+        - python src/models/_copod.py --score-only
+        - python src/models/_gmm.py --score-only
+        - python src/models/_ecod.py --score-only
+        - python src/models/_isoforest.py --score-only
+        - python src/models/_hbos.py --score-only
+        - python src/models/_benfordregression.py --score-only
+        - python src/models/_kdeadaptive.py --score-only
+        - python src/models/_knn.py --score-only
+        - python src/models/_eif.py --score-only
+        - python src/models/_lof.py --score-only
+        - python src/models/_fastabod.py --score-only
+        - python src/models/_autoencoder.py --score-only
+        - python src/models/_tcnautoencoder.py --score-only
+
+16) Execucao paralela / orquestrada (src/run_pipeline.py)
+
+    > Roda os scripts em processos separados, cada um gerando seus artefatos e outputs como hoje.
+      Default para a maquina alvo (4 nucleos / 8 threads / 16 GB): 2 processos x 2 threads
+      (CONTABIL_N_JOBS, OMP/OPENBLAS/MKL_NUM_THREADS e LOKY_MAX_CPU_COUNT sao definidos por processo).
+      Logs individuais em log/run/<timestamp>/<script>.log e resumo em summary.json.
+
+        - python src/run_pipeline.py plan                                  (mostra o plano)
+        - python src/run_pipeline.py models                                (15 modelos, 2x2)
+        - python src/run_pipeline.py models --score-only                   (so inferencia)
+        - python src/run_pipeline.py models --models lof,knn --workers 1 --threads-per-worker 4
+        - python src/run_pipeline.py full                                  (ingestion -> ... -> outcome_reader)
+        - python src/run_pipeline.py full --from models --to analyze_contamination
+        - python src/run_pipeline.py full --decisions-embedding <json> --decisions-contamination <json>
+
+    > As etapas set_embedding e set_contamination exigem decisao humana: sem --decisions-* o modo full
+      para antes delas com instrucoes. Modelos que precisam dos dicionarios IK (isoforest, eif, knn, lof)
+      falham cedo se dict_account_ik.json/dict_unit_ik.json nao existirem.
+
+17) Extra
 
     > Executar testes
-        - python -m pytesst --cov=src --cov-branch
+        - python -m pytest --cov=src --cov-branch

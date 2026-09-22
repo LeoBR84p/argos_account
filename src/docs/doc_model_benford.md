@@ -7,7 +7,7 @@
 - **Arquivo:** src/models/_benford.py
 - **Tipo:** Análise estatística de conformidade com Lei de Benford (nao votante do ensemble)
 - **Posicao no ensemble:** nao elegivel a pontuacao (check estrutural de Benford padrão; catálogo=16 modelos, elegiveis=15)
-- **Execução típica:** 2 min - calculado pelo log/pipeline_log.jsonl da ultima execução completa (inicio da etapa 1/6 ate fim da etapa 6/6) - AMD Ryzen 5 5600U (6 nucleos e 12 threads), 16 GB de memoria RAM DDR4 de 3200 MHz, placa de video integrada AMD Radeon Graphics e SSD de 238 GB, rodando sistema operacional de 64 bits
+- **Execução típica:** 2 min - calculado pelo log/pipeline_log.jsonl da ultima execução completa (inicio da etapa 1/6 ate fim da etapa 6/6) - AMD Ryzen 3 5400U (4 nucleos e 8 threads), 16 GB de memoria RAM DDR4 de 3200 MHz, placa de video integrada AMD Radeon Graphics e SSD de 238 GB, rodando sistema operacional de 64 bits (tempo medido ANTES das otimizacoes de 2026-09-22; recalcular apos nova execucao)
 
 ## 2. Objetivo
 

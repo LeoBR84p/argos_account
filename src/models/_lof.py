@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from contextlib import nullcontext
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -18,6 +19,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 from sklearn.neighbors import LocalOutlierFactor
 from sklearn.preprocessing import RobustScaler
+from threadpoolctl import threadpool_limits
 from tqdm import tqdm
 
 from config import (
@@ -45,7 +47,7 @@ from paths import (
 	LOF_MODEL_PATH,
 	LOF_OUTPUT_CSV_PATH,
 	LOF_OUTPUT_PARQUET_PATH,
-	MODELS_DIR,
+	MODEL_ARTIFACTS_DIR,
 	OUTPUT_DIR,
 	PANEL_SCORE_PATH,
 	PANEL_TEST_PATH,
@@ -98,14 +100,20 @@ LOAD_COLUMNS = sorted(
 			"log1p_var_median_3m",
 			"mont_mi_w",
 			"mont_mi_wz",
-			"sign",
-			"no_conta_1d",
 		]
 	)
 )
+_BRL_TRANSLATION = str.maketrans({",": ".", ".": ","})
 
 
-def main() -> None:
+def main(score_only: bool = False) -> None:
+	if score_only:
+		score_pipeline()
+	else:
+		train_pipeline()
+
+
+def train_pipeline() -> None:
 	logger = get_general_logger(__file__)
 	drift_logger = get_drift_logger()
 	total_steps = 9
@@ -153,6 +161,7 @@ def main() -> None:
 		score_df = _prepare_reference_keys(score_df)
 		training_meta = _collect_training_metadata(train_full)
 		train_fit_df = _downsample_training_frame(train_full)
+		training_meta["training_rows_fit"] = int(len(train_fit_df))
 		del train_df
 		del test_df
 		del train_full
@@ -225,6 +234,7 @@ def main() -> None:
 
 		step_start = datetime.now()
 		dict_pair_df, dict_1d_df = _load_iqr_dictionary(DICT_IQR_PATH)
+		result_df = result_df.loc[result_df["atipico"] == 1].copy()
 		result_df = _enrich_with_reference_stats(
 			result_df,
 			dict_pair_df,
@@ -232,7 +242,7 @@ def main() -> None:
 			training_meta["global_avg"],
 			training_meta["global_median"],
 		)
-		result_df = result_df.loc[result_df["atipico"] == 1, OUTPUT_COLUMNS].copy()
+		result_df = result_df.loc[:, OUTPUT_COLUMNS].copy()
 		_log_step(8, "enriquecer referencias e filtrar", step_start, f"saida_parquet={len(result_df)}")
 		pbar.set_postfix_str(f"saida={len(result_df):,}")
 		pbar.update(1)
@@ -250,6 +260,107 @@ def main() -> None:
 	print(f"Total de registros atipicos: {len(result_df):,}")
 
 
+def score_pipeline() -> None:
+	"""Pontua apenas painel_score com o artefato treinado; nao grava nada em model_artifacts/."""
+	logger = get_general_logger(__file__)
+	drift_logger = get_drift_logger()
+	total_steps = 6
+
+	def _log_step(step_idx: int, step_name: str, step_start: datetime, result: str) -> None:
+		log_execution_event(
+			logger,
+			executed_file=__file__,
+			process_step=f"score-only {step_idx}/{total_steps} - {step_name}",
+			start_time=step_start,
+			end_time=datetime.now(),
+			result=result,
+		)
+
+	with tqdm(total=total_steps, desc="Pipeline LOF (score-only)", unit="etapa") as pbar:
+		step_start = datetime.now()
+		payload, meta = _load_score_artifact()
+		model = payload["model"]
+		robust_scaler = payload["scaler"]
+		threshold_degree = float(payload["threshold_degree"])
+		_log_step(1, "carregar artefato", step_start, f"modelo={MODEL_PATH}; treinado_em={meta.get('created_at')}; threshold_degree={threshold_degree:.6f}")
+		pbar.update(1)
+
+		step_start = datetime.now()
+		score_df = _load_score_panel()
+		_validate_required_columns(score_df, "painel_score")
+		score_df = _prepare_reference_keys(score_df)
+		_log_step(2, "carregar e validar painel_score", step_start, f"score={len(score_df)}")
+		pbar.set_postfix_str(f"score={len(score_df):,}")
+		pbar.update(1)
+
+		step_start = datetime.now()
+		account_dict = _load_embedding_dictionary(DICT_ACCOUNT_IK_PATH, "no_conta_5d")
+		unit_dict = _load_embedding_dictionary(DICT_UNIT_IK_PATH, "area_depto")
+		_validate_score_artifact(payload, score_df, account_dict, unit_dict)
+		_log_step(3, "carregar dicionarios de embedding ik e validar artefato", step_start, f"features={len(payload['feature_names'])}")
+		pbar.update(1)
+
+		step_start = datetime.now()
+		result_df, threshold_degree = _predict_lof(model, score_df, account_dict, unit_dict, robust_scaler)
+		all_stats = _compute_degree_stats(result_df["atipico_degree"].to_numpy(dtype=np.float32, copy=False))
+		anomaly_stats = _compute_degree_stats(
+			result_df.loc[result_df["atipico"] == 1, "atipico_degree"].to_numpy(dtype=np.float32, copy=False)
+		)
+		log_drift_event(
+			drift_logger,
+			executed_file=__file__,
+			model_name="lof",
+			stage="score_only",
+			stats_all=all_stats,
+			stats_anomalies=anomaly_stats,
+			extra={
+				"threshold_degree": threshold_degree,
+				"contamination": float(LOF_CONTAMINATION),
+				"score_rows": int(len(result_df)),
+				"anomaly_rows": int((result_df["atipico"] == 1).sum()),
+				"model_created_at": meta.get("created_at"),
+			},
+		)
+		_log_step(
+			4,
+			"pontuar score",
+			step_start,
+			(
+				f"atipicos={int(result_df['atipico'].sum())}; "
+				f"threshold_degree={threshold_degree:.6f}; "
+				f"p50={all_stats['p50']:.6f}; p90={all_stats['p90']:.6f}; "
+				f"p95={all_stats['p95']:.6f}; p99={all_stats['p99']:.6f}; max={all_stats['max']:.6f}"
+			),
+		)
+		pbar.set_postfix_str(f"atipicos={int(result_df['atipico'].sum()):,}")
+		pbar.update(1)
+
+		step_start = datetime.now()
+		dict_pair_df, dict_1d_df = _load_iqr_dictionary(DICT_IQR_PATH)
+		result_df = result_df.loc[result_df["atipico"] == 1].copy()
+		result_df = _enrich_with_reference_stats(
+			result_df,
+			dict_pair_df,
+			dict_1d_df,
+			float(meta["global_avg"]),
+			float(meta["global_median"]),
+		)
+		result_df = result_df.loc[:, OUTPUT_COLUMNS].copy()
+		_log_step(5, "enriquecer referencias e filtrar", step_start, f"saida_parquet={len(result_df)}")
+		pbar.set_postfix_str(f"saida={len(result_df):,}")
+		pbar.update(1)
+
+		step_start = datetime.now()
+		_save_outputs(result_df)
+		_log_step(6, "persistir saidas", step_start, f"parquet_registros={len(result_df)}")
+		pbar.update(1)
+
+	print(f"CSV salvo: {OUTPUT_CSV_PATH}")
+	print(f"Parquet salvo: {OUTPUT_PARQUET_PATH}")
+	print(f"Total de registros atipicos: {len(result_df):,}")
+	print(f"Modo: score-only (artefato: {MODEL_PATH}; treinado em {meta.get('created_at')})")
+
+
 def _load_panels() -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
 	for path in [TRAIN_PATH, TEST_PATH, SCORE_PATH, DICT_IQR_PATH, DICT_ACCOUNT_IK_PATH, DICT_UNIT_IK_PATH]:
 		if not path.exists():
@@ -259,6 +370,71 @@ def _load_panels() -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
 	test_df = _read_panel(TEST_PATH)
 	score_df = _read_panel(SCORE_PATH)
 	return train_df, test_df, score_df
+
+
+def _check_score_only_inputs() -> None:
+	for path in [MODEL_PATH, MODEL_META_PATH, DICT_IQR_PATH, SCORE_PATH, DICT_ACCOUNT_IK_PATH, DICT_UNIT_IK_PATH]:
+		if not path.exists():
+			raise FileNotFoundError(f"Arquivo nao encontrado: {path}")
+
+
+def _load_score_panel() -> pd.DataFrame:
+	_check_score_only_inputs()
+	return _read_panel(SCORE_PATH)
+
+
+def _load_score_artifact() -> tuple[dict[str, Any], dict[str, Any]]:
+	_check_score_only_inputs()
+	with open(MODEL_META_PATH, "r", encoding="utf-8-sig") as fp:
+		meta = json.load(fp)
+
+	required_meta = ["global_avg", "global_median", "threshold_degree"]
+	if int(meta.get("score_only_schema_version", 0)) < 1 or any(key not in meta for key in required_meta):
+		raise RuntimeError(
+			f"Artefato {MODEL_META_PATH} sem suporte a score-only (score_only_schema_version ausente). "
+			"Reexecute o treino: python src/models/_lof.py"
+		)
+
+	payload = joblib.load(MODEL_PATH)
+	required_payload = ["model", "scaler", "feature_names", "scalar_features", "embedding_sizes", "threshold_degree"]
+	missing_payload = [key for key in required_payload if key not in payload]
+	if missing_payload:
+		raise RuntimeError(
+			f"Artefato {MODEL_PATH} sem chaves obrigatorias para score-only: {missing_payload}. "
+			"Reexecute o treino: python src/models/_lof.py"
+		)
+	return payload, meta
+
+
+def _validate_score_artifact(
+	payload: dict[str, Any],
+	score_df: pd.DataFrame,
+	account_dict: dict[str, Any],
+	unit_dict: dict[str, Any],
+) -> None:
+	if list(payload["scalar_features"]) != list(SCALAR_FEATURES):
+		raise ValueError(
+			f"scalar_features do artefato {list(payload['scalar_features'])} difere de SCALAR_FEATURES {SCALAR_FEATURES}. "
+			"Reexecute o treino: python src/models/_lof.py"
+		)
+	_, feature_names, embedding_sizes = _prepare_model_matrix(
+		score_df.head(1),
+		account_dict,
+		unit_dict,
+		robust_scaler=payload["scaler"],
+	)
+	if not np.isfinite(float(payload["threshold_degree"])):
+		raise ValueError(f"threshold_degree nao finito no artefato {MODEL_PATH}. Reexecute o treino: python src/models/_lof.py")
+	if list(payload["feature_names"]) != feature_names:
+		raise ValueError(
+			f"feature_names do artefato ({len(payload['feature_names'])}) difere das features do painel_score ({len(feature_names)}). "
+			"Reexecute o treino: python src/models/_lof.py"
+		)
+	if {k: int(v) for k, v in payload["embedding_sizes"].items()} != embedding_sizes:
+		raise ValueError(
+			f"embedding_sizes do artefato {payload['embedding_sizes']} difere dos dicionarios de embedding {embedding_sizes}. "
+			"Reexecute o treino: python src/models/_lof.py"
+		)
 
 
 def _read_panel(path: Path) -> pd.DataFrame:
@@ -276,6 +452,11 @@ def _validate_required_columns(df: pd.DataFrame, label: str) -> None:
 		"no_conta_5d",
 		"area_depto",
 		"data_lancto",
+		"tipo_doc_hot",
+		"sin_data",
+		"cos_data",
+		"dias_ultimo",
+		"e_primeiro",
 		"log1p_var_median_3m",
 	]
 	missing = [col for col in required if col not in df.columns]
@@ -284,6 +465,8 @@ def _validate_required_columns(df: pd.DataFrame, label: str) -> None:
 
 	if "mont_mi_z" not in df.columns and "mont_mi_wz" not in df.columns:
 		raise KeyError(f"Coluna obrigatoria ausente em {label}: esperado 'mont_mi_z' ou 'mont_mi_wz'")
+	if "mont_mi" not in df.columns and "mont_mi_w" not in df.columns:
+		raise KeyError(f"Coluna obrigatoria ausente em {label}: esperado 'mont_mi' ou 'mont_mi_w'")
 
 
 def _normalize_category(value: Any, fill_auto: bool) -> str:
@@ -295,12 +478,20 @@ def _normalize_category(value: Any, fill_auto: bool) -> str:
 	return text
 
 
+def _normalize_category_series(series: pd.Series, fill_auto: bool) -> pd.Series:
+	"""Versao vetorizada de _normalize_category (mesma semantica: NaN/vazio -> AUTO ou OOV)."""
+	fill_token = AUTO_TOKEN if fill_auto else OOV_TOKEN
+	text = series.astype("string").str.strip()
+	empty_mask = text.isna() | (text == "")
+	return text.mask(empty_mask, fill_token).astype(str)
+
+
 def _prepare_reference_keys(df: pd.DataFrame) -> pd.DataFrame:
 	df = df.copy()
 	df["no_conta_5d"] = df["no_conta_5d"].astype(str)
 	df["no_conta_1d"] = df["no_conta_5d"].str[0]
-	df["area_depto"] = df["area_depto"].map(lambda x: _normalize_category(x, fill_auto=True))
-	base_col = "mont_mi" if "mont_mi" in df.columns else "mont_mi_w"
+	df["area_depto"] = _normalize_category_series(df["area_depto"], fill_auto=True)
+	base_col = _reference_base_column(df)
 	if base_col not in df.columns:
 		raise KeyError("Coluna obrigatoria ausente para inferencia de sinal: mont_mi ou mont_mi_w")
 	df["mont_mi"] = pd.to_numeric(df[base_col], errors="coerce")
@@ -308,16 +499,23 @@ def _prepare_reference_keys(df: pd.DataFrame) -> pd.DataFrame:
 	return df
 
 
+def _reference_base_column(df: pd.DataFrame) -> str:
+	"""Coluna base de mont_mi/sign e das estatisticas globais: mont_mi se existir, senao mont_mi_w."""
+	return "mont_mi" if "mont_mi" in df.columns else "mont_mi_w"
+
+
 def _collect_training_metadata(train_full: pd.DataFrame) -> dict[str, Any]:
 	train_start = pd.to_datetime(train_full["data_lancto"], errors="coerce").min()
 	train_end = pd.to_datetime(train_full["data_lancto"], errors="coerce").max()
 	global_avg, global_median = _build_global_reference_stats(train_full)
+	reference_base_column = _reference_base_column(train_full)
 	return {
 		"training_rows_total": int(len(train_full)),
 		"training_period_start": None if pd.isna(train_start) else train_start.strftime("%Y-%m-%d"),
 		"training_period_end": None if pd.isna(train_end) else train_end.strftime("%Y-%m-%d"),
 		"global_avg": global_avg,
 		"global_median": global_median,
+		"reference_base_column": reference_base_column,
 	}
 
 
@@ -325,17 +523,17 @@ def _downsample_training_frame(train_full: pd.DataFrame) -> pd.DataFrame:
 	if LOF_TRAINING_ROWS_CAP <= 0 or len(train_full) <= LOF_TRAINING_ROWS_CAP:
 		return train_full
 
-	work = train_full.copy()
-	work["data_lancto"] = pd.to_datetime(work["data_lancto"], errors="coerce")
-	work["period_ym"] = work["data_lancto"].dt.to_period("M").astype(str)
-	work["no_conta_1d"] = work["no_conta_5d"].astype(str).str[0]
-	work["stratum"] = work["period_ym"].fillna("unknown") + "|" + work["no_conta_1d"].fillna("?")
-
-	total_rows = len(work)
+	total_rows = len(train_full)
 	if total_rows == 0:
-		return work
+		return train_full
 
-	by_stratum = work.groupby("stratum", sort=False).size().reset_index(name="n")
+	# Estrato calculado como Series (sem copiar o painel): periodo YYYY-MM + no_conta_1d.
+	period_ym = pd.to_datetime(train_full["data_lancto"], errors="coerce").dt.to_period("M").astype(str)
+	no_conta_1d = train_full["no_conta_5d"].astype(str).str[0]
+	stratum = period_ym.fillna("unknown") + "|" + no_conta_1d.fillna("?")
+	stratum.name = "stratum"
+
+	by_stratum = train_full.groupby(stratum, sort=False).size().reset_index(name="n")
 	target = int(LOF_TRAINING_ROWS_CAP)
 	by_stratum["quota_float"] = by_stratum["n"] * (target / total_rows)
 	by_stratum["quota"] = np.floor(by_stratum["quota_float"]).astype(int)
@@ -363,21 +561,22 @@ def _downsample_training_frame(train_full: pd.DataFrame) -> pd.DataFrame:
 			by_stratum["quota"].to_numpy(dtype=np.int64, copy=False).tolist(),
 		)
 	)
+	# Mesma amostragem de grp.sample(n, random_state) por estrato, sem materializar sub-DataFrames.
 	parts: list[pd.DataFrame] = []
-	for stratum, grp in work.groupby("stratum", sort=False):
-		n_take = quota_map.get(str(stratum), 0)
+	for stratum_key, positions in train_full.groupby(stratum, sort=False).indices.items():
+		n_take = quota_map.get(str(stratum_key), 0)
 		if n_take <= 0:
 			continue
-		if n_take >= len(grp):
+		grp = train_full.iloc[positions]
+		if n_take >= len(positions):
 			parts.append(grp)
 		else:
 			parts.append(grp.sample(n=n_take, random_state=LOF_RANDOM_STATE))
 
-	sampled = pd.concat(parts, axis=0, ignore_index=False) if parts else work.iloc[0:0].copy()
+	sampled = pd.concat(parts, axis=0, ignore_index=False) if parts else train_full.iloc[0:0].copy()
 	if len(sampled) > target:
 		sampled = sampled.sample(n=target, random_state=LOF_RANDOM_STATE)
 	sampled = sampled.sort_index(kind="stable").reset_index(drop=True)
-	sampled = sampled.drop(columns=["period_ym", "stratum"], errors="ignore")
 
 	print(
 		"Treino muito grande para ajuste integral; "
@@ -393,36 +592,53 @@ def _to_float32_feature(series: pd.Series, fill_value: float) -> np.ndarray:
 	return values.astype(np.float32, copy=False)
 
 
-def _extract_embedding_matrix(
-	series: pd.Series,
-	category_to_vector: dict[str, list[float]],
-	embedding_dim: int,
-	fill_auto: bool,
-) -> np.ndarray:
+def _build_embedding_index(category_to_vector: dict[str, list[float]], embedding_dim: int) -> tuple[pd.Index, np.ndarray, int]:
+	"""Tokens (pd.Index), matriz (n_cat, dim) float32 e posicao do OOV, para lookup vetorizado."""
+	tokens = pd.Index([str(token) for token in category_to_vector.keys()], dtype=object)
+	if OOV_TOKEN not in category_to_vector:
+		raise KeyError(f"Token obrigatorio '{OOV_TOKEN}' ausente no dicionario de embedding.")
 	fallback_oov = np.asarray(category_to_vector[OOV_TOKEN], dtype=np.float32)
 	if fallback_oov.shape[0] != embedding_dim:
 		raise ValueError(
 			f"Dimensao de embedding invalida para token='{OOV_TOKEN}': esperado {embedding_dim}, recebido {fallback_oov.shape[0]}"
 		)
+	matrix = np.asarray([category_to_vector[token] for token in tokens], dtype=np.float32)
+	if matrix.ndim != 2 or matrix.shape[1] != embedding_dim:
+		raise ValueError(
+			f"Dimensao de embedding invalida em mapeamento vetorizado: esperado {embedding_dim}, recebido {matrix.shape[-1] if matrix.ndim == 2 else 'irregular'}"
+		)
+	return tokens, matrix, int(tokens.get_loc(OOV_TOKEN))
 
-	normalized = series.map(lambda raw: _normalize_category(raw, fill_auto=fill_auto)).astype(str)
-	mapped = normalized.map(category_to_vector)
-	values = mapped.to_numpy(dtype=object)
-	missing_mask = mapped.isna().to_numpy()
 
-	rows = np.empty((len(series), embedding_dim), dtype=np.float32)
-	rows[missing_mask] = fallback_oov
+def _embedding_lookup(embedding: dict[str, Any]) -> tuple[pd.Index, np.ndarray, int]:
+	"""Recupera (tokens, matrix, oov_index) do dicionario carregado; constroi e cacheia se ausente."""
+	if "tokens" not in embedding or "matrix" not in embedding:
+		tokens, matrix, oov_index = _build_embedding_index(embedding["category_to_vector"], int(embedding["embedding_dim"]))
+		embedding["tokens"] = tokens
+		embedding["matrix"] = matrix
+		embedding["oov_index"] = oov_index
+	return embedding["tokens"], embedding["matrix"], int(embedding["oov_index"])
 
-	if (~missing_mask).any():
-		valid_vectors = values[~missing_mask]
-		stacked = np.vstack([np.asarray(v, dtype=np.float32) for v in valid_vectors.tolist()]).astype(np.float32, copy=False)
-		if stacked.shape[1] != embedding_dim:
-			raise ValueError(
-				f"Dimensao de embedding invalida em mapeamento vetorizado: esperado {embedding_dim}, recebido {stacked.shape[1]}"
-			)
-		rows[~missing_mask] = stacked
 
-	return rows
+def _extract_embedding_matrix(
+	series: pd.Series,
+	embedding: dict[str, Any],
+	fill_auto: bool,
+	normalize: bool = True,
+) -> np.ndarray:
+	"""Lookup vetorizado: tokens.get_indexer + fancy indexing; nao mapeado -> vetor OOV.
+
+	`normalize=False` assume que a serie ja passou por _normalize_category_series
+	(caso de area_depto apos _prepare_reference_keys) e evita normalizar duas vezes.
+	"""
+	tokens, matrix, oov_index = _embedding_lookup(embedding)
+	if normalize:
+		keys = _normalize_category_series(series, fill_auto=fill_auto)
+	else:
+		keys = series.astype(str)
+	positions = tokens.get_indexer(keys.to_numpy(dtype=object))
+	positions[positions < 0] = oov_index
+	return matrix[positions]
 
 
 def _prepare_model_matrix(
@@ -432,38 +648,27 @@ def _prepare_model_matrix(
 	robust_scaler: RobustScaler | None = None,
 ) -> tuple[np.ndarray, list[str], dict[str, int]]:
 	mont_z_col = "mont_mi_z" if "mont_mi_z" in df.columns else "mont_mi_wz"
-	base = np.column_stack(
-		[
-			_to_float32_feature(df[mont_z_col], fill_value=0.0),
-			_to_float32_feature(df["tipo_doc_hot"], fill_value=0.0),
-			_to_float32_feature(df["sin_data"], fill_value=0.0),
-			_to_float32_feature(df["cos_data"], fill_value=0.0),
-			_to_float32_feature(df["dias_ultimo"], fill_value=-1.0),
-			_to_float32_feature(df["e_primeiro"], fill_value=0.0),
-			_to_float32_feature(df["log1p_var_median_3m"], fill_value=0.0),
-		]
-	)
-	if robust_scaler is not None:
-		scale_idx = SCALAR_FEATURES.index(ROBUST_SCALE_FEATURE)
-		base[:, scale_idx] = robust_scaler.transform(base[:, [scale_idx]]).reshape(-1)
-
 	account_dim = int(account_dict["embedding_dim"])
 	unit_dim = int(unit_dict["embedding_dim"])
-	account_embeddings = _extract_embedding_matrix(
-		df["no_conta_5d"],
-		account_dict["category_to_vector"],
-		account_dim,
-		fill_auto=False,
-	)
-	unit_embeddings = _extract_embedding_matrix(
-		df["area_depto"],
-		unit_dict["category_to_vector"],
-		unit_dim,
-		fill_auto=True,
-	)
+	n_scalar = len(SCALAR_FEATURES)
 
-	matrix = np.concatenate([base, account_embeddings, unit_embeddings], axis=1).astype(np.float32, copy=False)
-	matrix = np.nan_to_num(matrix, nan=0.0, posinf=0.0, neginf=0.0)
+	matrix = np.empty((len(df), n_scalar + account_dim + unit_dim), dtype=np.float32)
+	matrix[:, 0] = _to_float32_feature(df[mont_z_col], fill_value=0.0)
+	matrix[:, 1] = _to_float32_feature(df["tipo_doc_hot"], fill_value=0.0)
+	matrix[:, 2] = _to_float32_feature(df["sin_data"], fill_value=0.0)
+	matrix[:, 3] = _to_float32_feature(df["cos_data"], fill_value=0.0)
+	matrix[:, 4] = _to_float32_feature(df["dias_ultimo"], fill_value=-1.0)
+	matrix[:, 5] = _to_float32_feature(df["e_primeiro"], fill_value=0.0)
+	matrix[:, 6] = _to_float32_feature(df["log1p_var_median_3m"], fill_value=0.0)
+	if robust_scaler is not None:
+		scale_idx = SCALAR_FEATURES.index(ROBUST_SCALE_FEATURE)
+		matrix[:, scale_idx] = robust_scaler.transform(matrix[:, [scale_idx]]).reshape(-1)
+
+	# no_conta_5d: normaliza (strip/vazio -> OOV); area_depto ja vem normalizada de _prepare_reference_keys.
+	matrix[:, n_scalar : n_scalar + account_dim] = _extract_embedding_matrix(df["no_conta_5d"], account_dict, fill_auto=False)
+	matrix[:, n_scalar + account_dim :] = _extract_embedding_matrix(df["area_depto"], unit_dict, fill_auto=True, normalize=False)
+
+	np.nan_to_num(matrix, nan=0.0, posinf=0.0, neginf=0.0, copy=False)
 	np.clip(matrix, -FEATURE_ABS_CLIP, FEATURE_ABS_CLIP, out=matrix)
 
 	feature_names = list(SCALAR_FEATURES)
@@ -481,35 +686,46 @@ def _fit_log1p_robust_scaler(df: pd.DataFrame) -> tuple[RobustScaler, dict[str, 
 	series = _to_float32_feature(df[ROBUST_SCALE_FEATURE], fill_value=0.0).reshape(-1, 1)
 	scaler = RobustScaler(with_centering=True, with_scaling=True, quantile_range=(25.0, 75.0))
 	scaler.fit(series)
-	center = float(scaler.center_[0]) if getattr(scaler, "center_", None) is not None else 0.0
-	scale = float(scaler.scale_[0]) if getattr(scaler, "scale_", None) is not None else 1.0
-	if not np.isfinite(scale) or scale == 0.0:
-		scale = 1.0
-		scaler.scale_ = np.array([1.0], dtype=np.float64)
+	# RobustScaler ja substitui scale 0 por 1.0 (_handle_zeros_in_scale); nada a corrigir aqui.
+	center = float(scaler.center_[0])
+	scale = float(scaler.scale_[0])
 	return scaler, {"center": center, "scale": scale}
 
 
 def _resolve_algorithm_name() -> str:
 	mapping = {1: "auto", 2: "ball_tree", 3: "brute"}
-	return mapping.get(int(LOF_ALGORITHM), "ball_tree")
+	code = int(LOF_ALGORITHM)
+	if code not in mapping:
+		raise ValueError(f"LOF_ALGORITHM invalido: {LOF_ALGORITHM}. Valores aceitos: 1=auto, 2=ball_tree, 3=brute.")
+	return mapping[code]
+
+
+def _thread_limits():
+	"""Limita threads OpenMP/BLAS (ArgKmin do brute) a LOF_N_JOBS; sem limite quando <= 0."""
+	n_threads = int(LOF_N_JOBS)
+	return threadpool_limits(limits=n_threads) if n_threads > 0 else nullcontext()
 
 
 def _fit_lof(X_train: np.ndarray) -> LocalOutlierFactor:
+	if not bool(LOF_NOVELTY):
+		raise ValueError("LOF_NOVELTY deve ser True: score_samples em painel_score exige LocalOutlierFactor(novelty=True).")
 	algorithm_name = _resolve_algorithm_name()
 	kwargs: dict[str, Any] = {
 		"n_neighbors": int(LOF_N_NEIGHBORS),
 		"contamination": float(LOF_CONTAMINATION),
-		"novelty": bool(LOF_NOVELTY),
+		"novelty": True,
 		"metric": str(LOF_METRIC),
 		"p": int(LOF_P),
 		"algorithm": algorithm_name,
 		"n_jobs": int(LOF_N_JOBS),
 	}
-	if algorithm_name == "ball_tree":
+	# leaf_size so afeta arvores (ball_tree/kd_tree; 'auto' pode escolher uma). Com brute e ignorado.
+	if algorithm_name in ("auto", "ball_tree"):
 		kwargs["leaf_size"] = int(LOF_LEAF_SIZE)
 
 	model = LocalOutlierFactor(**kwargs)
-	model.fit(X_train)
+	with _thread_limits():
+		model.fit(X_train)
 	return model
 
 
@@ -520,22 +736,22 @@ def _predict_lof(
 	unit_dict: dict[str, Any],
 	robust_scaler: RobustScaler,
 	) -> tuple[pd.DataFrame, float]:
-	predictions = np.empty(len(score_df), dtype=np.int8)
-	atipico_degree = np.empty(len(score_df), dtype=np.float32)
+	n_rows = len(score_df)
+	predictions = np.empty(n_rows, dtype=np.int8)
+	atipico_degree = np.empty(n_rows, dtype=np.float32)
 	threshold_degree = float(-model.offset_)
 
-	for start in tqdm(range(0, len(score_df), LOF_SCORE_BATCH_SIZE), desc="Aplicando score", unit="lote", leave=False):
-		stop = min(start + LOF_SCORE_BATCH_SIZE, len(score_df))
-		chunk = score_df.iloc[start:stop]
-		X_chunk, _, _ = _prepare_model_matrix(
-			chunk,
-			account_dict,
-			unit_dict,
-			robust_scaler=robust_scaler,
-		)
-		chunk_degree = (-model.score_samples(X_chunk)).astype(np.float32)
-		atipico_degree[start:stop] = chunk_degree
-		predictions[start:stop] = (chunk_degree > threshold_degree).astype(np.int8)
+	# Matriz montada uma vez e fatiada por lote; comparacao com o threshold em float64.
+	X_score, _, _ = _prepare_model_matrix(score_df, account_dict, unit_dict, robust_scaler=robust_scaler)
+	with _thread_limits():
+		for start in tqdm(range(0, n_rows, LOF_SCORE_BATCH_SIZE), desc="Aplicando score", unit="lote", leave=False):
+			stop = min(start + LOF_SCORE_BATCH_SIZE, n_rows)
+			chunk_degree = -np.asarray(model.score_samples(X_score[start:stop]), dtype=np.float64)
+			if chunk_degree.shape[0] != stop - start:
+				raise ValueError(f"score_samples devolveu {chunk_degree.shape[0]} valores para lote de {stop - start} linhas.")
+			predictions[start:stop] = (chunk_degree > threshold_degree).astype(np.int8)
+			atipico_degree[start:stop] = chunk_degree.astype(np.float32)
+	del X_score
 
 	score_df["atipico"] = predictions
 	score_df["atipico_degree"] = atipico_degree
@@ -601,11 +817,15 @@ def _load_embedding_dictionary(path: Path, field_name: str) -> dict[str, Any]:
 				f"Dimensoes inconsistentes em {path}: token='{token}' tem {len(vec)}, esperado {embedding_dim}."
 			)
 
+	tokens, matrix, oov_index = _build_embedding_index(category_to_vector, embedding_dim)
 	return {
 		"field": field_name,
 		"embedding_dim": embedding_dim,
 		"total_categories": len(category_to_vector),
 		"category_to_vector": category_to_vector,
+		"tokens": tokens,
+		"matrix": matrix,
+		"oov_index": oov_index,
 	}
 
 
@@ -667,7 +887,8 @@ def _enrich_with_reference_stats(
 
 
 def _build_global_reference_stats(train_full: pd.DataFrame) -> tuple[float, float]:
-	base_col = "mont_mi_w" if "mont_mi_w" in train_full.columns else "mont_mi"
+	# Mesma coluna que _prepare_reference_keys usa para mont_mi/sign: fallback global na escala da saida.
+	base_col = _reference_base_column(train_full)
 	series = pd.to_numeric(train_full[base_col], errors="coerce").dropna()
 	if series.empty:
 		return 0.0, 0.0
@@ -683,10 +904,22 @@ def _persist_model(
 	robust_scaler: RobustScaler,
 	scaling_info: dict[str, float],
 ) -> None:
-	MODELS_DIR.mkdir(parents=True, exist_ok=True)
+	MODEL_ARTIFACTS_DIR.mkdir(parents=True, exist_ok=True)
+	threshold_degree = float(-model.offset_)
+	global_avg = float(training_meta["global_avg"])
+	global_median = float(training_meta["global_median"])
+	reference_base_column = str(training_meta["reference_base_column"])
+	for name, value in (("threshold_degree", threshold_degree), ("global_avg", global_avg), ("global_median", global_median), ("scaling.center", scaling_info["center"]), ("scaling.scale", scaling_info["scale"])):
+		if not np.isfinite(float(value)):
+			raise ValueError(f"Valor nao finito em {name}={value}; artefato nao persistido.")
 	payload = {
 		"model": model,
 		"scaler": robust_scaler,
+		"score_only_schema_version": 1,
+		"threshold_degree": threshold_degree,
+		"global_avg": global_avg,
+		"global_median": global_median,
+		"reference_base_column": reference_base_column,
 		"feature_names": feature_names,
 		"scalar_features": SCALAR_FEATURES,
 		"category_features": CATEGORY_FEATURES,
@@ -721,6 +954,11 @@ def _persist_model(
 	meta = {
 		"model_type": "LocalOutlierFactor",
 		"created_at": datetime.now().isoformat(timespec="seconds"),
+		"score_only_schema_version": 1,
+		"threshold_degree": threshold_degree,
+		"global_avg": global_avg,
+		"global_median": global_median,
+		"reference_base_column": reference_base_column,
 		"input_files": {
 			"train": str(TRAIN_PATH),
 			"test": str(TEST_PATH),
@@ -767,7 +1005,7 @@ def _persist_model(
 			"auto_token": AUTO_TOKEN,
 		},
 		"training_rows": training_meta["training_rows_total"],
-		"training_rows_fit": min(training_meta["training_rows_total"], LOF_TRAINING_ROWS_CAP),
+		"training_rows_fit": int(training_meta["training_rows_fit"]),
 		"training_period": {
 			"start": training_meta["training_period_start"],
 			"end": training_meta["training_period_end"],
@@ -778,7 +1016,7 @@ def _persist_model(
 		"output_filter": "apenas registros com atipico = 1",
 	}
 	with open(MODEL_META_PATH, "w", encoding="utf-8") as fp:
-		json.dump(meta, fp, ensure_ascii=True, indent=2)
+		json.dump(meta, fp, ensure_ascii=True, indent=2, allow_nan=False)
 
 
 def _save_outputs(df: pd.DataFrame) -> None:
@@ -796,17 +1034,27 @@ def _save_csv_brl(df: pd.DataFrame, path: Path) -> None:
 	csv_df = df.copy()
 	csv_df["data_lancto"] = pd.to_datetime(csv_df["data_lancto"], errors="coerce").dt.strftime("%d/%m/%Y")
 	for col in ["mont_mi", "mont_mi_z", "atipico_degree", "avg", "median"]:
-		csv_df[col] = csv_df[col].apply(_format_brl_number)
+		csv_df[col] = _format_brl_series(csv_df[col])
 	csv_df.to_csv(path, sep=";", encoding="utf-8", index=False)
 
 
-def _format_brl_number(value: Any) -> str:
-	if pd.isna(value):
-		return ""
-	num = float(value)
-	us = f"{num:,.2f}"
-	return us.replace(",", "_").replace(".", ",").replace("_", ".")
+def _format_brl_series(series: pd.Series) -> pd.Series:
+	"""Formata numeros no padrao brasileiro (1.234,56) de forma vetorizada; NaN -> ''."""
+	values = pd.to_numeric(series, errors="coerce").astype(np.float64)
+	formatted = pd.Series("", index=series.index, dtype=object)
+	valid = values.notna()
+	formatted[valid] = values[valid].map("{:,.2f}".format).str.translate(_BRL_TRANSLATION)
+	return formatted
 
 
 if __name__ == "__main__":
-	main()
+	import argparse
+
+	parser = argparse.ArgumentParser(description="Pipeline LOF: treino + score (padrao) ou apenas score com artefato existente.")
+	parser.add_argument(
+		"--score-only",
+		action="store_true",
+		help="Pontua apenas painel_score usando o artefato treinado em model_artifacts/, sem treinar.",
+	)
+	args = parser.parse_args()
+	main(score_only=args.score_only)

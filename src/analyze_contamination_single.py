@@ -69,7 +69,10 @@ def _build_single_model_analysis(
 	timestamp: str,
 ) -> dict[str, Any]:
 	scores = np.asarray(model_data.get("scores", np.array([], dtype=np.float64)), dtype=np.float64)
-	elbow = _compute_elbow_candidates_with_fallback(scores)
+	elbow = ac.compute_elbow_candidates(scores)
+	# Curva reaproveitada pelo HTML (mesmo padrao de analyze_contamination._compute_elbow_analysis).
+	model_data["curve"] = elbow.get("curve")
+	threshold_current = model_data.get("threshold_current")
 
 	return {
 		"generated_at": datetime.now().isoformat(timespec="seconds"),
@@ -78,16 +81,9 @@ def _build_single_model_analysis(
 		"selected_model": model_name,
 		"painel_score_path": str(ac.PANEL_SCORE_PATH),
 		"n_records_scored": int(n_records_scored),
-		"method": "ratio_of_percentiles_mad_detection",
-		"method_description": (
-			"Razao entre percentis consecutivos (95%-100%, resolucao 0.01%). "
-			"Salto detectado onde ratio > median + k*MAD. "
-			"Tres candidatos: k=7 (conservador), k=5 (central), k=3 (agressivo)."
-		),
-		"method_limitations": (
-			"Erro esperado de 16-100% em dados sinteticos. "
-			"Ponto de partida para analise humana, nao determinacao automatica."
-		),
+		"method": ac.METHOD_NAME,
+		"method_description": ac.METHOD_DESCRIPTION,
+		"method_note": "Heuristica de apoio a decisao humana; nao e calibracao automatica.",
 		"prefilter": {
 			"enabled": False,
 			"top_fraction": 1.0,
@@ -103,9 +99,12 @@ def _build_single_model_analysis(
 				"contamination_current": float(ac.CONTAMINATION_CURRENT[model_name]),
 				"score_source": model_data.get("score_source", "unknown"),
 				"score_signal": model_data.get("score_signal", "normalizado: maior = mais anomalo"),
+				"threshold_current": None if threshold_current is None else float(threshold_current),
+				"threshold_current_source": model_data.get("threshold_current_source", "indisponivel"),
 				"scores_stats": elbow["scores_stats"],
-				"ratio_stats": elbow["ratio_stats"],
+				"delta_stats": elbow["delta_stats"],
 				"candidates": elbow["candidates"],
+				"fallback_used_central": bool(elbow["candidates"].get("central", {}).get("fallback_used", False)),
 				"copod_proxy": bool(model_data.get("copod_proxy", False)),
 				"requires_retrain_if_changed": True,
 			},
@@ -113,60 +112,32 @@ def _build_single_model_analysis(
 	}
 
 
-def _compute_elbow_candidates_with_fallback(scores: np.ndarray) -> dict[str, Any]:
-	elbow = ac.compute_elbow_candidates(scores)
-	candidates = elbow.get("candidates", {}) if isinstance(elbow, dict) else {}
-	if not isinstance(candidates, dict):
-		return elbow
-
-	labels = ["conservador", "central", "agressivo"]
-	if all(isinstance(candidates.get(label), dict) and candidates.get(label, {}).get("contamination_suggested") is not None for label in labels):
-		return elbow
-
-	score_n = int(elbow.get("scores_stats", {}).get("n", 0) or 0)
-	if score_n <= 0:
-		return elbow
-
-	fallback_base = 0.01
-	central_raw = candidates.get("central")
-	central: dict[str, Any] = central_raw if isinstance(central_raw, dict) else {}
-	if central.get("contamination_suggested") is not None:
-		try:
-			fallback_base = float(central["contamination_suggested"])
-		except Exception:
-			fallback_base = 0.01
-
-	fallback_base = max(min(fallback_base, 0.10), 0.0001)
-	scale = {"conservador": 0.75, "central": 1.00, "agressivo": 1.25}
-
-	for label in labels:
-		entry_raw = candidates.get(label)
-		entry: dict[str, Any] = entry_raw if isinstance(entry_raw, dict) else {}
-		if not entry:
-			entry = {"k_mad": {"conservador": 7, "central": 5, "agressivo": 3}[label]}
-		if entry.get("contamination_suggested") is None:
-			cont = round(fallback_base * scale[label], 6)
-			cont = max(min(cont, 0.10), 0.0001)
-			entry["contamination_suggested"] = cont
-			entry["elbow_percentile"] = float(100.0 - cont * 100.0)
-			entry["fallback_used"] = True
-		candidates[label] = entry
-
-	elbow["candidates"] = candidates
-	return elbow
-
-
 def _build_single_decisions_template(analysis: dict[str, Any], model_name: str, analysis_file_name: str) -> dict[str, Any]:
 	model_data = analysis.get("models", {}).get(model_name, {})
 	candidates = model_data.get("candidates", {}) if isinstance(model_data, dict) else {}
 	central = candidates.get("central", {}) if isinstance(candidates, dict) else {}
 	new_val = central.get("contamination_suggested")
-	if new_val is not None:
+	fallback_used = bool(central.get("fallback_used", False))
+	if new_val is not None and not fallback_used:
 		candidate_used = "central"
 		contamination_new = float(new_val)
 	else:
+		# Sem salto robusto (fallback) ou sem candidato: analista decide explicitamente.
 		candidate_used = "none"
 		contamination_new = None
+
+	decision: dict[str, Any] = {
+		"contamination_current": float(ac.CONTAMINATION_CURRENT[model_name]),
+		"contamination_new": contamination_new,
+		"candidate_used": candidate_used,
+		"fallback_used": fallback_used,
+		"justification": "<PREENCHER>",
+	}
+	if fallback_used:
+		decision["note"] = (
+			"Sem salto robusto no elbow (fallback_used=true); contamination_new deixado vazio. "
+			f"Valor de fallback (maior delta): {new_val}."
+		)
 
 	return {
 		"_metadata": {
@@ -176,14 +147,7 @@ def _build_single_decisions_template(analysis: dict[str, Any], model_name: str, 
 			"justification": "<PREENCHER>",
 			"approved": False,
 		},
-		"decisions": {
-			model_name: {
-				"contamination_current": float(ac.CONTAMINATION_CURRENT[model_name]),
-				"contamination_new": contamination_new,
-				"candidate_used": candidate_used,
-				"justification": "<PREENCHER>",
-			}
-		},
+		"decisions": {model_name: decision},
 	}
 
 
@@ -216,20 +180,29 @@ def _generate_single_html_report(analysis: dict[str, Any], model_name: str, mode
 	output_path = OUTPUT_DIR / f"contamination_elbow_report_single_{model_name}_{timestamp}.html"
 	model_info = analysis["models"][model_name]
 	score_array = np.asarray(model_data.get("scores", np.array([], dtype=np.float64)), dtype=np.float64)
+	curve = model_data.get("curve")
+	threshold_current = model_info.get("threshold_current")
 	image_b64 = ac._plot_model_panel(
 		model_name=model_name,
 		scores=score_array,
 		contamination_current=float(model_info.get("contamination_current", 0.0025)),
 		model_analysis=model_info,
+		current_threshold=None if threshold_current is None else float(threshold_current),
+		curve=curve,
 	)
-	top_table = ac._build_top_percentiles_table(score_array, top_n=20)
+	top_table = ac._build_top_percentiles_table(score_array, top_n=20, curve=curve)
+	threshold_text = "n/a" if threshold_current is None else f"{float(threshold_current):.6g}"
 
 	cands = model_info.get("candidates", {})
 	def _fmt(label: str) -> str:
-		val = cands.get(label, {}).get("contamination_suggested")
+		block = cands.get(label, {}) if isinstance(cands, dict) else {}
+		val = block.get("contamination_suggested")
 		if val is None:
 			return "n/a"
-		return f"{float(val):.6f}"
+		text = f"{float(val):.6f}"
+		if block.get("fallback_used"):
+			text += " (fallback)"
+		return text
 
 	html = f"""
 <!DOCTYPE html>
@@ -289,6 +262,7 @@ def _generate_single_html_report(analysis: dict[str, Any], model_name: str, mode
 	<h3>{model_name}</h3>
 	<p><strong>Fonte:</strong> {model_info.get('score_source', 'n/a')}</p>
 	<p><strong>Sinal:</strong> {model_info.get('score_signal', 'n/a')}</p>
+	<p><strong>Threshold atual:</strong> {threshold_text} ({model_info.get('threshold_current_source', 'n/a')})</p>
 	<img alt=\"panel-{model_name}\" src=\"data:image/png;base64,{image_b64}\" />
 	<h4>Top-20 percentis</h4>
 	{top_table}
@@ -308,7 +282,7 @@ def main(logger: Any | None = None, model_name: str | None = None) -> None:
 	models = _available_models()
 	selected_model = _select_model(models, model_name)
 	timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-	total_steps = 9
+	total_steps = 8
 
 	with ac.tqdm(total=total_steps, desc=f"Analyze Single ({selected_model})", unit="etapa") as pbar:
 		step_start = datetime.now()
@@ -317,7 +291,7 @@ def main(logger: Any | None = None, model_name: str | None = None) -> None:
 		log_execution_event(
 			active_logger,
 			executed_file=__file__,
-			process_step="1/9 - validar inputs",
+			process_step="1/8 - validar inputs",
 			start_time=step_start,
 			end_time=datetime.now(),
 			result=f"inputs_ok; model={selected_model}",
@@ -329,7 +303,7 @@ def main(logger: Any | None = None, model_name: str | None = None) -> None:
 		log_execution_event(
 			active_logger,
 			executed_file=__file__,
-			process_step="2/9 - carregar e preparar painel_score",
+			process_step="2/8 - carregar e preparar painel_score",
 			start_time=step_start,
 			end_time=datetime.now(),
 			result=f"rows={len(score_df)}",
@@ -342,7 +316,7 @@ def main(logger: Any | None = None, model_name: str | None = None) -> None:
 		log_execution_event(
 			active_logger,
 			executed_file=__file__,
-			process_step="3/9 - carregar dicionarios de embedding",
+			process_step="3/8 - carregar dicionarios de embedding",
 			start_time=step_start,
 			end_time=datetime.now(),
 			result=f"account_dim={account_dict['embedding_dim']}; unit_dim={unit_dict['embedding_dim']}",
@@ -354,7 +328,7 @@ def main(logger: Any | None = None, model_name: str | None = None) -> None:
 		log_execution_event(
 			active_logger,
 			executed_file=__file__,
-			process_step="4/9 - preparar matrizes precomputadas",
+			process_step="4/8 - preparar matrizes precomputadas",
 			start_time=step_start,
 			end_time=datetime.now(),
 			result=cache_status,
@@ -373,7 +347,7 @@ def main(logger: Any | None = None, model_name: str | None = None) -> None:
 		log_execution_event(
 			active_logger,
 			executed_file=__file__,
-			process_step=f"5/9 - coletar scores {selected_model}",
+			process_step=f"5/8 - coletar scores {selected_model}",
 			start_time=step_start,
 			end_time=datetime.now(),
 			result=f"ok; score_source={model_data.get('score_source', 'unknown')}; prefilter=False",
@@ -385,7 +359,7 @@ def main(logger: Any | None = None, model_name: str | None = None) -> None:
 		log_execution_event(
 			active_logger,
 			executed_file=__file__,
-			process_step="6/9 - persistir scores_raw",
+			process_step="6/8 - persistir scores_raw",
 			start_time=step_start,
 			end_time=datetime.now(),
 			result=f"path={scores_path.name}",
@@ -404,7 +378,7 @@ def main(logger: Any | None = None, model_name: str | None = None) -> None:
 		log_execution_event(
 			active_logger,
 			executed_file=__file__,
-			process_step="7/9 - persistir analise e template",
+			process_step="7/8 - persistir analise e template",
 			start_time=step_start,
 			end_time=datetime.now(),
 			result=f"analysis={analysis_path.name}; template={decisions_path.name}",
@@ -416,22 +390,11 @@ def main(logger: Any | None = None, model_name: str | None = None) -> None:
 		log_execution_event(
 			active_logger,
 			executed_file=__file__,
-			process_step="8/9 - persistir html report",
+			process_step="8/8 - persistir html report",
 			start_time=step_start,
 			end_time=datetime.now(),
 			result=f"path={html_path.name}",
 		)
-
-		step_start = datetime.now()
-		log_execution_event(
-			active_logger,
-			executed_file=__file__,
-			process_step="9/9 - pipeline completo",
-			start_time=step_start,
-			end_time=datetime.now(),
-			result=f"ok; model={selected_model}; prefilter=False",
-		)
-		pbar.update(1)
 
 	print("\nArtifacts generated:")
 	print(f"  - {scores_path}")

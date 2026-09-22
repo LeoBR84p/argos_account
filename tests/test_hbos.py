@@ -50,6 +50,82 @@ if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
 
 from models import _hbos as hbos
+
+
+def _legacy_downsample_training_frame(train_full: pd.DataFrame, cap: int, seed: int) -> pd.DataFrame:
+    """Copia da implementacao anterior (com train_full.copy()) usada como referencia de igualdade."""
+    if cap <= 0 or len(train_full) <= cap:
+        return train_full
+    if "data_lancto" not in train_full.columns or "no_conta_5d" not in train_full.columns:
+        return train_full.sample(n=cap, random_state=seed).sort_index(kind="stable").reset_index(drop=True)
+    work = train_full.copy()
+    work["data_lancto"] = pd.to_datetime(work["data_lancto"], errors="coerce")
+    work["period_ym"] = work["data_lancto"].dt.to_period("M").astype(str)
+    work["no_conta_1d"] = work["no_conta_5d"].astype(str).str[0]
+    work["stratum"] = work["period_ym"].fillna("unknown") + "|" + work["no_conta_1d"].fillna("?")
+    total_rows = len(work)
+    if total_rows == 0:
+        return work
+    by_stratum = work.groupby("stratum", sort=False).size().reset_index(name="n")
+    target = int(cap)
+    by_stratum["quota_float"] = by_stratum["n"] * (target / total_rows)
+    by_stratum["quota"] = np.floor(by_stratum["quota_float"]).astype(int)
+    by_stratum["quota"] = by_stratum[["quota", "n"]].min(axis=1)
+    allocated = int(by_stratum["quota"].sum())
+    remainder = max(target - allocated, 0)
+    if remainder > 0:
+        by_stratum["frac"] = by_stratum["quota_float"] - np.floor(by_stratum["quota_float"])
+        by_stratum = by_stratum.sort_values(by=["frac", "n"], ascending=[False, False], kind="stable").reset_index(drop=True)
+        quota_arr = by_stratum["quota"].to_numpy(dtype=np.int64, copy=True)
+        n_arr = by_stratum["n"].to_numpy(dtype=np.int64, copy=False)
+        for idx in range(len(quota_arr)):
+            if remainder <= 0:
+                break
+            if quota_arr[idx] < n_arr[idx]:
+                quota_arr[idx] += 1
+                remainder -= 1
+        by_stratum["quota"] = quota_arr
+    quota_map = dict(zip(by_stratum["stratum"].astype(str).tolist(), by_stratum["quota"].to_numpy(dtype=np.int64, copy=False).tolist()))
+    parts = []
+    for stratum, grp in work.groupby("stratum", sort=False):
+        n_take = quota_map.get(str(stratum), 0)
+        if n_take <= 0:
+            continue
+        if n_take >= len(grp):
+            parts.append(grp)
+        else:
+            parts.append(grp.sample(n=n_take, random_state=seed))
+    sampled = pd.concat(parts, axis=0, ignore_index=False) if parts else work.iloc[0:0].copy()
+    if len(sampled) > target:
+        sampled = sampled.sample(n=target, random_state=seed)
+    sampled = sampled.sort_index(kind="stable").reset_index(drop=True)
+    return sampled.drop(columns=["period_ym", "stratum"], errors="ignore")
+
+
+def _legacy_format_brl_number(value) -> str:
+    if pd.isna(value):
+        return ""
+    num = float(value)
+    us = f"{num:,.2f}"
+    return us.replace(",", "_").replace(".", ",").replace("_", ".")
+
+
+def _synthetic_training_frame(n: int = 400, seed: int = 11) -> pd.DataFrame:
+    rng = np.random.default_rng(seed)
+    dates = pd.to_datetime("2024-01-01") + pd.to_timedelta(rng.integers(0, 400, size=n), unit="D")
+    df = pd.DataFrame(
+        {
+            "no_conta_5d": rng.choice(["11001", "21002", "31003", "41004"], size=n),
+            "data_lancto": dates,
+            "mont_mi_z": rng.normal(size=n),
+        }
+    )
+    df.loc[df.index[:5], "data_lancto"] = pd.NaT
+    df["no_conta_5d"] = df["no_conta_5d"].astype(str)
+    df["no_conta_1d"] = df["no_conta_5d"].str[0]
+    return df
+
+
 class TestHbos(unittest.TestCase):
     def test_prepare_scalar_matrix_uses_4_features(self):
         """Verifica conjunto de features configurado para HBOS e fallback de mont_mi_wz."""
@@ -116,26 +192,21 @@ class TestHbos(unittest.TestCase):
         bins = hbos._extract_bin_counts(cast(Any, model), ["f1", "f2"])
         self.assertEqual(bins, {"f1": 7, "f2": 7})
 
-    def test_fit_hbos_fallback_to_int_bins(self):
-        """Verifica fallback para int quando versao nao suporta n_bins='auto'."""
-
-        class AutoUnsupportedHBOS:
-            def __init__(self, contamination: float = 0.1, n_bins: int | str = 10):
-                if n_bins == "auto":
-                    raise TypeError("auto nao suportado")
-                self.contamination = contamination
-                self.n_bins = int(n_bins)
-                self.threshold_ = 1.0
-                self.hist_ = [np.ones((self.n_bins,), dtype=np.int64)]
-
-            def fit(self, X: np.ndarray):
-                return self
-
-        with patch("models._hbos.HBOS", AutoUnsupportedHBOS):
+    def test_fit_hbos_uses_vectorized_subclass(self):
+        """Verifica que o fit instancia HBOSVectorized com n_bins='auto' (sem fallback morto)."""
+        with patch("models._hbos.HBOSVectorized", DummyHBOS) as ctor:
             model, strategy, pyod_version = hbos._fit_hbos(np.array([[1.0], [2.0]], dtype=np.float32))
-        self.assertEqual(strategy, "fallback_int")
+        self.assertEqual(strategy, "auto")
+        self.assertEqual(model.n_bins, "auto")
         self.assertTrue(hasattr(model, "threshold_"))
         self.assertIsInstance(pyod_version, str)
+
+    def test_extract_bin_counts_handles_2d_hist(self):
+        """hist_ como array 2-D (n_bins inteiro) devolve n_bins por feature ativa."""
+        model = DummyHBOS(contamination=0.2, n_bins=10)
+        model.hist_ = np.ones((10, 2), dtype=np.float64)
+        self.assertEqual(hbos._extract_bin_counts(cast(Any, model), ["f1", "f2"]), {"f1": 10, "f2": 10})
+        self.assertEqual(hbos._extract_bin_counts(cast(Any, model), ["f1", "f2", "f3"]), {"f1": 10, "f2": 10})
 
     def test_predict_hbos_batches(self):
         """Verifica score em lotes com threshold do modelo de treino."""
@@ -175,7 +246,7 @@ class TestHbos(unittest.TestCase):
             tmp = Path(tmpdir)
             model_path = tmp / "hbos.joblib"
             meta_path = tmp / "hbos_meta.json"
-            with patch("models._hbos.MODELS_DIR", tmp), patch("models._hbos.MODEL_PATH", model_path), patch("models._hbos.MODEL_META_PATH", meta_path):
+            with patch("models._hbos.MODEL_ARTIFACTS_DIR", tmp), patch("models._hbos.MODEL_PATH", model_path), patch("models._hbos.MODEL_META_PATH", meta_path):
                 hbos._persist_model(
                     model=cast(Any, DummyHBOS(contamination=0.2)),
                     feature_names=hbos.HBOS_FEATURE_COLUMNS,
@@ -209,13 +280,16 @@ class TestHbos(unittest.TestCase):
                     pyod_version="2.0.7",
                 )
                 payload = hbos.joblib.load(model_path)
-                self.assertEqual(payload["features_dropped_constant"], ["tipo_doc_hot", "log1p_var_median_3m"])
+                self.assertEqual(payload["excluded_features"], ["tipo_doc_hot", "log1p_var_median_3m"])
+                self.assertNotIn("features_dropped_constant", payload)
                 self.assertEqual(payload["bins_strategy_applied"], "fallback_int")
                 with open(meta_path, "r", encoding="utf-8-sig") as fp:
                     meta = json.load(fp)
                 self.assertEqual(meta["model_type"], "HBOS")
                 self.assertEqual(meta["configured_features"], hbos.HBOS_FEATURE_COLUMNS)
-                self.assertEqual(meta["features_dropped_constant"], ["tipo_doc_hot", "log1p_var_median_3m"])
+                self.assertEqual(meta["excluded_features"], ["tipo_doc_hot", "log1p_var_median_3m"])
+                self.assertNotIn("features_dropped_constant", meta)
+                self.assertNotIn("fallback_bins", meta["parameters"])
                 self.assertEqual(meta["n_bins_effective"], {"mont_mi_z": 7, "dias_ultimo": 120})
                 self.assertEqual(meta["bins_out_of_range_warning"], {"dias_ultimo": 120})
                 self.assertEqual(meta["bins_strategy_requested"], "auto")
@@ -242,6 +316,174 @@ class TestHbosMainRaisesWhenMissing(unittest.TestCase):
                 with patch("models._hbos.TEST_PATH", Path("/nonexistent/test.parquet")):
                     with self.assertRaises(FileNotFoundError):
                         hbos.main()
+
+
+class TestHbosScoreOnly(unittest.TestCase):
+    def _training_meta(self) -> dict:
+        return {
+            "training_rows_total": 10,
+            "training_period_start": "2024-01-01",
+            "training_period_end": "2024-01-31",
+            "global_avg": 5.0,
+            "global_median": 4.0,
+            "reference_base_column": "mont_mi_w",
+        }
+
+    def test_persist_model_writes_score_only_keys(self):
+        """Verifica chaves novas do score-only no payload e no meta."""
+        model = DummyHBOS(contamination=0.2, n_bins="auto")
+        model.fit(np.array([[0.0, 0.0], [1.0, 1.0], [3.0, 3.0], [5.0, 5.0]], dtype=np.float32))
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            model_path = tmp / "hbos.joblib"
+            meta_path = tmp / "hbos_meta.json"
+            with patch("models._hbos.MODEL_ARTIFACTS_DIR", tmp), patch("models._hbos.MODEL_PATH", model_path), patch("models._hbos.MODEL_META_PATH", meta_path):
+                hbos._persist_model(
+                    model=cast(Any, model),
+                    feature_names=hbos.HBOS_FEATURE_COLUMNS,
+                    active_features=["mont_mi_z", "dias_ultimo"],
+                    excluded_features=["tipo_doc_hot", "log1p_var_median_3m"],
+                    active_mask=[True, False, True, False],
+                    feature_variances={"mont_mi_z": 1.0, "log1p_var_median_3m": 0.0, "dias_ultimo": 0.5, "tipo_doc_hot": 0.0},
+                    training_meta=self._training_meta(),
+                    threshold_train_model=float(model.threshold_),
+                    threshold_test_calibrated=0.70,
+                    score_rows=8,
+                    anomaly_rows=2,
+                    drift_stats_all={"count": 8.0},
+                    drift_stats_anomalies={"count": 2.0},
+                    train_rows_after_downsampling=6,
+                    n_bins_effective={"mont_mi_z": 7, "dias_ultimo": 7},
+                    bins_out_of_range_warning={},
+                    bins_strategy_requested="auto",
+                    bins_strategy_applied="auto",
+                    pyod_version="2.0.7",
+                )
+                payload = hbos.joblib.load(model_path)
+                with open(meta_path, "r", encoding="utf-8-sig") as fp:
+                    meta = json.load(fp)
+        for store in (payload, meta):
+            self.assertEqual(store["score_only_schema_version"], 1)
+            self.assertAlmostEqual(float(store["global_avg"]), 5.0, places=6)
+            self.assertAlmostEqual(float(store["global_median"]), 4.0, places=6)
+            self.assertEqual(store["reference_base_column"], "mont_mi_w")
+            self.assertAlmostEqual(float(store["threshold_degree"]), float(model.threshold_), places=6)
+        self.assertAlmostEqual(float(payload["threshold_train_model"]), float(model.threshold_), places=6)
+        self.assertEqual(meta["training_period"], {"start": "2024-01-01", "end": "2024-01-31"})
+
+    def test_score_pipeline_raises_without_schema_version(self):
+        """Verifica falha clara pedindo retreino quando o meta nao tem score_only_schema_version."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            model_path = tmp / "hbos.joblib"
+            meta_path = tmp / "hbos_meta.json"
+            dict_path = tmp / "dict_iqr.json"
+            score_path = tmp / "painel_score.parquet"
+            model_path.write_bytes(b"")
+            dict_path.write_text("{}", encoding="utf-8")
+            pd.DataFrame({"id": ["1"]}).to_parquet(score_path)
+            meta_path.write_text(
+                json.dumps({"model_type": "HBOS", "global_avg": 1.0, "global_median": 1.0, "threshold_degree": 0.5}),
+                encoding="utf-8",
+            )
+            with patch("models._hbos.MODEL_PATH", model_path), patch("models._hbos.MODEL_META_PATH", meta_path), \
+                patch("models._hbos.DICT_IQR_PATH", dict_path), patch("models._hbos.SCORE_PATH", score_path):
+                with self.assertRaises(RuntimeError) as ctx:
+                    hbos.score_pipeline()
+        self.assertIn("score_only_schema_version", str(ctx.exception))
+        self.assertIn("python src/models/_hbos.py", str(ctx.exception))
+
+    def test_main_dispatches_to_pipelines(self):
+        """Verifica que main(score_only=True) chama score_pipeline e main() chama train_pipeline."""
+        with patch("models._hbos.score_pipeline") as score_mock, patch("models._hbos.train_pipeline") as train_mock:
+            hbos.main(score_only=True)
+            score_mock.assert_called_once_with()
+            train_mock.assert_not_called()
+        with patch("models._hbos.score_pipeline") as score_mock, patch("models._hbos.train_pipeline") as train_mock:
+            hbos.main()
+            train_mock.assert_called_once_with()
+            score_mock.assert_not_called()
+
+
+class TestHbosFixes(unittest.TestCase):
+    def test_downsample_matches_legacy_implementation(self):
+        """C5: amostragem sem copia devolve exatamente as mesmas linhas da implementacao anterior."""
+        df = _synthetic_training_frame()
+        for cap in (50, 137, 399):
+            with patch("models._hbos.HBOS_TRAINING_ROWS_CAP", cap), patch("models._hbos.HBOS_RANDOM_STATE", 67):
+                new = hbos._downsample_training_frame(df)
+            old = _legacy_downsample_training_frame(df, cap, 67)
+            pd.testing.assert_frame_equal(new, old)
+
+    def test_format_brl_series_matches_legacy(self):
+        """C10: formatacao BRL vetorizada identica a antiga, incluindo NaN e negativos."""
+        series = pd.Series([0.0, 1234.5, -1234567.891, np.nan, 0.005, 1e12, -0.5, None])
+        expected = series.map(_legacy_format_brl_number).tolist()
+        self.assertEqual(hbos._format_brl_series(series).tolist(), expected)
+
+    def test_validate_required_columns_requires_used_features(self):
+        """C7: as 4 features do HBOS e mont_mi|mont_mi_w sao obrigatorias."""
+        base = {
+            "id": ["1"], "emp": ["E"], "no_doc": ["D"], "tipo_doc": ["AA"], "no_conta_5d": ["11001"],
+            "area_depto": ["ADM"], "data_lancto": ["2024-01-01"], "tipo_doc_hot": [0], "dias_ultimo": [1],
+            "log1p_var_median_3m": [0.1], "mont_mi_wz": [0.1], "mont_mi_w": [10.0],
+        }
+        hbos._validate_required_columns(pd.DataFrame(base), "ok")
+        with self.assertRaises(KeyError):
+            hbos._validate_required_columns(pd.DataFrame({k: v for k, v in base.items() if k != "dias_ultimo"}), "x")
+        with self.assertRaises(KeyError):
+            hbos._validate_required_columns(pd.DataFrame({k: v for k, v in base.items() if k != "mont_mi_w"}), "x")
+        self.assertNotIn("sign", hbos.LOAD_COLUMNS)
+        self.assertNotIn("sin_data", hbos.LOAD_COLUMNS)
+
+    def test_predict_assigns_in_place(self):
+        """C3/C9: sem copia do painel; saida float32 apos comparacao em float64."""
+        model = DummyHBOS(contamination=0.25, n_bins="auto")
+        model.fit(np.array([[0.0, 0.0], [1.0, 1.0], [3.0, 3.0], [5.0, 5.0]], dtype=np.float32))
+        score_df = pd.DataFrame({"mont_mi_z": [0.0, 2.0, 8.0], "dias_ultimo": [0.0, 1.0, 1.0]})
+        out, _ = hbos._predict_hbos(cast(Any, model), score_df, ["mont_mi_z", "dias_ultimo"])
+        self.assertIs(out, score_df)
+        self.assertEqual(out["atipico_degree"].dtype, np.float32)
+        self.assertEqual(out["atipico"].tolist(), [0, 0, 1])
+
+    def test_enrich_anomalies_filters_before_merge(self):
+        """C4: apenas linhas com atipico == 1 chegam aos merges."""
+        result_df = pd.DataFrame(
+            {
+                "id": ["1", "2", "3"], "emp": ["E"] * 3, "no_doc": ["D"] * 3, "tipo_doc": ["AA"] * 3,
+                "no_conta_5d": ["11001"] * 3, "area_depto": ["ADM"] * 3, "data_lancto": ["2024-01-01"] * 3,
+                "mont_mi": [1.0, 2.0, 3.0], "mont_mi_z": [0.1, 0.2, 0.3], "no_conta_1d": ["1"] * 3,
+                "sign": ["positive"] * 3, "atipico": [1, 0, 1], "atipico_degree": [0.9, 0.1, 1.5],
+            }
+        )
+        seen: list[int] = []
+
+        def _fake_enrich(df, *args, **kwargs):
+            seen.append(len(df))
+            return df.assign(avg=1.0, median=1.0)
+
+        with patch("models._hbos._load_iqr_dictionary", return_value=(pd.DataFrame(), pd.DataFrame())), \
+            patch("models._hbos._enrich_with_reference_stats", side_effect=_fake_enrich):
+            out = hbos._enrich_anomalies(result_df, 1.0, 1.0)
+        self.assertEqual(seen, [2])
+        self.assertEqual(out["id"].tolist(), ["1", "3"])
+
+    def test_persist_model_rejects_non_finite_threshold(self):
+        """C12: threshold nao finito -> ValueError antes de gravar."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            with patch("models._hbos.MODEL_ARTIFACTS_DIR", tmp), patch("models._hbos.MODEL_PATH", tmp / "m.joblib"), \
+                patch("models._hbos.MODEL_META_PATH", tmp / "m.json"):
+                with self.assertRaises(ValueError):
+                    hbos._persist_model(
+                        model=cast(Any, DummyHBOS()), feature_names=hbos.HBOS_FEATURE_COLUMNS, active_features=["mont_mi_z"],
+                        excluded_features=[], active_mask=[True, False, False, False], feature_variances={},
+                        training_meta={"training_rows_total": 1, "training_period_start": None, "training_period_end": None, "global_avg": 1.0, "global_median": 1.0},
+                        threshold_train_model=float("inf"), threshold_test_calibrated=0.0, score_rows=1, anomaly_rows=0,
+                        drift_stats_all={}, drift_stats_anomalies={}, train_rows_after_downsampling=1,
+                        n_bins_effective={}, bins_out_of_range_warning={}, bins_strategy_requested="auto",
+                        bins_strategy_applied="auto", pyod_version="x",
+                    )
 
 
 if __name__ == "__main__":

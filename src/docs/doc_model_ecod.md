@@ -7,7 +7,7 @@
 - **Arquivo:** src/models/_ecod.py
 - **Tipo:** Detector de anomalia por distribuição empirica (ECOD)
 - **Posicao no ensemble:** votante 6 de 15 elegiveis (catálogo com 16 modelos; Benford padrão e check estrutural)
-- **Execução típica:** 3 min - calculado pelo log/pipeline_log.jsonl da ultima execução completa (inicio da etapa 1/9 ate fim da etapa 9/9) - AMD Ryzen 5 5600U (6 nucleos e 12 threads), 16 GB de memoria RAM DDR4 de 3200 MHz, placa de video integrada AMD Radeon Graphics e SSD de 238 GB, rodando sistema operacional de 64 bits
+- **Execução típica:** 3 min - calculado pelo log/pipeline_log.jsonl da ultima execução completa (inicio da etapa 1/9 ate fim da etapa 9/9) - AMD Ryzen 3 5400U (4 nucleos e 8 threads), 16 GB de memoria RAM DDR4 de 3200 MHz, placa de video integrada AMD Radeon Graphics e SSD de 238 GB, rodando sistema operacional de 64 bits (tempo medido ANTES das otimizacoes de 2026-09-22; recalcular apos nova execucao)
 
 ## 2. Objetivo
 
@@ -162,3 +162,11 @@ As secoes 8.1+ deste arquivo registram os deltas as-is do modelo sobre esse cont
 2. Comparar threshold e percentis de atipico_degree entre rodadas consecutivas para detectar degradacao.
 3. Monitorar variação de volume de atipicos e drift_stats (quando disponivel) por período.
 4. Revisar casos top degree com apoio de avg/median e campos de explicabilidade (quando houver SHAP).
+
+## 12. Modo score-only (inferencia com artefato existente)
+
+- `python src/models/_ecod.py --score-only` carrega `model_artifacts/ecod.joblib` + `ecod_meta.json` (e `dict_iqr.json`), pontua apenas `painel_score` e grava `output/ecod.csv|.parquet` e os logs, sem treinar e sem alterar nenhum artefato.
+- Exige artefato gerado pela versao atual do codigo (`score_only_schema_version >= 1` no meta, com `global_avg`, `global_median` e o threshold persistidos). Artefato antigo gera erro pedindo retreino.
+- O threshold nunca e recalculado no score-only; o `painel_score` deve ter sido gerado com o mesmo `ruler.json`/`dict_iqr.json` do treino (`python src/features.py --score-only`).
+- Teste de ida e volta: `tests/test_score_only_roundtrip.py -k ecod` (treino+score vs score-only com saida identica e artefato inalterado).
+- Execucao paralela com outros modelos: `python src/run_pipeline.py models --models ecod,... [--score-only]` (ver README, passo 16).

@@ -275,6 +275,8 @@ class TestModelsMainHappyPaths(unittest.TestCase):
                         patches.append(patch.object(mod, "_calibrate_threshold_test", return_value=0.4))
                     elif mod.__name__.endswith("_lof"):
                         patches.append(patch.object(mod, "_fit_log1p_robust_scaler", return_value=(object(), {"center": 0.0, "scale": 1.0})))
+                    elif mod.__name__.endswith("_knn"):
+                        patches.append(patch.object(mod, "_calibrate_threshold_test", return_value=(0.4, 3)))
                     else:
                         patches.append(patch.object(mod, "_calibrate_threshold_test", return_value=(0.4, 3, 0.1)))
                 if mod is eif:
@@ -531,6 +533,7 @@ class TestModelsMainHappyPaths(unittest.TestCase):
             patch("models._tcnautoencoder._configure_torch_threads", return_value={"num_threads": 1, "num_interop_threads": 1}),
             patch("models._tcnautoencoder._seed_everything"),
             patch("models._tcnautoencoder._prompt_checkpoint_resume", return_value=False),
+            patch("models._tcnautoencoder._compute_data_fingerprint", return_value="fp_test"),
             patch("models._tcnautoencoder._load_panels", return_value=(train, test, score)),
             patch("models._tcnautoencoder._validate_required_columns"),
             patch("models._tcnautoencoder._prepare_reference_keys", side_effect=lambda x: x),

@@ -2,6 +2,11 @@
 
 Última versão em: 29/03/2026
 
+> Nota (2026-09-22): valores medidos ANTES das otimizacoes desta data (brute em LOF/kNN, ABOD/ECOD/COPOD/HBOS
+> vetorizados, workers=0 e 4 threads nos autoencoders, paralelismo por lote). Alem disso, o log de 12-13/09/2026
+> registra 25 h 25 min para `_tcnautoencoder.py` (nao 452 min) e 4-6 min para `ingestion.py`/`features.py`
+> desde 26/03/2026. Recalcular apos a proxima execucao completa (`python src/run_pipeline.py full`).
+
 Fonte: log/pipeline_log.jsonl
 Gerado em: 2026-03-16 11:38:40
 

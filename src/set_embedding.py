@@ -16,6 +16,7 @@ import tempfile
 import traceback
 
 from helpers import get_general_logger, log_execution_event
+from paths import ANALYZE_DIR
 
 
 __version__ = "1.0.0"
@@ -26,7 +27,8 @@ _DEFAULT_PROJ_DIR = _THIS.parents[1]
 _RUNTIME_ROOT = os.getenv("CONTABIL_RUNTIME_ROOT", "").strip()
 PROJ_DIR = Path(_RUNTIME_ROOT).resolve() if _RUNTIME_ROOT else _DEFAULT_PROJ_DIR
 CONFIG_PATH = SRC_DIR / "config.py"
-ANALYSIS_DIR = SRC_DIR / "analyze"
+# Mesmo diretorio onde analyze_embedding.py grava (paths.ANALYZE_DIR = output/analyze).
+ANALYSIS_DIR = ANALYZE_DIR
 AUDIT_DIR = PROJ_DIR / "audit"
 CONFIG_KEY = "IK_EMBEDDING_DIM"
 
@@ -70,7 +72,8 @@ def _parse_current_value(config_text: str) -> int:
 
 
 def _update_config_value(content: str, key: str, new_value: int) -> str:
-    pattern = rf"^({re.escape(key)}\s*=\s*)([0-9]+)([ \t]*(?:#[^\n]*)?$)"
+    # Aceita valor atual inteiro ou float (ex.: 10, 10.0, 1e1); grava sempre inteiro.
+    pattern = rf"^({re.escape(key)}\s*=\s*)([0-9]+(?:\.[0-9]*)?(?:[eE][+-]?[0-9]+)?)([ \t]*(?:#[^\n]*)?$)"
     replacement = rf"\g<1>{int(new_value)}\g<3>"
     new_content, n_subs = re.subn(pattern, replacement, content, flags=re.MULTILINE)
     if n_subs == 0:
@@ -325,19 +328,15 @@ def apply_embedding_set(
 
 
 def _collect_decision_candidates() -> list[Path]:
-    candidates = sorted(PROJ_DIR.glob("**/*.json"), reverse=True)
-    out: list[Path] = []
-    for p in candidates:
-        low = str(p).replace("\\", "/").lower()
-        if "/audit/" in low:
-            continue
-        if "decision" in p.name.lower() and "embedding" in p.name.lower():
-            out.append(p)
-    return out
+    """Arquivos de decisao (*embedding*decision*.json) somente em ANALYSIS_DIR (sem varrer o projeto)."""
+    candidates = sorted(ANALYSIS_DIR.glob("*.json"), reverse=True)
+    return [
+        p for p in candidates
+        if "decision" in p.name.lower() and "embedding" in p.name.lower()
+    ]
 
 
 def _run_interactive() -> int:
-    # Ajuste: procurar arquivos na pasta atual do script
     analysis_candidates = sorted(ANALYSIS_DIR.glob("embedding_size_analysis_*.json"), reverse=True)
     if not analysis_candidates:
         print(f"ERRO: no analysis files found in {ANALYSIS_DIR}")

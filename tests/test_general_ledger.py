@@ -162,6 +162,60 @@ class TestGeneralLedger(unittest.TestCase):
             )
         self.assertEqual(rows, 0)
 
+    def test_canonical_account(self):
+        """Verifica normalizacao de conta_do_razao (strip, sufixo .0, vazio/None)."""
+        self.assertEqual(general_ledger._canonical_account(None), "")
+        self.assertEqual(general_ledger._canonical_account("   "), "")
+        self.assertEqual(general_ledger._canonical_account(" 2100150001.0 "), "2100150001")
+        self.assertEqual(general_ledger._canonical_account("2100150001.000"), "2100150001")
+        self.assertEqual(general_ledger._canonical_account(2100150001), "2100150001")
+        self.assertEqual(general_ledger._canonical_account("21001.5"), "21001.5")
+        self.assertEqual(general_ledger._canonical_account("ABC-1"), "ABC-1")
+
+    def test_prepare_chunk_drops_empty_accounts_and_keeps_duplicates(self):
+        """Verifica que _prepare_chunk canonicaliza, remove contas vazias e nao deduplica."""
+        chunk = pd.DataFrame(
+            {
+                "emp": ["BNDE", "BNDE", "BNDE"],
+                "ano": ["2025", "2025", "2025"],
+                "conta_do_razao": ["100.0", "100", "  "],
+                "descricao": ["A", "B", "C"],
+            }
+        )
+        out = general_ledger._prepare_chunk(chunk)
+        self.assertEqual(out["conta_do_razao"].tolist(), ["100", "100"])
+        self.assertEqual(list(out.columns), ["emp", "ano", "conta_do_razao", "descricao"])
+
+    def test_finalize_ledger_dedupes_across_chunks_after_canonicalization(self):
+        """Verifica dedupe global por (emp, ano, conta_do_razao) com chaves colapsadas entre chunks."""
+        c1 = general_ledger._prepare_chunk(
+            pd.DataFrame({"emp": ["BNDE"], "ano": ["2025"], "conta_do_razao": ["100.0"], "descricao": ["A"]})
+        )
+        c2 = general_ledger._prepare_chunk(
+            pd.DataFrame(
+                {
+                    "emp": ["BNDE", "BNDE"],
+                    "ano": ["2025", "2024"],
+                    "conta_do_razao": ["100", "2600100012"],
+                    "descricao": ["B", "C"],
+                }
+            )
+        )
+        out = general_ledger._finalize_ledger([c1, c2])
+        self.assertEqual(len(out), 2)
+        self.assertEqual(list(out.columns), ["emp", "ano", "conta_do_razao", "no_conta_5d", "descricao"])
+        first = out[out["conta_do_razao"].astype(str) == "100"].iloc[0]
+        self.assertEqual(first["descricao"], "A")  # keep="first"
+        self.assertEqual(out["no_conta_5d"].astype(str).tolist(), ["100", "26001"])
+        for col in ("emp", "ano", "conta_do_razao", "no_conta_5d"):
+            self.assertEqual(str(out[col].dtype), "category")
+
+    def test_finalize_ledger_empty(self):
+        """Verifica que sem chunks o resultado e vazio com as colunas esperadas."""
+        out = general_ledger._finalize_ledger([])
+        self.assertEqual(len(out), 0)
+        self.assertEqual(list(out.columns), ["emp", "ano", "conta_do_razao", "no_conta_5d", "descricao"])
+
     def test_main_function(self):
         logger_mock = MagicMock()
         with (

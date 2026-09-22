@@ -20,7 +20,10 @@ class TestEIF(unittest.TestCase):
         """Verifica fator c(n) em casos limite e n regular."""
         self.assertEqual(eif._c_factor(0), 0.0)
         self.assertEqual(eif._c_factor(1), 0.0)
+        # Convencao de Liu et al. (2008) / sklearn: c(2) = 1 (nao 2(ln 1 + gamma) - 1).
+        self.assertEqual(eif._c_factor(2), 1.0)
         self.assertGreater(eif._c_factor(10), 0.0)
+        self.assertAlmostEqual(eif._c_factor(10), 2.0 * (np.log(9.0) + 0.5772156649) - 2.0 * 9.0 / 10.0, places=9)
 
     def test_eif_tree_path_lengths_vectorized_finite(self):
         """Verifica que path_lengths vetorizado retorna valores finitos."""
@@ -42,12 +45,15 @@ class TestEIF(unittest.TestCase):
         self.assertEqual(out.shape, (2,))
         self.assertTrue(np.all(np.isfinite(out)))
 
-    def test_eif_tree_normals_dtype_float32(self):
-        """Verifica contrato de memoria: normals deve ser float32 apos fit."""
+    def test_eif_tree_normals_float64_with_float32_values(self):
+        """Verifica contrato: normals/intercepts em float64 (sem cast por passo) com valores arredondados em float32."""
         X_train = np.random.default_rng(5).normal(size=(64, 7)).astype(np.float32)
         tree = eif.EIFTree(d=7, max_depth=6)
         tree.fit(X_train, np.random.default_rng(5))
-        self.assertEqual(tree.normals.dtype, np.float32)
+        self.assertEqual(tree.normals.dtype, np.float64)
+        self.assertEqual(tree.intercepts.dtype, np.float64)
+        np.testing.assert_array_equal(tree.normals, tree.normals.astype(np.float32).astype(np.float64))
+        np.testing.assert_array_equal(tree.intercepts, tree.intercepts.astype(np.float32).astype(np.float64))
 
     def test_path_lengths_vectorized_does_not_call_c_factor(self):
         """Verifica que path_lengths_vectorized usa apenas c_cache e nao recalcula c(n)."""
@@ -153,13 +159,13 @@ class TestEIF(unittest.TestCase):
                 random_state=13,
             )
             model.fit(np.random.default_rng(13).normal(size=(64, 27)).astype(np.float32))
-            with patch("models._eif.MODELS_DIR", tmp), patch("models._eif.MODEL_PATH", model_path), patch("models._eif.MODEL_META_PATH", meta_path):
+            with patch("models._eif.MODEL_ARTIFACTS_DIR", tmp), patch("models._eif.MODEL_PATH", model_path), patch("models._eif.MODEL_META_PATH", meta_path):
                 eif._persist_model(
                     model=model,
                     feature_names=[f"f{i}" for i in range(27)],
                     embedding_sizes={"no_conta_5d": 10, "area_depto": 10},
                     embedding_meta={"account_dim": 10, "unit_dim": 10, "account_categories": 100, "unit_categories": 20},
-                    training_meta={"training_rows_total": 1000, "training_period_start": "2024-01-01", "training_period_end": "2025-09-30"},
+                    training_meta={"training_rows_total": 1000, "training_period_start": "2024-01-01", "training_period_end": "2025-09-30", "global_avg": 10.0, "global_median": 9.0, "reference_base_column": "mont_mi_w", "training_rows_fit": 64},
                     threshold_degree=0.45,
                     threshold_decision=-0.45,
                     threshold_test_calibrated_decision=-0.50,
@@ -179,7 +185,12 @@ class TestEIF(unittest.TestCase):
                 meta = json.load(fp)
             self.assertEqual(meta["model_type"], "EIF")
             self.assertIn("implementation", meta)
-            self.assertIn("complementarity_note", meta)
+            self.assertIn("models._eif_core", meta["implementation"])
+            self.assertIn("intercepto uniforme", meta["algorithm_reference"])
+            self.assertNotIn("complementarity_note", meta)
+            self.assertNotIn("threshold_test_calibrated", meta)
+            self.assertEqual(meta["configured_features"], eif.EIF_FEATURE_COLUMNS)
+            self.assertEqual(meta["training_rows_fit"], 64)
             self.assertTrue(bool(meta["threshold_stability_warning"]))
             self.assertAlmostEqual(float(meta["threshold_degree"]), 0.45, places=6)
             self.assertAlmostEqual(float(meta["threshold_decision"]), -0.45, places=6)
@@ -197,9 +208,8 @@ class TestEIF(unittest.TestCase):
                 eif._load_embedding_dictionary(path, "no_conta_5d")
 
     def test_extract_embedding_matrix_raises_on_oov_dim_mismatch(self):
-        s = pd.Series(["A", "B"])
         with self.assertRaises(ValueError):
-            eif._extract_embedding_matrix(s, {"OOV": [0.0], "AUTO": [0.0], "A": [1.0]}, embedding_dim=2, fill_auto=False)
+            eif._build_embedding_lookup({"OOV": [0.0], "AUTO": [0.0], "A": [1.0]}, embedding_dim=2)
 
     def test_downsample_training_frame_returns_input_when_cap_non_positive(self):
         df = pd.DataFrame({"no_conta_5d": ["10000"], "data_lancto": pd.to_datetime(["2025-01-01"])})
@@ -337,8 +347,447 @@ class TestEifMainRaisesWhenMissing(unittest.TestCase):
             eif.main()
 
 
+class TestEifScoreOnly(unittest.TestCase):
+    def _persist_kwargs(self, model):
+        return dict(
+            model=model,
+            feature_names=[f"f{i}" for i in range(27)],
+            embedding_sizes={"no_conta_5d": 10, "area_depto": 10},
+            embedding_meta={"account_dim": 10, "unit_dim": 10, "account_categories": 100, "unit_categories": 20},
+            training_meta={
+                "training_rows_total": 1000,
+                "training_period_start": "2024-01-01",
+                "training_period_end": "2025-09-30",
+                "global_avg": 12.5,
+                "global_median": 9.75,
+                "reference_base_column": "mont_mi_w",
+                "training_rows_fit": 32,
+            },
+            threshold_degree=0.45,
+            threshold_decision=-0.45,
+            threshold_test_calibrated_decision=-0.50,
+            threshold_test_calibrated_degree=0.50,
+            threshold_delta_abs=0.05,
+            threshold_delta_rel=0.11,
+            threshold_stability_warning=False,
+            anomaly_rate_train=0.0025,
+            anomaly_rate_test=0.0030,
+            n_test_calibrated=400,
+            score_rows=500,
+            anomaly_rows=12,
+            drift_stats_all={"count": 500.0, "p95": 0.9},
+            drift_stats_anomalies={"count": 12.0, "p95": 1.2},
+        )
+
+    def test_persist_model_writes_score_only_keys(self):
+        """Verifica que payload e meta recebem schema_version, threshold e estatisticas globais."""
+        import joblib
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            model_path = tmp / "eif.joblib"
+            meta_path = tmp / "eif_meta.json"
+            model = eif.ExtendedIsolationForest(n_estimators=4, max_samples=16, max_depth=4, contamination=0.05, random_state=3)
+            model.fit(np.random.default_rng(3).normal(size=(32, 27)).astype(np.float32))
+            with patch("models._eif.MODEL_ARTIFACTS_DIR", tmp), patch("models._eif.MODEL_PATH", model_path), patch("models._eif.MODEL_META_PATH", meta_path):
+                eif._persist_model(**self._persist_kwargs(model))
+            payload = joblib.load(model_path)
+            with open(meta_path, "r", encoding="utf-8-sig") as fp:
+                meta = json.load(fp)
+        for container in (payload, meta):
+            self.assertEqual(container["score_only_schema_version"], 1)
+            self.assertAlmostEqual(float(container["threshold_degree"]), 0.45, places=6)
+            self.assertAlmostEqual(float(container["global_avg"]), 12.5, places=6)
+            self.assertAlmostEqual(float(container["global_median"]), 9.75, places=6)
+            self.assertEqual(container["reference_base_column"], "mont_mi_w")
+        self.assertEqual(meta["training_period"], {"start": "2024-01-01", "end": "2025-09-30"})
+
+    def test_persist_model_rejects_non_finite_threshold(self):
+        """Verifica que threshold nao finito impede a persistencia (nunca NaN no JSON)."""
+        model = eif.ExtendedIsolationForest(n_estimators=2, max_samples=8, max_depth=3, contamination=0.05, random_state=1)
+        model.fit(np.random.default_rng(1).normal(size=(16, 27)).astype(np.float32))
+        kwargs = self._persist_kwargs(model)
+        kwargs["threshold_degree"] = float("nan")
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            with patch("models._eif.MODEL_ARTIFACTS_DIR", tmp), patch("models._eif.MODEL_PATH", tmp / "m.joblib"), patch("models._eif.MODEL_META_PATH", tmp / "m.json"):
+                with self.assertRaises(ValueError):
+                    eif._persist_model(**kwargs)
+                self.assertFalse((tmp / "m.joblib").exists())
+
+    def test_score_pipeline_raises_without_schema_version(self):
+        """Verifica que meta antigo (sem score_only_schema_version) exige retreino."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            meta_path = tmp / "eif_meta.json"
+            meta_path.write_text(json.dumps({"model_type": "EIF", "threshold_degree": 0.4}), encoding="utf-8")
+            touched = {}
+            for name in ("eif.joblib", "painel_score.parquet", "dict_iqr.json", "dict_account_ik.json", "dict_unit_ik.json"):
+                touched[name] = tmp / name
+                touched[name].touch()
+            with (
+                patch("models._eif.MODEL_PATH", touched["eif.joblib"]),
+                patch("models._eif.MODEL_META_PATH", meta_path),
+                patch("models._eif.SCORE_PATH", touched["painel_score.parquet"]),
+                patch("models._eif.DICT_IQR_PATH", touched["dict_iqr.json"]),
+                patch("models._eif.DICT_ACCOUNT_IK_PATH", touched["dict_account_ik.json"]),
+                patch("models._eif.DICT_UNIT_IK_PATH", touched["dict_unit_ik.json"]),
+                patch.object(eif, "log_execution_event"),
+            ):
+                with self.assertRaises(RuntimeError) as ctx:
+                    eif.score_pipeline()
+        self.assertIn("score_only_schema_version", str(ctx.exception))
+        self.assertIn("python src/models/_eif.py", str(ctx.exception))
+
+    def test_score_pipeline_raises_when_artifact_missing(self):
+        with patch("models._eif.MODEL_PATH", Path("/nonexistent/eif.joblib")):
+            with self.assertRaises(FileNotFoundError):
+                eif.score_pipeline()
+
+    def test_main_dispatches_by_score_only_flag(self):
+        """Verifica que main() chama train_pipeline e main(score_only=True) chama score_pipeline."""
+        with patch.object(eif, "train_pipeline") as train_mock, patch.object(eif, "score_pipeline") as score_mock:
+            eif.main()
+            train_mock.assert_called_once_with()
+            score_mock.assert_not_called()
+        with patch.object(eif, "train_pipeline") as train_mock, patch.object(eif, "score_pipeline") as score_mock:
+            eif.main(score_only=True)
+            score_mock.assert_called_once_with()
+            train_mock.assert_not_called()
+
+    def test_load_model_payload_registers_legacy_main_symbols(self):
+        """Verifica o workaround para payloads serializados com classes em __main__."""
+        import joblib
+        import sys as _sys
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            model_path = Path(tmpdir) / "eif.joblib"
+            model = eif.ExtendedIsolationForest(n_estimators=2, max_samples=8, max_depth=3, contamination=0.05, random_state=1)
+            model.fit(np.random.default_rng(1).normal(size=(16, 3)).astype(np.float32))
+            joblib.dump({"model": model, "feature_names": ["a", "b", "c"]}, model_path)
+            main_mod = _sys.modules["__main__"]
+            had_tree = hasattr(main_mod, "EIFTree")
+            had_forest = hasattr(main_mod, "ExtendedIsolationForest")
+            calls = {"n": 0}
+            real_load = joblib.load
+
+            def _flaky_load(path):
+                calls["n"] += 1
+                if calls["n"] == 1:
+                    raise AttributeError("Can't get attribute 'EIFTree' on <module '__main__'>")
+                return real_load(path)
+
+            try:
+                with patch.object(eif.joblib, "load", side_effect=_flaky_load):
+                    payload = eif._load_model_payload(model_path)
+                self.assertEqual(calls["n"], 2)
+                self.assertIs(getattr(main_mod, "EIFTree"), eif.EIFTree)
+                self.assertIs(getattr(main_mod, "ExtendedIsolationForest"), eif.ExtendedIsolationForest)
+                self.assertEqual(payload["feature_names"], ["a", "b", "c"])
+            finally:
+                if not had_tree and hasattr(main_mod, "EIFTree"):
+                    delattr(main_mod, "EIFTree")
+                if not had_forest and hasattr(main_mod, "ExtendedIsolationForest"):
+                    delattr(main_mod, "ExtendedIsolationForest")
+
+
+class _LegacyEIFTree:
+    """Implementacao anterior de EIFTree (normals/intercepts float32, cast por passo) como referencia."""
+
+    def __init__(self, d: int, max_depth: int) -> None:
+        self.d = d
+        self.max_depth = max_depth
+        max_nodes = (1 << (max_depth + 1)) - 1
+        self.normals = np.zeros((max_nodes, d), dtype=np.float32)
+        self.intercepts = np.zeros((max_nodes,), dtype=np.float32)
+        self.left_child = np.full((max_nodes,), -1, dtype=np.int32)
+        self.right_child = np.full((max_nodes,), -1, dtype=np.int32)
+        self.leaf_sizes = np.zeros((max_nodes,), dtype=np.int32)
+        self.n_nodes = 0
+
+    def fit(self, X, rng):
+        self._build(X, np.arange(int(X.shape[0]), dtype=np.int32), 0, rng)
+
+    def _build(self, X, indices, depth, rng):
+        node = int(self.n_nodes)
+        self.n_nodes += 1
+        n_points = int(indices.size)
+        if n_points <= 1 or depth >= self.max_depth:
+            self.leaf_sizes[node] = n_points
+            return node
+        normal = rng.normal(loc=0.0, scale=1.0, size=self.d).astype(np.float64)
+        norm = float(np.linalg.norm(normal))
+        if not np.isfinite(norm) or norm <= 0.0:
+            self.leaf_sizes[node] = n_points
+            return node
+        normal = normal / norm
+        proj = np.dot(X[indices], normal)
+        p_min, p_max = float(np.min(proj)), float(np.max(proj))
+        if (not np.isfinite(p_min)) or (not np.isfinite(p_max)) or p_min == p_max:
+            self.leaf_sizes[node] = n_points
+            return node
+        intercept = float(rng.uniform(p_min, p_max))
+        go_left = proj <= intercept
+        if bool(go_left.all()) or bool((~go_left).all()):
+            self.leaf_sizes[node] = n_points
+            return node
+        self.normals[node] = normal.astype(np.float32, copy=False)
+        self.intercepts[node] = np.float32(intercept)
+        self.left_child[node] = np.int32(self._build(X, indices[go_left], depth + 1, rng))
+        self.right_child[node] = np.int32(self._build(X, indices[~go_left], depth + 1, rng))
+        return node
+
+    def path_lengths_vectorized(self, X_new, c_cache):
+        n = int(X_new.shape[0])
+        nodes = np.zeros((n,), dtype=np.int32)
+        depths = np.zeros((n,), dtype=np.float32)
+        active = np.ones((n,), dtype=bool)
+        for _ in range(self.max_depth + 2):
+            if not bool(active.any()):
+                break
+            active_idx = np.where(active)[0]
+            node_idx = nodes[active_idx]
+            leaf_mask = (self.left_child[node_idx] < 0) | (self.right_child[node_idx] < 0)
+            if bool(leaf_mask.any()):
+                leaf_rows = active_idx[leaf_mask]
+                leaf_sizes = np.clip(self.leaf_sizes[node_idx[leaf_mask]], 0, len(c_cache) - 1)
+                depths[leaf_rows] += c_cache[leaf_sizes].astype(np.float32, copy=False)
+                active[leaf_rows] = False
+            non_leaf_mask = ~leaf_mask
+            if not bool(non_leaf_mask.any()):
+                continue
+            rows = active_idx[non_leaf_mask]
+            current_nodes = node_idx[non_leaf_mask]
+            depths[rows] += 1.0
+            projections = np.einsum("ij,ij->i", X_new[rows], self.normals[current_nodes], dtype=np.float64)
+            go_left = projections <= self.intercepts[current_nodes].astype(np.float64, copy=False)
+            nodes[rows] = np.where(go_left, self.left_child[current_nodes], self.right_child[current_nodes]).astype(np.int32, copy=False)
+        if bool(active.any()):
+            active_idx = np.where(active)[0]
+            leaf_sizes = np.clip(self.leaf_sizes[nodes[active_idx]], 0, len(c_cache) - 1)
+            depths[active_idx] += c_cache[leaf_sizes].astype(np.float32, copy=False)
+        return depths
+
+
+def _legacy_fit_forest(X, n_estimators, max_samples, max_depth, random_state):
+    """Laco de fit + decision_function sequencial anteriores (mesmo rng, c(n) corrigido)."""
+    X = np.asarray(X, dtype=np.float32)
+    n_samples = X.shape[0]
+    max_samples_resolved = int(min(max(max_samples, 1), n_samples))
+    c_cache = np.array([eif._c_factor(i) for i in range(max_samples_resolved + 1)], dtype=np.float64)
+    rng = np.random.default_rng(random_state)
+    trees = []
+    for _ in range(n_estimators):
+        if n_samples <= max_samples_resolved:
+            sample_idx = np.arange(n_samples, dtype=np.int32)
+        else:
+            sample_idx = rng.choice(n_samples, size=max_samples_resolved, replace=False).astype(np.int32)
+        tree = _LegacyEIFTree(d=X.shape[1], max_depth=max_depth)
+        tree.fit(X[sample_idx], rng)
+        trees.append(tree)
+
+    def decision_function(X_new):
+        X_new = np.asarray(X_new, dtype=np.float32)
+        lengths = np.zeros((X_new.shape[0],), dtype=np.float64)
+        for tree in trees:
+            lengths += tree.path_lengths_vectorized(X_new, c_cache).astype(np.float64, copy=False)
+        mean_lengths = lengths / float(len(trees))
+        c_max = eif._c_factor(max_samples_resolved)
+        return (-np.power(2.0, -mean_lengths / c_max)).astype(np.float32, copy=False)
+
+    return trees, c_cache, decision_function
+
+
+def _legacy_downsample_stratified(train_full: pd.DataFrame, cap: int, seed: int) -> pd.DataFrame:
+    """Implementacao anterior (com copy + groupby/sample) usada como referencia de equivalencia."""
+    work = train_full.copy()
+    work["data_lancto"] = pd.to_datetime(work["data_lancto"], errors="coerce")
+    work["period_ym"] = work["data_lancto"].dt.to_period("M").astype(str)
+    work["no_conta_1d"] = work["no_conta_5d"].astype(str).str[0]
+    work["stratum"] = work["period_ym"].fillna("unknown") + "|" + work["no_conta_1d"].fillna("?")
+    total_rows = len(work)
+    by_stratum = work.groupby("stratum", sort=False).size().reset_index(name="n")
+    target = int(cap)
+    by_stratum["quota_float"] = by_stratum["n"] * (target / total_rows)
+    by_stratum["quota"] = np.floor(by_stratum["quota_float"]).astype(int)
+    by_stratum["quota"] = by_stratum[["quota", "n"]].min(axis=1)
+    allocated = int(by_stratum["quota"].sum())
+    remainder = max(target - allocated, 0)
+    if remainder > 0:
+        by_stratum["frac"] = by_stratum["quota_float"] - np.floor(by_stratum["quota_float"])
+        by_stratum = by_stratum.sort_values(by=["frac", "n"], ascending=[False, False], kind="stable").reset_index(drop=True)
+        quota_arr = by_stratum["quota"].to_numpy(dtype=np.int64, copy=True)
+        n_arr = by_stratum["n"].to_numpy(dtype=np.int64, copy=False)
+        for i in range(len(quota_arr)):
+            if remainder <= 0:
+                break
+            if quota_arr[i] < n_arr[i]:
+                quota_arr[i] += 1
+                remainder -= 1
+        by_stratum["quota"] = quota_arr
+    quota_map = dict(zip(by_stratum["stratum"].astype(str).tolist(), by_stratum["quota"].astype(int).tolist()))
+    parts = []
+    for stratum, grp in work.groupby("stratum", sort=False):
+        n_take = int(quota_map.get(str(stratum), 0))
+        if n_take <= 0:
+            continue
+        parts.append(grp if n_take >= len(grp) else grp.sample(n=n_take, random_state=seed))
+    sampled = pd.concat(parts, axis=0, ignore_index=False) if parts else work.iloc[0:0].copy()
+    if len(sampled) > target:
+        sampled = sampled.sample(n=target, random_state=seed)
+    sampled = sampled.sort_index(kind="stable").reset_index(drop=True)
+    return sampled.drop(columns=["period_ym", "stratum"], errors="ignore")
+
+
+def _synthetic_panel(n: int, seed: int) -> pd.DataFrame:
+    rng = np.random.default_rng(seed)
+    dates = pd.to_datetime("2024-01-01") + pd.to_timedelta(rng.integers(0, 400, n), unit="D")
+    df = pd.DataFrame(
+        {
+            "row_id": np.arange(n),
+            "id": [str(i) for i in range(n)],
+            "emp": ["E1"] * n,
+            "no_doc": [f"D{i}" for i in range(n)],
+            "tipo_doc": ["AA"] * n,
+            "no_conta_5d": rng.choice(["11001", "21002", "31003", " 11001", None], size=n),
+            "area_depto": rng.choice(["ADM", "FIN", "", "  ", None], size=n),
+            "data_lancto": dates,
+            "mont_mi": rng.normal(size=n),
+            "mont_mi_z": rng.normal(size=n),
+            "tipo_doc_hot": rng.integers(0, 2, n),
+            "sin_data": rng.normal(size=n),
+            "cos_data": rng.normal(size=n),
+            "dias_ultimo": rng.integers(0, 30, n).astype(float),
+            "e_primeiro": rng.integers(0, 2, n),
+            "log1p_var_median_3m": rng.normal(size=n),
+        }
+    )
+    if n > 7:
+        df.loc[df.index[:5], "data_lancto"] = pd.NaT
+        df.loc[df.index[7], "dias_ultimo"] = np.nan
+    return df
+
+
+class TestEifEquivalence(unittest.TestCase):
+    """Otimizacoes (float64 nos nos, soma paralela por arvore, lotes) devem ser bit-identicas a versao anterior."""
+
+    def test_forest_matches_legacy_sequential_implementation(self):
+        X_train = np.random.default_rng(21).normal(size=(600, 12)).astype(np.float32)
+        X_new = np.random.default_rng(22).normal(size=(2500, 12)).astype(np.float32)
+        model = eif.ExtendedIsolationForest(n_estimators=24, max_samples=128, max_depth=7, contamination=0.05, random_state=8, n_jobs=4)
+        model.fit(X_train)
+        legacy_trees, c_cache, legacy_decision = _legacy_fit_forest(X_train, 24, 128, 7, 8)
+        np.testing.assert_array_equal(model._c_cache, c_cache)
+        for new_tree, old_tree in zip(model.trees, legacy_trees):
+            np.testing.assert_array_equal(new_tree.left_child, old_tree.left_child)
+            np.testing.assert_array_equal(new_tree.normals, old_tree.normals.astype(np.float64))
+            np.testing.assert_array_equal(new_tree.path_lengths_vectorized(X_new.astype(np.float64), c_cache), old_tree.path_lengths_vectorized(X_new, c_cache))
+        parallel = model.decision_function(X_new)
+        np.testing.assert_array_equal(parallel, legacy_decision(X_new))
+        model.n_jobs = 1
+        np.testing.assert_array_equal(model.decision_function(X_new), parallel)
+        np.testing.assert_array_equal(eif.decision_function_batched(model, X_new, 300), parallel)
+        self.assertEqual(eif.decision_function_batched(model, X_new[:0], 300).shape, (0,))
+
+    def test_path_lengths_accept_legacy_float32_artifacts(self):
+        """Arvores desserializadas de artefatos antigos (float32) pontuam igual pela nova classe."""
+        X_train = np.random.default_rng(1).normal(size=(128, 5)).astype(np.float32)
+        X_new = np.random.default_rng(2).normal(size=(64, 5)).astype(np.float32)
+        tree = eif.EIFTree(d=5, max_depth=6)
+        tree.fit(X_train, np.random.default_rng(3))
+        c_cache = np.array([eif._c_factor(i) for i in range(129)], dtype=np.float64)
+        expected = tree.path_lengths_vectorized(X_new, c_cache)
+        legacy = eif.EIFTree(d=5, max_depth=6)
+        legacy.__dict__.update({k: (v.astype(np.float32) if k in ("normals", "intercepts") else v) for k, v in tree.__dict__.items()})
+        np.testing.assert_array_equal(legacy.path_lengths_vectorized(X_new, c_cache), expected)
+        forest = eif.ExtendedIsolationForest(n_estimators=1, max_samples=128, max_depth=6, contamination=0.05, random_state=3)
+        forest.fit(X_train)
+        del forest.__dict__["n_jobs"]  # artefato antigo sem o atributo
+        self.assertTrue(np.all(np.isfinite(forest.decision_function(X_new))))
+
+    def test_eif_classes_live_in_importable_module(self):
+        self.assertEqual(eif.EIFTree.__module__, "models._eif_core")
+        self.assertEqual(eif.ExtendedIsolationForest.__module__, "models._eif_core")
+
+    def test_downsample_matches_legacy_implementation(self):
+        df = _synthetic_panel(400, seed=3)
+        for frame in (df, df.set_index(np.arange(len(df)) % 37)):
+            for cap in (50, 123, 399):
+                with patch("models._eif.EIF_TRAINING_ROWS_CAP", cap), patch("models._eif.EIF_RANDOM_STATE", 11):
+                    new = eif._downsample_training_frame(frame)
+                old = _legacy_downsample_stratified(frame, cap, 11)
+                self.assertEqual(len(new), cap)
+                np.testing.assert_array_equal(new["row_id"].to_numpy(), old["row_id"].to_numpy())
+
+    def test_normalize_category_series_matches_scalar(self):
+        s = pd.Series(["A", " B ", "", "   ", None, np.nan, 1.5, 7, True], dtype=object)
+        for fill_auto in (True, False):
+            expected = s.map(lambda x: eif._normalize_category(x, fill_auto=fill_auto)).astype(object)
+            self.assertEqual(eif._normalize_category_series(s, fill_auto=fill_auto).tolist(), expected.tolist())
+
+    def test_extract_embedding_matrix_matches_legacy(self):
+        df = _synthetic_panel(300, seed=5)
+        c2v = {"OOV": [0.1, 0.2], "AUTO": [0.5, 0.6], "11001": [1.0, 2.0], "ADM": [3.0, 4.0], "FIN": [5.0, 6.0]}
+        tokens, matrix = eif._build_embedding_lookup(c2v, 2)
+
+        def legacy(series, fill_auto):
+            normalized = series.map(lambda raw: eif._normalize_category(raw, fill_auto=fill_auto)).astype(str)
+            mapped = normalized.map(c2v)
+            rows = np.empty((len(series), 2), dtype=np.float32)
+            missing = mapped.isna().to_numpy()
+            rows[missing] = np.asarray(c2v["OOV"], dtype=np.float32)
+            if (~missing).any():
+                rows[~missing] = np.asarray(list(mapped.to_numpy(dtype=object)[~missing]), dtype=np.float32)
+            return rows
+
+        np.testing.assert_array_equal(eif._extract_embedding_matrix(df["no_conta_5d"], tokens, matrix, fill_auto=False), legacy(df["no_conta_5d"], False))
+        np.testing.assert_array_equal(eif._extract_embedding_matrix(df["area_depto"], tokens, matrix, fill_auto=True), legacy(df["area_depto"], True))
+        prepared = eif._prepare_reference_keys(df)
+        np.testing.assert_array_equal(
+            eif._extract_embedding_matrix(prepared["area_depto"], tokens, matrix, fill_auto=True, normalize=False),
+            legacy(prepared["area_depto"], True),
+        )
+
+    def test_predict_eif_in_place_and_float64_comparison(self):
+        score_df = eif._prepare_reference_keys(_synthetic_panel(4, seed=2))
+        acc = {"embedding_dim": 1, "category_to_vector": {"OOV": [0.0], "AUTO": [0.0]}}
+        unit = {"embedding_dim": 1, "category_to_vector": {"OOV": [0.0], "AUTO": [0.0]}}
+        just_above = np.float32(np.nextafter(0.5, 1.0))  # arredonda para 0.5 em float32
+
+        class _Model:
+            def decision_function(self, X):
+                return np.array([-0.5] * len(X), dtype=np.float32)
+
+        out = eif._predict_eif(model=cast(Any, _Model()), score_df=score_df, account_dict=acc, unit_dict=unit, threshold_degree=float(np.nextafter(0.5, 0.0)))
+        self.assertIs(out, score_df)
+        self.assertEqual(int(out["atipico"].sum()), 4)
+        self.assertEqual(out["atipico_degree"].dtype, np.float32)
+        _ = just_above
+
+    def test_format_brl_series_matches_scalar_formatter(self):
+        s = pd.Series([1234.56, -10, 0.0, np.nan, 1e9, -0.005, 999999.995, None], dtype=object)
+        self.assertEqual(eif._format_brl_series(s).tolist(), s.apply(eif._format_brl_number).tolist())
+
+    def test_validate_required_columns_requires_used_features(self):
+        df = _synthetic_panel(5, seed=1)
+        eif._validate_required_columns(df, "painel")
+        with self.assertRaises(KeyError):
+            eif._validate_required_columns(df.drop(columns=["cos_data"]), "painel")
+        with self.assertRaises(KeyError):
+            eif._validate_required_columns(df.drop(columns=["mont_mi"]), "painel")
+        self.assertNotIn("sign", eif.LOAD_COLUMNS)
+        self.assertNotIn("no_conta_1d", eif.LOAD_COLUMNS)
+
+    def test_reference_base_column_matches_prepare_reference_keys(self):
+        df = pd.DataFrame({"mont_mi": [1.0, 3.0], "mont_mi_w": [10.0, 30.0]})
+        self.assertEqual(eif._reference_base_column(df), "mont_mi")
+        avg, med = eif._build_global_reference_stats(df)
+        self.assertAlmostEqual(avg, 2.0)
+        self.assertAlmostEqual(med, 2.0)
+        self.assertEqual(eif._reference_base_column(df.drop(columns=["mont_mi"])), "mont_mi_w")
+
+
 if __name__ == "__main__":
     __import__("helpers").run_logged_unittest_main(module_name=__name__, module_file=__file__)
-
 
 

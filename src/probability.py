@@ -1,5 +1,26 @@
 from __future__ import annotations
 
+"""Metricas de confiabilidade por modelo (unicidade, P(FP|Alerta), Wi, Peso em K) e k de votacao.
+
+Hipoteses do modelo de k (NAO redefinidas nesta revisao; decisao pendente do usuario):
+
+- Independencia entre modelos: k_X = min{k : prod_{j<=k} (1 - w_(j)) < 1 - X} e
+  k_cego = ceil(log(E_alvo / phi) / log(P_err_medio)) tratam os erros dos modelos como
+  independentes. Isso e violado na pratica: os detectores compartilham as mesmas 7 features
+  escalares (e embeddings), logo k tende a ser subestimado.
+- phi e usado como fracao dos alertas que sao erros (P(E|A)); aumentar phi AUMENTA k_cego
+  (numerador log(E/phi) fica mais negativo), o que contraria a leitura de phi como "taxa de
+  erro revisada humanamente" que reduziria a exigencia de votos.
+- Inconsistencia com outcome_reader.py: la ScoreR = phi * (1 - prod(1 - w_i)) <= phi (0.25 por
+  padrao), entao "99% de certeza" (E_alvo = 0.01) e inatingivel naquela escala.
+- Peso em K = 1 - w_i e lido como P(erro) do modelo, enquanto o README descreve "chance de
+  falhar em encontrar" (falso negativo). Sao quantidades diferentes.
+
+Um aviso e impresso na execucao. Wi usa a intersecao com o consenso (funcao compartilhada com
+outcome_reader._compute_model_wi_scores). Valores de contamination vem de config.py (import);
+config.json e apenas verificado (sha256) para nao ficar obsoleto.
+"""
+
 import argparse
 import json
 import math
@@ -8,36 +29,46 @@ from typing import Any
 
 import pandas as pd
 
+import config as project_config
+from convert_config2json import config_sha256
 from helpers import get_general_logger
 from outcome_reader import (
     ENSEMBLE_MODELS,
     OUTPUT_DIR,
+    _compute_model_wi_scores,
     _find_latest_model_output,
     _load_output_rows_and_no_doc_counts,
     _load_score_baseline,
     _sorted_models_by_source_file,
 )
 
-CONFIG_JSON_PATH = Path(__file__).resolve().parent / "config.json"
+CONFIG_PY_PATH = Path(project_config.__file__).resolve()
+CONFIG_JSON_PATH = CONFIG_PY_PATH.with_name("config.json")
 
-# Mapping: ensemble model name -> key under config.json["models"]
-# None = modelo sem campo contamination no config (usa % atipicos como fallback)
+K_MODEL_WARNING = (
+    "AVISO: k (k_X e k cego) assume independencia entre modelos (violada: mesmas features), "
+    "usa phi como fracao de alertas que sao erros (aumentar phi aumenta k) e e inconsistente com "
+    "ScoreR <= phi do outcome_reader.py; ver docstring de probability.py. Resultado informativo."
+)
+
+# Mapping: ensemble model name -> constante de contamination em config.py
+# None = modelo sem contamination no config (usa % atipicos como fallback)
 _CONFIG_MODEL_KEY: dict[str, str | None] = {
     "iqr":               None,          # regra IQR_MULTIPLIER, sem contamination
-    "isoforest":         "isofor",
-    "lof":               "lof",
+    "isoforest":         "ISOFOR_CONTAMINATION",
+    "lof":               "LOF_CONTAMINATION",
     "autoencoder":       None,          # usa anomaly_significance_level
     "tcnautoencoder":    None,          # usa anomaly_significance_level
-    "ecod":              "ecod",
-    "hbos":              "hbos",
-    "copod":             "copod",
-    "benfordregression": "benfordregression",
-    "kdeadaptive":       "kdeadaptive",
-    "eif":               "eif",
-    "knn":               "knn",
-    "fastabod":          "fastabod",
-    "mcd":               "mcd",
-    "gmm":               "gmm",
+    "ecod":              "ECOD_CONTAMINATION",
+    "hbos":              "HBOS_CONTAMINATION",
+    "copod":             "COPOD_CONTAMINATION",
+    "benfordregression": "BENFORDREGRESSION_CONTAMINATION",
+    "kdeadaptive":       "KDEADAPTIVE_CONTAMINATION",
+    "eif":               "EIF_CONTAMINATION",
+    "knn":               "KNN_CONTAMINATION",
+    "fastabod":          "FABOD_CONTAMINATION",
+    "mcd":               "MCD_CONTAMINATION",
+    "gmm":               "GMM_CONTAMINATION",
 }
 
 
@@ -75,6 +106,7 @@ def main() -> None:
 
     # ── Config ──────────────────────────────────────────────────────────────────
     config_contamination = _load_config_contamination()
+    _check_config_json_sync(logger)
 
     models = _sorted_models_by_source_file(ENSEMBLE_MODELS)
     coverage_by_model = pd.Series(0, index=no_doc_total_counts.index, dtype="int16")
@@ -131,6 +163,13 @@ def main() -> None:
     c_real = sum(d["contamination"] for d in raw) / len(raw) if raw else 0.0
 
     # ── 2ª passagem: unicidade / P(FP) / Wi / Peso ──────────────────────────────
+    # Wi com intersecao: |FA_i e consenso(>=2)| / |FA_i| (mesma funcao do outcome_reader).
+    model_wi = _compute_model_wi_scores(
+        models=models,
+        fully_atypical_by_model=fully_atypical_by_model,
+        coverage_by_model=coverage_by_model,
+        total_unique_no_doc=total_unique_no_doc,
+    )
     for d in raw:
         fa = fully_atypical_by_model[d["model"]]
         total_alerts = int(fa.sum())
@@ -138,23 +177,25 @@ def main() -> None:
 
         d["unicidade"] = exclusive / total_alerts if total_alerts > 0 else 0.0
         d["pfp"] = max(0.0, 1.0 - c_real / d["atyp_pct"]) if d["atyp_pct"] > 1e-12 else 1.0
-        d["wi_score"] = (
-            min(1.0, pct_k2 / d["unique_no_doc_pct"])
-            if d["unique_no_doc_pct"] > 1e-12
-            else 0.0
-        )
-        d["peso_k"] = 1.0 - d["wi_score"]
+        # Peso indefinido (None) quando o modelo nao tem nenhum doc totalmente atipico.
+        if total_alerts > 0:
+            d["wi_score"] = float(model_wi.get(d["model"], 0.0))
+            d["peso_k"] = 1.0 - d["wi_score"]
+        else:
+            d["wi_score"] = None
+            d["peso_k"] = None
 
     # ── k para confiança ────────────────────────────────────────────────────────
-    wi_list = [d["wi_score"] for d in raw]
+    wi_list = [d["wi_score"] for d in raw if d["wi_score"] is not None]
     k_99   = _compute_k_for_confidence(wi_list, 0.01)
     k_9999 = _compute_k_for_confidence(wi_list, 0.0001)
 
     phi = _clamp01(float(args.phi))
     min_voters = max(1, int(args.min_voters))
-    positive_p_err = [d["peso_k"] for d in raw if d["peso_k"] > 0.0]
-    has_positive_weight = len(positive_p_err) > 0
-    avg_p_err = sum(positive_p_err) / len(positive_p_err) if has_positive_weight else 0.0
+    # P_err_medio inclui todos os modelos com peso definido (inclusive peso 0).
+    defined_p_err = [d["peso_k"] for d in raw if d["peso_k"] is not None]
+    has_defined_weight = len(defined_p_err) > 0
+    avg_p_err = sum(defined_p_err) / len(defined_p_err) if has_defined_weight else 0.0
     k_blind_99 = _compute_dynamic_blind_k(avg_p_err, phi, 0.01, min_voters)
     k_blind_9999 = _compute_dynamic_blind_k(avg_p_err, phi, 0.0001, min_voters)
 
@@ -186,8 +227,8 @@ def main() -> None:
                 "contamination": contam_str,
                 "unicidade":     f"{d['unicidade'] * 100:.2f}%",
                 "P(FP|Alerta)":  f"{d['pfp'] * 100:.2f}%",
-                "Wi_Score":      f"{d['wi_score'] * 100:.2f}%",
-                "Peso em K":     f"{d['peso_k'] * 100:.2f}%",
+                "Wi_Score":      _fmt_pct(d["wi_score"]),
+                "Peso em K":     _fmt_pct(d["peso_k"]),
             }
         )
 
@@ -204,98 +245,153 @@ def main() -> None:
     if missing_outputs:
         logger.warning("Saidas ausentes (usados zeros): %s", ", ".join(sorted(missing_outputs)))
     print("* Contamination nao configurado: valor assumido = % de atipicos do modelo")
-    print("* Wi_Score e a chance estimada do modelo estar correto; Peso em K e a chance estimada de estar errado")
+    print("* Wi_Score = fracao dos docs totalmente atipicos do modelo confirmados por >= 1 outro modelo; Peso em K = 1 - Wi")
+    print("* n/a: modelo sem nenhum doc totalmente atipico (peso indefinido; fora de P_err_medio e de k)")
     print()
 
     _print_table(display_rows, COL)
 
     print()
-    if has_positive_weight:
+    print(K_MODEL_WARNING)
+    if has_defined_weight:
         print(
             f"k cego (phi={phi:.2f}, min_voters={min_voters}) para 99%    = {k_blind_99:2d} modelo(s)  "
-            f"[log(0.01/phi)/log(P_err_medio)]"
+            f"[ceil(log(0.01/phi)/log(P_err_medio)), P_err_medio={avg_p_err * 100:.4f}%]"
         )
         print(
             f"k cego (phi={phi:.2f}, min_voters={min_voters}) para 99.99% = {k_blind_9999:2d} modelo(s)  "
-            f"[log(0.0001/phi)/log(P_err_medio)]"
+            f"[ceil(log(0.0001/phi)/log(P_err_medio))]"
         )
     else:
-        logger.warning("k cego nao aplicavel: nenhum modelo com Peso em K > 0 para calibragem dinamica")
+        logger.warning("k cego nao aplicavel: nenhum modelo com Peso em K definido para calibragem dinamica")
+        print("k cego nao aplicavel: nenhum modelo com Peso em K definido")
 
     # ── Salvar CSV ───────────────────────────────────────────────────────────────
     if not args.only_prints:
-        csv_rows = []
-        for d in raw:
-            contam_str = f"{d['contamination']:.6f}" + ("" if d["from_config"] else "*")
-            csv_rows.append(
-                {
-                    "modelo":          d["model"],
-                    "reg_atipicos":    int(d["atypical_rows"]),
-                    "pct_atipicos":    round(d["atyp_pct"] * 100, 6),
-                    "no_docs_atipicos":int(d["unique_no_doc"]),
-                    "pct_no_docs":     round(d["unique_no_doc_pct"] * 100, 4),
-                    "contamination":   contam_str,
-                    "unicidade":       round(d["unicidade"] * 100, 4),
-                    "p_fp_alerta":     round(d["pfp"] * 100, 4),
-                    "wi_score_pct":    round(d["wi_score"] * 100, 4),
-                    "peso_em_k_pct":   round(d["peso_k"] * 100, 4),
-                }
-            )
-
-        df = pd.DataFrame(csv_rows)
-        out_path = OUTPUT_DIR / "probabilidades.csv"
-        df.to_csv(out_path, sep=";", encoding="utf-8", index=False)
-
-        with open(out_path, "a", encoding="utf-8") as fh:
-            fh.write("\n")
-            fh.write(
-                f"NOTA;C_real (media contaminacoes) = {c_real * 100:.4f}%"
-                f" | pct_k2 = {pct_k2 * 100:.4f}%\n"
-            )
-            fh.write(f"NOTA;k para confianca 99%    = {k_99} modelo(s)\n")
-            fh.write(f"NOTA;k para confianca 99.99% = {k_9999} modelo(s)\n")
-            if has_positive_weight:
-                fh.write(
-                    f"NOTA;P_err_medio (somente modelos com Peso em K > 0) = {avg_p_err * 100:.4f}% | phi = {phi:.4f} | min_voters = {min_voters}\n"
-                )
-                fh.write(
-                    f"NOTA;k cego para confianca 99%    = {k_blind_99} modelo(s)\n"
-                )
-                fh.write(
-                    f"NOTA;k cego para confianca 99.99% = {k_blind_9999} modelo(s)\n"
-                )
-            else:
-                fh.write(
-                    "NOTA;k cego nao aplicavel: nenhum modelo com Peso em K > 0 para calibragem dinamica\n"
-                )
-            fh.write(
-                "NOTA;* Contamination nao configurado: valor assumido = % atipicos do modelo\n"
-            )
-            fh.write(
-                "NOTA;Wi_Score e a chance estimada do modelo estar correto; Peso em K e a chance estimada de estar errado\n"
-            )
-
+        notes = _build_notes(
+            c_real=c_real,
+            pct_k2=pct_k2,
+            k_99=k_99,
+            k_9999=k_9999,
+            has_defined_weight=has_defined_weight,
+            avg_p_err=avg_p_err,
+            phi=phi,
+            min_voters=min_voters,
+            k_blind_99=k_blind_99,
+            k_blind_9999=k_blind_9999,
+        )
+        out_path, notes_path = _save_csv(raw, notes)
         print()
         print(f"Salvo em: {out_path}")
+        print(f"Notas em: {notes_path}")
 
 
 # ── Helpers ──────────────────────────────────────────────────────────────────
 
 
-def _load_config_contamination() -> dict[str, float | None]:
-    """Retorna {model_name: contamination} lendo config.json; None quando nao configurado."""
-    with open(CONFIG_JSON_PATH, encoding="utf-8") as fh:
-        cfg = json.load(fh)
-    models_cfg: dict[str, Any] = cfg.get("models", {})
+def _fmt_pct(value: float | None) -> str:
+    return "n/a" if value is None else f"{float(value) * 100:.2f}%"
+
+
+def _round_pct(value: float | None) -> float | None:
+    return None if value is None else round(float(value) * 100, 4)
+
+
+def _load_config_contamination(config_module: Any = project_config) -> dict[str, float | None]:
+    """Retorna {model_name: contamination} lendo as constantes de config.py (import); None quando nao configurado."""
     result: dict[str, float | None] = {}
     for spec in ENSEMBLE_MODELS:
-        cfg_key = _CONFIG_MODEL_KEY.get(spec.model_name, spec.model_name)
+        cfg_key = _CONFIG_MODEL_KEY.get(spec.model_name)
         if cfg_key is None:
             result[spec.model_name] = None
-        else:
-            val = models_cfg.get(cfg_key, {}).get("contamination")
-            result[spec.model_name] = float(val) if val is not None else None
+            continue
+        val = getattr(config_module, cfg_key, None)
+        result[spec.model_name] = float(val) if val is not None else None
     return result
+
+
+def _check_config_json_sync(logger: Any, config_py_path: Path = CONFIG_PY_PATH, config_json_path: Path = CONFIG_JSON_PATH) -> None:
+    """config.json so e aceito se _meta.config_sha256 coincidir com o sha256 do config.py atual.
+
+    Os valores usados vem do import de config.py; esta checagem impede que um config.json obsoleto
+    (ex.: gerado antes de set_contamination.py) seja tomado como fonte por outros consumidores.
+    """
+    if not config_json_path.exists():
+        logger.warning("config.json ausente em %s; valores lidos de config.py. Rode src/convert_config2json.py.", config_json_path)
+        return
+    with open(config_json_path, encoding="utf-8-sig") as fh:
+        payload = json.load(fh)
+    recorded = (payload.get("_meta") or {}).get("config_sha256") if isinstance(payload, dict) else None
+    current = config_sha256(config_py_path)
+    if recorded is None or recorded != current:
+        raise RuntimeError(
+            f"config.json desatualizado em relacao a config.py (sha256 gravado={recorded}, atual={current}). "
+            "Rode `python src/convert_config2json.py` (set_contamination.py faz isso automaticamente ao aplicar decisoes)."
+        )
+
+
+def _build_notes(
+    *,
+    c_real: float,
+    pct_k2: float,
+    k_99: int,
+    k_9999: int,
+    has_defined_weight: bool,
+    avg_p_err: float,
+    phi: float,
+    min_voters: int,
+    k_blind_99: int,
+    k_blind_9999: int,
+) -> list[str]:
+    notes = [
+        f"C_real (media contaminacoes) = {c_real * 100:.4f}% | pct_k2 = {pct_k2 * 100:.4f}%",
+        f"k para confianca 99%    = {k_99} modelo(s)",
+        f"k para confianca 99.99% = {k_9999} modelo(s)",
+    ]
+    if has_defined_weight:
+        notes.append(
+            f"P_err_medio (todos os modelos com Peso em K definido) = {avg_p_err * 100:.4f}% | phi = {phi:.4f} | min_voters = {min_voters}"
+        )
+        notes.append(f"k cego para confianca 99%    = {k_blind_99} modelo(s)")
+        notes.append(f"k cego para confianca 99.99% = {k_blind_9999} modelo(s)")
+    else:
+        notes.append("k cego nao aplicavel: nenhum modelo com Peso em K definido para calibragem dinamica")
+    notes.append("contamination_from_config=False: contamination nao configurado; valor assumido = % atipicos do modelo (coluna contamination fica vazia)")
+    notes.append("Wi_Score = fracao dos docs totalmente atipicos do modelo confirmados por >= 1 outro modelo; Peso em K = 1 - Wi; vazio = indefinido")
+    notes.append(K_MODEL_WARNING)
+    return notes
+
+
+def _save_csv(raw: list[dict[str, Any]], notes: list[str]) -> tuple[Path, Path]:
+    """CSV parseavel (sem linhas de rodape): coluna contamination numerica (NaN quando fallback) e
+    contamination_from_config booleana; notas em arquivo .txt separado."""
+    csv_rows = []
+    for d in raw:
+        csv_rows.append(
+            {
+                "modelo":                   d["model"],
+                "reg_atipicos":             int(d["atypical_rows"]),
+                "pct_atipicos":             round(d["atyp_pct"] * 100, 6),
+                "no_docs_atipicos":         int(d["unique_no_doc"]),
+                "pct_no_docs":              round(d["unique_no_doc_pct"] * 100, 4),
+                "contamination":            float(d["contamination"]) if d["from_config"] else float("nan"),
+                "contamination_from_config": bool(d["from_config"]),
+                "unicidade":                round(d["unicidade"] * 100, 4),
+                "p_fp_alerta":              round(d["pfp"] * 100, 4),
+                "wi_score_pct":             _round_pct(d["wi_score"]),
+                "peso_em_k_pct":            _round_pct(d["peso_k"]),
+            }
+        )
+
+    df = pd.DataFrame(csv_rows)
+    out_path = OUTPUT_DIR / "probabilidades.csv"
+    df.to_csv(out_path, sep=";", encoding="utf-8", index=False)
+
+    notes_path = OUTPUT_DIR / "probabilidades_notas.txt"
+    with open(notes_path, "w", encoding="utf-8") as fh:
+        for line in notes:
+            fh.write(f"{line}\n")
+    return out_path, notes_path
 
 
 def _compute_k_for_confidence(wi_scores: list[float], threshold: float) -> int:
@@ -314,7 +410,12 @@ def _clamp01(value: float) -> float:
 
 
 def _compute_dynamic_blind_k(avg_p_err: float, phi: float, target_error: float, min_voters: int) -> int:
-    """Calcula k dinamico cego por phi com piso de votantes e limitacao numerica segura."""
+    """k cego = max(min_voters, ceil(log(target_error / phi) / log(P_err_medio))).
+
+    Hipoteses (ver docstring do modulo): erros independentes entre modelos com P(erro) = P_err_medio;
+    phi = fracao dos alertas que sao erros (aumentar phi aumenta k). P_err_medio em {0, 1} ou
+    numerador <= 0 devolvem min_voters.
+    """
     p_err = _clamp01(avg_p_err)
     phi = _clamp01(phi)
     min_voters = max(1, int(min_voters))

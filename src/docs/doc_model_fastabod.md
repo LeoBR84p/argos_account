@@ -5,9 +5,9 @@
 ## 1. Identificação
 
 - **Arquivo:** src/models/_fastabod.py
-- **Tipo:** Detector de anomalia angular (FastABOD - PyOD)
+- **Tipo:** Detector de anomalia angular (FastABOD; implementacao vetorizada propria `models._abod_core.AbodVectorized`, com a semantica do PyOD `ABOD(method="fast")`)
 - **Posicao no ensemble:** votante 9 de 15 elegiveis (catálogo com 16 modelos; Benford padrão e check estrutural)
-- **Execução típica:** 48 min - calculado pelo log/pipeline_log.jsonl da ultima execução completa (inicio da etapa 1/7 ate fim da etapa 7/7) - AMD Ryzen 5 5600U (6 nucleos e 12 threads), 16 GB de memoria RAM DDR4 de 3200 MHz, placa de video integrada AMD Radeon Graphics e SSD de 238 GB, rodando sistema operacional de 64 bits
+- **Execução típica:** a medir na proxima execução completa (log/pipeline_log.jsonl). Os 48 min da ultima execução completa referem-se a implementacao anterior (loop Python por ponto do PyOD); a implementacao vetorizada pontua ~200k linhas em segundos - AMD Ryzen 5400U (4 nucleos e 8 threads), 16 GB de memoria RAM DDR4 de 3200 MHz, placa de video integrada AMD Radeon Graphics e SSD de 238 GB, rodando sistema operacional de 64 bits
 
 ## 2. Objetivo
 
@@ -17,11 +17,15 @@ Detectar pontos com padrão angular inconsistente em vizinhanca local, complemen
 
 ABOD mede variação angular entre vetores de diferenca para vizinhos de cada ponto. A variante FastABOD aproxima o cálculo usando k vizinhos.
 
-No pipeline:
+No pipeline (`AbodVectorized`, mesma semantica do PyOD, verificada por teste de igualdade numerica):
 
-- atipico_degree = decision_function(x)
-- atipico = 1 quando atipico_degree > threshold_train_model
-- observacao: o threshold tende a ser negativo na escala PyOD do ABOD
+- k vizinhos por `NearestNeighbors` (brute) ajustado no treino; para cada ponto p e cada par (i < j) de vizinhos: $wcos = \langle x_i-p, x_j-p\rangle / (\|x_i-p\|^2 \|x_j-p\|^2)$
+- pares em que um vizinho coincide com p (norma zero) sao descartados (como no PyOD)
+- atipico_degree = decision_function(x) = $-\mathrm{Var}(wcos)$ com ddof=0 (score $\le 0$; maior = mais anomalo)
+- atipico = 1 quando atipico_degree > threshold_train_model (comparacao em float64)
+- score NaN quando restam menos de 2 pares validos (o PyOD devolvia -0.0 com 1 par, o maximo possivel, e NaN com 0, com warnings suprimidos): a linha recebe atipico = 0 e e contada em `score_nan_rows` (meta e drift log)
+- linhas duplicadas do treino sao removidas antes do fit (`n_duplicates_removed`), evitando NaN em `decision_scores_`/`threshold_`; `threshold_` nao finito aborta o treino (`ValueError`)
+- calculo por lotes com `einsum` em float64 (`FABOD_ABOD_BATCH_SIZE = 50000` no modulo)
 
 **Referências (ABNT):**
 
@@ -43,34 +47,36 @@ Intuição: dois pontos podem ter distância parecida ao centro, mas geometria a
 ## 4. Adaptações para o contexto BNDES
 
 1. Usa apenas 7 features escalares (sem embeddings) para reduzir custo angular.
-2. Cap de treino agressivo (20k) para viabilidade computacional.
-3. Calibração no painel_test com threshold_delta_rel e warning.
-4. Enriquecimento por dict_iqr e filtro final de atipicos.
+2. Cap de treino agressivo (20k) para viabilidade computacional; o custo do score e proporcional ao painel pontuado.
+3. Calibração no painel_test com threshold_delta_rel (denominador `|threshold_train_model|`) e warning; painel_test tambem entra no fit.
+4. Filtro de atipicos e depois enriquecimento por dict_iqr.
+5. Deduplicacao do treino e politica explicita para score NaN (colunas discretas tornam duplicatas exatas plausiveis).
 
 ## 5. Premissas adotadas
 
 1. Estrutura angular local traz sinal complementar ao ensemble.
-2. contamination inicial de 0,25%.
+2. contamination atual de 0,85% (`FABOD_CONTAMINATION = 0.0085`).
 3. Cap de treino nao elimina os padroes mais relevantes.
 
 ## 6. Parâmetros configurados
 
 | Parametro | Valor | Localizacao em config.py | Justificativa |
 | --- | --- | --- | --- |
-| contamination | 0.0025 | FABOD_CONTAMINATION | taxa alvo inicial |
+| contamination | 0.0085 | FABOD_CONTAMINATION | taxa alvo vigente |
 | n_neighbors | 10 | FABOD_N_NEIGHBORS | granularidade angular |
-| method | fast | FABOD_METHOD | desempenho |
-| algorithm | ball_tree | FABOD_ALGORITHM | busca eficiente |
-| n_jobs | -1 | FABOD_N_JOBS | paralelismo |
-| leaf_size | 30 | FABOD_LEAF_SIZE | ajuste da arvore |
+| method | fast | FABOD_METHOD | unico suportado por AbodVectorized |
+| algorithm | brute | FABOD_ALGORITHM | ArgKmin (OpenMP) do sklearn, sem arvore |
+| n_jobs | N_JOBS (4; `CONTABIL_N_JOBS`) | FABOD_N_JOBS | `threadpool_limits` na busca de vizinhos |
+| leaf_size | 30 | FABOD_LEAF_SIZE | so relevante com arvores (ignorado em brute) |
 | score_batch_size | 250000 | FABOD_SCORE_BATCH_SIZE | controle de memoria |
 | training_rows_cap | 20000 | FABOD_TRAINING_ROWS_CAP | viabilidade de treino |
-| random_state | 107 | FABOD_RANDOM_STATE | reproducibilidade |
+| random_state | 67 (RANDOM_SEED) | FABOD_RANDOM_STATE | reproducibilidade do downsample |
 | threshold_stability_alert | 0.10 | FABOD_THRESHOLD_STABILITY_ALERT | monitoramento |
+| abod_batch_size | 50000 | FABOD_ABOD_BATCH_SIZE (modulo; TODO config) | lote interno do einsum (m, k, k) |
 
 ### 6.1 Fluxo de calibração de contamination na rodada
 
-1. Rodada inicial com 0,25%.
+1. Rodada com o valor vigente de FABOD_CONTAMINATION.
 2. Análise em src/analyze_contamination.py.
 3. Aplicacao com src/set_contamination.py.
 4. Reexecucao de src/models/_fastabod.py.
@@ -102,8 +108,8 @@ As secoes 8.1+ deste arquivo registram os deltas as-is do modelo sobre esse cont
 | --- | --- | --- |
 | output/fastabod.parquet | Parquet snappy | Registros atipicos com degree |
 | output/fastabod.csv | CSV BRL | Saída operacional |
-| model_artifacts/fastabod.joblib | joblib lz4 | Modelo + features |
-| model_artifacts/fastabod_meta.json | JSON | thresholds, deltas, rates e drift |
+| model_artifacts/fastabod.joblib | joblib lz4 | `AbodVectorized` (X_train_ deduplicado + NearestNeighbors) + features + `threshold_degree` |
+| model_artifacts/fastabod_meta.json | JSON | thresholds, deltas, rates, `n_duplicates_removed`, `score_nan_rows`, `global_avg`/`global_median`, `score_only_schema_version` e drift |
 
 ### 8.2 Campos de output
 
@@ -119,7 +125,7 @@ As secoes 8.1+ deste arquivo registram os deltas as-is do modelo sobre esse cont
 | mont_mi | float | Valor monetario | Montante observado |
 | mont_mi_z | float | Valor padronizado | Magnitude relativa |
 | atipico | int8 | Flag | 1 = anomalo |
-| atipico_degree | float32 | Score FastABOD | Maior = mais anomalo (menos negativo) |
+| atipico_degree | float32 | Score FastABOD (-Var(wcos)) | Maior = mais anomalo (menos negativo); NaN = sem pares validos |
 | avg | float | Media referência | Contextualizacao |
 | median | float | Mediana referência | Contextualizacao robusta |
 
@@ -133,19 +139,19 @@ As secoes 8.1+ deste arquivo registram os deltas as-is do modelo sobre esse cont
 
 ### 9.1 Pipeline
 
-1. Carrega paineis e valida colunas.
-2. Prepara treino, aplica cap.
-3. Treina FastABOD.
-4. Calibra threshold no painel_test.
-5. Pontua score em lotes no painel_score.
+1. Carrega paineis e valida colunas (exige tambem `mont_mi`/`mont_mi_w`).
+2. Prepara treino (train + test), aplica cap estratificado (sem copiar o painel).
+3. Treina `AbodVectorized` em float64 (dedup, k vizinhos, threshold por percentil).
+4. Calibra threshold no painel_test (diagnostico).
+5. Pontua score em lotes no painel_score; conta `score_nan_rows`.
 6. Loga drift stats.
-7. Enriquece com dict_iqr, filtra atipicos e persiste artefatos.
+7. Filtra atipicos, enriquece com dict_iqr e persiste artefatos/saidas.
 
 ### 9.2 Sinal e threshold
 
-- atipico_degree = decision_function(x)
-- atipico = 1 quando atipico_degree > threshold_train_model
-- threshold_train_model e tipicamente negativo no FastABOD.
+- atipico_degree = decision_function(x) = -Var(wcos) sobre pares de k vizinhos
+- atipico = 1 quando atipico_degree > threshold_train_model (float64); NaN -> atipico = 0
+- threshold_train_model e <= 0 por construcao (variancia negada); threshold_delta_rel = |delta| / |threshold_train_model|
 
 ### 9.3 Features utilizadas
 
@@ -154,14 +160,15 @@ As secoes 8.1+ deste arquivo registram os deltas as-is do modelo sobre esse cont
 
 ## 10. Logging e drift
 
-- execution log em 7 etapas.
-- drift log com threshold_train_model, threshold_test_calibrated, anomaly_rate_train/test, score_rows e anomaly_rows.
+- execution log em 7 etapas (treino) ou 5 etapas prefixadas `score-only`; warning estruturado `fastabod_score_nan_rows` quando ha score NaN.
+- drift log (`stage = "score"` no treino, `"score_only"` no score-only) com threshold_train_model, threshold_test_calibrated, anomaly_rate_train/test, score_rows, anomaly_rows, score_nan_rows e n_duplicates_removed.
 
 ## 11. Testes disponiveis
 
 | Arquivo de teste | Número de testes | O que cobre |
 | --- | --- | --- |
-| tests/test_fastabod.py | 9 | sinal de score, threshold negativo, calibração, batch scoring, contrato sem score_samples e metadados |
+| tests/test_fastabod.py | 17 | regra de score, NaN -> atipico 0 e contagem, `_fit_fabod` (AbodVectorized, dedup, pickle, threshold nao finito), calibração, batch scoring, matriz float64, delta relativo, contrato sem pyod/warnings, metadados, score-only (chaves persistidas, erro sem schema, dispatch de main) |
+| tests/test_abod_core.py | 8 | igualdade numerica de `AbodVectorized` com `pyod.models.abod.ABOD(method="fast")` (`decision_scores_`, `threshold_`, `labels_`, `decision_function`, clamp de k), invariancia ao lote, dedup, regra NaN, variancia = np.var dos pares validos, pickle e validacao de entrada |
 
 ### 11.1 Como monitorar o desempenho do modelo
 
@@ -169,3 +176,16 @@ As secoes 8.1+ deste arquivo registram os deltas as-is do modelo sobre esse cont
 2. Comparar threshold e percentis de atipico_degree entre rodadas consecutivas para detectar degradacao.
 3. Monitorar variação de volume de atipicos e drift_stats (quando disponivel) por período.
 4. Revisar casos top degree com apoio de avg/median e campos de explicabilidade (quando houver SHAP).
+
+## 12. Modo score-only
+
+Executar `python src/models/_fastabod.py --score-only` pontua apenas o painel_score com o artefato ja treinado, sem treinar:
+
+1. Exige `model_artifacts/fastabod.joblib`, `model_artifacts/fastabod_meta.json`, `model_artifacts/dict_iqr.json` e `input/processed/painel_score.parquet` (ausente -> `FileNotFoundError` com o caminho).
+2. O meta precisa ter `score_only_schema_version >= 1`, `global_avg`, `global_median` e `threshold_degree`; artefato antigo -> `RuntimeError` pedindo retreino (`python src/models/_fastabod.py`). Nao ha fallback lendo painel_train.
+3. O payload e validado contra o painel de score (`feature_names` e `scalar_features` iguais aos do modulo); divergencia -> `ValueError`.
+4. Le SOMENTE painel_score; pontua com `threshold_degree` do artefato (nunca recalcula threshold); enriquece com dict_iqr e `global_avg`/`global_median` do meta; filtra `atipico == 1`; grava `output/fastabod.csv|.parquet`.
+5. Nao altera nada em `model_artifacts/`; escreve `pipeline_log.jsonl` (etapas `score-only k/5 - ...`) e `drift_monitor.jsonl` (`stage = "score_only"`, com `score_nan_rows`).
+6. Prints finais: CSV/Parquet salvos, total de atipicos e `Modo: score-only (artefato: ...; treinado em <created_at>)`.
+
+Teste de ida e volta: `tests/test_score_only_roundtrip.py -k fastabod` (treino -> score-only reproduz a mesma saida sem alterar os artefatos).

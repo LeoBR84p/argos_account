@@ -535,8 +535,8 @@ class TestInteractiveAndMainFlows(unittest.TestCase):
 	def test_run_interactive_cancelled_returns_1(self):
 		with tempfile.TemporaryDirectory() as tmpdir:
 			tmp = Path(tmpdir)
-			analysis = tmp / "analyze" / "contamination_elbow_analysis.json"
-			dec = tmp / "decisions.json"
+			analysis = tmp / "analyze" / "contamination_elbow_analysis_20260922_101010.json"
+			dec = tmp / "analyze" / "contamination_decisions_template_20260922_101010.json"
 			analysis.parent.mkdir()
 			analysis.write_text("{}", encoding="utf-8")
 			dec.write_text("{}", encoding="utf-8")
@@ -550,7 +550,12 @@ class TestInteractiveAndMainFlows(unittest.TestCase):
 		self.assertEqual(code, 1)
 
 	def test_main_returns_code_and_logs(self):
-		with patch.object(app, "_run_interactive", return_value=0), patch.object(app, "log_execution_event") as m:
+		# sys.argv precisa ser neutro: o argparse de _run_cli lia os argumentos do proprio pytest.
+		with (
+			patch("sys.argv", ["set_contamination.py"]),
+			patch.object(app, "_run_interactive", return_value=0),
+			patch.object(app, "log_execution_event") as m,
+		):
 			code = app.main()
 		self.assertEqual(code, 0)
 		m.assert_called_once()
@@ -602,3 +607,139 @@ class TestPrintSummaryContamination(unittest.TestCase):
 
 
 
+
+
+class TestRevisao20260922(unittest.TestCase):
+	"""ANALYSIS_DIR = output/analyze, dry-run real, ast.parse antes de gravar, config.json regenerado."""
+
+	def _decisions(self, analysis_path: Path) -> dict:
+		return {
+			"_metadata": {
+				"analysis_file": str(analysis_path),
+				"analyst": "analista_x",
+				"decision_date": "2026-09-22",
+				"justification": "calibracao revisada",
+				"approved": True,
+			},
+			"decisions": {
+				"isoforest": {
+					"contamination_current": 0.0025,
+					"contamination_new": 0.005,
+					"candidate_used": "central",
+					"justification": "ajuste",
+				},
+			},
+		}
+
+	def _config_text(self) -> str:
+		keys = list(app.MODEL_TO_CONFIG_KEY.values())
+		lines = [f"{k} = 0.0025" for k in keys]
+		lines += [
+			"KDEADAPTIVE_SIZE_BUCKETS_ENABLED = True",
+			"KDEADAPTIVE_SIZE_BUCKET_Q1 = 0.3333333333",
+			"KDEADAPTIVE_SIZE_BUCKET_Q2 = 0.6666666667",
+			"KDEADAPTIVE_SIZE_BUCKET_MIN_GROUPS = 20",
+		]
+		return "\n".join(lines) + "\n"
+
+	def _setup(self, tmp: Path) -> tuple[Path, Path, Path, Path]:
+		config_path = tmp / "config.py"
+		analysis_path = tmp / "analysis.json"
+		decisions_path = tmp / "decisions.json"
+		audit_dir = tmp / "audit"
+		config_path.write_text(self._config_text(), encoding="utf-8")
+		analysis_path.write_text(json.dumps({"models": {n: {} for n in app.MODEL_TO_CONFIG_KEY}}), encoding="utf-8")
+		decisions_path.write_text(json.dumps(self._decisions(analysis_path)), encoding="utf-8")
+		return config_path, analysis_path, decisions_path, audit_dir
+
+	def test_analysis_dir_is_output_analyze(self):
+		from paths import ANALYZE_DIR
+		self.assertEqual(app.ANALYSIS_DIR, ANALYZE_DIR)
+
+	def test_dry_run_validates_and_writes_nothing(self):
+		with tempfile.TemporaryDirectory() as tmpdir:
+			tmp = Path(tmpdir)
+			config_path, analysis_path, decisions_path, audit_dir = self._setup(tmp)
+			before = config_path.read_text(encoding="utf-8")
+			with patch("set_contamination.CONFIG_PATH", config_path), patch("set_contamination.AUDIT_DIR", audit_dir):
+				code = app.apply_contamination(analysis_file=analysis_path, decisions_file=decisions_path, dry_run=True)
+			self.assertEqual(code, 0)
+			self.assertEqual(config_path.read_text(encoding="utf-8"), before)
+			self.assertFalse(audit_dir.exists())
+			self.assertFalse((tmp / "config.json").exists())
+
+	def test_apply_regenerates_config_json_with_sha(self):
+		import convert_config2json
+
+		with tempfile.TemporaryDirectory() as tmpdir:
+			tmp = Path(tmpdir)
+			config_path, analysis_path, decisions_path, audit_dir = self._setup(tmp)
+			with patch("set_contamination.CONFIG_PATH", config_path), patch("set_contamination.AUDIT_DIR", audit_dir):
+				code = app.apply_contamination(analysis_file=analysis_path, decisions_file=decisions_path)
+			self.assertEqual(code, 0)
+			json_path = tmp / "config.json"
+			self.assertTrue(json_path.exists())
+			payload = json.loads(json_path.read_text(encoding="utf-8"))
+			self.assertEqual(payload["_meta"]["config_sha256"], convert_config2json.config_sha256(config_path))
+			self.assertEqual(payload["models"]["isofor"]["contamination"], 0.005)
+			audit = json.loads(next(audit_dir.glob("audit_*.json")).read_text(encoding="utf-8-sig"))
+			self.assertEqual(audit["config_json_path"], str(json_path))
+			self.assertEqual(audit["hashes"]["config_after_sha256"], payload["_meta"]["config_sha256"])
+			self.assertFalse(audit["dry_run"])
+			self.assertIn("timestamp", audit)
+
+	def test_invalid_python_result_is_not_written(self):
+		with tempfile.TemporaryDirectory() as tmpdir:
+			tmp = Path(tmpdir)
+			config_path, analysis_path, decisions_path, audit_dir = self._setup(tmp)
+			before = config_path.read_text(encoding="utf-8")
+			with (
+				patch("set_contamination.CONFIG_PATH", config_path),
+				patch("set_contamination.AUDIT_DIR", audit_dir),
+				patch.object(app, "update_config_value_in_string", return_value="def (broken\n"),
+			):
+				code = app.apply_contamination(analysis_file=analysis_path, decisions_file=decisions_path)
+			self.assertEqual(code, 1)
+			self.assertEqual(config_path.read_text(encoding="utf-8"), before)
+			self.assertFalse(audit_dir.exists())
+
+	def test_print_summary_extras_only_does_not_print_x_to_x(self):
+		captured: list[str] = []
+		with patch("builtins.print", side_effect=lambda *a, **kw: captured.append(" ".join(str(x) for x in a))):
+			app._print_summary(
+				changes_applied=[{
+					"model": "kdeadaptive",
+					"config_key": "KDEADAPTIVE_CONTAMINATION",
+					"before": 0.0025,
+					"after": 0.0025,
+					"extra_updates": {"KDEADAPTIVE_SIZE_BUCKET_MIN_GROUPS": 12},
+				}],
+				changes_skipped=[],
+				changes_omitted=[],
+				backup_path=None,
+				audit_path=None,
+				dry_run=True,
+			)
+		text = "\n".join(captured)
+		self.assertIn("dry_run: True", text)
+		self.assertNotIn("0.002500 -> 0.002500", text)
+		self.assertIn("KDEADAPTIVE_SIZE_BUCKET_MIN_GROUPS=12", text)
+
+	def test_cli_dry_run_flag(self):
+		with (
+			patch("sys.argv", ["set_contamination.py", "--decisions-file", "d.json", "--dry-run"]),
+			patch.object(app, "apply_contamination", return_value=0) as apply_mock,
+		):
+			code = app._run_cli()
+		self.assertEqual(code, 0)
+		self.assertTrue(apply_mock.call_args.kwargs["dry_run"])
+
+	def test_run_interactive_globs_only_analyze_dir(self):
+		with tempfile.TemporaryDirectory() as tmpdir:
+			tmp = Path(tmpdir)
+			(tmp / "analyze").mkdir()
+			(tmp / "elsewhere").mkdir()
+			(tmp / "elsewhere" / "contamination_decisions_template_x.json").write_text("{}", encoding="utf-8")
+			with patch.object(app, "ANALYSIS_DIR", tmp / "analyze"), patch.object(app, "PROJ_DIR", tmp):
+				code = app._run_interactive()
+			self.assertEqual(code, 1)

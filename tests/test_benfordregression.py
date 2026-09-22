@@ -5,6 +5,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+import joblib
 import numpy as np
 import pandas as pd
 
@@ -14,6 +15,75 @@ if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
 
 from models import _benfordregression as br
+
+
+def _training_meta() -> dict:
+    """Metadados de treino sinteticos no formato de br._collect_training_metadata."""
+    return {
+        "training_rows_total": 12000,
+        "training_period_start": "2024-01-01",
+        "training_period_end": "2025-12-31",
+        "global_avg": 123.45,
+        "global_median": 67.89,
+        "reference_base_column": "mont_mi",
+    }
+
+
+def _persist_minimal_model(tmp: Path) -> tuple[Path, Path]:
+    """Persiste um artefato minimo via br._persist_model em `tmp` e devolve (model_path, meta_path)."""
+    model_path = tmp / "benfordregression.joblib"
+    meta_path = tmp / "benfordregression_meta.json"
+    with patch("models._benfordregression.MODEL_ARTIFACTS_DIR", tmp), patch("models._benfordregression.MODEL_PATH", model_path), patch("models._benfordregression.MODEL_META_PATH", meta_path):
+        br._persist_model(
+            model_1d=None,
+            model_2d=None,
+            model_1d_selected="fallback_mean",
+            model_2d_selected="fallback_mean",
+            r2_1d_ridge=-1.0,
+            r2_1d_rf=-1.0,
+            r2_2d_ridge=-1.0,
+            r2_2d_rf=-1.0,
+            threshold_1d=0.2,
+            threshold_2d=0.3,
+            threshold_test_calibrated_1d=0.25,
+            threshold_test_calibrated_2d=0.31,
+            threshold_delta_abs_1d=0.05,
+            threshold_delta_rel_1d=0.25,
+            threshold_delta_abs_2d=0.01,
+            threshold_delta_rel_2d=0.033,
+            threshold_stability_warning=False,
+            train_groups=10,
+            test_groups=4,
+            score_groups=3,
+            score_groups_fallback=0,
+            score_groups_zero_validos=0,
+            score_rows=100,
+            score_rows_after_merge=100,
+            anomaly_rows=5,
+            anomaly_groups=1,
+            train_rows_total=12000,
+            drift_stats_all={"count": 3.0, "p95": 1.8},
+            drift_stats_anomalies={"count": 1.0, "p95": 2.5},
+            feature_names=br._build_feature_names({"ADM": 0, "FIN": 1}, {str(d): d - 1 for d in range(1, 10)}),
+            score_groups_below_min=0,
+            area_encoder={"ADM": 0, "FIN": 1},
+            no_conta_1d_map={str(d): d - 1 for d in range(1, 10)},
+            periods_map={("12345", "ADM"): 10, ("54321", "FIN"): 3},
+            fallback_dict={
+                "account_dept": {},
+                "account_1d": {},
+                "global": {
+                    "1d": br.BENFORD_UNIVERSAL_1D.tolist(),
+                    "2d": br.BENFORD_UNIVERSAL_2D.tolist(),
+                },
+            },
+            exceedance_rate_1d=0.2,
+            exceedance_rate_2d=0.1,
+            training_meta=_training_meta(),
+        )
+    return model_path, meta_path
+
+
 class TestBenfordRegression(unittest.TestCase):
     def test_universal_vectors_sum_to_one(self):
         """Verifica vetores universais auditaveis com soma 1.0."""
@@ -335,7 +405,7 @@ class TestBenfordRegression(unittest.TestCase):
             tmp = Path(tmpdir)
             model_path = tmp / "benfordregression.joblib"
             meta_path = tmp / "benfordregression_meta.json"
-            with patch("models._benfordregression.MODELS_DIR", tmp), patch("models._benfordregression.MODEL_PATH", model_path), patch("models._benfordregression.MODEL_META_PATH", meta_path):
+            with patch("models._benfordregression.MODEL_ARTIFACTS_DIR", tmp), patch("models._benfordregression.MODEL_PATH", model_path), patch("models._benfordregression.MODEL_META_PATH", meta_path):
                 br._persist_model(
                     model_1d=None,
                     model_2d=None,
@@ -366,7 +436,8 @@ class TestBenfordRegression(unittest.TestCase):
                     train_rows_total=12000,
                     drift_stats_all={"count": 30.0, "p95": 1.8},
                     drift_stats_anomalies={"count": 6.0, "p95": 2.5},
-                    feature_names=br.FEATURE_NAMES,
+                    feature_names=br._build_feature_names({"ADM": 0}, {"1": 0}),
+                    score_groups_below_min=4,
                     area_encoder={"ADM": 0},
                     no_conta_1d_map={"1": 0},
                     periods_map={("12345", "ADM"): 10},
@@ -380,6 +451,7 @@ class TestBenfordRegression(unittest.TestCase):
                     },
                     exceedance_rate_1d=0.2,
                     exceedance_rate_2d=0.1,
+                    training_meta=_training_meta(),
                 )
                 with open(meta_path, "r", encoding="utf-8-sig") as fp:
                     meta = json.load(fp)
@@ -389,13 +461,21 @@ class TestBenfordRegression(unittest.TestCase):
                 self.assertIn(meta["model_2d_selected"], ["ridge", "random_forest", "fallback_mean"])
                 self.assertEqual(int(meta["score_groups_fallback"]), 5)
                 self.assertEqual(int(meta["score_groups_zero_validos"]), 2)
+                self.assertEqual(int(meta["score_groups_below_min"]), 4)
                 self.assertEqual(int(meta["score_rows_after_merge"]), int(meta["score_rows"]))
                 self.assertEqual(
                     meta["freq_postprocessing"],
                     "clip[0,1]_renormalize_row_uniform_on_non_positive_or_non_finite_sum",
                 )
-                self.assertAlmostEqual(sum(meta["benford_universal_1d"]), 1.0, places=8)
-                self.assertAlmostEqual(sum(meta["benford_universal_2d"]), 1.0, places=8)
+                self.assertNotIn("threshold_combined", meta)
+                self.assertNotIn("benford_universal_1d", meta)
+                self.assertEqual(meta["feature_names"], br._build_feature_names({"ADM": 0}, {"1": 0}))
+                self.assertEqual(int(meta["parameters"]["min_lancamentos_score"]), int(br.BENFORDREGRESSION_MIN_LANCAMENTOS))
+                payload = joblib.load(model_path)
+                self.assertNotIn("threshold_combined", payload)
+                self.assertAlmostEqual(sum(payload["benford_universal_1d"]), 1.0, places=8)
+                self.assertAlmostEqual(sum(payload["benford_universal_2d"]), 1.0, places=8)
+                self.assertAlmostEqual(sum(payload["fallback_dict"]["global"]["1d"]), 1.0, places=8)
 
     def test_postprocess_freq_raises_on_invalid_dimension(self):
         with self.assertRaises(ValueError):
@@ -491,6 +571,88 @@ class TestBenfordRegression(unittest.TestCase):
             patch.object(br, "log_execution_event"),
         ):
             br.main()
+
+
+class TestBenfordRegressionScoreOnly(unittest.TestCase):
+    def test_persist_model_writes_score_only_keys_in_payload_and_meta(self):
+        """Verifica que o treino persiste as chaves exigidas pelo score-only, mantendo threshold_1d/2d e sem threshold_degree."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            model_path, meta_path = _persist_minimal_model(Path(tmpdir))
+            payload = joblib.load(model_path)
+            with open(meta_path, "r", encoding="utf-8-sig") as fp:
+                meta = json.load(fp)
+        for container in (payload, meta):
+            self.assertEqual(int(container["score_only_schema_version"]), 1)
+            self.assertAlmostEqual(float(container["global_avg"]), 123.45)
+            self.assertAlmostEqual(float(container["global_median"]), 67.89)
+            self.assertEqual(container["reference_base_column"], "mont_mi")
+            self.assertAlmostEqual(float(container["threshold_1d"]), 0.2)
+            self.assertAlmostEqual(float(container["threshold_2d"]), 0.3)
+            self.assertNotIn("threshold_degree", container)
+        self.assertEqual(meta["training_period"], {"start": "2024-01-01", "end": "2025-12-31"})
+        self.assertEqual(payload["periods_map"], {"12345|ADM": 10, "54321|FIN": 3})
+
+    def test_load_score_artifacts_converts_periods_map_to_tuple_keys(self):
+        """Verifica que o load do score-only devolve periods_map com chaves (conta, area), como _build_regression_dataset espera."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            model_path, meta_path = _persist_minimal_model(tmp)
+            dict_iqr_path = tmp / "dict_iqr.json"
+            score_path = tmp / "painel_score.parquet"
+            dict_iqr_path.touch()
+            score_path.touch()
+            with (
+                patch("models._benfordregression.MODEL_PATH", model_path),
+                patch("models._benfordregression.MODEL_META_PATH", meta_path),
+                patch("models._benfordregression.DICT_IQR_PATH", dict_iqr_path),
+                patch("models._benfordregression.SCORE_PATH", score_path),
+            ):
+                payload, meta = br._load_score_artifacts()
+        self.assertEqual(payload["periods_map"], {("12345", "ADM"): 10, ("54321", "FIN"): 3})
+        self.assertEqual(payload["feature_names"], br._build_feature_names({"ADM": 0, "FIN": 1}, {str(d): d - 1 for d in range(1, 10)}))
+        self.assertEqual(int(meta["score_only_schema_version"]), 1)
+
+    def test_score_pipeline_raises_runtime_error_without_schema_version(self):
+        """Verifica que meta sem score_only_schema_version falha pedindo retreino, sem tocar no artefato."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            model_path, meta_path = _persist_minimal_model(tmp)
+            dict_iqr_path = tmp / "dict_iqr.json"
+            score_path = tmp / "painel_score.parquet"
+            dict_iqr_path.touch()
+            score_path.touch()
+            with open(meta_path, "r", encoding="utf-8-sig") as fp:
+                meta = json.load(fp)
+            meta.pop("score_only_schema_version")
+            meta_path.write_text(json.dumps(meta), encoding="utf-8")
+            model_bytes_before = model_path.read_bytes()
+            with (
+                patch("models._benfordregression.MODEL_PATH", model_path),
+                patch("models._benfordregression.MODEL_META_PATH", meta_path),
+                patch("models._benfordregression.DICT_IQR_PATH", dict_iqr_path),
+                patch("models._benfordregression.SCORE_PATH", score_path),
+            ):
+                with self.assertRaises(RuntimeError) as ctx:
+                    br.score_pipeline()
+            self.assertIn("score_only_schema_version", str(ctx.exception))
+            self.assertIn("Reexecute o treino", str(ctx.exception))
+            self.assertEqual(model_path.read_bytes(), model_bytes_before)
+
+    def test_score_pipeline_raises_file_not_found_when_artifact_missing(self):
+        with patch("models._benfordregression.MODEL_PATH", Path("/nonexistent/benfordregression.joblib")):
+            with self.assertRaises(FileNotFoundError):
+                br.score_pipeline()
+
+    def test_main_dispatches_to_score_pipeline_or_train_pipeline(self):
+        """Verifica que main(score_only=True) chama score_pipeline e main() chama train_pipeline."""
+        with patch.object(br, "score_pipeline") as score_mock, patch.object(br, "train_pipeline") as train_mock:
+            br.main(score_only=True)
+            score_mock.assert_called_once_with()
+            train_mock.assert_not_called()
+        with patch.object(br, "score_pipeline") as score_mock, patch.object(br, "train_pipeline") as train_mock:
+            br.main()
+            train_mock.assert_called_once_with()
+            score_mock.assert_not_called()
 
 
 if __name__ == "__main__":

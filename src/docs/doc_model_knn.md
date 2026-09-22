@@ -7,7 +7,7 @@
 - **Arquivo:** src/models/_knn.py
 - **Tipo:** Detector de anomalia por distância local (kNN - PyOD)
 - **Posicao no ensemble:** votante 5 de 15 elegiveis (catálogo com 16 modelos; Benford padrão e check estrutural)
-- **Execução típica:** 30 min - calculado pelo log/pipeline_log.jsonl da ultima execução completa (inicio da etapa 1/8 ate fim da etapa 8/8) - AMD Ryzen 5 5600U (6 nucleos e 12 threads), 16 GB de memoria RAM DDR4 de 3200 MHz, placa de video integrada AMD Radeon Graphics e SSD de 238 GB, rodando sistema operacional de 64 bits
+- **Execução típica:** 30 min - calculado pelo log/pipeline_log.jsonl da ultima execução completa (inicio da etapa 1/8 ate fim da etapa 8/8), medido ainda com algorithm=ball_tree (antes da migracao para brute e do lookup vetorizado de embeddings; nao remedido) - AMD Ryzen 5 5400U (4 nucleos e 8 threads), 16 GB de memoria RAM DDR4 de 3200 MHz, placa de video integrada AMD Radeon Graphics e SSD de 238 GB, rodando sistema operacional de 64 bits
 
 ## 2. Objetivo
 
@@ -48,29 +48,29 @@ No projeto, usa-se a saída do modelo como degree monotono de anomalia e limiar 
 ## 4. Adaptações para o contexto BNDES
 
 1. Uso de embeddings IK (dict_account_ik.json e dict_unit_ik.json) junto com 7 features escalares.
-2. Calibração de threshold no painel_test com alerta de estabilidade relativa.
+2. Monitoramento de estabilidade do threshold no painel_test (threshold_test_calibrated = quantil 1-contamination dos scores do painel_test) com alerta relativo. O painel_test entra no fit junto com o painel_train (nao e hold-out): a medida e in-sample e nao substitui threshold_train_model na decisao.
 3. Downsample estratificado por período/no_conta_1d sob cap de treino.
-4. Enriquecimento final com avg/median via dict_iqr.
+4. Enriquecimento final com avg/median via dict_iqr (fallback final = media/mediana globais do treino, na mesma coluna usada para mont_mi/sign).
 
 ## 5. Premissas adotadas
 
 1. Distância local captura outliers operacionais relevantes no dominio contabil.
 2. Os dicionarios IK estao consistentes em dimensao e contem tokens de fallback.
-3. O valor inicial de contamination e 0,25% (0.0025).
+3. O valor inicial de contamination e 0,25% (0.0025); o valor vigente em config.py (0.0261) resulta da calibração por elbow (secao 6.1).
 
 ## 6. Parâmetros configurados
 
 | Parametro | Valor | Localizacao em config.py | Justificativa |
 | --- | --- | --- | --- |
 | n_neighbors | 20 | KNN_N_NEIGHBORS | Escala local da vizinhanca |
-| contamination | 0.0025 | KNN_CONTAMINATION | Taxa alvo inicial |
+| contamination | 0.0261 | KNN_CONTAMINATION | Calibrado por elbow (valor inicial 0.0025) |
 | method | largest | KNN_METHOD | Score de severidade por distância |
-| algorithm | ball_tree | KNN_ALGORITHM | Busca eficiente de vizinhos |
-| n_jobs | -1 | KNN_N_JOBS | Paralelismo |
-| leaf_size | 30 | KNN_LEAF_SIZE | Ajuste de arvore de busca |
+| algorithm | brute | KNN_ALGORITHM | Exato; ArgKmin do sklearn em lotes (d=27 > 15) |
+| n_jobs | N_JOBS (CONTABIL_N_JOBS, padrao 4) | KNN_N_JOBS | Limite de threads OpenMP/BLAS via threadpoolctl no fit e no score |
+| leaf_size | 30 | KNN_LEAF_SIZE | Ignorado pelo sklearn com brute (so afeta arvores) |
 | training_rows_cap | 200000 | KNN_TRAINING_ROWS_CAP | Controle de custo |
-| score_batch_size | 250000 | KNN_SCORE_BATCH_SIZE | Controle de memoria |
-| random_state | 103 | KNN_RANDOM_STATE | Reprodutibilidade |
+| score_batch_size | 250000 | KNN_SCORE_BATCH_SIZE | Controle de memoria (score e calibração em lotes; matriz montada uma vez) |
+| random_state | 67 | KNN_RANDOM_STATE (= RANDOM_SEED) | Reprodutibilidade do downsample |
 | threshold_stability_alert | 0.10 | KNN_THRESHOLD_STABILITY_ALERT | Monitoramento de drift de threshold |
 
 ### 6.1 Fluxo de calibração de contamination na rodada
@@ -151,9 +151,18 @@ As secoes 8.1+ deste arquivo registram os deltas as-is do modelo sobre esse cont
 3. Prepara base de treino, aplica cap e downsample.
 4. Monta matriz: 7 escalares + embedding conta + embedding area.
 5. Treina KNN e calcula threshold_train_model.
-6. Calibra threshold_test_calibrated no painel_test.
+6. Calcula threshold_test_calibrated no painel_test (in-sample; so monitoramento).
 7. Pontua painel_score em lotes (decision_function).
-8. Enriquece com dict_iqr, filtra atipicos e persiste artefatos.
+8. Filtra atipicos, enriquece com dict_iqr e persiste artefatos.
+
+### 9.1.1 Modo score-only
+
+- Execução: `python src/models/_knn.py --score-only` (sem a flag, `main()` executa treino + score como antes).
+- Le SOMENTE painel_score, model_artifacts/knn.joblib, knn_meta.json, dict_iqr.json e os dicionarios IK; nao le painel_train/painel_test, nao recalcula threshold (usa `threshold_degree = model.threshold_` do artefato) e nao recalibra no painel_test.
+- Exige artefato treinado com `score_only_schema_version >= 1` (payload e meta com `threshold_degree`, `global_avg`, `global_median`, `reference_base_column`, `training_period`, `training_rows_fit`); artefato antigo gera `RuntimeError` pedindo retreino. Divergencia de `feature_names`, `embedding_sizes` ou `scalar_features` entre artefato e painel/dicionarios gera `ValueError`.
+- Nao altera nada em model_artifacts/; grava apenas output/knn.csv, output/knn.parquet, pipeline_log.jsonl (etapas `score-only k/6 - ...`) e drift_monitor.jsonl (`stage = "score_only"`).
+- Prints finais: CSV/Parquet salvos, total de atipicos e `Modo: score-only (artefato: ...; treinado em <created_at>)`.
+- Valores nao finitos em thresholds/estatisticas globais fazem o treino falhar antes de persistir (meta gravado com `allow_nan=False`).
 
 ### 9.2 Sinal e threshold
 
@@ -185,14 +194,15 @@ As secoes 8.1+ deste arquivo registram os deltas as-is do modelo sobre esse cont
 
 ## 10. Logging e drift
 
-1. execution log em 8 etapas com thresholds, rates e p95/max.
-2. drift log com threshold_train_model, threshold_test_calibrated, contamination, score_rows e anomaly_rows.
+1. execution log em 8 etapas com thresholds, anomaly_rate_train e p95/max (anomaly_rate_test foi removida: era o quantil dos mesmos scores, sempre igual a contamination).
+2. drift log com threshold_train_model, threshold_test_calibrated, contamination, anomaly_rate_train, n_test_calibrated, score_rows e anomaly_rows.
+3. O meta nao contem afirmacoes empiricas nao calculadas (a antiga `complementarity_note` com correlacao Spearman foi removida).
 
 ## 11. Testes disponiveis
 
 | Arquivo de teste | Número de testes | O que cobre |
 | --- | --- | --- |
-| tests/test_knn.py | 8 | regra de score/sinal, calibração, batch scoring, metadados e contratos de threshold |
+| tests/test_knn.py | 32 | regra de score/sinal, calibração em lotes com validacao de tamanho, batch scoring, normalização e embeddings vetorizados (equivalencia com a implementacao anterior), downsample (identico a implementacao anterior), CSV BRL, metadados (chaves score-only, rejeicao de valores nao finitos), score_pipeline e despacho de main |
 
 ### 11.1 Como monitorar o desempenho do modelo
 

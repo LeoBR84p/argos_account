@@ -1,13 +1,13 @@
 ﻿# doc_model_isoforest.md
 
-Última versão em: 29/03/2026
+Última versão em: 22/09/2026
 
 ## 1. Identificação
 
 - **Arquivo:** src/models/_isoforest.py
 - **Tipo:** Detector de anomalia baseado em isolamento (tree ensemble)
 - **Posicao no ensemble:** votante 2 de 15 elegiveis (catálogo com 16 modelos; Benford padrão e check estrutural)
-- **Execução típica:** 3 min - calculado pelo log/pipeline_log.jsonl da ultima execução completa (inicio da etapa 1/9 ate fim da etapa 9/9) - AMD Ryzen 5 5600U (6 nucleos e 12 threads), 16 GB de memoria RAM DDR4 de 3200 MHz, placa de video integrada AMD Radeon Graphics e SSD de 238 GB, rodando sistema operacional de 64 bits
+- **Execução típica:** 3 min - calculado pelo log/pipeline_log.jsonl da ultima execução completa (inicio da etapa 1/9 ate fim da etapa 9/9) - AMD Ryzen 3 5400U (4 nucleos e 8 threads), 16 GB de memoria RAM, sem CUDA, rodando sistema operacional de 64 bits
 
 ## 2. Objetivo
 
@@ -59,7 +59,7 @@ Assim, o sinal fica padronizado para ensemble: maior degree implica maior anomal
 
 1. paines train/test representam normalidade histórica para ajuste do detector.
 2. Dicts IK estao consistentes em dimensao e contem token OOV.
-3. Contaminação configurada (0.25%) aproxima taxa esperada de anomalia.
+3. Contaminação configurada (ISOFOR_CONTAMINATION = 0.0054, 0,54%, recalibrada por elbow) aproxima taxa esperada de anomalia.
 4. Batch scoring preserva resultado equivalente ao processamento integral.
 
 ## 6. Parâmetros configurados
@@ -67,13 +67,13 @@ Assim, o sinal fica padronizado para ensemble: maior degree implica maior anomal
 | Parametro | Valor | Localizacao em config.py | Justificativa |
 | --- | --- | --- | --- |
 | n_estimators | 200 | ISOFOR_N_ESTIMATORS | Estabilidade do ensemble |
-| contamination | 0.0025 | ISOFOR_CONTAMINATION | Calibração de offset |
+| contamination | 0.0054 | ISOFOR_CONTAMINATION | Calibração de offset (valor recalibrado por analyze_contamination/set_contamination) |
 | max_samples | 100000 | ISOFOR_MAX_SAMPLES | Balanceia diversidade/custo |
 | bootstrap | False | ISOFOR_BOOTSTRAP | Amostragem sem reposicao |
-| random_state | 42 | ISOFOR_RANDOM_STATE | Reproducibilidade |
-| n_jobs | -1 | ISOFOR_N_JOBS | Paralelismo maximo no fit |
+| random_state | 67 | ISOFOR_RANDOM_STATE (= RANDOM_SEED) | Reproducibilidade |
+| n_jobs | 4 | ISOFOR_N_JOBS (= N_JOBS, de CONTABIL_N_JOBS) | Threads no fit e nos lotes do score (nucleos fisicos; evita oversubscription) |
 | training_rows_cap | 1000000 | ISOFOR_TRAINING_ROWS_CAP | Controle de custo |
-| score_batch_size | 250000 | ISOFOR_SCORE_BATCH_SIZE | Controle de memoria no score |
+| score_batch_size | 250000 | ISOFOR_SCORE_BATCH_SIZE | Tamanho do lote no score (limitado a 125k linhas por ISOFOR_SCORE_MAX_BATCH_ROWS no modulo) |
 
 ## 7. Dados de entrada
 
@@ -105,7 +105,7 @@ As secoes 8.1+ deste arquivo registram os deltas as-is do modelo sobre esse cont
 | output/isoforest.parquet | Parquet snappy | Registros atipicos com score e referências |
 | output/isoforest.csv | CSV BRL | Mesmo conteúdo para análise operacional |
 | model_artifacts/isoforest.joblib | joblib lz4 | Modelo + metadados de features e embeddings |
-| model_artifacts/isoforest_meta.json | JSON | Parametros, períodos, dimensoes, artefatos |
+| model_artifacts/isoforest_meta.json | JSON | Parametros, períodos, dimensoes, artefatos, threshold_degree, global_avg/global_median e score_only_schema_version |
 
 **Padroes de serializacao aplicados:**
 
@@ -144,17 +144,17 @@ As secoes 8.1+ deste arquivo registram os deltas as-is do modelo sobre esse cont
 1. Carrega train/test/score com colunas necessarias.
 2. Valida colunas obrigatorias.
 3. Carrega dicionarios IK e valida dimensoes/tokens.
-4. Concatena train+test, prepara chaves e aplica cap de treino (downsample estratificado se necessario).
-5. Monta matriz numerica: 7 escalares + embeddings de conta + embeddings de area.
+4. Concatena train+test, prepara chaves (normalização vetorizada de area_depto, sign por mont_mi) e aplica cap de treino (downsample estratificado por período|no_conta_1d, sem copiar o painel; mesma amostra da versão anterior).
+5. Monta matriz numerica: 7 escalares + embeddings de conta + embeddings de area (lookup vetorizado por índice de tokens; desconhecido -> vetor OOV).
 6. Treina IsolationForest.
-7. Faz score em lotes e aplica threshold_degree = -model.offset_.
+7. Monta a matriz do score uma vez e chama score_samples em lotes (<= 125k linhas) em threads (n_jobs); aplica threshold_degree = -model.offset_ comparando em float64 antes do cast para float32.
 8. Loga estatísticas de drift (all/anomalies).
-9. Enriquece com avg/median e filtra atipicos.
-10. Persiste modelo/meta e saídas parquet/csv.
+9. Filtra atipicos e so entao enriquece com avg/median (dict_iqr; fallback global_avg/global_median de train+test).
+10. Persiste modelo/meta e saídas parquet/csv (CSV BRL formatado de forma vetorizada).
 
 ### 9.1.1 Fluxo de calibração de contamination na rodada
 
-1. Execução inicial do modelo com contamination padrão de 0,25% (0.0025).
+1. Execução inicial do modelo com o contamination vigente em config.py (hoje 0.0054).
 2. Execução de src/analyze_contamination.py para inspecao da curva e ponto de elbow.
 3. Aplicacao do novo valor com src/set_contamination.py.
 4. Reexecucao de src/models/_isoforest.py com contamination atualizado.
@@ -185,7 +185,8 @@ $$
 ### 9.4 Threshold
 
 - **Fonte:** model.offset_ (scikit-learn), convertido para degree como threshold_degree = -offset_.
-- **Contaminação de referência:** ISOFOR_CONTAMINATION (valor padrão inicial 0,25%; sujeito a recalibracao posterior via analyze_contamination.py e set_contamination.py com base em elbow).
+- **Contaminação de referência:** ISOFOR_CONTAMINATION (hoje 0.0054; sujeito a recalibracao via analyze_contamination.py e set_contamination.py com base em elbow).
+- **Persistência:** threshold_degree gravado no joblib e no meta; o modo score-only usa esse valor sem recalcular.
 
 ### 9.5 Features utilizadas
 
@@ -230,7 +231,7 @@ $$
 
 | Arquivo de teste | Número de testes | O que cobrem |
 | --- | --- | --- |
-| tests/test_isoforest.py | 9 | normalização, embeddings, downsample, estatísticas, referências e formatacao |
+| tests/test_isoforest.py | 26 | normalização, embeddings, downsample, estatísticas, referências, formatacao, persistência/score-only (schema, dispatch, threshold do artefato, rejeição de NaN) e equivalência numérica das otimizações com a implementação anterior (downsample, embeddings, matriz, score em lotes, CSV BRL) |
 
 ### 12.1 Como monitorar o desempenho do modelo
 
@@ -238,3 +239,16 @@ $$
 2. Comparar threshold e percentis de atipico_degree entre rodadas consecutivas para detectar degradacao.
 3. Monitorar variação de volume de atipicos e drift_stats (quando disponivel) por período.
 4. Revisar casos top degree com apoio de avg/median e campos de explicabilidade (quando houver SHAP).
+
+## 13. Modo score-only
+
+`python src/models/_isoforest.py --score-only` pontua apenas `painel_score.parquet` com o artefato ja treinado, sem treinar e sem ler `painel_train`/`painel_test`:
+
+1. Verifica `isoforest.joblib`, `isoforest_meta.json`, `dict_iqr.json`, `painel_score.parquet` e os dicionarios IK (ausente -> `FileNotFoundError`).
+2. Exige `score_only_schema_version >= 1` e `global_avg`, `global_median`, `threshold_degree` no meta; artefato antigo -> `RuntimeError` pedindo retreino (`python src/models/_isoforest.py`).
+3. Valida `feature_names`, `embedding_sizes` e `scalar_features` do payload contra o painel de score e os dicionarios atuais (divergencia -> `ValueError`).
+4. Pontua com `threshold_degree` do artefato (nunca recalculado), enriquece com `dict_iqr` + `global_avg/global_median` do meta, filtra `atipico == 1` e grava apenas `output/isoforest.csv|.parquet` e os logs (`pipeline_log.jsonl` com `process_step = "score-only k/6 - ..."`, `drift_monitor.jsonl` com `stage = "score_only"`). Nenhum arquivo de `model_artifacts/` e alterado.
+5. Prints finais iguais ao treino mais a linha `Modo: score-only (artefato: ...; treinado em <created_at>)`.
+
+O treino (`main()` sem flag) persiste tudo que o score-only precisa: `score_only_schema_version`, `threshold_degree = -offset_`, `global_avg`, `global_median` (coluna `mont_mi` de train+test, a mesma usada para `sign`), `reference_base_column`, `training_period` e `training_rows_fit` (tamanho medido apos o downsample). Valores nao finitos abortam a persistencia (`ValueError`; o JSON e gravado com `allow_nan=False`).
+

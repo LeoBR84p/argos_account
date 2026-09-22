@@ -20,20 +20,20 @@ from tqdm import tqdm
 
 from config import (
 	COPOD_CONTAMINATION,
-	COPOD_N_JOBS,
 	COPOD_RANDOM_STATE,
 	COPOD_TRAINING_ROWS_CAP,
 	COPOD_ZERO_VARIANCE_EPSILON,
 	FEATURE_ABS_CLIP,
 )
 from helpers import get_drift_logger, get_general_logger, log_drift_event, log_execution_event
+from models._scoring_core import EcdfOutlierScorer
 from paths import (
 	COPOD_META_PATH,
 	COPOD_MODEL_PATH,
 	COPOD_OUTPUT_CSV_PATH,
 	COPOD_OUTPUT_PARQUET_PATH,
 	DICT_IQR_PATH,
-	MODELS_DIR,
+	MODEL_ARTIFACTS_DIR,
 	OUTPUT_DIR,
 	PANEL_SCORE_PATH,
 	PANEL_TEST_PATH,
@@ -42,11 +42,10 @@ from paths import (
 
 try:
 	import pyod
-	from pyod.models.copod import COPOD
-except ImportError as exc:
-	raise ImportError(
-		"Dependencia ausente: pyod. Instale com 'pip install pyod' para executar o COPOD."
-	) from exc
+
+	PYOD_VERSION = str(getattr(pyod, "__version__", "unknown"))
+except ImportError:  # pragma: no cover - pyod e apenas referencia; o scoring nao depende dele
+	PYOD_VERSION = "unavailable"
 
 
 TRAIN_PATH = PANEL_TRAIN_PATH
@@ -56,6 +55,14 @@ MODEL_PATH = COPOD_MODEL_PATH
 MODEL_META_PATH = COPOD_META_PATH
 OUTPUT_CSV_PATH = COPOD_OUTPUT_CSV_PATH
 OUTPUT_PARQUET_PATH = COPOD_OUTPUT_PARQUET_PATH
+
+# 2: artefato passa a conter EcdfOutlierScorer (ECDF do treino); artefatos com objeto pyod exigem retreino.
+SCORE_ONLY_SCHEMA_VERSION = 2
+IMPLEMENTATION_NOTE = "EcdfOutlierScorer (ECDF do treino, searchsorted)"
+BRL_TRANSLATION = str.maketrans({",": ".", ".": ","})
+# TODO(config): mover para config.py como COPOD_SCORE_BATCH_SIZE. Com a ECDF fixada no treino o score
+# nao depende do lote, entao o COPOD passa a pontuar em lotes como o ECOD.
+COPOD_SCORE_BATCH_SIZE = 250_000
 
 COPOD_FEATURE_COLUMNS = [
 	"mont_mi_z",
@@ -67,16 +74,15 @@ COPOD_FEATURE_COLUMNS = [
 	"log1p_var_median_3m",
 ]
 
-FEATURE_INCLUSION_RATIONALE = {
-	"sin_data": "par circular com cos_data - dependencia modelada por copula",
-	"cos_data": "par circular com sin_data - dependencia modelada por copula",
-	"e_primeiro": "raridade estrutural menos problematica no COPOD - modelo pontua combinacoes",
+FEATURE_FILL_VALUES = {
+	"mont_mi_z": 0.0,
+	"tipo_doc_hot": 0.0,
+	"sin_data": 0.0,
+	"cos_data": 0.0,
+	"dias_ultimo": -1.0,
+	"e_primeiro": 0.0,
+	"log1p_var_median_3m": 0.0,
 }
-
-N_JOBS_REGULATORY_RATIONALE = (
-	"COPOD_N_JOBS=-1 para consistencia operacional e performance; "
-	"classificacao final usa threshold_train_model para auditabilidade"
-)
 
 OUTPUT_COLUMNS = [
 	"id",
@@ -105,14 +111,19 @@ LOAD_COLUMNS = sorted(
 			"log1p_var_median_3m",
 			"mont_mi_w",
 			"mont_mi_wz",
-			"sign",
-			"no_conta_1d",
 		]
 	)
 )
 
 
-def main() -> None:
+def main(score_only: bool = False) -> None:
+	if score_only:
+		score_pipeline()
+		return
+	train_pipeline()
+
+
+def train_pipeline() -> None:
 	logger = get_general_logger(__file__)
 	drift_logger = get_drift_logger()
 	total_steps = 9
@@ -142,16 +153,20 @@ def main() -> None:
 
 		step_start = datetime.now()
 		train_full = pd.concat([train_df, test_df], axis=0, ignore_index=True)
+		del train_df
 		train_full = _prepare_reference_keys(train_full)
-		test_df = _prepare_reference_keys(test_df)
 		score_df = _prepare_reference_keys(score_df)
+		score_rows = int(len(score_df))
 		training_meta = _collect_training_metadata(train_full)
 		train_fit_df = _downsample_training_frame(train_full)
+		del train_full
 		_log_step(3, "preparar base de treino", step_start, f"treino_total={training_meta['training_rows_total']}; ajuste={len(train_fit_df)}")
 		pbar.update(1)
 
 		step_start = datetime.now()
 		X_train_all, feature_names = _prepare_scalar_matrix(train_fit_df, selected_features=COPOD_FEATURE_COLUMNS)
+		train_rows_fit = int(len(train_fit_df))
+		del train_fit_df
 		(
 			X_train,
 			active_features,
@@ -159,6 +174,7 @@ def main() -> None:
 			active_mask,
 			feature_variances,
 		) = _select_active_features(X_train_all, feature_names)
+		del X_train_all
 		if X_train.shape[1] == 0:
 			raise ValueError("Nenhuma feature ativa restante para o COPOD apos excluir colunas com variancia zero.")
 		_log_step(
@@ -174,15 +190,14 @@ def main() -> None:
 
 		step_start = datetime.now()
 		model = _fit_copod(X_train)
+		del X_train
 		threshold_train_model = float(getattr(model, "threshold_", 0.0))
-		n_jobs_effective = int(getattr(model, "n_jobs", COPOD_N_JOBS))
 		_log_step(
 			5,
 			"treinar copod",
 			step_start,
 			(
 				f"threshold_train_model={threshold_train_model:.6f}; "
-				f"n_jobs_effective={n_jobs_effective}; "
 				f"features_ativas={len(active_features)}; "
 				f"features_excluidas={len(excluded_features)}"
 			),
@@ -191,8 +206,9 @@ def main() -> None:
 
 		step_start = datetime.now()
 		threshold_test_calibrated = _calibrate_threshold_test(model, test_df, active_features)
+		del test_df
 		threshold_delta_abs = abs(threshold_train_model - threshold_test_calibrated)
-		threshold_delta_rel = threshold_delta_abs / threshold_train_model if abs(threshold_train_model) > 0.0 else 0.0
+		threshold_delta_rel = threshold_delta_abs / abs(threshold_train_model) if abs(threshold_train_model) > 0.0 else 0.0
 		_log_step(
 			6,
 			"calibrar threshold no painel_test",
@@ -208,10 +224,12 @@ def main() -> None:
 
 		step_start = datetime.now()
 		result_df, threshold_train_model = _score_copod(model, score_df, active_features)
+		del score_df
 		all_stats = _compute_degree_stats(result_df["atipico_degree"].to_numpy(dtype=np.float32, copy=False))
 		anomaly_stats = _compute_degree_stats(
 			result_df.loc[result_df["atipico"] == 1, "atipico_degree"].to_numpy(dtype=np.float32, copy=False)
 		)
+		anomaly_rows = int((result_df["atipico"] == 1).sum())
 		log_drift_event(
 			drift_logger,
 			executed_file=__file__,
@@ -226,7 +244,7 @@ def main() -> None:
 				"threshold_delta_rel": threshold_delta_rel,
 				"contamination": float(COPOD_CONTAMINATION),
 				"score_rows": int(len(result_df)),
-				"anomaly_rows": int((result_df["atipico"] == 1).sum()),
+				"anomaly_rows": anomaly_rows,
 				"feature_count_total": len(feature_names),
 				"feature_count_active": len(active_features),
 				"feature_count_excluded": len(excluded_features),
@@ -237,7 +255,7 @@ def main() -> None:
 			"pontuar score",
 			step_start,
 			(
-				f"atipicos={int(result_df['atipico'].sum())}; "
+				f"atipicos={anomaly_rows}; "
 				f"score_rows={len(result_df)}; "
 				f"threshold_train_model={threshold_train_model:.6f}; "
 				f"p50={all_stats['p50']:.6f}; p90={all_stats['p90']:.6f}; "
@@ -247,16 +265,7 @@ def main() -> None:
 		pbar.update(1)
 
 		step_start = datetime.now()
-		dict_pair_df, dict_1d_df = _load_iqr_dictionary(DICT_IQR_PATH)
-		result_df = _enrich_with_reference_stats(
-			result_df,
-			dict_pair_df,
-			dict_1d_df,
-			training_meta["global_avg"],
-			training_meta["global_median"],
-		)
-		anomaly_rows = int((result_df["atipico"] == 1).sum())
-		result_df = result_df.loc[result_df["atipico"] == 1, OUTPUT_COLUMNS].copy()
+		result_df = _enrich_anomalies(result_df, training_meta["global_avg"], training_meta["global_median"])
 		_log_step(8, "enriquecer referencias e filtrar", step_start, f"saida_parquet={len(result_df)}")
 		pbar.update(1)
 
@@ -273,13 +282,11 @@ def main() -> None:
 			threshold_test_calibrated=threshold_test_calibrated,
 			threshold_delta_abs=threshold_delta_abs,
 			threshold_delta_rel=threshold_delta_rel,
-			score_rows=int(len(score_df)),
+			score_rows=score_rows,
 			anomaly_rows=anomaly_rows,
 			drift_stats_all=all_stats,
 			drift_stats_anomalies=anomaly_stats,
-			train_rows_after_downsampling=int(len(train_fit_df)),
-			n_jobs_effective=n_jobs_effective,
-			pyod_version=str(getattr(pyod, "__version__", "unknown")),
+			train_rows_after_downsampling=train_rows_fit,
 		)
 		_save_outputs(result_df)
 		_log_step(
@@ -295,6 +302,153 @@ def main() -> None:
 	print(f"Modelo salvo: {MODEL_PATH}")
 	print(f"Metadados salvos: {MODEL_META_PATH}")
 	print(f"Total de registros atipicos: {len(result_df):,}")
+
+
+def score_pipeline() -> None:
+	logger = get_general_logger(__file__)
+	drift_logger = get_drift_logger()
+	total_steps = 5
+
+	def _log_step(step_idx: int, step_name: str, step_start: datetime, result: str) -> None:
+		log_execution_event(
+			logger,
+			executed_file=__file__,
+			process_step=f"score-only {step_idx}/{total_steps} - {step_name}",
+			start_time=step_start,
+			end_time=datetime.now(),
+			result=result,
+		)
+
+	with tqdm(total=total_steps, desc="Pipeline COPOD (score-only)", unit="etapa") as pbar:
+		step_start = datetime.now()
+		meta, payload = _load_score_artifacts()
+		model = payload["model"]
+		feature_names = list(payload["feature_names"])
+		active_features = list(payload["active_features"])
+		excluded_features = list(payload.get("excluded_features", []))
+		threshold_degree = float(payload["threshold_degree"])
+		model.threshold_ = threshold_degree
+		_log_step(
+			1,
+			"carregar artefato",
+			step_start,
+			(
+				f"modelo={MODEL_PATH.name}; treinado_em={meta.get('created_at')}; "
+				f"features_ativas={len(active_features)}; threshold_degree={threshold_degree:.6f}"
+			),
+		)
+		pbar.update(1)
+
+		step_start = datetime.now()
+		score_df = _load_score_panel()
+		_validate_required_columns(score_df, "painel_score")
+		score_df = _prepare_reference_keys(score_df)
+		score_rows = int(len(score_df))
+		_log_step(2, "carregar painel_score", step_start, f"score={score_rows}")
+		pbar.update(1)
+
+		step_start = datetime.now()
+		result_df, threshold_train_model = _score_copod(model, score_df, active_features)
+		del score_df
+		all_stats = _compute_degree_stats(result_df["atipico_degree"].to_numpy(dtype=np.float32, copy=False))
+		anomaly_stats = _compute_degree_stats(
+			result_df.loc[result_df["atipico"] == 1, "atipico_degree"].to_numpy(dtype=np.float32, copy=False)
+		)
+		anomaly_rows = int((result_df["atipico"] == 1).sum())
+		log_drift_event(
+			drift_logger,
+			executed_file=__file__,
+			model_name="copod",
+			stage="score_only",
+			stats_all=all_stats,
+			stats_anomalies=anomaly_stats,
+			extra={
+				"threshold_train_model": threshold_train_model,
+				"threshold_degree": threshold_train_model,
+				"contamination": float(meta.get("parameters", {}).get("contamination", COPOD_CONTAMINATION)),
+				"score_rows": score_rows,
+				"anomaly_rows": anomaly_rows,
+				"feature_count_total": len(feature_names),
+				"feature_count_active": len(active_features),
+				"feature_count_excluded": len(excluded_features),
+				"model_created_at": meta.get("created_at"),
+			},
+		)
+		_log_step(
+			3,
+			"pontuar score",
+			step_start,
+			(
+				f"atipicos={anomaly_rows}; "
+				f"score_rows={score_rows}; "
+				f"threshold_train_model={threshold_train_model:.6f}; "
+				f"p50={all_stats['p50']:.6f}; p90={all_stats['p90']:.6f}; "
+				f"p95={all_stats['p95']:.6f}; p99={all_stats['p99']:.6f}; max={all_stats['max']:.6f}"
+			),
+		)
+		pbar.update(1)
+
+		step_start = datetime.now()
+		result_df = _enrich_anomalies(result_df, float(meta["global_avg"]), float(meta["global_median"]))
+		_log_step(4, "enriquecer referencias e filtrar", step_start, f"saida_parquet={len(result_df)}")
+		pbar.update(1)
+
+		step_start = datetime.now()
+		_save_outputs(result_df)
+		_log_step(5, "persistir saidas", step_start, f"parquet_registros={len(result_df)}")
+		pbar.update(1)
+
+	print(f"CSV salvo: {OUTPUT_CSV_PATH}")
+	print(f"Parquet salvo: {OUTPUT_PARQUET_PATH}")
+	print(f"Total de registros atipicos: {len(result_df):,}")
+	print(f"Modo: score-only (artefato: {MODEL_PATH}; treinado em {meta.get('created_at')})")
+
+
+def _load_score_artifacts() -> tuple[dict[str, Any], dict[str, Any]]:
+	for path in [MODEL_PATH, MODEL_META_PATH, DICT_IQR_PATH, SCORE_PATH]:
+		if not path.exists():
+			raise FileNotFoundError(f"Arquivo nao encontrado: {path}")
+
+	with open(MODEL_META_PATH, "r", encoding="utf-8-sig") as fp:
+		meta = json.load(fp)
+	schema_version = int(meta.get("score_only_schema_version", 0) or 0)
+	required_meta = ["global_avg", "global_median", "threshold_degree"]
+	if schema_version < SCORE_ONLY_SCHEMA_VERSION or any(meta.get(key) is None for key in required_meta):
+		raise RuntimeError(
+			f"Artefato {MODEL_META_PATH} sem suporte a score-only (score_only_schema_version ausente ou "
+			f"anterior a {SCORE_ONLY_SCHEMA_VERSION}). Reexecute o treino: python src/models/_copod.py"
+		)
+
+	payload = joblib.load(MODEL_PATH)
+	if not isinstance(payload, dict) or "model" not in payload:
+		raise ValueError(f"Artefato {MODEL_PATH} invalido (payload sem 'model'). Reexecute o treino: python src/models/_copod.py")
+	if not isinstance(payload["model"], EcdfOutlierScorer):
+		raise ValueError(
+			f"Artefato {MODEL_PATH} com modelo {type(payload['model']).__name__}; esperado EcdfOutlierScorer. "
+			"Reexecute o treino: python src/models/_copod.py"
+		)
+	expected_features = list(COPOD_FEATURE_COLUMNS)
+	if list(payload.get("feature_names", [])) != expected_features:
+		raise ValueError(
+			f"feature_names do artefato {MODEL_PATH} divergem das features configuradas para o COPOD "
+			f"(artefato={payload.get('feature_names')}; esperado={expected_features}). "
+			"Reexecute o treino: python src/models/_copod.py"
+		)
+	active_features = list(payload.get("active_features", []))
+	if not active_features or any(feature not in expected_features for feature in active_features):
+		raise ValueError(
+			f"active_features do artefato {MODEL_PATH} invalidas ({active_features}). "
+			"Reexecute o treino: python src/models/_copod.py"
+		)
+	if payload.get("threshold_degree") is None:
+		payload["threshold_degree"] = float(meta["threshold_degree"])
+	return meta, payload
+
+
+def _load_score_panel() -> pd.DataFrame:
+	if not SCORE_PATH.exists():
+		raise FileNotFoundError(f"Arquivo nao encontrado: {SCORE_PATH}")
+	return _read_panel(SCORE_PATH)
 
 
 def _load_panels() -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
@@ -323,6 +477,11 @@ def _validate_required_columns(df: pd.DataFrame, label: str) -> None:
 		"no_conta_5d",
 		"area_depto",
 		"data_lancto",
+		"tipo_doc_hot",
+		"sin_data",
+		"cos_data",
+		"dias_ultimo",
+		"e_primeiro",
 		"log1p_var_median_3m",
 	]
 	missing = [col for col in required if col not in df.columns]
@@ -331,6 +490,13 @@ def _validate_required_columns(df: pd.DataFrame, label: str) -> None:
 
 	if "mont_mi_z" not in df.columns and "mont_mi_wz" not in df.columns:
 		raise KeyError(f"Coluna obrigatoria ausente em {label}: esperado 'mont_mi_z' ou 'mont_mi_wz'")
+	if "mont_mi" not in df.columns and "mont_mi_w" not in df.columns:
+		raise KeyError(f"Coluna obrigatoria ausente em {label}: esperado 'mont_mi' ou 'mont_mi_w'")
+
+
+def _resolve_reference_base_column(df: pd.DataFrame) -> str:
+	# mesma regra de _prepare_reference_keys para mont_mi/sign
+	return "mont_mi" if "mont_mi" in df.columns else "mont_mi_w"
 
 
 def _prepare_reference_keys(df: pd.DataFrame) -> pd.DataFrame:
@@ -338,7 +504,7 @@ def _prepare_reference_keys(df: pd.DataFrame) -> pd.DataFrame:
 	work["no_conta_5d"] = work["no_conta_5d"].astype(str)
 	work["no_conta_1d"] = work["no_conta_5d"].str[0]
 	work["area_depto"] = work["area_depto"].fillna("AUTO").astype(str).str.strip().replace("", "AUTO")
-	base_col = "mont_mi" if "mont_mi" in work.columns else "mont_mi_w"
+	base_col = _resolve_reference_base_column(work)
 	if base_col not in work.columns:
 		raise KeyError("Coluna obrigatoria ausente para inferencia de sinal: mont_mi ou mont_mi_w")
 	work["mont_mi"] = pd.to_numeric(work[base_col], errors="coerce")
@@ -356,10 +522,13 @@ def _collect_training_metadata(train_full: pd.DataFrame) -> dict[str, Any]:
 		"training_period_end": None if pd.isna(train_end) else train_end.strftime("%Y-%m-%d"),
 		"global_avg": global_avg,
 		"global_median": global_median,
+		"reference_base_column": _resolve_reference_base_column(train_full),
 	}
 
 
 def _downsample_training_frame(train_full: pd.DataFrame) -> pd.DataFrame:
+	# Amostragem estratificada proporcional por periodo (YYYY-MM) e no_conta_1d, sem copiar o frame:
+	# mesmas linhas da implementacao original (mesmo random_state e mesma ordem de estratos).
 	if COPOD_TRAINING_ROWS_CAP <= 0 or len(train_full) <= COPOD_TRAINING_ROWS_CAP:
 		return train_full
 
@@ -370,17 +539,17 @@ def _downsample_training_frame(train_full: pd.DataFrame) -> pd.DataFrame:
 			.reset_index(drop=True)
 		)
 
-	work = train_full.copy()
-	work["data_lancto"] = pd.to_datetime(work["data_lancto"], errors="coerce")
-	work["period_ym"] = work["data_lancto"].dt.to_period("M").astype(str)
-	work["no_conta_1d"] = work["no_conta_5d"].astype(str).str[0]
-	work["stratum"] = work["period_ym"].fillna("unknown") + "|" + work["no_conta_1d"].fillna("?")
-
-	total_rows = len(work)
+	total_rows = len(train_full)
 	if total_rows == 0:
-		return work
+		return train_full
 
-	by_stratum = work.groupby("stratum", sort=False).size().reset_index(name="n")
+	period_ym = pd.to_datetime(train_full["data_lancto"], errors="coerce").dt.to_period("M").astype(str)
+	no_conta_1d = train_full["no_conta_5d"].astype(str).str[0]
+	stratum = (period_ym.fillna("unknown") + "|" + no_conta_1d.fillna("?")).rename("stratum")
+
+	grouped = train_full.groupby(stratum, sort=False)
+	by_stratum = grouped.size().reset_index(name="n")
+	stratum_order = by_stratum["stratum"].astype(str).tolist()
 	target = int(COPOD_TRAINING_ROWS_CAP)
 	by_stratum["quota_float"] = by_stratum["n"] * (target / total_rows)
 	by_stratum["quota"] = np.floor(by_stratum["quota_float"]).astype(int)
@@ -407,21 +576,23 @@ def _downsample_training_frame(train_full: pd.DataFrame) -> pd.DataFrame:
 			by_stratum["quota"].to_numpy(dtype=np.int64, copy=False).tolist(),
 		)
 	)
+	group_positions = grouped.indices
 	parts: list[pd.DataFrame] = []
-	for stratum, grp in work.groupby("stratum", sort=False):
-		n_take = quota_map.get(str(stratum), 0)
+	for key in stratum_order:
+		n_take = quota_map.get(key, 0)
 		if n_take <= 0:
 			continue
+		positions = group_positions[key]
+		grp = train_full.iloc[positions]
 		if n_take >= len(grp):
 			parts.append(grp)
 		else:
 			parts.append(grp.sample(n=n_take, random_state=COPOD_RANDOM_STATE))
 
-	sampled = pd.concat(parts, axis=0, ignore_index=False) if parts else work.iloc[0:0].copy()
+	sampled = pd.concat(parts, axis=0, ignore_index=False) if parts else train_full.iloc[0:0]
 	if len(sampled) > target:
 		sampled = sampled.sample(n=target, random_state=COPOD_RANDOM_STATE)
-	sampled = sampled.sort_index(kind="stable").reset_index(drop=True)
-	return sampled.drop(columns=["period_ym", "stratum"], errors="ignore")
+	return sampled.sort_index(kind="stable").reset_index(drop=True)
 
 
 def _resolve_feature_series(df: pd.DataFrame, feature_name: str) -> pd.Series:
@@ -435,32 +606,23 @@ def _resolve_feature_series(df: pd.DataFrame, feature_name: str) -> pd.Series:
 
 
 def _to_float32_feature(series: pd.Series, fill_value: float) -> np.ndarray:
-	values = pd.to_numeric(series, errors="coerce").to_numpy(dtype=np.float64, copy=False)
-	values = np.nan_to_num(values, nan=fill_value, posinf=fill_value, neginf=fill_value)
+	values = pd.to_numeric(series, errors="coerce").to_numpy(dtype=np.float64, copy=True)
+	np.nan_to_num(values, copy=False, nan=fill_value, posinf=fill_value, neginf=fill_value)
 	return values.astype(np.float32, copy=False)
 
 
 def _prepare_scalar_matrix(df: pd.DataFrame, selected_features: list[str] | None = None) -> tuple[np.ndarray, list[str]]:
 	feature_names = list(selected_features) if selected_features is not None else list(COPOD_FEATURE_COLUMNS)
 	columns: list[np.ndarray] = []
-	fill_values = {
-		"mont_mi_z": 0.0,
-		"tipo_doc_hot": 0.0,
-		"sin_data": 0.0,
-		"cos_data": 0.0,
-		"dias_ultimo": -1.0,
-		"e_primeiro": 0.0,
-		"log1p_var_median_3m": 0.0,
-	}
 	for feature_name in feature_names:
 		series = _resolve_feature_series(df, feature_name)
-		columns.append(_to_float32_feature(series, fill_value=float(fill_values.get(feature_name, 0.0))))
+		columns.append(_to_float32_feature(series, fill_value=float(FEATURE_FILL_VALUES.get(feature_name, 0.0))))
 
 	if not columns:
 		return np.empty((len(df), 0), dtype=np.float32), feature_names
 
 	matrix = np.column_stack(columns).astype(np.float32, copy=False)
-	matrix = np.nan_to_num(matrix, nan=0.0, posinf=0.0, neginf=0.0)
+	np.nan_to_num(matrix, copy=False, nan=0.0, posinf=0.0, neginf=0.0)
 	np.clip(matrix, -FEATURE_ABS_CLIP, FEATURE_ABS_CLIP, out=matrix)
 	return matrix, feature_names
 
@@ -488,24 +650,31 @@ def _select_active_features(
 	return filtered, active_features, excluded_features, active_mask, feature_variances
 
 
-def _fit_copod(X_train: np.ndarray) -> COPOD:
-	model = COPOD(contamination=COPOD_CONTAMINATION, n_jobs=COPOD_N_JOBS)
+def _fit_copod(X_train: np.ndarray) -> EcdfOutlierScorer:
+	model = EcdfOutlierScorer(mode="copod", contamination=COPOD_CONTAMINATION)
 	model.fit(X_train)
 	return model
 
 
-def _score_copod(model: COPOD, score_df: pd.DataFrame, active_features: list[str]) -> tuple[pd.DataFrame, float]:
-	threshold_degree = float(getattr(model, "threshold_", 0.0))
+def _score_copod(model: Any, score_df: pd.DataFrame, active_features: list[str]) -> tuple[pd.DataFrame, float]:
+	# ECDF fixada no treino: o score nao depende do lote. Matriz montada uma vez e fatiada por lote;
+	# colunas atribuidas in place (sem copia do painel).
+	n_rows = len(score_df)
 	X_score, _ = _prepare_scalar_matrix(score_df, selected_features=active_features)
-	atipico_degree = np.asarray(model.decision_function(X_score), dtype=np.float32)
-	predictions = (atipico_degree > threshold_degree).astype(np.int8)
-	out = score_df.copy()
-	out["atipico"] = predictions
-	out["atipico_degree"] = atipico_degree
-	return out, threshold_degree
+	threshold_degree = float(getattr(model, "threshold_", 0.0))
+	degree = np.empty(n_rows, dtype=np.float64)
+
+	for start in tqdm(range(0, n_rows, COPOD_SCORE_BATCH_SIZE), desc="Aplicando score", unit="lote", leave=False):
+		stop = min(start + COPOD_SCORE_BATCH_SIZE, n_rows)
+		degree[start:stop] = np.asarray(model.decision_function(X_score[start:stop]), dtype=np.float64)
+
+	# comparacao em float64 antes do cast da saida para float32
+	score_df["atipico"] = (degree > threshold_degree).astype(np.int8)
+	score_df["atipico_degree"] = degree.astype(np.float32)
+	return score_df, threshold_degree
 
 
-def _calibrate_threshold_test(model: COPOD, test_df: pd.DataFrame, active_features: list[str]) -> float:
+def _calibrate_threshold_test(model: Any, test_df: pd.DataFrame, active_features: list[str]) -> float:
 	if len(test_df) == 0:
 		return 0.0
 	X_test, _ = _prepare_scalar_matrix(test_df, selected_features=active_features)
@@ -600,17 +769,31 @@ def _enrich_with_reference_stats(
 	return enriched
 
 
+def _enrich_anomalies(result_df: pd.DataFrame, global_avg: float, global_median: float) -> pd.DataFrame:
+	# Filtra atipico == 1 ANTES dos merges (merge left many_to_one nao altera contagem).
+	anomalies = result_df.loc[result_df["atipico"] == 1]
+	dict_pair_df, dict_1d_df = _load_iqr_dictionary(DICT_IQR_PATH)
+	enriched = _enrich_with_reference_stats(anomalies, dict_pair_df, dict_1d_df, global_avg, global_median)
+	return enriched.loc[:, OUTPUT_COLUMNS].reset_index(drop=True)
+
+
 def _build_global_reference_stats(train_full: pd.DataFrame) -> tuple[float, float]:
-	base_col = "mont_mi_w" if "mont_mi_w" in train_full.columns else "mont_mi"
+	base_col = _resolve_reference_base_column(train_full)
 	series = pd.to_numeric(train_full[base_col], errors="coerce").dropna()
 	if series.empty:
 		return 0.0, 0.0
 	return float(series.mean()), float(series.median())
 
 
+def _require_finite(values: dict[str, float]) -> None:
+	invalid = {key: value for key, value in values.items() if not np.isfinite(float(value))}
+	if invalid:
+		raise ValueError(f"Valores nao finitos nao podem ser persistidos no meta do COPOD: {invalid}")
+
+
 def _persist_model(
 	*,
-	model: COPOD,
+	model: Any,
 	feature_names: list[str],
 	active_features: list[str],
 	excluded_features: list[str],
@@ -626,11 +809,26 @@ def _persist_model(
 	drift_stats_all: dict[str, float],
 	drift_stats_anomalies: dict[str, float],
 	train_rows_after_downsampling: int,
-	n_jobs_effective: int,
-	pyod_version: str,
 ) -> None:
-	MODELS_DIR.mkdir(parents=True, exist_ok=True)
-	threshold_stability_warning = bool(float(threshold_delta_rel) > 0.10)
+	MODEL_ARTIFACTS_DIR.mkdir(parents=True, exist_ok=True)
+	threshold_degree = float(threshold_train_model)
+	threshold_test_calibrated = float(threshold_test_calibrated)
+	threshold_delta_abs = float(threshold_delta_abs)
+	threshold_delta_rel = float(threshold_delta_rel)
+	threshold_stability_warning = bool(threshold_delta_rel > 0.10)
+	global_avg = float(training_meta["global_avg"])
+	global_median = float(training_meta["global_median"])
+	reference_base_column = str(training_meta.get("reference_base_column", "mont_mi"))
+	_require_finite(
+		{
+			"threshold_degree": threshold_degree,
+			"threshold_test_calibrated": threshold_test_calibrated,
+			"threshold_delta_abs": threshold_delta_abs,
+			"threshold_delta_rel": threshold_delta_rel,
+			"global_avg": global_avg,
+			"global_median": global_median,
+		}
+	)
 	payload = {
 		"model": model,
 		"feature_names": feature_names,
@@ -638,32 +836,34 @@ def _persist_model(
 		"excluded_features": excluded_features,
 		"active_mask": active_mask,
 		"feature_variances": feature_variances,
-		"features_dropped_constant": excluded_features,
-		"fill_values": {
-			"mont_mi_z": 0.0,
-			"tipo_doc_hot": 0.0,
-			"sin_data": 0.0,
-			"cos_data": 0.0,
-			"dias_ultimo": -1.0,
-			"e_primeiro": 0.0,
-			"log1p_var_median_3m": 0.0,
-		},
-		"threshold_train_model": threshold_train_model,
+		"fill_values": dict(FEATURE_FILL_VALUES),
+		"threshold_train_model": threshold_degree,
 		"threshold_test_calibrated": threshold_test_calibrated,
 		"threshold_delta_abs": threshold_delta_abs,
 		"threshold_delta_rel": threshold_delta_rel,
 		"threshold_stability_warning": threshold_stability_warning,
-		"scoring_mode": "full_batch",
-		"n_jobs": int(COPOD_N_JOBS),
-		"n_jobs_effective": int(n_jobs_effective),
-		"n_jobs_regulatory_rationale": N_JOBS_REGULATORY_RATIONALE,
-		"pyod_version": pyod_version,
+		"scoring_mode": "batched",
+		"score_batch_size": int(COPOD_SCORE_BATCH_SIZE),
+		"threshold_degree": threshold_degree,
+		"score_only_schema_version": SCORE_ONLY_SCHEMA_VERSION,
+		"global_avg": global_avg,
+		"global_median": global_median,
+		"reference_base_column": reference_base_column,
+		"implementation": IMPLEMENTATION_NOTE,
 	}
 	joblib.dump(payload, MODEL_PATH, compress="lz4")  # type: ignore[arg-type]
 
 	meta = {
 		"model_type": "COPOD",
 		"created_at": datetime.now().isoformat(timespec="seconds"),
+		"score_only_schema_version": SCORE_ONLY_SCHEMA_VERSION,
+		"threshold_degree": threshold_degree,
+		"global_avg": global_avg,
+		"global_median": global_median,
+		"reference_base_column": reference_base_column,
+		"implementation": IMPLEMENTATION_NOTE,
+		"pyod_version": PYOD_VERSION,
+		"pyod_role": "referencia da formulacao; nao usado no fit nem no scoring",
 		"input_files": {
 			"train": str(TRAIN_PATH),
 			"test": str(TEST_PATH),
@@ -678,33 +878,29 @@ def _persist_model(
 		},
 		"parameters": {
 			"contamination": COPOD_CONTAMINATION,
-			"n_jobs": int(COPOD_N_JOBS),
+			"n_jobs": None,
+			"n_jobs_note": "nao aplicavel: EcdfOutlierScorer pontua com searchsorted single-thread",
 			"training_rows_cap": COPOD_TRAINING_ROWS_CAP,
+			"score_batch_size": int(COPOD_SCORE_BATCH_SIZE),
 			"zero_variance_epsilon": COPOD_ZERO_VARIANCE_EPSILON,
-			"threshold_degree": threshold_train_model,
+			"threshold_degree": threshold_degree,
 		},
-		"scoring_mode": "full_batch",
-		"n_jobs": int(COPOD_N_JOBS),
-		"n_jobs_effective": int(n_jobs_effective),
-		"n_jobs_regulatory_rationale": N_JOBS_REGULATORY_RATIONALE,
-		"pyod_version": pyod_version,
+		"scoring_mode": "batched",
 		"configured_features": feature_names,
 		"configured_features_count": len(feature_names),
-		"feature_inclusion_rationale": FEATURE_INCLUSION_RATIONALE,
 		"active_features": active_features,
 		"active_features_count": len(active_features),
 		"excluded_features": excluded_features,
 		"active_mask": active_mask,
 		"feature_variances": feature_variances,
-		"features_dropped_constant": excluded_features,
-		"threshold_train_model": threshold_train_model,
+		"threshold_train_model": threshold_degree,
 		"threshold_test_calibrated": threshold_test_calibrated,
 		"threshold_delta_abs": threshold_delta_abs,
 		"threshold_delta_rel": threshold_delta_rel,
 		"threshold_stability_warning": threshold_stability_warning,
 		"training_rows": training_meta["training_rows_total"],
-		"training_rows_fit": min(training_meta["training_rows_total"], COPOD_TRAINING_ROWS_CAP),
-		"train_rows_after_downsampling": train_rows_after_downsampling,
+		"training_rows_fit": int(train_rows_after_downsampling),
+		"train_rows_after_downsampling": int(train_rows_after_downsampling),
 		"score_rows": int(score_rows),
 		"anomaly_rows": int(anomaly_rows),
 		"drift_stats_all": drift_stats_all,
@@ -716,11 +912,11 @@ def _persist_model(
 		"fit_sampling": "estratificado proporcional por periodo (YYYY-MM) e no_conta_1d",
 		"feature_selection": "exclui colunas com variancia nula ou nao finita antes do fit e do score",
 		"reference_stats_source": "dict_iqr.json com fallback para no_conta_1d e media/mediana global do treino",
-		"anomaly_degree_def": "decision_function output - maior = mais anomalo",
+		"anomaly_degree_definition": "decision_function: soma por feature de max(U_skew, (U_l + U_r) / 2) com U = -log(ECDF do treino); maior = mais anomalo",
 		"output_filter": "apenas registros com atipico = 1",
 	}
 	with open(MODEL_META_PATH, "w", encoding="utf-8") as fp:
-		json.dump(meta, fp, ensure_ascii=True, indent=2)
+		json.dump(meta, fp, ensure_ascii=True, indent=2, allow_nan=False)
 
 
 def _save_outputs(df: pd.DataFrame) -> None:
@@ -734,22 +930,31 @@ def _save_parquet(df: pd.DataFrame, path: Path) -> None:
 	pq.write_table(table, path, compression="snappy")
 
 
+def _format_brl_series(series: pd.Series) -> pd.Series:
+	values = pd.to_numeric(series, errors="coerce").astype(np.float64)
+	mask = values.notna()
+	out = pd.Series("", index=series.index, dtype=object)
+	out[mask] = values[mask].map("{:,.2f}".format).str.translate(BRL_TRANSLATION)
+	return out
+
+
 def _save_csv_brl(df: pd.DataFrame, path: Path) -> None:
 	csv_df = df.copy()
 	csv_df["data_lancto"] = pd.to_datetime(csv_df["data_lancto"], errors="coerce").dt.strftime("%d/%m/%Y")
 	for col in ["mont_mi", "mont_mi_z", "atipico_degree", "avg", "median"]:
 		if col in csv_df.columns:
-			csv_df[col] = csv_df[col].apply(_format_brl_number)
+			csv_df[col] = _format_brl_series(csv_df[col])
 	csv_df.to_csv(path, sep=";", encoding="utf-8", index=False)
 
 
-def _format_brl_number(value: Any) -> str:
-	if pd.isna(value):
-		return ""
-	num = float(value)
-	us = f"{num:,.2f}"
-	return us.replace(",", "_").replace(".", ",").replace("_", ".")
-
-
 if __name__ == "__main__":
-	main()
+	import argparse
+
+	parser = argparse.ArgumentParser(description="Treina e pontua o COPOD, ou apenas pontua painel_score com o artefato treinado.")
+	parser.add_argument(
+		"--score-only",
+		action="store_true",
+		help="Pontua apenas painel_score usando o artefato treinado em model_artifacts/, sem treinar.",
+	)
+	args = parser.parse_args()
+	main(score_only=args.score_only)

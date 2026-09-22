@@ -6,6 +6,7 @@ from importlib.util import module_from_spec, spec_from_file_location
 from pathlib import Path
 from types import ModuleType
 from typing import Any
+import hashlib
 import json
 
 
@@ -116,6 +117,14 @@ def _partition_constants(module: ModuleType) -> tuple[dict[str, Any], dict[str, 
     return globals_block, models_block
 
 
+def config_sha256(config_path: Path) -> str | None:
+    """SHA-256 dos bytes de config.py; None quando o arquivo nao existe (ex.: modulo mockado em testes)."""
+    try:
+        return hashlib.sha256(Path(config_path).read_bytes()).hexdigest()
+    except (FileNotFoundError, OSError):
+        return None
+
+
 def build_json_payload(config_path: Path) -> dict[str, Any]:
     module = _load_config_module(config_path)
     globals_block, models_block = _partition_constants(module)
@@ -126,20 +135,32 @@ def build_json_payload(config_path: Path) -> dict[str, Any]:
             "source": config_path.name,
             "generated_at": datetime.now().isoformat(timespec="seconds"),
             "description": "Parametros globais e por modelo extraidos de config.py",
+            # Permite a consumidores (probability.py) verificar se o JSON reflete o config.py atual.
+            "config_sha256": config_sha256(config_path),
         },
         "globals": globals_block,
         "models": {k: models_block[k] for k in sorted(models_block.keys())},
     }
 
 
+def write_config_json(config_path: Path = CONFIG_PATH, output_path: Path | None = None) -> Path:
+    """Gera o JSON a partir de config_path. Por padrao grava config.json ao lado do config.py."""
+    config_path = Path(config_path)
+    if not config_path.exists():
+        raise FileNotFoundError(f"Arquivo não encontrado: {config_path}")
+    target = Path(output_path) if output_path is not None else config_path.with_name("config.json")
+    payload = build_json_payload(config_path)
+    with open(target, "w", encoding="utf-8") as fp:
+        json.dump(payload, fp, ensure_ascii=False, indent=2)
+    return target
+
+
 def main() -> None:
     if not CONFIG_PATH.exists():
         raise FileNotFoundError(f"Arquivo não encontrado: {CONFIG_PATH}")
 
-    payload = build_json_payload(CONFIG_PATH)
-    with open(OUTPUT_PATH, "w", encoding="utf-8") as fp:
-        json.dump(payload, fp, ensure_ascii=False, indent=2)
-    print(f"Configuração JSON gerada em: {OUTPUT_PATH}")
+    target = write_config_json(CONFIG_PATH, OUTPUT_PATH)
+    print(f"Configuração JSON gerada em: {target}")
 
 
 if __name__ == "__main__":

@@ -142,48 +142,82 @@ if __name__ == "__main__":
 
 
 class TestLoadConfigContamination(unittest.TestCase):
+    """Valores vem do import de config.py (nao mais do config.json obsoleto)."""
+
     def test_returns_dict_with_all_ensemble_models(self):
-        fake_config = {
-            "models": {
-                "isofor": {"contamination": 0.05},
-                "lof": {"contamination": 0.03},
-                "ecod": {"contamination": 0.02},
-            }
-        }
-        with patch("builtins.open", mock_open(read_data=json.dumps(fake_config))):
-            result = probability._load_config_contamination()
+        fake_module = SimpleNamespace(ISOFOR_CONTAMINATION=0.05, LOF_CONTAMINATION=0.03, ECOD_CONTAMINATION=0.02)
+        result = probability._load_config_contamination(fake_module)
         self.assertIsInstance(result, dict)
         self.assertIn("isoforest", result)
         self.assertEqual(result["isoforest"], 0.05)
         self.assertEqual(result["lof"], 0.03)
+        for spec in probability.ENSEMBLE_MODELS:
+            self.assertIn(spec.model_name, result)
 
-    def test_returns_none_for_unconfigured_models(self):
-        fake_config = {"models": {}}
-        with patch("builtins.open", mock_open(read_data=json.dumps(fake_config))):
-            result = probability._load_config_contamination()
-        self.assertIsNone(result.get("iqr"))
-
-    def test_returns_none_for_missing_contamination_field(self):
-        fake_config = {"models": {"isofor": {"other_param": 0.5}}}
-        with patch("builtins.open", mock_open(read_data=json.dumps(fake_config))):
-            result = probability._load_config_contamination()
+    def test_returns_none_for_missing_contamination_constant(self):
+        fake_module = SimpleNamespace(OTHER=0.5)
+        result = probability._load_config_contamination(fake_module)
         self.assertIsNone(result.get("isoforest"))
-
-    def test_handles_empty_models_section(self):
-        fake_config = {"globals": {}, "models": {}}
-        with patch("builtins.open", mock_open(read_data=json.dumps(fake_config))):
-            result = probability._load_config_contamination()
-        self.assertIsInstance(result, dict)
 
     def test_config_model_key_none_yields_none(self):
         """Models mapped to None in _CONFIG_MODEL_KEY should return None."""
-        fake_config = {"models": {}}
-        with patch("builtins.open", mock_open(read_data=json.dumps(fake_config))):
-            result = probability._load_config_contamination()
-        # "iqr" maps to None in _CONFIG_MODEL_KEY
+        result = probability._load_config_contamination()
         self.assertIsNone(result.get("iqr"))
-        # "autoencoder" maps to None
         self.assertIsNone(result.get("autoencoder"))
+        self.assertIsNone(result.get("tcnautoencoder"))
+
+    def test_default_reads_real_config_module(self):
+        import config as project_config
+
+        result = probability._load_config_contamination()
+        self.assertEqual(result["isoforest"], float(project_config.ISOFOR_CONTAMINATION))
+        self.assertEqual(result["lof"], float(project_config.LOF_CONTAMINATION))
+
+
+class TestCheckConfigJsonSync(unittest.TestCase):
+    def _write(self, tmp: Path, sha: str | None) -> tuple[Path, Path]:
+        cfg = tmp / "config.py"
+        cfg.write_text("ISOFOR_CONTAMINATION = 0.01\n", encoding="utf-8")
+        js = tmp / "config.json"
+        meta = {"generator": "test"}
+        if sha is not None:
+            meta["config_sha256"] = sha
+        js.write_text(json.dumps({"_meta": meta, "models": {}}), encoding="utf-8")
+        return cfg, js
+
+    def test_matching_sha_passes(self):
+        from convert_config2json import config_sha256
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            cfg, js = self._write(tmp, None)
+            js.write_text(json.dumps({"_meta": {"config_sha256": config_sha256(cfg)}, "models": {}}), encoding="utf-8")
+            probability._check_config_json_sync(SimpleNamespace(warning=lambda *a, **k: None), cfg, js)
+
+    def test_mismatching_or_missing_sha_raises(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            cfg, js = self._write(tmp, "0" * 64)
+            with self.assertRaises(RuntimeError):
+                probability._check_config_json_sync(SimpleNamespace(warning=lambda *a, **k: None), cfg, js)
+            cfg, js = self._write(tmp, None)
+            with self.assertRaises(RuntimeError):
+                probability._check_config_json_sync(SimpleNamespace(warning=lambda *a, **k: None), cfg, js)
+
+    def test_missing_json_only_warns(self):
+        warnings: list[str] = []
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            cfg = tmp / "config.py"
+            cfg.write_text("X = 1\n", encoding="utf-8")
+            probability._check_config_json_sync(
+                SimpleNamespace(warning=lambda msg, *a, **k: warnings.append(msg)), cfg, tmp / "config.json"
+            )
+        self.assertEqual(len(warnings), 1)
+
+    def test_repo_config_json_is_in_sync(self):
+        # src/config.json e regenerado por set_contamination/convert_config2json; deve refletir config.py.
+        probability._check_config_json_sync(SimpleNamespace(warning=lambda *a, **k: None))
 
 
 class TestProbabilityMain(unittest.TestCase):
@@ -220,6 +254,7 @@ class TestProbabilityMain(unittest.TestCase):
             patch("probability._sorted_models_by_source_file", return_value=models),
             patch("probability._load_score_baseline", return_value=(total_rows, no_doc_total_counts, score_df)),
             patch("probability._load_config_contamination", return_value={"m1": 0.05, "m2": None}),
+            patch("probability._check_config_json_sync"),
             patch("probability._find_latest_model_output", side_effect=find_output),
             patch("probability._load_output_rows_and_no_doc_counts", side_effect=load_rows),
             patch("probability._print_table"),
@@ -233,7 +268,7 @@ class TestProbabilityMain(unittest.TestCase):
 
         to_csv_mock.assert_not_called()
 
-    def test_main_writes_csv_and_handles_no_positive_weight(self):
+    def test_main_writes_parseable_csv_and_notes(self):
         total_rows, no_doc_total_counts, score_df = self._base_inputs()
         models = [
             SimpleNamespace(model_name="m1", source_file="_a.py"),
@@ -254,7 +289,8 @@ class TestProbabilityMain(unittest.TestCase):
                 patch("probability.ENSEMBLE_MODELS", models),
                 patch("probability._sorted_models_by_source_file", return_value=models),
                 patch("probability._load_score_baseline", return_value=(total_rows, no_doc_total_counts, score_df)),
-                patch("probability._load_config_contamination", return_value={"m1": 0.01, "m2": 0.01}),
+                patch("probability._load_config_contamination", return_value={"m1": 0.01, "m2": None}),
+                patch("probability._check_config_json_sync"),
                 patch("probability._find_latest_model_output", side_effect=find_output),
                 patch("probability._load_output_rows_and_no_doc_counts", side_effect=load_rows),
                 patch("probability._print_table"),
@@ -269,4 +305,53 @@ class TestProbabilityMain(unittest.TestCase):
             self.assertTrue(out_file.exists())
             content = out_file.read_text(encoding="utf-8")
             self.assertIn("modelo;reg_atipicos", content)
-            self.assertIn("k cego nao aplicavel", content)
+            self.assertNotIn("NOTA;", content)
+            # CSV parseavel: contamination numerica (NaN para fallback), flag booleana separada.
+            df = pd.read_csv(out_file, sep=";")
+            self.assertEqual(len(df), 2)
+            self.assertEqual(float(df.loc[df["modelo"] == "m1", "contamination"].iloc[0]), 0.01)
+            self.assertTrue(math.isnan(float(df.loc[df["modelo"] == "m2", "contamination"].iloc[0])))
+            self.assertEqual(df["contamination_from_config"].tolist(), [True, False])
+            # Ambos os modelos cobrem todos os docs -> consenso total -> Wi = 1, Peso 0 (definido).
+            self.assertEqual(df["wi_score_pct"].tolist(), [100.0, 100.0])
+            self.assertEqual(df["peso_em_k_pct"].tolist(), [0.0, 0.0])
+            notes = (out_dir / "probabilidades_notas.txt").read_text(encoding="utf-8")
+            self.assertIn("P_err_medio", notes)
+            self.assertIn("k cego para confianca 99%", notes)
+            self.assertIn("independencia", notes)
+
+    def test_main_marks_undefined_weight_when_model_has_no_alerts(self):
+        total_rows, no_doc_total_counts, score_df = self._base_inputs()
+        models = [
+            SimpleNamespace(model_name="m1", source_file="_a.py"),
+            SimpleNamespace(model_name="m2", source_file="_b.py"),
+        ]
+
+        def load_rows(path: Path):
+            if path.name == "m1.csv":
+                return 3, pd.Series({"D1": 2, "D2": 1}, dtype="int64"), pd.Series(["1", "2", "3"], dtype="string")
+            return 0, pd.Series(dtype="int64"), pd.Series(dtype="string")
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            out_dir = Path(tmpdir)
+            with (
+                patch("probability.OUTPUT_DIR", out_dir),
+                patch("probability.ENSEMBLE_MODELS", models),
+                patch("probability._sorted_models_by_source_file", return_value=models),
+                patch("probability._load_score_baseline", return_value=(total_rows, no_doc_total_counts, score_df)),
+                patch("probability._load_config_contamination", return_value={"m1": 0.01, "m2": 0.01}),
+                patch("probability._check_config_json_sync"),
+                patch("probability._find_latest_model_output", side_effect=lambda name: Path(f"{name}.csv")),
+                patch("probability._load_output_rows_and_no_doc_counts", side_effect=load_rows),
+                patch("probability._print_table"),
+                patch(
+                    "probability.argparse.ArgumentParser.parse_args",
+                    return_value=SimpleNamespace(only_prints=False, phi=0.25, min_voters=2),
+                ),
+            ):
+                probability.main()
+            df = pd.read_csv(out_dir / "probabilidades.csv", sep=";")
+            # m1 sozinho: nenhum doc confirmado por outro modelo -> Wi = 0 (intersecao vazia).
+            self.assertEqual(float(df.loc[df["modelo"] == "m1", "wi_score_pct"].iloc[0]), 0.0)
+            # m2 sem alertas: peso indefinido (vazio no CSV).
+            self.assertTrue(math.isnan(float(df.loc[df["modelo"] == "m2", "wi_score_pct"].iloc[0])))

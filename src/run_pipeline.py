@@ -1,0 +1,454 @@
+"""Orquestrador do pipeline: executa etapas em processos separados, com paralelismo entre modelos.
+
+Cada script continua gerando seus proprios artefatos e outputs (model_artifacts/<m>.*, output/<m>.*),
+exatamente como quando executado manualmente. O orquestrador so cuida de:
+- ordem e dependencias entre etapas (modo `full`);
+- execucao paralela dos modelos (modo `models`), N processos x T threads por processo;
+- limite de threads por processo (CONTABIL_N_JOBS, OMP/OPENBLAS/MKL/NUMEXPR, LOKY_MAX_CPU_COUNT);
+- log individual por script em log/run/<timestamp>/ e resumo final (tambem no pipeline_log.jsonl).
+
+Uso (maquina alvo: 4 nucleos fisicos / 8 threads, 16 GB):
+    python src/run_pipeline.py models                       # 15 modelos, 2 processos x 2 threads
+    python src/run_pipeline.py models --score-only          # so inferencia com artefatos existentes
+    python src/run_pipeline.py models --models lof,knn,eif --workers 1 --threads-per-worker 4
+    python src/run_pipeline.py full                         # ingestion -> ... -> outcome_reader
+    python src/run_pipeline.py full --from models --to contamination
+    python src/run_pipeline.py full --decisions-embedding X.json --decisions-contamination Y.json
+    python src/run_pipeline.py plan                         # mostra o plano sem executar
+
+Etapas com decisao humana (set_embedding, set_contamination) so sao executadas quando o arquivo de
+decisoes e informado; caso contrario o modo `full` para antes delas com instrucoes.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import subprocess
+import sys
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import dataclass, field
+from datetime import datetime
+from pathlib import Path
+from typing import Callable, Sequence
+
+_THIS = Path(__file__).resolve()
+SRC_DIR = _THIS.parent
+if str(SRC_DIR) not in sys.path:
+    sys.path.insert(0, str(SRC_DIR))
+
+from helpers import get_general_logger, log_execution_event  # noqa: E402
+from paths import (  # noqa: E402
+    DICT_ACCOUNT_IK_PATH,
+    DICT_IQR_PATH,
+    DICT_UNIT_IK_PATH,
+    LOG_DIR,
+    PANEL_SCORE_PATH,
+    PANEL_TRAIN_PATH,
+    PROJ_DIR,
+    RAW_LEDGER_PATH,
+    RULER_PATH,
+)
+
+PHYSICAL_CORES_DEFAULT = 4
+DEFAULT_WORKERS = 2
+DEFAULT_THREADS_PER_WORKER = 2
+
+# Custo relativo (minutos observados em log/pipeline_log.jsonl e performance_benchmark.md) usado apenas
+# para ordenar o escalonamento (maiores primeiro reduzem o makespan com N workers).
+MODEL_SCRIPTS: dict[str, tuple[str, float]] = {
+    "tcnautoencoder": ("src/models/_tcnautoencoder.py", 1500.0),
+    "autoencoder": ("src/models/_autoencoder.py", 61.0),
+    "fastabod": ("src/models/_fastabod.py", 48.0),
+    "lof": ("src/models/_lof.py", 38.0),
+    "eif": ("src/models/_eif.py", 36.0),
+    "knn": ("src/models/_knn.py", 32.0),
+    "kdeadaptive": ("src/models/_kdeadaptive.py", 9.4),
+    "benfordregression": ("src/models/_benfordregression.py", 4.3),
+    "hbos": ("src/models/_hbos.py", 3.4),
+    "isoforest": ("src/models/_isoforest.py", 3.4),
+    "ecod": ("src/models/_ecod.py", 3.3),
+    "copod": ("src/models/_copod.py", 2.2),
+    "gmm": ("src/models/_gmm.py", 2.0),
+    "mcd": ("src/models/_mcd.py", 1.6),
+    "iqr": ("src/models/_iqr.py", 0.8),
+}
+IK_MODELS = {"isoforest", "eif", "knn", "lof"}
+CONTAMINATION_MODELS = [
+    "mcd", "copod", "gmm", "ecod", "isoforest", "hbos", "benfordregression",
+    "kdeadaptive", "knn", "eif", "lof", "fastabod",
+]
+
+STAGE_ORDER = [
+    "ingestion",
+    "features",
+    "analyze_embedding",
+    "set_embedding",
+    "train_embedding_ik",
+    "general_ledger",
+    "benford",
+    "models",
+    "analyze_contamination",
+    "set_contamination",
+    "models_rescore",
+    "probability",
+    "outcome_reader",
+]
+HUMAN_DECISION_STAGES = {"set_embedding", "set_contamination"}
+
+
+@dataclass
+class RunResult:
+    name: str
+    script: str
+    args: list[str]
+    returncode: int
+    started_at: datetime
+    finished_at: datetime
+    log_path: Path
+    skipped: bool = False
+    message: str = ""
+
+    @property
+    def ok(self) -> bool:
+        return self.skipped or self.returncode == 0
+
+    @property
+    def seconds(self) -> float:
+        return (self.finished_at - self.started_at).total_seconds()
+
+
+@dataclass
+class RunConfig:
+    workers: int = DEFAULT_WORKERS
+    threads_per_worker: int = DEFAULT_THREADS_PER_WORKER
+    score_only: bool = False
+    continue_on_error: bool = False
+    dry_run: bool = False
+    run_dir: Path = field(default_factory=lambda: LOG_DIR / "run" / datetime.now().strftime("%Y%m%d_%H%M%S"))
+    python: str = sys.executable
+    project_dir: Path = PROJ_DIR
+    extra_env: dict[str, str] = field(default_factory=dict)
+
+
+# ---------------------------------------------------------------------------
+# Execucao de um script
+# ---------------------------------------------------------------------------
+
+def child_env(threads: int, extra: dict[str, str] | None = None) -> dict[str, str]:
+    """Ambiente do processo filho: limita threads de BLAS/OpenMP/joblib e o N_JOBS do projeto."""
+    env = dict(os.environ)
+    t = str(max(1, int(threads)))
+    env.update(
+        {
+            "CONTABIL_N_JOBS": t,
+            "OMP_NUM_THREADS": t,
+            "OPENBLAS_NUM_THREADS": t,
+            "MKL_NUM_THREADS": t,
+            "NUMEXPR_NUM_THREADS": t,
+            "LOKY_MAX_CPU_COUNT": t,
+            "CONTABIL_NONINTERACTIVE": "1",
+            "PYTHONIOENCODING": "utf-8",
+            "PYTHONUNBUFFERED": "1",
+        }
+    )
+    if extra:
+        env.update(extra)
+    return env
+
+
+def run_script(name: str, script: str, args: Sequence[str], threads: int, cfg: RunConfig) -> RunResult:
+    """Executa `python <script> <args>` em subprocesso, gravando stdout/stderr em log/run/<ts>/<name>.log."""
+    cfg.run_dir.mkdir(parents=True, exist_ok=True)
+    log_path = cfg.run_dir / f"{name}.log"
+    started = datetime.now()
+    cmd = [cfg.python, str((SRC_DIR.parent / script).resolve()), *args]
+    if cfg.dry_run:
+        return RunResult(name, script, list(args), 0, started, started, log_path, skipped=True, message="dry-run")
+    with open(log_path, "w", encoding="utf-8") as fp:
+        fp.write(f"# {started.isoformat(timespec='seconds')} {' '.join(cmd)}\n# threads={threads}\n")
+        fp.flush()
+        proc = subprocess.run(
+            cmd,
+            cwd=str(SRC_DIR.parent),
+            env=child_env(threads, cfg.extra_env),
+            stdin=subprocess.DEVNULL,
+            stdout=fp,
+            stderr=subprocess.STDOUT,
+            text=True,
+        )
+    finished = datetime.now()
+    tail = ""
+    if proc.returncode != 0:
+        tail = _tail(log_path, 25)
+    return RunResult(name, script, list(args), proc.returncode, started, finished, log_path, message=tail)
+
+
+def _tail(path: Path, n_lines: int) -> str:
+    try:
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return ""
+    return "\n".join(lines[-n_lines:])
+
+
+# ---------------------------------------------------------------------------
+# Modelos em paralelo
+# ---------------------------------------------------------------------------
+
+def resolve_models(spec: str | None, *, rescore: bool = False) -> list[str]:
+    if spec:
+        names = [s.strip() for s in spec.split(",") if s.strip()]
+        unknown = [n for n in names if n not in MODEL_SCRIPTS]
+        if unknown:
+            raise ValueError(f"Modelos desconhecidos: {unknown}. Validos: {sorted(MODEL_SCRIPTS)}")
+        return names
+    if rescore:
+        return list(CONTAMINATION_MODELS)
+    return list(MODEL_SCRIPTS)
+
+
+def order_by_cost(names: Sequence[str]) -> list[str]:
+    return sorted(names, key=lambda n: -MODEL_SCRIPTS[n][1])
+
+
+def check_model_inputs(names: Sequence[str], score_only: bool) -> list[str]:
+    """Falha cedo (sem gastar horas de treino) quando faltam entradas obrigatorias."""
+    problems: list[str] = []
+    required = [PANEL_SCORE_PATH, DICT_IQR_PATH]
+    if not score_only and any(n != "iqr" for n in names):
+        required.append(PANEL_TRAIN_PATH)
+    for p in required:
+        if not p.exists():
+            problems.append(f"arquivo obrigatorio ausente: {p}")
+    if any(n in IK_MODELS for n in names):
+        for p in (DICT_ACCOUNT_IK_PATH, DICT_UNIT_IK_PATH):
+            if not p.exists():
+                problems.append(f"dicionario IK ausente (rode train_embedding_ik.py): {p}")
+    return problems
+
+
+def run_models(names: Sequence[str], cfg: RunConfig) -> list[RunResult]:
+    """Executa os scripts de modelo em ate `cfg.workers` processos simultaneos (maiores primeiro)."""
+    ordered = order_by_cost(names)
+    args = ["--score-only"] if cfg.score_only else []
+    results: list[RunResult] = []
+    if not cfg.dry_run:
+        problems = check_model_inputs(ordered, cfg.score_only)
+        if problems:
+            raise FileNotFoundError("; ".join(problems))
+    print(f"[run_pipeline] modelos: {ordered} | workers={cfg.workers} threads/worker={cfg.threads_per_worker} | {'score-only' if cfg.score_only else 'treino+score'}")
+    with ThreadPoolExecutor(max_workers=max(1, cfg.workers), thread_name_prefix="model") as pool:
+        futures = {
+            pool.submit(run_script, name, MODEL_SCRIPTS[name][0], args, cfg.threads_per_worker, cfg): name
+            for name in ordered
+        }
+        for fut in as_completed(futures):
+            res = fut.result()
+            results.append(res)
+            _print_result(res)
+            if not res.ok and not cfg.continue_on_error:
+                for other in futures:
+                    other.cancel()
+    results.sort(key=lambda r: r.started_at)
+    return results
+
+
+def _print_result(res: RunResult) -> None:
+    status = "dry-run" if res.skipped else ("OK" if res.ok else f"FALHA rc={res.returncode}")
+    print(f"[run_pipeline] {res.name:<22} {status:<12} {res.seconds:8.1f}s  log={res.log_path}")
+    if not res.ok and res.message:
+        print("    ---- ultimas linhas do log ----")
+        for line in res.message.splitlines():
+            print(f"    {line}")
+
+
+# ---------------------------------------------------------------------------
+# Pipeline completo
+# ---------------------------------------------------------------------------
+
+@dataclass
+class Stage:
+    name: str
+    run: Callable[[RunConfig], list[RunResult]]
+    requires: list[Path] = field(default_factory=list)
+    human_decision: bool = False
+
+
+def _single(name: str, script: str, args: Sequence[str] = ()) -> Callable[[RunConfig], list[RunResult]]:
+    def _run(cfg: RunConfig) -> list[RunResult]:
+        threads = min(cfg.workers * cfg.threads_per_worker, os.cpu_count() or PHYSICAL_CORES_DEFAULT)
+        res = run_script(name, script, list(args), threads, cfg)
+        _print_result(res)
+        return [res]
+
+    return _run
+
+
+def build_stages(cfg: RunConfig, *, models_spec: str | None, decisions_embedding: Path | None, decisions_contamination: Path | None) -> dict[str, Stage]:
+    def _models(rescore: bool) -> Callable[[RunConfig], list[RunResult]]:
+        def _run(c: RunConfig) -> list[RunResult]:
+            return run_models(resolve_models(models_spec, rescore=rescore), c)
+
+        return _run
+
+    def _decision(script: str, decisions: Path | None, stage: str) -> Callable[[RunConfig], list[RunResult]]:
+        def _run(c: RunConfig) -> list[RunResult]:
+            if decisions is None:
+                raise RuntimeError(
+                    f"Etapa '{stage}' exige decisao humana: preencha o template em output/analyze/ e reexecute com "
+                    f"--decisions-{stage.split('_')[1]} <arquivo.json> (ou rode `python src/{script}` manualmente)."
+                )
+            return _single(stage, f"src/{script}", ["--decisions-file", str(decisions), "--no-confirm"])(c)
+
+        return _run
+
+    return {
+        "ingestion": Stage("ingestion", _single("ingestion", "src/ingestion.py")),
+        "features": Stage("features", _single("features", "src/features.py", ["--score-only"] if cfg.score_only else []), requires=[RAW_LEDGER_PATH]),
+        "analyze_embedding": Stage("analyze_embedding", _single("analyze_embedding", "src/analyze_embedding.py"), requires=[PANEL_TRAIN_PATH]),
+        "set_embedding": Stage("set_embedding", _decision("set_embedding.py", decisions_embedding, "set_embedding"), human_decision=True),
+        "train_embedding_ik": Stage("train_embedding_ik", _single("train_embedding_ik", "src/train_embedding_ik.py"), requires=[PANEL_TRAIN_PATH]),
+        "general_ledger": Stage("general_ledger", _single("general_ledger", "src/general_ledger.py")),
+        "benford": Stage("benford", _single("benford", "src/models/_benford.py"), requires=[RAW_LEDGER_PATH]),
+        "models": Stage("models", _models(rescore=False), requires=[PANEL_SCORE_PATH, DICT_IQR_PATH, RULER_PATH]),
+        "analyze_contamination": Stage("analyze_contamination", _single("analyze_contamination", "src/analyze_contamination.py"), requires=[PANEL_SCORE_PATH]),
+        "set_contamination": Stage("set_contamination", _decision("set_contamination.py", decisions_contamination, "set_contamination"), human_decision=True),
+        "models_rescore": Stage("models_rescore", _models(rescore=True), requires=[PANEL_SCORE_PATH, DICT_IQR_PATH]),
+        "probability": Stage("probability", _single("probability", "src/probability.py")),
+        "outcome_reader": Stage("outcome_reader", _single("outcome_reader", "src/outcome_reader.py")),
+    }
+
+
+def select_stages(start: str | None, stop: str | None) -> list[str]:
+    i0 = STAGE_ORDER.index(start) if start else 0
+    i1 = STAGE_ORDER.index(stop) if stop else len(STAGE_ORDER) - 1
+    if i0 > i1:
+        raise ValueError(f"--from {start} vem depois de --to {stop}")
+    return STAGE_ORDER[i0 : i1 + 1]
+
+
+def run_full(stage_names: Sequence[str], stages: dict[str, Stage], cfg: RunConfig) -> list[RunResult]:
+    all_results: list[RunResult] = []
+    for name in stage_names:
+        stage = stages[name]
+        if stage.human_decision and cfg.dry_run:
+            print(f"[run_pipeline] etapa {name}: decisao humana (executada so com --decisions-*)")
+            continue
+        missing = [p for p in stage.requires if not p.exists()] if not cfg.dry_run else []
+        if missing:
+            raise FileNotFoundError(f"etapa {name}: entradas ausentes {[str(p) for p in missing]}")
+        print(f"[run_pipeline] ==== etapa {name} ====")
+        results = stage.run(cfg)
+        all_results.extend(results)
+        if any(not r.ok for r in results) and not cfg.continue_on_error:
+            print(f"[run_pipeline] etapa {name} falhou; interrompendo (use --continue-on-error para seguir).")
+            break
+    return all_results
+
+
+# ---------------------------------------------------------------------------
+# CLI
+# ---------------------------------------------------------------------------
+
+def write_summary(results: Sequence[RunResult], cfg: RunConfig, mode: str) -> Path:
+    summary = {
+        "mode": mode,
+        "run_dir": str(cfg.run_dir),
+        "workers": cfg.workers,
+        "threads_per_worker": cfg.threads_per_worker,
+        "score_only": cfg.score_only,
+        "results": [
+            {
+                "name": r.name,
+                "script": r.script,
+                "args": r.args,
+                "returncode": r.returncode,
+                "ok": r.ok,
+                "skipped": r.skipped,
+                "seconds": round(r.seconds, 3),
+                "started_at": r.started_at.isoformat(timespec="seconds"),
+                "finished_at": r.finished_at.isoformat(timespec="seconds"),
+                "log": str(r.log_path),
+            }
+            for r in results
+        ],
+    }
+    cfg.run_dir.mkdir(parents=True, exist_ok=True)
+    path = cfg.run_dir / "summary.json"
+    path.write_text(json.dumps(summary, ensure_ascii=True, indent=2), encoding="utf-8")
+    return path
+
+
+def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("mode", choices=["models", "full", "plan"], help="models: modelos em paralelo; full: pipeline encadeado; plan: mostra o plano")
+    parser.add_argument("--models", default=None, help="lista separada por virgula (default: todos; em models_rescore: os 12 que dependem de contamination)")
+    parser.add_argument("--score-only", action="store_true", help="modelos em modo inferencia (artefatos existentes); em full, features roda so build_score")
+    parser.add_argument("--workers", type=int, default=DEFAULT_WORKERS, help=f"processos simultaneos (default {DEFAULT_WORKERS})")
+    parser.add_argument("--threads-per-worker", type=int, default=DEFAULT_THREADS_PER_WORKER, help=f"threads BLAS/joblib/torch por processo (default {DEFAULT_THREADS_PER_WORKER})")
+    parser.add_argument("--from", dest="stage_from", choices=STAGE_ORDER, default=None)
+    parser.add_argument("--to", dest="stage_to", choices=STAGE_ORDER, default=None)
+    parser.add_argument("--decisions-embedding", type=Path, default=None, help="JSON de decisao para set_embedding.py")
+    parser.add_argument("--decisions-contamination", type=Path, default=None, help="JSON de decisao para set_contamination.py")
+    parser.add_argument("--continue-on-error", action="store_true")
+    parser.add_argument("--dry-run", action="store_true", help="nao executa nada; mostra o plano")
+    return parser.parse_args(argv)
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    args = parse_args(argv)
+    cfg = RunConfig(
+        workers=max(1, args.workers),
+        threads_per_worker=max(1, args.threads_per_worker),
+        score_only=args.score_only,
+        continue_on_error=args.continue_on_error,
+        dry_run=args.dry_run or args.mode == "plan",
+    )
+    total_threads = cfg.workers * cfg.threads_per_worker
+    cpu = os.cpu_count() or PHYSICAL_CORES_DEFAULT
+    if total_threads > cpu:
+        print(f"[run_pipeline] aviso: workers x threads = {total_threads} > cpu_count = {cpu} (oversubscription)")
+
+    logger = get_general_logger(__file__)
+    started = datetime.now()
+    mode = args.mode
+    try:
+        if mode == "models":
+            results = run_models(resolve_models(args.models), cfg)
+        else:
+            stages = build_stages(cfg, models_spec=args.models, decisions_embedding=args.decisions_embedding, decisions_contamination=args.decisions_contamination)
+            names = select_stages(args.stage_from, args.stage_to)
+            if mode == "plan":
+                print("[run_pipeline] plano:")
+                for n in names:
+                    tag = " (decisao humana)" if stages[n].human_decision else ""
+                    print(f"  - {n}{tag}")
+                if any(n in {"models", "models_rescore"} for n in names):
+                    print(f"  modelos ({cfg.workers} x {cfg.threads_per_worker} threads), ordem: {order_by_cost(resolve_models(args.models))}")
+                return 0
+            results = run_full(names, stages, cfg)
+    except (FileNotFoundError, RuntimeError, ValueError) as exc:
+        print(f"[run_pipeline] ERRO: {exc}")
+        log_execution_event(logger, executed_file=__file__, process_step=f"run_pipeline {mode}", start_time=started, end_time=datetime.now(), result=f"erro: {exc}")
+        return 2
+
+    summary_path = write_summary(results, cfg, mode)
+    failed = [r.name for r in results if not r.ok]
+    log_execution_event(
+        logger,
+        executed_file=__file__,
+        process_step=f"run_pipeline {mode}",
+        start_time=started,
+        end_time=datetime.now(),
+        result=f"ok={len(results) - len(failed)}; falhas={failed}; workers={cfg.workers}x{cfg.threads_per_worker}; summary={summary_path}",
+    )
+    print(f"[run_pipeline] resumo: {summary_path}")
+    if failed:
+        print(f"[run_pipeline] FALHAS: {failed}")
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

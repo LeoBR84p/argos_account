@@ -45,6 +45,82 @@ if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
 
 from models import _copod as copod
+
+
+def _legacy_downsample_training_frame(train_full: pd.DataFrame, cap: int, seed: int) -> pd.DataFrame:
+    """Copia da implementacao anterior (com train_full.copy()) usada como referencia de igualdade."""
+    if cap <= 0 or len(train_full) <= cap:
+        return train_full
+    if "data_lancto" not in train_full.columns or "no_conta_5d" not in train_full.columns:
+        return train_full.sample(n=cap, random_state=seed).sort_index(kind="stable").reset_index(drop=True)
+    work = train_full.copy()
+    work["data_lancto"] = pd.to_datetime(work["data_lancto"], errors="coerce")
+    work["period_ym"] = work["data_lancto"].dt.to_period("M").astype(str)
+    work["no_conta_1d"] = work["no_conta_5d"].astype(str).str[0]
+    work["stratum"] = work["period_ym"].fillna("unknown") + "|" + work["no_conta_1d"].fillna("?")
+    total_rows = len(work)
+    if total_rows == 0:
+        return work
+    by_stratum = work.groupby("stratum", sort=False).size().reset_index(name="n")
+    target = int(cap)
+    by_stratum["quota_float"] = by_stratum["n"] * (target / total_rows)
+    by_stratum["quota"] = np.floor(by_stratum["quota_float"]).astype(int)
+    by_stratum["quota"] = by_stratum[["quota", "n"]].min(axis=1)
+    allocated = int(by_stratum["quota"].sum())
+    remainder = max(target - allocated, 0)
+    if remainder > 0:
+        by_stratum["frac"] = by_stratum["quota_float"] - np.floor(by_stratum["quota_float"])
+        by_stratum = by_stratum.sort_values(by=["frac", "n"], ascending=[False, False], kind="stable").reset_index(drop=True)
+        quota_arr = by_stratum["quota"].to_numpy(dtype=np.int64, copy=True)
+        n_arr = by_stratum["n"].to_numpy(dtype=np.int64, copy=False)
+        for idx in range(len(quota_arr)):
+            if remainder <= 0:
+                break
+            if quota_arr[idx] < n_arr[idx]:
+                quota_arr[idx] += 1
+                remainder -= 1
+        by_stratum["quota"] = quota_arr
+    quota_map = dict(zip(by_stratum["stratum"].astype(str).tolist(), by_stratum["quota"].to_numpy(dtype=np.int64, copy=False).tolist()))
+    parts = []
+    for stratum, grp in work.groupby("stratum", sort=False):
+        n_take = quota_map.get(str(stratum), 0)
+        if n_take <= 0:
+            continue
+        if n_take >= len(grp):
+            parts.append(grp)
+        else:
+            parts.append(grp.sample(n=n_take, random_state=seed))
+    sampled = pd.concat(parts, axis=0, ignore_index=False) if parts else work.iloc[0:0].copy()
+    if len(sampled) > target:
+        sampled = sampled.sample(n=target, random_state=seed)
+    sampled = sampled.sort_index(kind="stable").reset_index(drop=True)
+    return sampled.drop(columns=["period_ym", "stratum"], errors="ignore")
+
+
+def _legacy_format_brl_number(value) -> str:
+    if pd.isna(value):
+        return ""
+    num = float(value)
+    us = f"{num:,.2f}"
+    return us.replace(",", "_").replace(".", ",").replace("_", ".")
+
+
+def _synthetic_training_frame(n: int = 400, seed: int = 11) -> pd.DataFrame:
+    rng = np.random.default_rng(seed)
+    dates = pd.to_datetime("2024-01-01") + pd.to_timedelta(rng.integers(0, 400, size=n), unit="D")
+    df = pd.DataFrame(
+        {
+            "no_conta_5d": rng.choice(["11001", "21002", "31003", "41004"], size=n),
+            "data_lancto": dates,
+            "mont_mi_z": rng.normal(size=n),
+        }
+    )
+    df.loc[df.index[:5], "data_lancto"] = pd.NaT
+    df["no_conta_5d"] = df["no_conta_5d"].astype(str)
+    df["no_conta_1d"] = df["no_conta_5d"].str[0]
+    return df
+
+
 class TestCopod(unittest.TestCase):
     def test_prepare_scalar_matrix_uses_7_features(self):
         """Verifica conjunto de features configurado para COPOD e fallback de mont_mi_wz."""
@@ -85,8 +161,8 @@ class TestCopod(unittest.TestCase):
         self.assertEqual(active_mask, [True, False, True])
         self.assertAlmostEqual(variances["b"], 0.0, places=8)
 
-    def test_score_copod_calls_decision_function_once(self):
-        """Verifica contrato de score full batch: uma unica chamada ao decision_function."""
+    def test_score_copod_scores_in_batches(self):
+        """Verifica score em lotes (ECDF fixada no treino) com threshold do modelo e atribuicao in place."""
         model = DummyCOPOD(contamination=0.25, n_jobs=-1)
         model.fit(np.array([[0.0, 0.0], [1.0, 1.0], [3.0, 3.0], [5.0, 5.0]], dtype=np.float32))
         score_df = pd.DataFrame(
@@ -100,9 +176,12 @@ class TestCopod(unittest.TestCase):
                 "log1p_var_median_3m": [0.0, 0.0, 0.0],
             }
         )
-        out, threshold = copod._score_copod(cast(Any, model), score_df, copod.COPOD_FEATURE_COLUMNS)
+        with patch("models._copod.COPOD_SCORE_BATCH_SIZE", 2):
+            out, threshold = copod._score_copod(cast(Any, model), score_df, copod.COPOD_FEATURE_COLUMNS)
         self.assertAlmostEqual(threshold, model.threshold_, places=4)
-        self.assertEqual(model.decision_calls, 1)
+        self.assertEqual(model.decision_calls, 2)
+        self.assertIs(out, score_df)
+        self.assertEqual(out["atipico_degree"].dtype, np.float32)
         self.assertEqual(out["atipico"].tolist(), [0, 0, 1])
 
     def test_calibrate_threshold_test(self):
@@ -129,7 +208,7 @@ class TestCopod(unittest.TestCase):
             tmp = Path(tmpdir)
             model_path = tmp / "copod.joblib"
             meta_path = tmp / "copod_meta.json"
-            with patch("models._copod.MODELS_DIR", tmp), patch("models._copod.MODEL_PATH", model_path), patch("models._copod.MODEL_META_PATH", meta_path):
+            with patch("models._copod.MODEL_ARTIFACTS_DIR", tmp), patch("models._copod.MODEL_PATH", model_path), patch("models._copod.MODEL_META_PATH", meta_path):
                 copod._persist_model(
                     model=cast(Any, DummyCOPOD(contamination=0.2, n_jobs=-1)),
                     feature_names=copod.COPOD_FEATURE_COLUMNS,
@@ -161,25 +240,25 @@ class TestCopod(unittest.TestCase):
                     drift_stats_all={"count": 8.0, "p95": 1.2},
                     drift_stats_anomalies={"count": 2.0, "p95": 2.4},
                     train_rows_after_downsampling=6,
-                    n_jobs_effective=-1,
-                    pyod_version="2.0.7",
                 )
                 payload = copod.joblib.load(model_path)
-                self.assertEqual(payload["scoring_mode"], "full_batch")
-                self.assertEqual(payload["n_jobs_effective"], -1)
+                self.assertEqual(payload["scoring_mode"], "batched")
+                self.assertNotIn("n_jobs_effective", payload)
+                self.assertNotIn("features_dropped_constant", payload)
                 self.assertAlmostEqual(float(payload["threshold_delta_abs"]), 0.05, places=6)
                 self.assertTrue(payload["threshold_stability_warning"])
                 with open(meta_path, "r", encoding="utf-8-sig") as fp:
                     meta = json.load(fp)
                 self.assertEqual(meta["model_type"], "COPOD")
-                self.assertEqual(meta["scoring_mode"], "full_batch")
-                self.assertEqual(meta["n_jobs_effective"], -1)
+                self.assertEqual(meta["scoring_mode"], "batched")
+                self.assertIsNone(meta["parameters"]["n_jobs"])
+                self.assertNotIn("n_jobs_effective", meta)
+                self.assertNotIn("n_jobs_regulatory_rationale", meta)
+                self.assertNotIn("feature_inclusion_rationale", meta)
+                self.assertEqual(meta["implementation"], copod.IMPLEMENTATION_NOTE)
                 self.assertEqual(meta["configured_features"], copod.COPOD_FEATURE_COLUMNS)
                 self.assertEqual(meta["configured_features_count"], 7)
                 self.assertEqual(meta["active_features_count"], 4)
-                self.assertIn("sin_data", meta["feature_inclusion_rationale"])
-                self.assertIn("cos_data", meta["feature_inclusion_rationale"])
-                self.assertIn("e_primeiro", meta["feature_inclusion_rationale"])
                 self.assertIn("sin_data", meta["active_features"])
                 self.assertIn("cos_data", meta["active_features"])
                 self.assertIn("e_primeiro", meta["active_features"])
@@ -204,6 +283,169 @@ class TestCopodMainRaisesWhenMissing(unittest.TestCase):
                 with patch("models._copod.TEST_PATH", Path("/nonexistent/test.parquet")):
                     with self.assertRaises(FileNotFoundError):
                         copod.main()
+
+
+class TestCopodScoreOnly(unittest.TestCase):
+    def _training_meta(self) -> dict:
+        return {
+            "training_rows_total": 10,
+            "training_period_start": "2024-01-01",
+            "training_period_end": "2024-01-31",
+            "global_avg": 5.0,
+            "global_median": 4.0,
+            "reference_base_column": "mont_mi_w",
+        }
+
+    def test_persist_model_writes_score_only_keys(self):
+        """Verifica chaves novas do score-only no payload e no meta e limpeza de atributos transitorios."""
+        model = DummyCOPOD(contamination=0.2, n_jobs=-1)
+        model.fit(np.array([[0.0, 0.0], [1.0, 1.0], [3.0, 3.0], [5.0, 5.0]], dtype=np.float32))
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            model_path = tmp / "copod.joblib"
+            meta_path = tmp / "copod_meta.json"
+            with patch("models._copod.MODEL_ARTIFACTS_DIR", tmp), patch("models._copod.MODEL_PATH", model_path), patch("models._copod.MODEL_META_PATH", meta_path):
+                copod._persist_model(
+                    model=cast(Any, model),
+                    feature_names=copod.COPOD_FEATURE_COLUMNS,
+                    active_features=["mont_mi_z", "sin_data"],
+                    excluded_features=["tipo_doc_hot", "cos_data", "dias_ultimo", "e_primeiro", "log1p_var_median_3m"],
+                    active_mask=[True, False, True, False, False, False, False],
+                    feature_variances={name: 0.0 for name in copod.COPOD_FEATURE_COLUMNS},
+                    training_meta=self._training_meta(),
+                    threshold_train_model=float(model.threshold_),
+                    threshold_test_calibrated=0.70,
+                    threshold_delta_abs=0.05,
+                    threshold_delta_rel=0.05,
+                    score_rows=8,
+                    anomaly_rows=2,
+                    drift_stats_all={"count": 8.0},
+                    drift_stats_anomalies={"count": 2.0},
+                    train_rows_after_downsampling=6,
+                )
+                payload = copod.joblib.load(model_path)
+                with open(meta_path, "r", encoding="utf-8-sig") as fp:
+                    meta = json.load(fp)
+        for store in (payload, meta):
+            self.assertEqual(store["score_only_schema_version"], copod.SCORE_ONLY_SCHEMA_VERSION)
+            self.assertAlmostEqual(float(store["global_avg"]), 5.0, places=6)
+            self.assertAlmostEqual(float(store["global_median"]), 4.0, places=6)
+            self.assertEqual(store["reference_base_column"], "mont_mi_w")
+            self.assertAlmostEqual(float(store["threshold_degree"]), float(model.threshold_), places=6)
+        self.assertEqual(meta["training_period"], {"start": "2024-01-01", "end": "2024-01-31"})
+        self.assertEqual(meta["implementation"], copod.IMPLEMENTATION_NOTE)
+
+    def test_score_pipeline_raises_without_schema_version(self):
+        """Verifica falha clara pedindo retreino quando o meta nao tem score_only_schema_version."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            model_path = tmp / "copod.joblib"
+            meta_path = tmp / "copod_meta.json"
+            dict_path = tmp / "dict_iqr.json"
+            score_path = tmp / "painel_score.parquet"
+            model_path.write_bytes(b"")
+            dict_path.write_text("{}", encoding="utf-8")
+            pd.DataFrame({"id": ["1"]}).to_parquet(score_path)
+            meta_path.write_text(
+                json.dumps({"model_type": "COPOD", "global_avg": 1.0, "global_median": 1.0, "threshold_degree": 0.5}),
+                encoding="utf-8",
+            )
+            with patch("models._copod.MODEL_PATH", model_path), patch("models._copod.MODEL_META_PATH", meta_path), \
+                patch("models._copod.DICT_IQR_PATH", dict_path), patch("models._copod.SCORE_PATH", score_path):
+                with self.assertRaises(RuntimeError) as ctx:
+                    copod.score_pipeline()
+        self.assertIn("score_only_schema_version", str(ctx.exception))
+        self.assertIn("python src/models/_copod.py", str(ctx.exception))
+
+    def test_main_dispatches_to_pipelines(self):
+        """Verifica que main(score_only=True) chama score_pipeline e main() chama train_pipeline."""
+        with patch("models._copod.score_pipeline") as score_mock, patch("models._copod.train_pipeline") as train_mock:
+            copod.main(score_only=True)
+            score_mock.assert_called_once_with()
+            train_mock.assert_not_called()
+        with patch("models._copod.score_pipeline") as score_mock, patch("models._copod.train_pipeline") as train_mock:
+            copod.main()
+            train_mock.assert_called_once_with()
+            score_mock.assert_not_called()
+
+
+class TestCopodFixes(unittest.TestCase):
+    def test_downsample_matches_legacy_implementation(self):
+        """C5: amostragem sem copia devolve exatamente as mesmas linhas da implementacao anterior."""
+        df = _synthetic_training_frame()
+        for cap in (50, 137, 399):
+            with patch("models._copod.COPOD_TRAINING_ROWS_CAP", cap), patch("models._copod.COPOD_RANDOM_STATE", 67):
+                new = copod._downsample_training_frame(df)
+            old = _legacy_downsample_training_frame(df, cap, 67)
+            pd.testing.assert_frame_equal(new, old)
+
+    def test_format_brl_series_matches_legacy(self):
+        """C10: formatacao BRL vetorizada identica a antiga, incluindo NaN e negativos."""
+        series = pd.Series([0.0, 1234.5, -1234567.891, np.nan, 0.005, 1e12, -0.5, None])
+        expected = series.map(_legacy_format_brl_number).tolist()
+        self.assertEqual(copod._format_brl_series(series).tolist(), expected)
+
+    def test_validate_required_columns_requires_used_features(self):
+        """C7: todas as features usadas sao obrigatorias; mont_mi|mont_mi_w tambem."""
+        base = {
+            "id": ["1"], "emp": ["E"], "no_doc": ["D"], "tipo_doc": ["AA"], "no_conta_5d": ["11001"],
+            "area_depto": ["ADM"], "data_lancto": ["2024-01-01"], "tipo_doc_hot": [0], "sin_data": [0.0],
+            "cos_data": [1.0], "dias_ultimo": [1], "e_primeiro": [0], "log1p_var_median_3m": [0.1],
+            "mont_mi_wz": [0.1], "mont_mi_w": [10.0],
+        }
+        copod._validate_required_columns(pd.DataFrame(base), "ok")
+        with self.assertRaises(KeyError):
+            copod._validate_required_columns(pd.DataFrame({k: v for k, v in base.items() if k != "e_primeiro"}), "x")
+        with self.assertRaises(KeyError):
+            copod._validate_required_columns(pd.DataFrame({k: v for k, v in base.items() if k != "mont_mi_w"}), "x")
+        self.assertNotIn("sign", copod.LOAD_COLUMNS)
+        self.assertNotIn("no_conta_1d", copod.LOAD_COLUMNS)
+
+    def test_enrich_anomalies_filters_before_merge(self):
+        """C4: apenas linhas com atipico == 1 chegam aos merges."""
+        result_df = pd.DataFrame(
+            {
+                "id": ["1", "2", "3"], "emp": ["E"] * 3, "no_doc": ["D"] * 3, "tipo_doc": ["AA"] * 3,
+                "no_conta_5d": ["11001"] * 3, "area_depto": ["ADM"] * 3, "data_lancto": ["2024-01-01"] * 3,
+                "mont_mi": [1.0, 2.0, 3.0], "mont_mi_z": [0.1, 0.2, 0.3], "no_conta_1d": ["1"] * 3,
+                "sign": ["positive"] * 3, "atipico": [0, 0, 1], "atipico_degree": [0.1, 0.2, 1.5],
+            }
+        )
+        seen: list[int] = []
+
+        def _fake_enrich(df, *args, **kwargs):
+            seen.append(len(df))
+            return df.assign(avg=1.0, median=1.0)
+
+        with patch("models._copod._load_iqr_dictionary", return_value=(pd.DataFrame(), pd.DataFrame())), \
+            patch("models._copod._enrich_with_reference_stats", side_effect=_fake_enrich):
+            out = copod._enrich_anomalies(result_df, 1.0, 1.0)
+        self.assertEqual(seen, [1])
+        self.assertEqual(out["id"].tolist(), ["3"])
+
+    def test_persist_model_rejects_non_finite_threshold(self):
+        """C12: threshold nao finito -> ValueError antes de gravar."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            with patch("models._copod.MODEL_ARTIFACTS_DIR", tmp), patch("models._copod.MODEL_PATH", tmp / "m.joblib"), \
+                patch("models._copod.MODEL_META_PATH", tmp / "m.json"):
+                with self.assertRaises(ValueError):
+                    copod._persist_model(
+                        model=cast(Any, DummyCOPOD()), feature_names=copod.COPOD_FEATURE_COLUMNS, active_features=["mont_mi_z"],
+                        excluded_features=[], active_mask=[True] + [False] * 6, feature_variances={},
+                        training_meta={"training_rows_total": 1, "training_period_start": None, "training_period_end": None, "global_avg": 1.0, "global_median": 1.0},
+                        threshold_train_model=float("nan"), threshold_test_calibrated=0.0, threshold_delta_abs=0.0,
+                        threshold_delta_rel=0.0, score_rows=1, anomaly_rows=0, drift_stats_all={}, drift_stats_anomalies={},
+                        train_rows_after_downsampling=1,
+                    )
+
+    def test_fit_copod_returns_ecdf_scorer(self):
+        """O fit usa EcdfOutlierScorer em modo copod (ECDF do treino), nao o objeto pyod."""
+        X = np.array([[0.0, 1.0], [1.0, 0.0], [2.0, 2.0], [3.0, 1.0], [10.0, 5.0]], dtype=np.float32)
+        model = copod._fit_copod(X)
+        self.assertEqual(type(model).__name__, "EcdfOutlierScorer")
+        self.assertEqual(model.mode, "copod")
+        np.testing.assert_array_equal(model.decision_function(X), model.decision_scores_)
 
 
 if __name__ == "__main__":

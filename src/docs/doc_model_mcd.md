@@ -5,9 +5,9 @@
 ## 1. Identificação
 
 - **Arquivo:** src/models/_mcd.py
-- **Tipo:** Detector robusto por distância de Mahalanobis (MCD)
+- **Tipo:** Detector robusto por distância de Mahalanobis ao quadrado (MCD, PyOD/sklearn MinCovDet)
 - **Posicao no ensemble:** votante 10 de 15 elegiveis (catálogo com 16 modelos; Benford padrão e check estrutural)
-- **Execução típica:** 3 min - calculado pelo log/pipeline_log.jsonl da ultima execução completa (inicio da etapa 1/7 ate fim da etapa 7/7) - AMD Ryzen 5 5600U (6 nucleos e 12 threads), 16 GB de memoria RAM DDR4 de 3200 MHz, placa de video integrada AMD Radeon Graphics e SSD de 238 GB, rodando sistema operacional de 64 bits
+- **Execução típica:** 3 min - calculado pelo log/pipeline_log.jsonl da ultima execução completa (inicio da etapa 1/7 ate fim da etapa 7/7) - AMD Ryzen 5400U (4 nucleos e 8 threads), 16 GB de memoria RAM DDR4 de 3200 MHz, placa de video integrada AMD Radeon Graphics e SSD de 238 GB, rodando sistema operacional de 64 bits
 
 ## 2. Objetivo
 
@@ -15,12 +15,13 @@ Detectar lancamentos distantes do centro robusto multivariado usando estimativa 
 
 ## 3. Fundamentação teórica
 
-MCD estima media/covariancia robustas e usa distância de Mahalanobis robusta como score.
+MCD estima media/covariancia robustas e usa a distância de Mahalanobis robusta AO QUADRADO como score (sklearn `MinCovDet.mahalanobis` devolve $d_r^2$).
 
 No pipeline:
 
-- atipico_degree = decision_function(x)
-- atipico = 1 quando atipico_degree > threshold_train_model
+- atipico_degree = decision_function(x) = $d_r^2(x)$ (positivo; maior = mais anomalo)
+- atipico = 1 quando atipico_degree > threshold_train_model (comparacao em float64; score NaN nunca vira atipico)
+- matrizes de features em float64 (fit, calibracao e score)
 
 **Referências (ABNT):**
 
@@ -31,11 +32,11 @@ No pipeline:
 
 MCD busca um subconjunto "limpo" dos dados para estimar centro e covariancia robustos, minimizando influencia de outliers no proprio ajuste.
 
-Com media robusta $\mu_r$ e covariancia robusta $\Sigma_r$, a distância de Mahalanobis robusta e:
+Com media robusta $\mu_r$ e covariancia robusta $\Sigma_r$, o score e a distância de Mahalanobis robusta ao quadrado:
 $$
-d_r(x)=\sqrt{(x-\mu_r)^\top \Sigma_r^{-1}(x-\mu_r)}
+d_r^2(x)=(x-\mu_r)^\top \Sigma_r^{-1}(x-\mu_r)
 $$
-Quanto maior $d_r(x)$, mais distante da nuvem robusta o ponto esta.
+Quanto maior $d_r^2(x)$, mais distante da nuvem robusta o ponto esta (o quadrado nao altera o ranking nem o threshold por quantil).
 
 Intuição: diferente de covariancia classica, o ajuste robusto nao "puxa" o centro para valores extremos. Isso melhora detecao em presenca de contaminação real na base.
 
@@ -44,29 +45,31 @@ Intuição: diferente de covariancia classica, o ajuste robusto nao "puxa" o cen
 1. Uso apenas de 7 features escalares (sem embeddings) para reduzir degradacao de SNR em alta dimensao.
 2. Cap de treino em 100k linhas.
 3. Calibração no painel_test com alerta de estabilidade.
-4. Persistência de métricas numericas (covariance_det, condition number, logdet).
+4. Persistência de métricas numericas (covariance_det, condition number, logdet; `null` quando singular/nao finito, nunca um valor inventado) e dos suportes observados do FAST-MCD (`h_subset_size` = `raw_support_.sum()`, `reweighted_support_size` = `support_.sum()`).
+5. Thresholds e estatisticas globais nao finitos abortam a persistencia (`ValueError`); o meta.json nunca contem `NaN`/`Infinity`.
 
 ## 5. Premissas adotadas
 
 1. Distância robusta multivariada diferencia eventos raros no painel.
-2. contamination inicial de 0,25%.
+2. contamination atual de 0,45% (`MCD_CONTAMINATION = 0.0045`).
 3. Estrutura de covariancia e estimavel sob cap de treino adotado.
 
 ## 6. Parâmetros configurados
 
 | Parametro | Valor | Localizacao em config.py | Justificativa |
 | --- | --- | --- | --- |
-| contamination | 0.0025 | MCD_CONTAMINATION | taxa alvo inicial |
+| contamination | 0.0045 | MCD_CONTAMINATION | taxa alvo vigente |
 | support_fraction | None | MCD_SUPPORT_FRACTION | suporte robusto padrão |
 | store_precision | True | MCD_STORE_PRECISION | rastreabilidade numerica |
 | score_batch_size | 250000 | MCD_SCORE_BATCH_SIZE | controle de memoria |
 | training_rows_cap | 100000 | MCD_TRAINING_ROWS_CAP | custo controlado |
-| random_state | 113 | MCD_RANDOM_STATE | reproducibilidade |
+| random_state | 67 (RANDOM_SEED) | MCD_RANDOM_STATE | reproducibilidade |
 | threshold_stability_alert | 0.10 | MCD_THRESHOLD_STABILITY_ALERT | monitoramento |
+| n_jobs (BLAS) | N_JOBS (4; `CONTABIL_N_JOBS`) | N_JOBS | `threadpool_limits` em fit e score |
 
 ### 6.1 Fluxo de calibração de contamination na rodada
 
-1. Executar com 0,25%.
+1. Executar com o valor vigente de MCD_CONTAMINATION.
 2. Avaliar em src/analyze_contamination.py.
 3. Aplicar em src/set_contamination.py.
 4. Reexecutar src/models/_mcd.py.
@@ -99,7 +102,7 @@ As secoes 8.1+ deste arquivo registram os deltas as-is do modelo sobre esse cont
 | output/mcd.parquet | Parquet snappy | Registros atipicos com degree |
 | output/mcd.csv | CSV BRL | Saída operacional |
 | model_artifacts/mcd.joblib | joblib lz4 | Modelo + metadados robustos |
-| model_artifacts/mcd_meta.json | JSON | thresholds, deltas, covariancia e drift |
+| model_artifacts/mcd_meta.json | JSON | thresholds (`threshold_degree`), deltas, covariancia, suportes, `global_avg`/`global_median`, `training_period`, `score_only_schema_version` e drift |
 
 ### 8.2 Campos de output
 
@@ -129,17 +132,19 @@ As secoes 8.1+ deste arquivo registram os deltas as-is do modelo sobre esse cont
 
 ### 9.1 Pipeline
 
-1. Carrega paineis e valida colunas.
-2. Prepara base e aplica cap.
-3. Treina MCD e calcula threshold_train_model.
-4. Calibra threshold no painel_test.
-5. Pontua score em lotes no painel_score.
-6. Enriquece com dict_iqr, filtra atipicos e persiste artefatos.
+1. Carrega paineis e valida colunas (exige tambem `mont_mi`/`mont_mi_w`).
+2. Prepara base (train + test) e aplica cap estratificado (sem copiar o painel; mesmas linhas amostradas).
+3. Treina MCD em float64 e calcula threshold_train_model.
+4. Calibra threshold no painel_test (diagnostico; painel_test tambem entra no fit).
+5. Pontua score em lotes no painel_score (matriz montada uma vez).
+6. Loga drift stats.
+7. Filtra atipicos, enriquece com dict_iqr e persiste artefatos/saidas.
 
 ### 9.2 Sinal e threshold
 
-- atipico_degree = decision_function(x)
-- atipico = 1 quando atipico_degree > threshold_train_model
+- atipico_degree = decision_function(x) (distancia robusta ao quadrado)
+- atipico = 1 quando atipico_degree > threshold_train_model (float64); NaN -> atipico = 0
+- threshold_delta_rel = |delta| / |threshold_train_model|
 
 ### 9.3 Features utilizadas
 
@@ -148,14 +153,14 @@ As secoes 8.1+ deste arquivo registram os deltas as-is do modelo sobre esse cont
 
 ## 10. Logging e drift
 
-- execution log em 7 etapas.
-- drift log com threshold_train_model, threshold_test_calibrated, contamination, rates e score_rows/anomaly_rows.
+- execution log em 7 etapas (treino) ou 5 etapas prefixadas `score-only` (modo score-only).
+- drift log (`stage = "score"` no treino, `"score_only"` no score-only) com threshold_train_model, threshold_test_calibrated, contamination, rates e score_rows/anomaly_rows.
 
 ## 11. Testes disponiveis
 
 | Arquivo de teste | Número de testes | O que cobre |
 | --- | --- | --- |
-| tests/test_mcd.py | 10 | sinal de score, threshold positivo, calibração, batch scoring, h_subset_size e metadados robustos |
+| tests/test_mcd.py | 20 | regra de score (float64, NaN), calibração, batch scoring, matriz float64, delta relativo, colunas obrigatorias, coluna base consistente, downsample identico ao anterior, CSV BRL vetorizado, det singular -> null, metadados (suportes, `allow_nan=False`), score-only (chaves persistidas, erro sem schema, dispatch de main) |
 
 ### 11.1 Como monitorar o desempenho do modelo
 
@@ -163,3 +168,16 @@ As secoes 8.1+ deste arquivo registram os deltas as-is do modelo sobre esse cont
 2. Comparar threshold e percentis de atipico_degree entre rodadas consecutivas para detectar degradacao.
 3. Monitorar variação de volume de atipicos e drift_stats (quando disponivel) por período.
 4. Revisar casos top degree com apoio de avg/median e campos de explicabilidade (quando houver SHAP).
+
+## 12. Modo score-only
+
+Executar `python src/models/_mcd.py --score-only` pontua apenas o painel_score com o artefato ja treinado, sem treinar:
+
+1. Exige `model_artifacts/mcd.joblib`, `model_artifacts/mcd_meta.json`, `model_artifacts/dict_iqr.json` e `input/processed/painel_score.parquet` (ausente -> `FileNotFoundError` com o caminho).
+2. O meta precisa ter `score_only_schema_version >= 1`, `global_avg`, `global_median` e `threshold_degree`; artefato antigo -> `RuntimeError` pedindo retreino (`python src/models/_mcd.py`). Nao ha fallback lendo painel_train.
+3. O payload e validado contra o painel de score (`feature_names` e `scalar_features` iguais aos do modulo); divergencia -> `ValueError`.
+4. Le SOMENTE painel_score; pontua com `threshold_degree` do artefato (nunca recalcula threshold); enriquece com dict_iqr e `global_avg`/`global_median` do meta; filtra `atipico == 1`; grava `output/mcd.csv|.parquet`.
+5. Nao altera nada em `model_artifacts/`; escreve `pipeline_log.jsonl` (etapas `score-only k/5 - ...`) e `drift_monitor.jsonl` (`stage = "score_only"`).
+6. Prints finais: CSV/Parquet salvos, total de atipicos e `Modo: score-only (artefato: ...; treinado em <created_at>)`.
+
+Teste de ida e volta: `tests/test_score_only_roundtrip.py -k mcd` (treino -> score-only reproduz a mesma saida sem alterar os artefatos).

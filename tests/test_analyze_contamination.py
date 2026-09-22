@@ -313,7 +313,7 @@ class TestAnalyzeContamination(unittest.TestCase):
 				self.assertEqual(payload["_metadata"]["approved"], False)
 				self.assertEqual(
 					payload["_metadata"]["analysis_file"],
-					"output/analyze/contamination_elbow_analysis.json",
+					"output/analyze/contamination_elbow_analysis_20260314_120000.json",
 				)
 
 	def test_load_embedding_dict_accepts_utf8_bom(self):
@@ -361,8 +361,11 @@ class TestAnalyzeContamination(unittest.TestCase):
 			tmp = Path(tmpdir)
 			dummy_dict = tmp / "dummy_dict.json"
 			dummy_dict.write_text("{}", encoding="utf-8")
+			dummy_panel = tmp / "painel_score.parquet"
+			dummy_panel.write_bytes(b"0")
 			with (
 				patch("analyze_contamination.OUTPUT_DIR", tmp),
+				patch("analyze_contamination.PANEL_SCORE_PATH", dummy_panel),
 				patch("analyze_contamination.DICT_ACCOUNT_AUTOENCODER_PATH", dummy_dict),
 				patch("analyze_contamination.DICT_UNIT_AUTOENCODER_PATH", dummy_dict),
 			):
@@ -381,6 +384,10 @@ class TestAnalyzeContamination(unittest.TestCase):
 	def test_resolve_parallel_workers_env(self):
 		with patch.dict("os.environ", {"ANALYZE_CONTAMINATION_PARALLEL_WORKERS": "3"}, clear=False):
 			self.assertEqual(ac._resolve_parallel_workers(), 3)
+
+		for raw in ("auto", ""):
+			with patch.dict("os.environ", {"ANALYZE_CONTAMINATION_PARALLEL_WORKERS": raw}, clear=False):
+				self.assertEqual(ac._resolve_parallel_workers(), 1)
 
 		with patch.dict("os.environ", {"ANALYZE_CONTAMINATION_PARALLEL_WORKERS": "invalid"}, clear=False):
 			self.assertEqual(ac._resolve_parallel_workers(), 1)
@@ -472,8 +479,11 @@ class TestAnalyzeContamination(unittest.TestCase):
 			tmp = Path(tmpdir)
 			dummy_dict = tmp / "dummy_dict.json"
 			dummy_dict.write_text("{}", encoding="utf-8")
+			dummy_panel = tmp / "painel_score.parquet"
+			dummy_panel.write_bytes(b"0")
 			with (
 				patch("analyze_contamination.OUTPUT_DIR", tmp),
+				patch("analyze_contamination.PANEL_SCORE_PATH", dummy_panel),
 				patch("analyze_contamination.DICT_ACCOUNT_AUTOENCODER_PATH", dummy_dict),
 				patch("analyze_contamination.DICT_UNIT_AUTOENCODER_PATH", dummy_dict),
 				patch.dict("os.environ", {"ANALYZE_CONTAMINATION_DISABLE_CACHE": "1"}, clear=False),
@@ -693,6 +703,247 @@ class TestAnalyzeContamination(unittest.TestCase):
 		img = ac._plot_model_panel("ecod", np.array([], dtype=np.float64), 0.01, model_analysis={})
 		self.assertTrue(isinstance(img, str))
 		self.assertGreater(len(img), 10)
+
+	# ------------------------------------------------------------------
+	# Revisao 2026-09-22: polaridade do LOF, elbow invariante a deslocamento,
+	# fallback propagado ao template, threshold atual do meta.json, prefilter
+	# sem modelos de grupo, ordem deterministica de colunas.
+	# ------------------------------------------------------------------
+
+	def test_score_group_b_negates_lof_decision_function(self):
+		score_df = ac._prepare_reference_keys(self._build_score_df())
+		emb = self._embedding_dict()
+		payload = {"model": _DummyModel([1.0, 2.0, 3.0]), "scaler": _DummyScaler()}
+		out = ac._score_group_b("lof", payload, score_df, emb, emb)
+		self.assertTrue(np.allclose(out, np.array([-1.0, -2.0, -3.0], dtype=np.float64)))
+
+	def test_score_group_b_prefers_score_samples_for_isoforest_and_lof(self):
+		score_df = ac._prepare_reference_keys(self._build_score_df())
+		emb = self._embedding_dict()
+
+		class ModelWithScoreSamples:
+			offset_ = -0.5
+
+			def decision_function(self, X):
+				return self.score_samples(X) - self.offset_
+
+			def score_samples(self, X):
+				return np.array([-0.4, -0.6, -0.9], dtype=np.float64)
+
+		payload = {"model": ModelWithScoreSamples(), "scaler": _DummyScaler()}
+		out_if = ac._score_group_b("isoforest", payload, score_df, emb, emb)
+		out_lof = ac._score_group_b("lof", payload, score_df, emb, emb)
+		expected = np.array([0.4, 0.6, 0.9], dtype=np.float64)
+		self.assertTrue(np.allclose(out_if, expected))
+		self.assertTrue(np.allclose(out_lof, expected))
+		# EIF continua em -decision_function (o proprio atipico_degree do modulo).
+		out_eif = ac._score_group_b("eif", payload, score_df, emb, emb)
+		# decision_function = score_samples - offset_ = [0.1, -0.1, -0.4] -> negado.
+		self.assertTrue(np.allclose(out_eif, np.array([-0.1, 0.1, 0.4], dtype=np.float64)))
+
+	def _synthetic_tail_scores(self) -> np.ndarray:
+		rng = np.random.default_rng(7)
+		body = rng.normal(0.0, 1.0, 20000)
+		tail = rng.normal(9.0, 0.5, 120)
+		return np.concatenate([body, tail]).astype(np.float64)
+
+	def test_compute_elbow_candidates_invariant_to_shift_and_scale(self):
+		scores = self._synthetic_tail_scores()
+		self.assertLess(float(scores.min()), 0.0)
+		self.assertGreater(float(scores.max()), 0.0)
+		base = ac.compute_elbow_candidates(scores)
+		for transformed in (scores + 5.0, scores - 3.0, scores * 40.0 - 100.0):
+			other = ac.compute_elbow_candidates(transformed)
+			for label in ("conservador", "central", "agressivo"):
+				self.assertEqual(
+					other["candidates"][label]["contamination_suggested"],
+					base["candidates"][label]["contamination_suggested"],
+					msg=label,
+				)
+				self.assertEqual(other["candidates"][label]["fallback_used"], base["candidates"][label]["fallback_used"])
+			self.assertAlmostEqual(other["delta_stats"]["median"], base["delta_stats"]["median"], places=9)
+			self.assertAlmostEqual(other["delta_stats"]["mad"], base["delta_stats"]["mad"], places=9)
+
+	def test_compute_elbow_candidates_detects_synthetic_jump(self):
+		scores = self._synthetic_tail_scores()
+		out = ac.compute_elbow_candidates(scores)
+		central = out["candidates"]["central"]
+		self.assertFalse(central["fallback_used"])
+		# A suavizacao gaussiana (sigma = 1% da janela) antecipa o salto em poucos centesimos de p.p.;
+		# o candidato deve cobrir a cauda sintetica sem ficar longe dela.
+		true_fraction = 120 / scores.size
+		self.assertGreaterEqual(central["contamination_suggested"], true_fraction)
+		self.assertLess(central["contamination_suggested"], true_fraction + 0.005)
+		self.assertIn("effective_mad", out["delta_stats"])
+		self.assertGreaterEqual(out["delta_stats"]["effective_mad"], out["delta_stats"]["mad"])
+		self.assertIn("curve", out)
+		self.assertEqual(len(out["curve"]["percentiles"]), len(out["curve"]["scores_at_pct"]))
+
+	def test_compute_elbow_candidates_uniform_marks_fallback(self):
+		rng = np.random.default_rng(3)
+		scores = rng.uniform(0.0, 1.0, 5000)
+		out = ac.compute_elbow_candidates(scores)
+		self.assertTrue(out["candidates"]["conservador"]["fallback_used"])
+		self.assertIsNotNone(out["candidates"]["conservador"]["contamination_suggested"])
+
+	def test_build_decisions_template_leaves_new_empty_on_fallback(self):
+		analysis = {
+			"models": {
+				"knn": {"candidates": {"central": {"contamination_suggested": 0.02, "fallback_used": True}}},
+				"lof": {"candidates": {"central": {"contamination_suggested": 0.03, "fallback_used": False}}},
+			}
+		}
+		tpl = ac._build_decisions_template(analysis, analysis_file_path="x.json")
+		self.assertIsNone(tpl["decisions"]["knn"]["contamination_new"])
+		self.assertEqual(tpl["decisions"]["knn"]["candidate_used"], "none")
+		self.assertTrue(tpl["decisions"]["knn"]["fallback_used"])
+		self.assertIn("note", tpl["decisions"]["knn"])
+		self.assertEqual(tpl["decisions"]["lof"]["contamination_new"], 0.03)
+		self.assertFalse(tpl["decisions"]["lof"]["fallback_used"])
+
+	def test_save_analysis_json_uses_timestamp(self):
+		with tempfile.TemporaryDirectory() as tmpdir:
+			tmp = Path(tmpdir)
+			with patch("analyze_contamination.OUTPUT_DIR", tmp):
+				out_path = ac._save_analysis_json({"models": {}}, "20260922_101010")
+		self.assertEqual(out_path.name, "contamination_elbow_analysis_20260922_101010.json")
+
+	def test_resolve_current_threshold_sources(self):
+		meta = {"threshold_degree": 0.75}
+		value, source = ac._resolve_current_threshold("ecod", {"model": object()}, meta)
+		self.assertEqual(value, 0.75)
+		self.assertIn("threshold_degree", source)
+
+		value, source = ac._resolve_current_threshold("kdeadaptive", {}, {"threshold": 3.0})
+		self.assertEqual(value, 1.0)
+
+		value, source = ac._resolve_current_threshold("benfordregression", {}, None)
+		self.assertEqual(value, 1.0)
+
+		value, source = ac._resolve_current_threshold("knn", {"model": SimpleNamespace(threshold_=2.5)}, None)
+		self.assertEqual(value, 2.5)
+		self.assertEqual(source, "payload")
+
+		value, source = ac._resolve_current_threshold("isoforest", {"model": SimpleNamespace(offset_=-0.6)}, None)
+		self.assertAlmostEqual(value, 0.6)
+
+		value, source = ac._resolve_current_threshold("gmm", {"model": object()}, None)
+		self.assertIsNone(value)
+
+	def test_collect_scores_attaches_threshold_from_meta(self):
+		score_df = ac._prepare_reference_keys(self._build_score_df())
+		emb = self._embedding_dict()
+		payload = {"model": _DummyModel([0.1, 0.2, 0.3])}
+		with patch.object(ac, "_load_model_meta", return_value={"threshold_degree": 0.25}):
+			out = ac._collect_scores("ecod", score_df, emb, emb, precomputed=None, payload=payload)
+		self.assertEqual(out["threshold_current"], 0.25)
+		self.assertIn("threshold_degree", out["threshold_current_source"])
+
+	def test_load_model_meta_missing_returns_none(self):
+		with patch.dict(ac.MODEL_META_PATHS, {"ecod": Path("/nonexistent/ecod_meta.json")}):
+			self.assertIsNone(ac._load_model_meta("ecod"))
+
+	def test_prefilter_excludes_group_scored_models(self):
+		for name in ("kdeadaptive", "benfordregression"):
+			self.assertNotIn(name, ac.PREFILTER_CANDIDATE_MODELS)
+			self.assertNotIn(name, ac.PREFILTER_FULL_MODELS)
+
+	def test_collect_scores_by_group_prefilter_scores_group_models_on_full_panel(self):
+		score_df = ac._prepare_reference_keys(self._build_score_df())
+		emb = self._embedding_dict()
+		precomputed = {
+			"scalar_matrix": ac._prepare_scalar_matrix(score_df),
+			"model_matrix_unscaled": ac._prepare_model_matrix(score_df, emb, emb, robust_scaler=None),
+		}
+		pbar = _DummyPbar()
+		stage_map = {name: idx for idx, name in enumerate(ac._ordered_model_names(), start=5)}
+		rows_seen: dict[str, int] = {}
+
+		def fake_collect_scores(model_name, score_df_arg, account_dict_arg, unit_dict_arg, precomputed=None, payload=None):
+			rows_seen[model_name] = len(score_df_arg)
+			return {
+				"scores": np.linspace(0.0, 1.0, len(score_df_arg)),
+				"aligned": True,
+				"score_source": "mock",
+				"score_signal": "mock",
+			}
+
+		with patch.dict(
+			"os.environ",
+			{
+				"ANALYZE_CONTAMINATION_PARALLEL_WORKERS": "1",
+				"ANALYZE_CONTAMINATION_PREFILTER_ENABLED": "1",
+				"ANALYZE_CONTAMINATION_PREFILTER_TOP_FRACTION": "0.34",
+			},
+			clear=False,
+		), patch.object(ac, "_collect_scores", side_effect=fake_collect_scores), patch.object(
+			ac, "_load_model_payload", return_value={"model": object()}
+		), patch.object(ac, "log_execution_event"):
+			all_scores, errors, summary = ac._collect_scores_by_group(
+				score_df, emb, emb, precomputed, pbar=cast(Any, pbar), logger=object(), model_stage_map=stage_map
+			)
+
+		self.assertEqual(errors, {})
+		self.assertEqual(rows_seen["kdeadaptive"], len(score_df))
+		self.assertEqual(rows_seen["benfordregression"], len(score_df))
+		self.assertFalse(all_scores["kdeadaptive"].get("prefilter_applied", False))
+		if summary["candidate_mode"] == "reduced":
+			self.assertLess(rows_seen["lof"], len(score_df))
+
+	def test_build_scores_frame_column_order_follows_model_paths(self):
+		score_df = ac._prepare_reference_keys(self._build_score_df())
+		arr = np.array([1.0, 2.0, 3.0], dtype=np.float64)
+		all_scores = {
+			"gmm": {"aligned": True, "scores": arr},
+			"isoforest": {"aligned": True, "scores": arr},
+			"ecod": {"aligned": True, "scores": arr},
+		}
+		out = ac._build_scores_frame(score_df, all_scores)
+		score_cols = [c for c in out.columns if c.startswith("score_")]
+		self.assertEqual(score_cols, ["score_isoforest", "score_ecod", "score_gmm"])
+
+	def test_normalize_category_series_matches_scalar(self):
+		values = [" A ", "", "   ", None, np.nan, "b", 12, pd.NA]
+		series = pd.Series(values, dtype=object)
+		for fill_auto in (True, False):
+			expected = [ac._normalize_category(v, fill_auto) for v in values]
+			got = ac._normalize_category_series(series, fill_auto).tolist()
+			self.assertEqual(got, expected)
+		arrow_series = pd.Series(["x", None, " y"], dtype=pd.ArrowDtype(__import__("pyarrow").string()))
+		self.assertEqual(ac._normalize_category_series(arrow_series, True).tolist(), ["x", ac.AUTO_TOKEN, "y"])
+
+	def test_score_kdeadaptive_uses_payload_thresholds_and_degree(self):
+		score_df = ac._prepare_reference_keys(self._build_score_df())
+		captured: dict[str, Any] = {}
+
+		def fake_build_score_groups(df, **kwargs):
+			captured.update(kwargs)
+			return pd.DataFrame(
+				{
+					"no_conta_5d": ["10000", "20000"],
+					"area_depto": ["ADM", "FIN"],
+					"atipico_degree": [2.0, 0.5],
+					"score_raw": [4.0, 1.0],
+				}
+			)
+
+		import types as _types
+		fake_module = _types.SimpleNamespace(_build_score_groups=fake_build_score_groups)
+		payload = {"kde_models": {}, "global_kde": {}, "threshold": 2.0, "threshold_global": 2.0, "thresholds_by_size": None}
+		with patch.dict(sys.modules, {"models._kdeadaptive": cast(Any, fake_module)}):
+			out = ac._score_kdeadaptive(payload, score_df)
+		self.assertEqual(captured["threshold"], 2.0)
+		self.assertEqual(captured["threshold_global"], 2.0)
+		self.assertTrue(np.allclose(out, np.array([2.0, 0.0, 0.5])))
+
+	def test_plot_model_panel_accepts_meta_threshold_and_curve(self):
+		scores = self._synthetic_tail_scores()
+		elbow = ac.compute_elbow_candidates(scores)
+		img = ac._plot_model_panel("knn", scores, 0.01, model_analysis=elbow, current_threshold=8.0, curve=elbow["curve"])
+		self.assertGreater(len(img), 10)
+		table = ac._build_top_percentiles_table(scores, top_n=5, curve=elbow["curve"])
+		self.assertIn("delta_norm_prev", table)
+
 
 
 if __name__ == "__main__":

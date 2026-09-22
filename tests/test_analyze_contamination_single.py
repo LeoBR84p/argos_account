@@ -156,7 +156,7 @@ class TestAnalyzeContaminationSingle(unittest.TestCase):
 				self.assertIn("kdeadaptive", payload["decisions"])
 
 # ------------------------------------------------------------------
-	# NEW: covering _available_models, _print_model_menu, elbow fallback,
+	# NEW: covering _available_models, _print_model_menu, elbow/template,
 	#      _save_single_scores_parquet, _generate_single_html_report,
 	#      and _parse_args.
 	# ------------------------------------------------------------------
@@ -177,39 +177,33 @@ class TestAnalyzeContaminationSingle(unittest.TestCase):
 		self.assertIn("knn", full)
 		self.assertIn("lof", full)
 
-	def test_compute_elbow_with_fallback_all_candidates_already_filled(self):
+	def test_build_single_model_analysis_uses_shared_elbow_and_threshold(self):
 		rng = np.random.default_rng(0)
-		scores = np.concatenate([rng.normal(0, 1, 500), [20.0, 40.0, 60.0]])
-		result = acs._compute_elbow_candidates_with_fallback(np.asarray(scores, dtype=np.float64))
-		self.assertIn("candidates", result)
-		for label in ("conservador", "central", "agressivo"):
-			self.assertIn(label, result["candidates"])
-			self.assertIsNotNone(result["candidates"][label]["contamination_suggested"])
-
-	def test_compute_elbow_with_fallback_empty_returns_unchanged(self):
-		result = acs._compute_elbow_candidates_with_fallback(np.array([], dtype=np.float64))
-		self.assertEqual(result["scores_stats"]["n"], 0)
-		self.assertIsNone(result["candidates"]["central"]["contamination_suggested"])
-
-	def test_compute_elbow_with_fallback_fills_none_candidates(self):
-		mock_elbow = {
-			"candidates": {
-				"conservador": {"contamination_suggested": None, "k_mad": 7},
-				"central": {"contamination_suggested": 0.01, "k_mad": 5},
-				"agressivo": {"contamination_suggested": None, "k_mad": 3},
-			},
-			"scores_stats": {"n": 100},
-			"ratio_stats": {},
+		scores = np.concatenate([rng.normal(0, 1, 5000), rng.normal(9.0, 0.3, 40)])
+		model_data = {
+			"scores": scores,
+			"score_source": "mock",
+			"score_signal": "mock",
+			"threshold_current": 7.5,
+			"threshold_current_source": "knn_meta.json:threshold_degree",
 		}
-		with patch.object(ac, "compute_elbow_candidates", return_value=mock_elbow):
-			result = acs._compute_elbow_candidates_with_fallback(np.ones(100, dtype=np.float64))
-		cands = result["candidates"]
-		self.assertIsNotNone(cands["conservador"]["contamination_suggested"])
-		self.assertIsNotNone(cands["agressivo"]["contamination_suggested"])
-		self.assertTrue(cands["conservador"].get("fallback_used"))
-		self.assertTrue(cands["agressivo"].get("fallback_used"))
-		# central was already set — unchanged
-		self.assertEqual(cands["central"]["contamination_suggested"], 0.01)
+		out = acs._build_single_model_analysis(model_name="knn", model_data=model_data, n_records_scored=len(scores), timestamp="t")
+		info = out["models"]["knn"]
+		self.assertEqual(out["method"], ac.METHOD_NAME)
+		self.assertEqual(info["threshold_current"], 7.5)
+		self.assertIn("delta_stats", info)
+		self.assertIn("fallback_used", info["candidates"]["central"])
+		self.assertIsNotNone(model_data.get("curve"))
+
+	def test_build_single_decisions_template_fallback_leaves_new_empty(self):
+		analysis = {"models": {"knn": {"candidates": {"central": {"contamination_suggested": 0.02, "fallback_used": True}}}}}
+		tpl = acs._build_single_decisions_template(analysis, model_name="knn", analysis_file_name="x.json")
+		self.assertEqual(tpl["decisions"]["knn"]["candidate_used"], "none")
+		self.assertIsNone(tpl["decisions"]["knn"]["contamination_new"])
+		self.assertTrue(tpl["decisions"]["knn"]["fallback_used"])
+
+	def test_dead_fallback_wrapper_removed(self):
+		self.assertFalse(hasattr(acs, "_compute_elbow_candidates_with_fallback"))
 
 	def test_build_single_decisions_template_none_central(self):
 		analysis = {

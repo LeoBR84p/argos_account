@@ -72,8 +72,7 @@ def main() -> None:
         coverage_by_model = coverage_by_model.add(fully_atypical_no_doc.astype("int16"), fill_value=0).astype("int16")
 
         unique_no_doc = int(len(model_no_doc_counts))
-        total_unique_score_no_doc = total_unique_no_doc
-        unique_no_doc_pct = (unique_no_doc * 100.0 / total_unique_score_no_doc) if total_unique_score_no_doc > 0 else 0.0
+        unique_no_doc_pct = (unique_no_doc * 100.0 / total_unique_no_doc) if total_unique_no_doc > 0 else 0.0
 
         summary_rows.append(
             {
@@ -174,7 +173,11 @@ def main() -> None:
 
 
 def _normalize_text_series(series: pd.Series) -> pd.Series:
-    return series.astype(str).str.strip()
+    """Strip preservando NA (nao converte NaN na string "nan"); NA e excluido das contagens por no_doc."""
+    return series.astype("string").str.strip()
+
+
+_DOC_NUMBER_RE = re.compile(r"[-+]?\d+(\.0+)?")
 
 
 def _canonical_doc_number(value: Any) -> str:
@@ -183,9 +186,17 @@ def _canonical_doc_number(value: Any) -> str:
     text = str(value).strip()
     if not text:
         return ""
-    if re.fullmatch(r"[-+]?\d+(\.0+)?", text):
+    if _DOC_NUMBER_RE.fullmatch(text):
         text = re.sub(r"\.0+$", "", text)
     return text
+
+
+def _canonical_doc_series(series: pd.Series) -> pd.Series:
+    """Versao vetorizada de _canonical_doc_number (mesmo resultado elemento a elemento; NA -> "")."""
+    text = series.astype("string").str.strip().fillna("")
+    numeric_like = text.str.fullmatch(_DOC_NUMBER_RE.pattern).fillna(False).astype(bool)
+    stripped = text.str.replace(r"\.0+$", "", regex=True)
+    return text.mask(numeric_like, stripped).astype(str)
 
 
 def _find_latest_model_output(model_name: str) -> Path:
@@ -232,9 +243,11 @@ def _load_output_rows_and_no_doc_counts(path: Path) -> tuple[int, pd.Series, pd.
             return 0, pd.Series(dtype="int64"), pd.Series(dtype="string")
 
     df["no_doc"] = _normalize_text_series(df["no_doc"])
-    no_doc_counts = df.groupby("no_doc", dropna=False).size().astype("int64")
+    no_doc_valid = df["no_doc"].notna() & (df["no_doc"] != "")
+    no_doc_counts = df.loc[no_doc_valid].groupby("no_doc", dropna=True).size().astype("int64")
+    no_doc_counts.index = no_doc_counts.index.astype(str)
     if "id" in df.columns:
-        atypical_ids = df["id"].apply(_canonical_doc_number)
+        atypical_ids = _canonical_doc_series(df["id"])
         atypical_ids = atypical_ids[atypical_ids != ""]
     else:
         atypical_ids = pd.Series(dtype="string")
@@ -246,13 +259,16 @@ def _load_score_baseline() -> tuple[int, pd.Series, pd.DataFrame]:
         raise FileNotFoundError(f"Arquivo de score nao encontrado: {SCORE_PATH}")
 
     score_df = pd.read_parquet(SCORE_PATH, columns=["id", "emp", "no_doc", "data_lancto"])
-    score_df["id"] = score_df["id"].apply(_canonical_doc_number)
+    score_df["id"] = _canonical_doc_series(score_df["id"])
     score_df = score_df[score_df["id"] != ""].copy()
-    score_df["emp"] = _normalize_text_series(score_df["emp"])
+    score_df["emp"] = _normalize_text_series(score_df["emp"]).fillna("").astype(str)
     score_df["no_doc"] = _normalize_text_series(score_df["no_doc"])
+    # data_lancto parseada uma unica vez aqui; _export_analyze_ia_csv so formata.
     score_df["data_lancto"] = pd.to_datetime(score_df["data_lancto"], errors="coerce", dayfirst=True)
     total_rows = int(len(score_df))
-    no_doc_total_counts = score_df.groupby("no_doc", dropna=False).size().astype("int64")
+    no_doc_valid = score_df["no_doc"].notna() & (score_df["no_doc"] != "")
+    no_doc_total_counts = score_df.loc[no_doc_valid].groupby("no_doc", dropna=True).size().astype("int64")
+    no_doc_total_counts.index = no_doc_total_counts.index.astype(str)
     return total_rows, no_doc_total_counts, score_df
 
 
@@ -277,8 +293,10 @@ def _export_analyze_ia_csv(
     selected = score_df[score_df["no_doc"].isin(qualified_no_doc)].copy()
 
     out = selected[["emp", "no_doc", "data_lancto"]].copy()
-    out["score_r_pct"] = out["no_doc"].map(lambda doc: round(score_r_by_no_doc.get(str(doc).strip(), 0.0) * 100.0, 2))
-    out["data_lancto"] = pd.to_datetime(out["data_lancto"], errors="coerce").dt.strftime("%d/%m/%Y")
+    out["no_doc"] = out["no_doc"].astype(str)
+    score_r_series = pd.Series(score_r_by_no_doc, dtype="float64")
+    out["score_r_pct"] = (out["no_doc"].map(score_r_series).fillna(0.0) * 100.0).round(2)
+    out["data_lancto"] = out["data_lancto"].dt.strftime("%d/%m/%Y")
     out = out.dropna(subset=["data_lancto"]).drop_duplicates().reset_index(drop=True)
 
     period = _build_period_tag(score_df)
@@ -325,23 +343,37 @@ def _clamp01(value: float) -> float:
 
 def _compute_model_wi_scores(
     *,
-    models: list[ModelSpec],
+    models: Iterable[ModelSpec],
     fully_atypical_by_model: dict[str, pd.Series],
     coverage_by_model: pd.Series,
     total_unique_no_doc: int,
 ) -> dict[str, float]:
-    if total_unique_no_doc <= 0:
-        return {m.model_name: 0.0 for m in models}
+    """w_i = |FA_i and coverage >= 2| / |FA_i| (fracao dos docs totalmente atipicos do modelo i
+    confirmados por pelo menos um outro modelo). Funcao compartilhada com probability.py.
 
-    pct_k2 = float((coverage_by_model >= 2).sum()) / float(total_unique_no_doc)
+    FA_i = docs em que 100% dos registros do painel_score sao atipicos no modelo i. Um modelo sem
+    nenhum doc totalmente atipico recebe 0.0 (peso indefinido; probability.py trata como n/a).
+    A razao antiga min(1, pct_k2 / taxa_i) nao tinha termo de intersecao: um modelo cujos alertas
+    estivessem todos fora do consenso podia receber w = 1.
+    """
+    model_list = list(models)
+    if total_unique_no_doc <= 0:
+        return {m.model_name: 0.0 for m in model_list}
+
+    consensus = coverage_by_model >= 2
     wi: dict[str, float] = {}
-    for spec in models:
+    for spec in model_list:
         model_series = fully_atypical_by_model.get(spec.model_name)
-        model_alert_rate = float(model_series.sum()) / float(total_unique_no_doc) if model_series is not None else 0.0
-        if model_alert_rate <= 1e-12:
+        if model_series is None:
             wi[spec.model_name] = 0.0
-        else:
-            wi[spec.model_name] = min(1.0, pct_k2 / model_alert_rate)
+            continue
+        fa = model_series.astype(bool)
+        total_alerts = int(fa.sum())
+        if total_alerts <= 0:
+            wi[spec.model_name] = 0.0
+            continue
+        confirmed = int((fa & consensus.reindex(fa.index, fill_value=False)).sum())
+        wi[spec.model_name] = _clamp01(confirmed / total_alerts)
     return wi
 
 
@@ -351,30 +383,35 @@ def _compute_score_r_by_no_doc(
     fully_atypical_by_model: dict[str, pd.Series],
     phi: float,
 ) -> dict[str, float]:
+    """ScoreR por no_doc, vetorizado: R = phi * (1 - exp(FA @ log(1 - w))).
+
+    FA (docs x modelos) e a matriz booleana de docs totalmente atipicos; w o vetor de w_i.
+    Docs sem nenhum modelo votante recebem 0.0. Equivalente ao laco antigo por doc/modelo
+    (produto de (1 - w_i) sobre os votantes); w_i = 1 leva exp(-inf) = 0 -> R = phi.
+    """
     phi = _clamp01(phi)
     score_r: dict[str, float] = {}
     if not fully_atypical_by_model:
         return score_r
 
+    model_names = list(fully_atypical_by_model.keys())
     doc_index = next(iter(fully_atypical_by_model.values())).index
-    for no_doc in doc_index:
-        product_p_err = 1.0
-        has_voter = False
-        for model_name, model_series in fully_atypical_by_model.items():
-            if bool(model_series.get(no_doc, False)):
-                has_voter = True
-                wi = _clamp01(model_wi.get(model_name, 0.0))
-                p_err = 1.0 - wi
-                product_p_err *= p_err
+    fa_matrix = np.column_stack(
+        [
+            fully_atypical_by_model[name].reindex(doc_index, fill_value=False).astype(bool).to_numpy()
+            for name in model_names
+        ]
+    )
+    w = np.array([_clamp01(model_wi.get(name, 0.0)) for name in model_names], dtype=np.float64)
+    with np.errstate(divide="ignore"):
+        log_p_err = np.log1p(-w)  # log(1 - w); -inf quando w == 1
+    log_sum = np.where(fa_matrix, log_p_err[None, :], 0.0).sum(axis=1)
+    has_voter = fa_matrix.any(axis=1)
+    r = np.where(has_voter, (1.0 - np.exp(log_sum)) * phi, 0.0)
+    r = np.clip(r, 0.0, 1.0)
 
-        if not has_voter:
-            score_r[str(no_doc).strip()] = 0.0
-            continue
-
-        score_r_val = (1.0 - product_p_err) * phi
-        score_r[str(no_doc).strip()] = _clamp01(score_r_val)
-
-    return score_r
+    keys = [str(doc).strip() for doc in doc_index]
+    return dict(zip(keys, r.tolist()))
 
 
 if __name__ == "__main__":

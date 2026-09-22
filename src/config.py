@@ -1,5 +1,21 @@
 from dataclasses import dataclass, field
 from typing import List
+import os
+
+
+# Paralelismo por processo. O orquestrador (src/run_pipeline.py) define CONTABIL_N_JOBS para cada
+# processo filho (ex.: 2 processos x 2 threads na maquina alvo: Ryzen 3 5400U, 4 nucleos/8 threads,
+# 16 GB, sem CUDA). Sem a variavel, usa 4 = nucleos fisicos: n_jobs=-1 (8 threads logicas) causava
+# oversubscription em BLAS/joblib e SMT rende pouco em GEMM, argsort e convolucoes.
+def _resolve_n_jobs() -> int:
+    raw = os.getenv("CONTABIL_N_JOBS", "").strip()
+    if raw:
+        return max(1, int(raw))
+    return 4
+
+
+N_JOBS = _resolve_n_jobs()
+TORCH_NUM_THREADS = N_JOBS
 
 # início e fim do período de interesse
 START_TRAIN = "2024-01-01"
@@ -60,6 +76,10 @@ BENFORD_CRITERIA = {
     ],
 }
 
+# Benford: tamanho minimo de amostra por grupo para o teste ter significado (Nigrini 2012 recomenda
+# amostras grandes; abaixo disso o grupo e marcado como 'insuficiente' em vez de classificado)
+BENFORD_MIN_N = {"tipo_teste_1": 300, "tipo_teste_2": 300, "tipo_teste_12": 1000}
+
 # distancia interquartil
 IQR_MULTIPLIER = 3.0 # regra de negócio definida para identificar outliers extremos - Teste de Tukey padrão é 1,5
 
@@ -67,7 +87,8 @@ IQR_MULTIPLIER = 3.0 # regra de negócio definida para identificar outliers extr
 RANDOM_SEED = 67
 
 # ensemble de modelos
-# 4 de 15 votantes (inclui GMM como 15o detector); elevar somente apos backtest
+# numero minimo de modelos votantes (de 15 detectores, GMM incluido) exigido pelo outcome_reader;
+# revisar apos backtest
 ENSEMBLER_MIN_MODELS = 14
 TOTALLY_ATYPICAL = True
 ENSEMBLER_ENABLE_DEGREE_PERCENTILES = True  # camada analitica; nao altera voto binario
@@ -79,7 +100,7 @@ ISOFOR_CONTAMINATION = 0.0054
 ISOFOR_MAX_SAMPLES = 100000
 ISOFOR_BOOTSTRAP = False
 ISOFOR_RANDOM_STATE = RANDOM_SEED
-ISOFOR_N_JOBS = -1
+ISOFOR_N_JOBS = N_JOBS
 ISOFOR_TRAINING_ROWS_CAP = 1000000
 ISOFOR_SCORE_BATCH_SIZE = 250000
 
@@ -116,8 +137,9 @@ EIF_THRESHOLD_STABILITY_ALERT = 0.10
 KNN_N_NEIGHBORS = 20
 KNN_CONTAMINATION = 0.0261
 KNN_METHOD = "largest"
-KNN_ALGORITHM = "ball_tree"
-KNN_N_JOBS = -1
+# brute (ArgKmin chunked, exato) e o que o sklearn escolhe para n_features > 15; d = 7 + 2 x IK_EMBEDDING_DIM = 27
+KNN_ALGORITHM = "brute"
+KNN_N_JOBS = N_JOBS
 KNN_LEAF_SIZE = 30
 KNN_SCORE_BATCH_SIZE = 250_000
 KNN_TRAINING_ROWS_CAP = 200_000
@@ -128,8 +150,8 @@ KNN_THRESHOLD_STABILITY_ALERT = 0.10
 FABOD_CONTAMINATION = 0.0085
 FABOD_N_NEIGHBORS = 10
 FABOD_METHOD = "fast"
-FABOD_ALGORITHM = "ball_tree"
-FABOD_N_JOBS = -1
+FABOD_ALGORITHM = "brute"
+FABOD_N_JOBS = N_JOBS
 FABOD_LEAF_SIZE = 30
 FABOD_SCORE_BATCH_SIZE = 250_000
 FABOD_TRAINING_ROWS_CAP = 20_000
@@ -139,7 +161,7 @@ FABOD_THRESHOLD_STABILITY_ALERT = 0.10
 
 # MCD (Minimum Covariance Determinant)
 MCD_CONTAMINATION = 0.0045
-MCD_SUPPORT_FRACTION = None  # alternativa para maior contaminacao: 0.75 (requer retreino)
+MCD_SUPPORT_FRACTION = None  # None = ~(n+p+1)/2 (ponto de ruptura maximo); valores maiores REDUZEM a tolerancia a contaminacao (requer retreino)
 MCD_STORE_PRECISION = True
 MCD_SCORE_BATCH_SIZE = 250_000
 MCD_TRAINING_ROWS_CAP = 100_000
@@ -169,8 +191,8 @@ LOF_CONTAMINATION = 0.0352
 LOF_NOVELTY = True
 LOF_METRIC = "minkowski"
 LOF_P = 2
-LOF_ALGORITHM = 2  # 1=auto, 2=ball_tree, 3=brute
-LOF_N_JOBS = -1
+LOF_ALGORITHM = 3  # 1=auto, 2=ball_tree, 3=brute (exato; recomendado para d=27, ver KNN_ALGORITHM)
+LOF_N_JOBS = N_JOBS
 LOF_LEAF_SIZE = 50
 LOF_TRAINING_ROWS_CAP = 1_000_000
 LOF_SCORE_BATCH_SIZE = 250_000
@@ -178,7 +200,7 @@ LOF_RANDOM_STATE = RANDOM_SEED
 
 # ECOD (Empirical Cumulative Distribution Outlier Detection)
 ECOD_CONTAMINATION = 0.0111
-ECOD_N_JOBS = -1
+ECOD_N_JOBS = N_JOBS
 ECOD_TRAINING_ROWS_CAP = 1_000_000
 ECOD_SCORE_BATCH_SIZE = 250_000
 ECOD_RANDOM_STATE = RANDOM_SEED
@@ -206,7 +228,7 @@ HBOS_RANDOM_STATE = RANDOM_SEED
 
 # COPOD (Copula-Based Outlier Detection)
 COPOD_CONTAMINATION = 0.0071
-COPOD_N_JOBS = -1
+COPOD_N_JOBS = N_JOBS
 COPOD_TRAINING_ROWS_CAP = 1_000_000
 COPOD_ZERO_VARIANCE_EPSILON = ECOD_ZERO_VARIANCE_EPSILON
 COPOD_RANDOM_STATE = RANDOM_SEED
@@ -251,7 +273,10 @@ class AutoencoderConfig:
     random_state: int = 67
     score_batch_size: int = 32768
     shap_sample: int = 200
-    train_num_workers: int = 4
+    # DataLoader workers: 0 = fatiamento de tensores residentes no proprio processo (sem spawn/IPC);
+    # workers so compensam quando __getitem__ e caro (I/O), o que nao e o caso aqui.
+    train_num_workers: int = 0
+    torch_num_threads: int = TORCH_NUM_THREADS
     batch_progress: bool = False
     log_epoch_metrics: bool = True
 
@@ -277,6 +302,10 @@ class AutoencoderConfig:
     layer_dims: List[int] = field(default_factory=lambda: [16, 8])
     bottleneck_dim: int = 6
 
+    # Padronizacao por feature (media/desvio do treino, persistidos no .pt) antes do encoder, para o
+    # erro de reconstrucao nao ser dominado por features de maior escala (ex.: dias_ultimo).
+    standardize_features: bool = True
+
     # Output
     anomaly_significance_level: float = 0.005
 
@@ -291,7 +320,8 @@ class TcnAutoencoderConfig:
     random_state: int = AUTOENCODER_CONFIG.random_state
     score_batch_size: int = AUTOENCODER_CONFIG.score_batch_size
     shap_sample: int = AUTOENCODER_CONFIG.shap_sample
-    train_num_workers: int = 4
+    train_num_workers: int = 0
+    torch_num_threads: int = TORCH_NUM_THREADS
     batch_progress: bool = AUTOENCODER_CONFIG.batch_progress
     log_epoch_metrics: bool = AUTOENCODER_CONFIG.log_epoch_metrics
 
@@ -308,9 +338,14 @@ class TcnAutoencoderConfig:
     learning_rate: float = 7e-4
     scheduler_factor: float = AUTOENCODER_CONFIG.scheduler_factor
     scheduler_patience: int = 2
-    patience: int = 6
+    patience: int = 3
+    # Validacao por epoca (early stopping/scheduler) em subconjunto fixo de janelas; o quantil do
+    # threshold continua sendo calculado na validacao completa ao final. 0 = validacao completa.
+    val_subset_windows: int = 500_000
     weight_decay: float = 0.0
     gradient_clip: float = 1.0
+
+    standardize_features: bool = AUTOENCODER_CONFIG.standardize_features
 
     # Output
     anomaly_significance_level: float = AUTOENCODER_CONFIG.anomaly_significance_level

@@ -1,13 +1,13 @@
 ﻿# doc_model_autoencoder.md
 
-Última versão em: 29/03/2026
+Última versão em: 22/09/2026
 
 ## 1. Identificação
 
 - **Arquivo:** src/models/_autoencoder.py
 - **Tipo:** Detector de anomalia por erro de reconstrução (autoencoder denso)
 - **Posicao no ensemble:** votante 4 de 15 elegiveis (catálogo com 16 modelos; Benford padrão e check estrutural)
-- **Execução típica:** 61 min - calculado pelo log/pipeline_log.jsonl da ultima execução completa (inicio da etapa 1/13 ate fim da etapa 13/13) - AMD Ryzen 5 5600U (6 nucleos e 12 threads), 16 GB de memoria RAM DDR4 de 3200 MHz, placa de video integrada AMD Radeon Graphics e SSD de 238 GB, rodando sistema operacional de 64 bits
+- **Execução típica:** 61 min - calculado pelo log/pipeline_log.jsonl da ultima execução completa ANTERIOR as otimizacoes de 22/09/2026 (inicio da etapa 1/13 ate fim da etapa 13/13; `train_num_workers=4` com DataLoader por processo) - AMD Ryzen 5 5400U (6 nucleos e 12 threads), 16 GB de memoria RAM DDR4 de 3200 MHz, placa de video integrada AMD Radeon Graphics e SSD de 238 GB, rodando sistema operacional de 64 bits. Recalcular apos a proxima execucao completa (treino agora fatia tensores residentes com `train_num_workers=0` e `torch_num_threads` threads).
 
 ## 2. Objetivo
 
@@ -19,7 +19,8 @@ O autoencoder comprime e reconstrui apenas as features escalares, usando embeddi
 
 No pipeline:
 
-- recon_error = mean((x_recon - x_scalar)^2)
+- x_scalar = (x_raw - feature_mean) / feature_std (padronizacao por feature; ver 9.4)
+- recon_error = mean((x_recon - x_scalar)^2), no espaco padronizado
 - threshold = quantil(1 - anomaly_significance_level) no painel_test
 - atipico_degree = recon_error
 - atipico = 1 quando atipico_degree > threshold
@@ -38,10 +39,11 @@ Estrutura:
 1. Encoder: $z = f_\theta(x)$ (comprime entrada).
 2. Decoder: $\hat{x}=g_\phi(z)$ (reconstroi).
 
-Função de perda (MSE nas features escalares):
+Função de perda (MSE nas features escalares padronizadas). No treino a entrada do encoder pode receber ruido aditivo (denoising), mas o alvo e sempre a entrada limpa $x$:
 $$
-\mathcal{L}(x,\hat{x})=\frac{1}{p}\sum_{j=1}^{p}(x_j-\hat{x}_j)^2
+\mathcal{L}(x,\hat{x})=\frac{1}{p}\sum_{j=1}^{p}(x_j-\hat{x}_j)^2,\qquad \hat{x}=g_\phi(f_\theta(\tilde{x})),\quad \tilde{x}=x+\epsilon
 $$
+com $\epsilon=0$ fora das linhas sorteadas para ruido (`noise_fraction_train`) e $\epsilon\sim N(0,\sigma^2)$, $\sigma=$ `noise_std`, nas demais.
 No score:
 $$
 degree(x)=\mathcal{L}(x,\hat{x}),\qquad atipico(x)=\mathbb{1}[degree(x)>T]
@@ -51,17 +53,18 @@ Intuição: dados frequentes no treino sao comprimidos/reconstruidos com erro ba
 
 ## 4. Adaptações para o contexto BNDES
 
-1. Entrada hibrida: 7 escalares + embeddings treinados de conta e area.
-2. Reconstrução focada nas 7 features escalares (saída do decoder).
-3. Denoising parcial no treino para robustez.
+1. Entrada hibrida: 7 escalares padronizadas (media/desvio do painel_train) + embeddings treinados de conta e area.
+2. Reconstrução focada nas 7 features escalares (saída do decoder), no espaco padronizado.
+3. Denoising parcial no treino: ruido aditivo na entrada de uma fracao das linhas, perda contra a entrada limpa.
 4. Threshold calibrado em painel_test por significancia operacional.
-5. Explicabilidade SHAP por feature escalar no conjunto atipico.
+5. Explicabilidade SHAP por feature escalar no conjunto atipico (ver limitacao em 8.2).
+6. Conta ausente/vazia mapeada para o token OOV (indice 0 do embedding), nunca para a string "nan"; area ausente/vazia para AUTO.
 
 ## 5. Premissas adotadas
 
 1. Padrão normal e comprimivel em espaco latente pequeno.
 2. contamination operacional inicial mapeado por significancia de 0,5% no threshold.
-3. Embeddings OOV/AUTO garantem inferencia para categorias nao vistas.
+3. Embeddings OOV/AUTO garantem inferencia para categorias nao vistas. O vetor OOV de conta so e treinado se o painel_train tiver contas ausentes/vazias; caso contrario permanece na inicializacao aleatoria.
 
 ## 6. Parâmetros configurados
 
@@ -77,6 +80,12 @@ Intuição: dados frequentes no treino sao comprimidos/reconstruidos com erro ba
 | dropout_rate | 0.20 | AUTOENCODER_CONFIG.dropout_rate | robustez |
 | anomaly_significance_level | 0.005 | AUTOENCODER_CONFIG.anomaly_significance_level | calibração de threshold |
 | shap_sample | 200 | AUTOENCODER_CONFIG.shap_sample | explicabilidade |
+| standardize_features | True | AUTOENCODER_CONFIG.standardize_features | padronizacao por feature (media/desvio do treino) |
+| noise_std / noise_fraction_train | 0.05 / 0.1 | AUTOENCODER_CONFIG.noise_* | denoising: ruido aditivo em 10% das linhas |
+| noise_resample_each_epoch | True | AUTOENCODER_CONFIG.noise_resample_each_epoch | True: ruido novo por lote; False: ruido fixo por amostra (gerado uma vez com seed) |
+| train_num_workers | 0 | AUTOENCODER_CONFIG.train_num_workers | 0 = fatiamento de tensores residentes (sem DataLoader); >0 = DataLoader com workers |
+| torch_num_threads | TORCH_NUM_THREADS | AUTOENCODER_CONFIG.torch_num_threads | threads intra-op do torch (interop fixado em 1) |
+| scheduler_patience / early_stopping_patience | 7 / 10 | AUTOENCODER_CONFIG.* | ReduceLROnPlateau reduz o LR apos 7 epocas sem melhora; o early stopping para apos 10 |
 
 ## 7. Dados de entrada
 
@@ -105,8 +114,8 @@ As secoes 8.1+ deste arquivo registram os deltas as-is do modelo sobre esse cont
 | --- | --- | --- |
 | output/autoencoder.parquet | Parquet snappy | lancamentos atipicos com degree + SHAP |
 | output/autoencoder.csv | CSV BRL | saída operacional |
-| model_artifacts/autoencoder.pt | checkpoint torch | pesos do modelo |
-| model_artifacts/autoencoder_meta.json | JSON | config, threshold, histórico e drift |
+| model_artifacts/autoencoder.pt | checkpoint torch | state_dict, feature_names, threshold, config, dims, feature_mean/feature_std, shap_background(+indices), global_avg/global_median, score_only_schema_version |
+| model_artifacts/autoencoder_meta.json | JSON | config, threshold, feature_mean/feature_std, global_avg/global_median, training_period, shap_scope, histórico de treino (inclui batches nao finitos) e runtime; nunca contem NaN/Infinity |
 | model_artifacts/dict_account_autoencoder.json | JSON | embedding de no_conta_5d + OOV/AUTO |
 | model_artifacts/dict_unit_autoencoder.json | JSON | embedding de area_depto + OOV/AUTO |
 
@@ -134,6 +143,8 @@ As secoes 8.1+ deste arquivo registram os deltas as-is do modelo sobre esse cont
 | shap_e_primeiro | float32 | contribuição SHAP | impacto da feature no erro |
 | shap_log1p_var_median_3m | float32 | contribuição SHAP | impacto da feature no erro |
 
+Limitacao dos campos `shap_*`: cobrem apenas as 7 features escalares, no espaco padronizado (`feature_mean`/`feature_std`); as contribuicoes dos embeddings de conta/area sao calculadas pelo GradientExplainer mas omitidas da saida, logo os valores nao sao aditivos (a soma nao reconstroi `atipico_degree`). Registrado em `meta["shap_scope"]`. No modo score-only sem background disponivel (ver 9.5) as colunas ficam NaN.
+
 ### 8.3 Contribuição ao ensemble
 
 - **Campo de voto:** atipico_autoencoder
@@ -144,13 +155,13 @@ As secoes 8.1+ deste arquivo registram os deltas as-is do modelo sobre esse cont
 
 ### 9.1 Pipeline
 
-1. Carrega paineis e valida schema.
-2. Prepara chaves e normaliza categorias.
-3. Monta matriz escalar e indices categóricos.
-4. Treina autoencoder com early stopping.
+1. Carrega paineis e valida schema (todas as colunas usadas sao obrigatorias).
+2. Prepara chaves e normaliza categorias (vetorizado; NaN/vazio -> OOV para conta, AUTO para area).
+3. Monta matriz escalar (fill + clip), ajusta e aplica a padronizacao por feature, monta indices categóricos; libera painel_train/painel_test da memoria.
+4. Treina autoencoder com early stopping (denoising com alvo limpo; tensores residentes quando `train_num_workers=0`; batches com perda nao finita sao contados e logados; checkpoint invalido gera aviso estruturado e reinicia do zero).
 5. Calibra threshold no painel_test.
-6. Pontua painel_score e gera mascaras atipicas.
-7. Enriquece com dict_iqr, calcula SHAP e persiste saídas/artefatos.
+6. Pontua painel_score (`torch.inference_mode`) e gera mascaras atipicas.
+7. Enriquece com dict_iqr, calcula SHAP e persiste saídas/artefatos (background SHAP e scaler persistidos no .pt).
 
 ### 9.2 Sinal e threshold
 
@@ -162,16 +173,34 @@ As secoes 8.1+ deste arquivo registram os deltas as-is do modelo sobre esse cont
 - Escalares: mont_mi_z ou mont_mi_wz, tipo_doc_hot, sin_data, cos_data, dias_ultimo, e_primeiro, log1p_var_median_3m.
 - Embeddings: no_conta_5d e area_depto (dimensao EMBEDDING_DIM, com OOV/AUTO).
 
+### 9.4 Padronizacao por feature
+
+Com `standardize_features=True`, apos fill/clip da matriz escalar do painel_train calcula-se, por feature, `feature_mean` (media) e `feature_std` (desvio com ddof=0; desvio zero ou nao finito vira 1). A transformacao `(x - feature_mean) / feature_std` e aplicada a train, test e score antes do encoder, de modo que o erro de reconstrucao (e o threshold) nao sejam dominados por features de maior escala (ex.: `dias_ultimo` em dias). Os vetores sao persistidos no `.pt` (float32) e no meta (listas) e reaplicados no modo score-only. Com `standardize_features=False` persiste-se media 0 e desvio 1 (identidade).
+
+### 9.5 Modo score-only
+
+`python src/models/_autoencoder.py --score-only` pontua apenas o painel_score com o artefato treinado, sem treinar e sem alterar nada em `model_artifacts/` (grava apenas `output/autoencoder.csv|parquet` e os logs). Etapas (7, prefixo `score-only k/7` no pipeline_log; drift com `stage="score_only"`):
+
+1. Verifica `autoencoder.pt`, `autoencoder_meta.json`, `dict_iqr.json`, `painel_score.parquet` e os dois `dict_*_autoencoder.json`; exige `score_only_schema_version >= 2` e `global_avg`, `global_median`, `threshold`, `feature_mean`, `feature_std` no meta (senao `RuntimeError` pedindo retreino). Reconstroi o modelo com `scalar_dim`/`config` do `.pt` e tamanhos de vocab dos embeddings do `state_dict`; vocabularios vem de `category_to_index` dos dict json; `load_state_dict(strict=True)`.
+2. Le somente painel_score, valida colunas e prepara chaves.
+3. Matriz escalar + padronizacao com `feature_mean`/`feature_std` persistidos + indices; `feature_names` deve coincidir com `SCALAR_FEATURES`.
+4. Erro de reconstrucao e `atipico = erro > threshold` (threshold do artefato; nunca recalculado).
+5. Enriquecimento com dict_iqr e `global_avg`/`global_median` do meta.
+6. SHAP com o `shap_background` persistido no `.pt` (mesmo background e mesma seed do treino, logo mesmos valores). Artefato antigo sem background: reconstrui-se o background do painel_train com a mesma amostragem/seed (aplicando a padronizacao); sem painel_train, o SHAP e pulado com aviso no log/print e colunas `shap_*` NaN.
+7. Salva saidas e imprime `Modo: score-only (artefato: ...; treinado em ...)`.
+
 ## 10. Logging e drift
 
-- execution log em 13 etapas (inclui treino por epoca e SHAP).
-- drift log com threshold_degree, score_rows, anomaly_rows e percentis de degree.
+- execution log em 13 etapas no treino (inclui treino por epoca com contagem de batches nao finitos, e SHAP) e 7 etapas no score-only (`score-only k/7`); avisos (checkpoint invalido, SHAP pulado) sao gravados como eventos JSON com `resultado` iniciado por `aviso:` (nunca linhas cruas).
+- drift log com threshold_degree, score_rows, anomaly_rows e percentis de degree (`stage="score"` no treino, `stage="score_only"` no score-only).
 
 ## 11. Testes disponiveis
 
 | Arquivo de teste | Número de testes | O que cobre |
 | --- | --- | --- |
-| tests/test_autoencoder.py | 10 | preparo de features, vocabulario, threshold, warm_start e erros de reconstrução |
+| tests/test_autoencoder.py | 38 | preparo de features (incl. equivalencia das versoes vetorizadas com as antigas), vocabulario e OOV/AUTO, padronizacao por feature, ruido fixo e alvo limpo do denoising, contagem de batches nao finitos e aviso de checkpoint, threads torch, threshold, warm_start, erros de reconstrução, persistencia (chaves score-only, rejeicao de valores nao finitos) e modo score-only (dispatch, validacao de schema/scaler, reconstrucao do modelo, SHAP pulado sem background) |
+| tests/test_models_main_happy_paths.py (test_autoencoder_main_happy_path) | 1 | caminho feliz de train_pipeline com dependencias mockadas |
+| tests/test_score_only_roundtrip.py (-k autoencoder) | 2 | treino + score-only por subprocess em runtime root sintetico: saida identica (incl. shap_*), artefatos inalterados, falha sem score_only_schema_version |
 
 ### 11.1 Como monitorar o desempenho do modelo
 

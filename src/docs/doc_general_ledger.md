@@ -1,6 +1,6 @@
 ﻿# doc_general_ledger.md
 
-Última versão em: 29/03/2026
+Última versão em: 22/09/2026
 
 ## 1. Identificação
 
@@ -36,9 +36,9 @@ Gerar um catálogo de razao geral a partir do SQLite, com registros unicos por `
 
 1. Cria diretorios base (`input`, `input/processed`, `input/preprocessed`, `output`, `models`).
 2. Valida existencia da view/tabela `lanctos_with_area_and_nature` no SQLite.
-3. Registra função `REGEXP` na conexão para compatibilidade com a fonte SQL.
-4. Executa agregação SQL com `GROUP BY emp, ano, conta_do_razao`.
-5. Processa em chunks com `tqdm` e grava parquet incremental com compressão `snappy`.
+3. Executa agregação SQL com `GROUP BY emp, ano, conta_do_razao` (sem `COUNT(*)` previo; o `tqdm` nao exibe total).
+4. Le em chunks (default 1.000.000), canonicaliza `conta_do_razao` (strip e remocao de sufixo `.0`) e descarta contas vazias.
+5. Deduplica por (`emp`, `ano`, `conta_do_razao`) sobre o resultado completo, apos a canonicalizacao (chaves distintas no SQL como `123` e `123.0` colapsam, inclusive entre chunks), tipa as colunas e grava o parquet de uma vez com compressão `snappy`.
 6. Registra eventos no `pipeline_log.jsonl` (2 etapas).
 
 ## 7. Tipagem de saída
@@ -53,4 +53,4 @@ Gerar um catálogo de razao geral a partir do SQLite, com registros unicos por `
 
 | Arquivo de teste | Cobertura principal |
 | --- | --- |
-| tests/test_general_ledger.py | Diretorios, normalização/tipos e extracao chunked com mocks |
+| tests/test_general_ledger.py (11 testes) | Diretorios, normalização/tipos, extracao chunked com mocks e funcoes puras (_canonical_account, _prepare_chunk, _finalize_ledger com dedupe entre chunks) |

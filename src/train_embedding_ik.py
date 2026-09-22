@@ -54,11 +54,26 @@ SCALAR_FEATURES = [
     "log1p_var_median_3m",
 ]
 
+# Politica de NaN por feature, igual a dos modelos consumidores (dias_ultimo -> -1.0; demais 0.0).
+FILL_VALUES: dict[str, float] = {
+    "mont_mi_z": 0.0,
+    "tipo_doc_hot": 0.0,
+    "sin_data": 0.0,
+    "cos_data": 0.0,
+    "dias_ultimo": -1.0,
+    "e_primeiro": 0.0,
+    "log1p_var_median_3m": 0.0,
+}
+
 # Thresholds de aceitação da qualidade dos embeddings
 CUMVAR_MIN = 0.55
 OVERLAP_MIN = 0.40
 KNN_QUALITY_SAMPLE = 2_000
 KNN_QUALITY_NEIGHBORS = 10
+
+# O feature map e centralizado (media por coluna) antes do TruncatedSVD, o que
+# equivale a uma PCA (sem centralizacao a 1a componente absorve o offset).
+SVD_CENTERED = True
 
 
 def _resolve_psi(psi_value: float | int, n_entities: int) -> int:
@@ -117,16 +132,19 @@ def main() -> None:
                 "Verifique IK_MIN_LANCAMENTOS e o conteúdo do painel_train."
             )
 
-        psi_eff = _resolve_psi(IK_PSI, max(len(ids_acc), len(ids_unit)))
+        # psi resolvido por tipo de entidade (fracao do n de contas / do n de areas)
+        psi_acc = _resolve_psi(IK_PSI, len(ids_acc))
+        psi_unit = _resolve_psi(IK_PSI, len(ids_unit))
 
         # [4/7] Construir feature maps IK
-        fm_acc, parts_acc = _build_ik_feature_map(profiles_acc, IK_N_ESTIMATORS, psi_eff, IK_RANDOM_STATE)
-        fm_unit, parts_unit = _build_ik_feature_map(profiles_unit, IK_N_ESTIMATORS, psi_eff, IK_RANDOM_STATE)
+        fm_acc, parts_acc = _build_ik_feature_map(profiles_acc, IK_N_ESTIMATORS, psi_acc, IK_RANDOM_STATE)
+        fm_unit, parts_unit = _build_ik_feature_map(profiles_unit, IK_N_ESTIMATORS, psi_unit, IK_RANDOM_STATE)
 
         deg_acc = sum(1 for _, _, s in parts_acc if int(s) == -1)
         deg_unit = sum(1 for _, _, s in parts_unit if int(s) == -1)
         pbar.set_postfix_str(
-            f"deg_contas={deg_acc}/{IK_N_ESTIMATORS} deg_areas={deg_unit}/{IK_N_ESTIMATORS}"
+            f"deg_contas={deg_acc}/{IK_N_ESTIMATORS} deg_areas={deg_unit}/{IK_N_ESTIMATORS} "
+            f"psi_contas={psi_acc} psi_areas={psi_unit}"
         )
         pbar.update(1)
 
@@ -176,6 +194,7 @@ def main() -> None:
             embedding_dim=IK_EMBEDDING_DIM,
             quality=quality_acc,
             n_excluded=len(excl_acc),
+            psi_effective=psi_acc,
             output_path=IK_ACCOUNT_DICT_PATH,
         )
 
@@ -186,6 +205,7 @@ def main() -> None:
             embedding_dim=IK_EMBEDDING_DIM,
             quality=quality_unit,
             n_excluded=len(excl_unit),
+            psi_effective=psi_unit,
             output_path=IK_UNIT_DICT_PATH,
         )
 
@@ -197,6 +217,8 @@ def main() -> None:
             n_unit=len(ids_unit),
             n_unit_excl=len(excl_unit),
             n_lancamentos=n_lancamentos,
+            psi_acc=psi_acc,
+            psi_unit=psi_unit,
         )
 
         pbar.set_postfix_str(
@@ -274,6 +296,9 @@ def _compute_entity_profiles(
 
     perfil = [mean(f1..f7), std(f1..f7), log1p(n_lancamentos)]
 
+    NaN/inf por feature sao preenchidos com FILL_VALUES (dias_ultimo -> -1.0,
+    demais -> 0.0), a mesma politica dos modelos consumidores.
+
     Entidades com n < min_lancamentos são excluídas do feature map de treino
     e receberão o centroide como fallback (igual ao OOV_TOKEN).
 
@@ -296,7 +321,7 @@ def _compute_entity_profiles(
 
         # Montar matriz de features para este grupo
         X = np.column_stack([
-            _to_float32_feature(grp[f], fill_value=0.0) for f in scalar_features
+            _to_float32_feature(grp[f], fill_value=float(FILL_VALUES.get(f, 0.0))) for f in scalar_features
         ]).astype(np.float64)
 
         means = X.mean(axis=0)
@@ -329,9 +354,13 @@ def _build_ik_feature_map(
     psi: int,
     random_state: int,
 ) -> tuple[np.ndarray, list[tuple[int, float, int]]]:
-    """Constrói o feature map binário do Isolation Kernel.
+    """Constrói o feature map binário inspirado no Isolation Kernel.
 
-    Para cada árvore t:
+    Cada estimador t e UM corte alinhado a um eixo (1 bit), nao uma particao de
+    Voronoi com psi celulas como no Isolation Kernel canonico: psi define apenas
+    o intervalo [lo, hi] de onde o limiar e sorteado.
+
+    Para cada estimador t:
       1. Selecionar psi pontos de referência (com reposição se n_entities < psi)
       2. Sortear eixo e limiar dentro do range dos pontos de referência
       3. Determinar lado majoritário dos pontos de referência
@@ -384,12 +413,20 @@ def _build_ik_feature_map(
 # SVD + centroide
 # ---------------------------------------------------------------------------
 
+def _center_feature_map(feature_map: np.ndarray) -> np.ndarray:
+    """Centraliza o feature map por coluna (media 0), em float64; equivale a PCA no SVD."""
+    fm = np.asarray(feature_map, dtype=np.float64)
+    if fm.shape[0] == 0:
+        return fm
+    return fm - fm.mean(axis=0, keepdims=True)
+
+
 def _fit_svd(
     feature_map: np.ndarray,
     n_components: int,
     random_state: int,
 ) -> tuple[np.ndarray, float, TruncatedSVD]:
-    """Comprime o feature map via SVD truncado.
+    """Comprime o feature map via SVD truncado sobre o mapa centralizado (PCA).
 
     Returns
     -------
@@ -397,6 +434,8 @@ def _fit_svd(
     cumvar     : float — variância acumulada nas n_components componentes
     svd        : TruncatedSVD ajustado (para inspecionar singular values)
     """
+    if SVD_CENTERED:
+        feature_map = _center_feature_map(feature_map)
     svd = TruncatedSVD(n_components=int(n_components), random_state=int(random_state))
     with warnings.catch_warnings():
         # Particoes degeneradas podem zerar variancia global e acionar RuntimeWarning interno.
@@ -517,6 +556,7 @@ def _save_dict(
     embedding_dim: int,
     quality: dict[str, Any],
     n_excluded: int,
+    psi_effective: int,
     output_path: Path,
 ) -> None:
     """Persiste o dict no schema compatível com _load_embedding_dict."""
@@ -525,19 +565,23 @@ def _save_dict(
     for entity_id, vec in zip(entity_ids, embeddings):
         category_to_vector[str(entity_id)] = _vec_to_list(vec)
 
-    # Fallbacks — centroide representa ponto de menor surpresa no espaço IK
+    # Fallbacks — centroide representa ponto de menor surpresa no espaço IK.
+    # AUTO e entidade legitima (area_depto vazio): quando aprendida, o vetor NAO e sobrescrito.
     centroid_list = _vec_to_list(centroid)
-    category_to_vector[OOV_TOKEN]  = centroid_list
-    category_to_vector[AUTO_TOKEN] = centroid_list
+    category_to_vector[OOV_TOKEN] = centroid_list
+    category_to_vector.setdefault(AUTO_TOKEN, centroid_list)
 
     payload = {
         "embedding_dim": int(embedding_dim),
         "embedding_type": "isolation_kernel",
         "category_to_vector": category_to_vector,
+        "fill_values": {k: float(v) for k, v in FILL_VALUES.items()},
         "ik_meta": {
             "n_estimators": int(IK_N_ESTIMATORS),
-            "psi": int(IK_PSI),
+            "psi_config": float(IK_PSI),
+            "psi_effective": int(psi_effective),
             "svd_components": int(embedding_dim),
+            "svd_centered": bool(SVD_CENTERED),
             "svd_explained_variance": quality["svd_explained_variance"],
             "knn_overlap_at_10": quality["knn_overlap_at_10"],
             "quality_ok": bool(quality["quality_ok"]),
@@ -565,6 +609,8 @@ def _save_meta(
     n_unit: int,
     n_unit_excl: int,
     n_lancamentos: int,
+    psi_acc: int,
+    psi_unit: int,
 ) -> None:
     """Persiste o arquivo de meta consolidado."""
     meta = {
@@ -572,15 +618,20 @@ def _save_meta(
         "config": {
             "ik_embedding_dim": int(IK_EMBEDDING_DIM),
             "ik_n_estimators": int(IK_N_ESTIMATORS),
-            "ik_psi": int(IK_PSI),
+            "psi_config": float(IK_PSI),
+            "psi_effective_accounts": int(psi_acc),
+            "psi_effective_units": int(psi_unit),
             "ik_random_state": int(IK_RANDOM_STATE),
             "ik_min_lancamentos": int(IK_MIN_LANCAMENTOS),
+            "svd_centered": bool(SVD_CENTERED),
+            "fill_values": {k: float(v) for k, v in FILL_VALUES.items()},
         },
         "painel_train_path": str(PANEL_TRAIN_PATH),
         "n_lancamentos_treino": int(n_lancamentos),
         "accounts": {
             "n_included": int(n_acc),
             "n_excluded_rare": int(n_acc_excl),
+            "psi_effective": int(psi_acc),
             "svd_explained_variance": quality_acc["svd_explained_variance"],
             "knn_overlap_at_10": quality_acc["knn_overlap_at_10"],
             "quality_ok": bool(quality_acc["quality_ok"]),
@@ -589,6 +640,7 @@ def _save_meta(
         "units": {
             "n_included": int(n_unit),
             "n_excluded_rare": int(n_unit_excl),
+            "psi_effective": int(psi_unit),
             "svd_explained_variance": quality_unit["svd_explained_variance"],
             "knn_overlap_at_10": quality_unit["knn_overlap_at_10"],
             "quality_ok": bool(quality_unit["quality_ok"]),
