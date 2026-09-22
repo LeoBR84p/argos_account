@@ -41,7 +41,8 @@ from paths import (
 	FABOD_MODEL_PATH,
 	FABOD_OUTPUT_CSV_PATH,
 	FABOD_OUTPUT_PARQUET_PATH,
-	MODELS_DIR,
+	MODEL_ARTIFACTS_DIR,
+	MODELS_DIR,  # mantido: testes existentes fazem patch de MODELS_DIR neste modulo
 	OUTPUT_DIR,
 	PANEL_SCORE_PATH,
 	PANEL_TEST_PATH,
@@ -100,7 +101,14 @@ LOAD_COLUMNS = sorted(
 )
 
 
-def main() -> None:
+def main(score_only: bool = False) -> None:
+	if score_only:
+		score_pipeline()
+		return
+	train_pipeline()
+
+
+def train_pipeline() -> None:
 	logger = get_general_logger(__file__)
 	drift_logger = get_drift_logger()
 	total_steps = 7
@@ -264,11 +272,168 @@ def main() -> None:
 	print(f"Total de registros atipicos: {len(result_df):,}")
 
 
+def score_pipeline() -> None:
+	logger = get_general_logger(__file__)
+	drift_logger = get_drift_logger()
+	total_steps = 5
+
+	def _log_step(step_idx: int, step_name: str, step_start: datetime, result: str) -> None:
+		log_execution_event(
+			logger,
+			executed_file=__file__,
+			process_step=f"score-only {step_idx}/{total_steps} - {step_name}",
+			start_time=step_start,
+			end_time=datetime.now(),
+			result=result,
+		)
+
+	with tqdm(total=total_steps, desc="Pipeline FastABOD (score-only)", unit="etapa") as pbar:
+		step_start = datetime.now()
+		meta, payload = _load_score_artifact()
+		model = payload["model"]
+		threshold_degree = float(payload["threshold_degree"])
+		_log_step(
+			1,
+			"carregar artefato treinado",
+			step_start,
+			(
+				f"artefato={MODEL_PATH}; "
+				f"treinado_em={meta.get('created_at')}; "
+				f"threshold_degree={threshold_degree:.6f}"
+			),
+		)
+		pbar.update(1)
+
+		step_start = datetime.now()
+		score_df = _load_score_panel()
+		_validate_required_columns(score_df, "painel_score")
+		score_df = _prepare_reference_keys(score_df)
+		_validate_score_artifact(payload, score_df)
+		_log_step(2, "carregar e validar painel_score", step_start, f"score={len(score_df)}")
+		pbar.update(1)
+
+		step_start = datetime.now()
+		result_df = _predict_fabod(
+			model=model,
+			score_df=score_df,
+			threshold_train_model=threshold_degree,
+		)
+		all_stats = _compute_degree_stats(result_df["atipico_degree"].to_numpy(dtype=np.float32, copy=False))
+		anomaly_stats = _compute_degree_stats(
+			result_df.loc[result_df["atipico"] == 1, "atipico_degree"].to_numpy(dtype=np.float32, copy=False)
+		)
+		log_drift_event(
+			drift_logger,
+			executed_file=__file__,
+			model_name="fastabod",
+			stage="score_only",
+			stats_all=all_stats,
+			stats_anomalies=anomaly_stats,
+			extra={
+				"threshold_degree": threshold_degree,
+				"threshold_train_model": float(meta.get("threshold_train_model", threshold_degree)),
+				"contamination": float(meta.get("parameters", {}).get("contamination", FABOD_CONTAMINATION)),
+				"artifact_created_at": meta.get("created_at"),
+				"score_rows": int(len(result_df)),
+				"anomaly_rows": int((result_df["atipico"] == 1).sum()),
+			},
+		)
+		_log_step(
+			3,
+			"pontuar score",
+			step_start,
+			(
+				f"atipicos={int(result_df['atipico'].sum())}; "
+				f"threshold_degree={threshold_degree:.6f}; "
+				f"p95={all_stats['p95']:.6f}; max={all_stats['max']:.6f}"
+			),
+		)
+		pbar.update(1)
+
+		step_start = datetime.now()
+		dict_pair_df, dict_1d_df = _load_iqr_dictionary(DICT_IQR_PATH)
+		result_df = _enrich_with_reference_stats(
+			result_df,
+			dict_pair_df,
+			dict_1d_df,
+			float(meta["global_avg"]),
+			float(meta["global_median"]),
+		)
+		result_df = result_df.loc[result_df["atipico"] == 1, OUTPUT_COLUMNS].copy()
+		_log_step(4, "enriquecer com dict_iqr", step_start, f"atipicos={len(result_df)}")
+		pbar.update(1)
+
+		step_start = datetime.now()
+		_save_outputs(result_df)
+		_log_step(5, "persistir saidas", step_start, f"parquet_registros={len(result_df)}")
+		pbar.update(1)
+
+	print(f"CSV salvo: {OUTPUT_CSV_PATH}")
+	print(f"Parquet salvo: {OUTPUT_PARQUET_PATH}")
+	print(f"Total de registros atipicos: {len(result_df):,}")
+	print(f"Modo: score-only (artefato: {MODEL_PATH}; treinado em {meta.get('created_at')})")
+
+
 def _load_panels() -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
 	for path in [TRAIN_PATH, TEST_PATH, SCORE_PATH, DICT_IQR_PATH]:
 		if not path.exists():
 			raise FileNotFoundError(f"Arquivo nao encontrado: {path}")
 	return _read_panel(TRAIN_PATH), _read_panel(TEST_PATH), _read_panel(SCORE_PATH)
+
+
+def _check_score_only_inputs() -> None:
+	for path in [MODEL_PATH, MODEL_META_PATH, DICT_IQR_PATH, SCORE_PATH]:
+		if not path.exists():
+			raise FileNotFoundError(f"Arquivo nao encontrado: {path}")
+
+
+def _load_score_panel() -> pd.DataFrame:
+	_check_score_only_inputs()
+	return _read_panel(SCORE_PATH)
+
+
+def _retrain_hint() -> str:
+	return f"Reexecute o treino: python src/models/{Path(__file__).name}"
+
+
+def _load_score_artifact() -> tuple[dict[str, Any], dict[str, Any]]:
+	_check_score_only_inputs()
+	with open(MODEL_META_PATH, "r", encoding="utf-8-sig") as fp:
+		meta = json.load(fp)
+	if int(meta.get("score_only_schema_version", 0) or 0) < 1:
+		raise RuntimeError(
+			f"Artefato {MODEL_META_PATH} sem suporte a score-only (score_only_schema_version ausente). {_retrain_hint()}"
+		)
+	missing_keys = [key for key in ("global_avg", "global_median", "threshold_degree") if key not in meta]
+	if missing_keys:
+		raise RuntimeError(
+			f"Artefato {MODEL_META_PATH} sem suporte a score-only (chaves ausentes: {missing_keys}). {_retrain_hint()}"
+		)
+
+	payload = joblib.load(MODEL_PATH)
+	if not isinstance(payload, dict) or "model" not in payload:
+		raise ValueError(f"Artefato {MODEL_PATH} invalido: payload sem 'model'. {_retrain_hint()}")
+	if "threshold_degree" not in payload:
+		raise RuntimeError(
+			f"Artefato {MODEL_PATH} sem suporte a score-only (threshold_degree ausente no payload). {_retrain_hint()}"
+		)
+	return meta, payload
+
+
+def _validate_score_artifact(payload: dict[str, Any], score_df: pd.DataFrame) -> None:
+	_, score_feature_names = _prepare_scalar_matrix(score_df.iloc[:1])
+	artifact_feature_names = list(payload.get("feature_names", []))
+	if artifact_feature_names != score_feature_names:
+		raise ValueError(
+			f"feature_names do artefato {MODEL_PATH} divergem do painel_score: "
+			f"artefato={artifact_feature_names}; painel={score_feature_names}. {_retrain_hint()}"
+		)
+	artifact_scalar_features = list(payload.get("scalar_features", []))
+	if artifact_scalar_features != list(SCALAR_FEATURES):
+		raise ValueError(
+			f"scalar_features do artefato {MODEL_PATH} divergem do modulo: "
+			f"artefato={artifact_scalar_features}; modulo={list(SCALAR_FEATURES)}. {_retrain_hint()}"
+		)
 
 
 def _read_panel(path: Path) -> pd.DataFrame:
@@ -332,6 +497,7 @@ def _collect_training_metadata(train_full: pd.DataFrame) -> dict[str, Any]:
 		"training_period_end": None if pd.isna(train_end) else train_end.strftime("%Y-%m-%d"),
 		"global_avg": global_avg,
 		"global_median": global_median,
+		"reference_base_column": "mont_mi_w" if "mont_mi_w" in train_full.columns else "mont_mi",
 	}
 
 
@@ -586,7 +752,11 @@ def _persist_model(
 	drift_stats_all: dict[str, float],
 	drift_stats_anomalies: dict[str, float],
 ) -> None:
-	MODELS_DIR.mkdir(parents=True, exist_ok=True)
+	MODEL_ARTIFACTS_DIR.mkdir(parents=True, exist_ok=True)
+	global_avg = float(training_meta.get("global_avg", 0.0))
+	global_median = float(training_meta.get("global_median", 0.0))
+	reference_base_column = training_meta.get("reference_base_column")
+	threshold_degree = float(model.threshold_)
 	payload = {
 		"model": model,
 		"feature_names": feature_names,
@@ -600,6 +770,11 @@ def _persist_model(
 			"e_primeiro": 0,
 			"log1p_var_median_3m": 0.0,
 		},
+		"score_only_schema_version": 1,
+		"global_avg": global_avg,
+		"global_median": global_median,
+		"reference_base_column": reference_base_column,
+		"threshold_degree": threshold_degree,
 	}
 	joblib.dump(payload, MODEL_PATH, compress=("lz4", 3))  # type: ignore[arg-type]
 
@@ -631,6 +806,15 @@ def _persist_model(
 			"random_state": int(FABOD_RANDOM_STATE),
 		},
 		"feature_names": feature_names,
+		"score_only_schema_version": 1,
+		"global_avg": global_avg,
+		"global_median": global_median,
+		"reference_base_column": reference_base_column,
+		"training_period": {
+			"start": training_meta.get("training_period_start"),
+			"end": training_meta.get("training_period_end"),
+		},
+		"threshold_degree": threshold_degree,
 		"threshold_train_model": float(threshold_train_model),
 		"threshold_test_calibrated": float(threshold_test_calibrated),
 		"n_test_calibrated": int(n_test_calibrated),
@@ -682,4 +866,13 @@ def _format_brl_number(value: Any) -> str:
 
 
 if __name__ == "__main__":
-	main()
+	import argparse
+
+	parser = argparse.ArgumentParser(description="Pipeline FastABOD: treino + score (padrao) ou apenas score do painel_score.")
+	parser.add_argument(
+		"--score-only",
+		action="store_true",
+		help="Pontua apenas painel_score usando o artefato treinado em model_artifacts/, sem treinar.",
+	)
+	args = parser.parse_args()
+	main(score_only=args.score_only)

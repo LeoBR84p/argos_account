@@ -6,6 +6,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+import joblib
 import numpy as np
 import pandas as pd
 
@@ -209,6 +210,98 @@ class TestFastabodMainRaisesWhenMissing(unittest.TestCase):
                 with patch("models._fastabod.TEST_PATH", Path("/nonexistent/test.parquet")):
                     with self.assertRaises(FileNotFoundError):
                         fastabod.main()
+
+
+class TestFastabodScoreOnly(unittest.TestCase):
+    def _training_meta(self) -> dict:
+        return {
+            "training_rows_total": 1000,
+            "training_period_start": "2024-01-01",
+            "training_period_end": "2025-09-30",
+            "global_avg": 12.5,
+            "global_median": 9.75,
+            "reference_base_column": "mont_mi_w",
+        }
+
+    def _persist_dummy(self, tmp: Path, model) -> tuple[Path, Path]:
+        model_path = tmp / "fastabod.joblib"
+        meta_path = tmp / "fastabod_meta.json"
+        with patch("models._fastabod.MODEL_ARTIFACTS_DIR", tmp), patch("models._fastabod.MODEL_PATH", model_path), patch("models._fastabod.MODEL_META_PATH", meta_path):
+            fastabod._persist_model(
+                model=model,
+                feature_names=list(fastabod.SCALAR_FEATURES),
+                training_meta=self._training_meta(),
+                threshold_train_model=-0.0007,
+                threshold_test_calibrated=-0.0006,
+                n_test_calibrated=400,
+                anomaly_rate_train=0.0025,
+                anomaly_rate_test=0.0030,
+                threshold_delta_abs=0.5,
+                threshold_delta_rel=0.05,
+                threshold_stability_warning=False,
+                score_rows=500,
+                anomaly_rows=12,
+                drift_stats_all={"count": 500.0, "p95": 9.0},
+                drift_stats_anomalies={"count": 12.0, "p95": 15.0},
+            )
+        return model_path, meta_path
+
+    def test_persist_model_writes_score_only_keys(self):
+        """Verifica que _persist_model grava as chaves de score-only no payload joblib e no meta.json."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            model_path, meta_path = self._persist_dummy(tmp, _DummyABOD(threshold=-0.0007, decisions=[-0.004, -0.002, -0.0006]))
+            payload = joblib.load(model_path)
+            with open(meta_path, "r", encoding="utf-8-sig") as fp:
+                meta = json.load(fp)
+        for container in (payload, meta):
+            self.assertEqual(container["score_only_schema_version"], 1)
+            self.assertAlmostEqual(float(container["global_avg"]), 12.5)
+            self.assertAlmostEqual(float(container["global_median"]), 9.75)
+            self.assertEqual(container["reference_base_column"], "mont_mi_w")
+            self.assertAlmostEqual(float(container["threshold_degree"]), -0.0007)
+        self.assertEqual(meta["training_period"], {"start": "2024-01-01", "end": "2025-09-30"})
+        self.assertEqual(payload["feature_names"], list(fastabod.SCALAR_FEATURES))
+        self.assertEqual(payload["scalar_features"], list(fastabod.SCALAR_FEATURES))
+
+    def test_score_pipeline_raises_without_schema_version(self):
+        """Verifica que score_pipeline falha pedindo retreino quando o meta nao tem score_only_schema_version."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            model_path = tmp / "fastabod.joblib"
+            meta_path = tmp / "fastabod_meta.json"
+            iqr_path = tmp / "dict_iqr.json"
+            score_path = tmp / "painel_score.parquet"
+            for path in (model_path, iqr_path, score_path):
+                path.touch()
+            meta_path.write_text(
+                json.dumps({"model_type": "FastABOD", "threshold_train_model": -0.0007, "global_avg": 1.0, "global_median": 1.0}),
+                encoding="utf-8",
+            )
+            with patch("models._fastabod.MODEL_PATH", model_path), patch("models._fastabod.MODEL_META_PATH", meta_path), patch("models._fastabod.DICT_IQR_PATH", iqr_path), patch("models._fastabod.SCORE_PATH", score_path):
+                with self.assertRaises(RuntimeError) as ctx:
+                    fastabod.score_pipeline()
+        message = str(ctx.exception)
+        self.assertIn("score_only_schema_version", message)
+        self.assertIn("Reexecute o treino", message)
+
+    def test_score_pipeline_raises_when_inputs_missing(self):
+        """Verifica que score_pipeline exige artefato, meta, dict_iqr e painel_score."""
+        with patch("models._fastabod.MODEL_PATH", Path("/nonexistent/fastabod.joblib")):
+            with self.assertRaises(FileNotFoundError):
+                fastabod.score_pipeline()
+
+    def test_main_dispatches_train_or_score_pipeline(self):
+        """Verifica que main() delega a train_pipeline e main(score_only=True) a score_pipeline."""
+        with patch("models._fastabod.train_pipeline") as train_mock, patch("models._fastabod.score_pipeline") as score_mock:
+            fastabod.main()
+        train_mock.assert_called_once_with()
+        score_mock.assert_not_called()
+
+        with patch("models._fastabod.train_pipeline") as train_mock, patch("models._fastabod.score_pipeline") as score_mock:
+            fastabod.main(score_only=True)
+        score_mock.assert_called_once_with()
+        train_mock.assert_not_called()
 
 
 if __name__ == "__main__":
