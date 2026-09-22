@@ -28,11 +28,11 @@ Dependencias anteriores: input/lanc_contabeis_sap.parquet disponivel.
 
 | Arquivo | Conteúdo |
 | --- | --- |
-| input/processed/painel_train.parquet | Painel de treino com mont_mi_w/mont_mi_wz e features finais |
-| input/processed/painel_test.parquet | Particao de teste estratificada por no_conta_1d (entra no fit dos modelos junto com o treino; nao e hold-out) |
+| input/processed/painel_train.parquet | Painel de treino (data_lancto <= END_TRAIN - TEST_HOLDOUT_MONTHS meses) com mont_mi_w/mont_mi_wz e features finais |
+| input/processed/painel_test.parquet | Particao temporal de teste: ultimos TEST_HOLDOUT_MONTHS meses do periodo de treino (data_lancto > cutoff). Entra no ajuste final dos modelos junto com o treino; os diagnosticos fora da amostra usam modelos auxiliares ajustados so no painel_train |
 | input/processed/painel_score.parquet | Painel de score com mont_mi_z e mesmas features de inferencia |
 | model_artifacts/dict_iqr.json | Limites IQR por (no_conta_5d, area_depto, sign) + fallback por no_conta_1d; cada linha traz n, q1, q3, iqr, lower_bound, upper_bound, avg, median |
-| model_artifacts/ruler.json | Regua de padronizacao (mean/std do treino winsorizado) |
+| model_artifacts/ruler.json | Regua de padronizacao (mean/std de mont_mi_w so no painel_train) |
 
 ## 6. Funcionamento
 
@@ -42,9 +42,9 @@ Dependencias anteriores: input/lanc_contabeis_sap.parquet disponivel.
 4. Build train/test:
    - filtra START_TRAIN..END_TRAIN e anexa os lookups por alinhamento de indice (equivalente ao merge por id, que e unico)
    - aplica winsorizacao por primeiro digito de conta
-   - salva dict_iqr.json (no_conta_1d derivado de no_conta_5d, a mesma regra do score em _iqr.py; chave ausente vira null)
-   - faz split estratificado por no_conta_1d com TEST_TO_TRAIN_RATIO (permutacao por estrato com RANDOM_SEED, corte das ultimas int(n*ratio) linhas)
-   - gera mont_mi_wz e salva ruler.json
+   - salva dict_iqr.json sobre o periodo de treino inteiro (painel_train + painel_test, coerente com o ajuste final dos modelos em train+test; no_conta_1d derivado de no_conta_5d, a mesma regra do score em _iqr.py; chave ausente vira null)
+   - faz split temporal (ver 6.2): cutoff = END_TRAIN - TEST_HOLDOUT_MONTHS meses; painel_train = data_lancto <= cutoff; painel_test = data_lancto > cutoff; loga o cutoff e as contagens treino/teste por no_conta_1d; painel vazio gera ValueError
+   - gera mont_mi_wz e salva ruler.json (mean/std so do painel_train)
 5. Build score:
    - filtra START_SCORE..END_SCORE e anexa os lookups
    - usa mont_mi bruto e padroniza com ruler do treino para gerar mont_mi_z
@@ -55,12 +55,29 @@ Dependencias anteriores: input/lanc_contabeis_sap.parquet disponivel.
 
 `python src/features.py --score-only` (ou `main(score_only=True)`) executa apenas as etapas 1, 2, 3 e 5: gera `painel_score.parquet` com o `ruler.json` existente em `model_artifacts/`, sem recalcular `ruler.json` nem `dict_iqr.json` e sem reescrever `painel_train`/`painel_test`. Se `ruler.json` nao existir, falha com `FileNotFoundError` antes de ler a base. Os lookups continuam calculados na base completa porque `dias_ultimo` e `log1p_var_median_3m` dependem do historico anterior ao periodo de score. E o modo a usar para pontuar um periodo novo com modelos ja treinados (`src/models/_<m>.py --score-only`).
 
+## 6.2 Split temporal train/test
+
+```text
+cutoff      = END_TRAIN - TEST_HOLDOUT_MONTHS meses   (pd.DateOffset)
+painel_train = linhas com START_TRAIN <= data_lancto <= cutoff
+painel_test  = linhas com cutoff < data_lancto <= END_TRAIN
+```
+
+Exemplo: END_TRAIN = 2025-12-31 e TEST_HOLDOUT_MONTHS = 3 -> cutoff = 2025-09-30; um lancamento de 30/09/2025 vai para o painel_train e um de 01/10/2025 vai para o painel_test.
+
+Motivos da troca do split aleatorio estratificado (TEST_TO_TRAIN_RATIO, removido) pelo split temporal:
+
+- medir deriva: o painel_test reproduz a situacao real de uso (modelo ajustado no passado, pontuando meses seguintes), permitindo comparar a taxa de alertas e o threshold fora da amostra com os do treino;
+- janelas temporais: o split aleatorio espalhava linhas vizinhas de uma mesma serie entre treino e teste, quebrando as janelas deslizantes do TCN autoencoder; com o corte por data cada painel contem series continuas.
+
+Regras: painel_train ou painel_test vazio gera `ValueError` explicativo (revisar START_TRAIN/END_TRAIN/TEST_HOLDOUT_MONTHS); data_lancto nula tambem gera `ValueError`. A regua (`ruler.json`) e calculada so no painel_train (meses mais antigos); `dict_iqr.json` continua no periodo de treino inteiro. A estratificacao por no_conta_1d deixou de existir; as contagens por no_conta_1d sao apenas logadas.
+
 ## 7. Parâmetros relevantes
 
 - START_TRAIN, END_TRAIN, START_SCORE, END_SCORE.
 - IQR_MULTIPLIER.
 - DOC_AUTO.
-- TEST_TO_TRAIN_RATIO.
+- TEST_HOLDOUT_MONTHS (default 3): tamanho, em meses, do painel_test ao final do periodo de treino.
 
 ## 7.1 Padrão de serializacao e compressão
 
@@ -320,4 +337,4 @@ Conclusão pratica:
 
 | Arquivo de teste | Cobertura principal |
 | --- | --- |
-| tests/test_features.py (26 testes) | Normalização, codificacao ciclica, winsorizacao, lookups, serializacao de artefatos, modo score-only e testes de equivalencia contra as implementacoes anteriores (rolling por grupo, alinhamento vs merge, split estratificado e dict_iqr com valores identicos) |
+| tests/test_features.py (33 testes) | Normalização, codificacao ciclica, winsorizacao, lookups, serializacao de artefatos, modo score-only, split temporal (cutoff, fronteira inclusiva no treino/exclusiva no teste, painel vazio -> ValueError, regua so no painel_train e dict_iqr no periodo inteiro) e testes de equivalencia contra as implementacoes anteriores (rolling por grupo, alinhamento vs merge e dict_iqr com valores identicos) |

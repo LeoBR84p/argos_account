@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+import io
 import json
 import math
 import sys
 import tempfile
 import unittest
+from contextlib import redirect_stdout
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import mock_open, patch
@@ -355,3 +357,87 @@ class TestProbabilityMain(unittest.TestCase):
             self.assertEqual(float(df.loc[df["modelo"] == "m1", "wi_score_pct"].iloc[0]), 0.0)
             # m2 sem alertas: peso indefinido (vazio no CSV).
             self.assertTrue(math.isnan(float(df.loc[df["modelo"] == "m2", "wi_score_pct"].iloc[0])))
+
+
+class TestProbabilityEnsembleEligibility(unittest.TestCase):
+    def _run_main(self, artifacts_dir: Path, out_dir: Path, *, min_voters: int, ensembler_min: int) -> tuple[list[str], str]:
+        score_df = pd.DataFrame(
+            {
+                "id": ["1", "2", "3"],
+                "emp": ["E1", "E1", "E2"],
+                "no_doc": ["D1", "D1", "D2"],
+                "data_lancto": pd.to_datetime(["2026-01-01", "2026-01-02", "2026-01-03"]),
+            }
+        )
+        no_doc_total_counts = pd.Series({"D1": 2, "D2": 1}, dtype="int64")
+        models = [
+            SimpleNamespace(model_name="m1", source_file="_a.py"),
+            SimpleNamespace(model_name="m2", source_file="_b.py"),
+            SimpleNamespace(model_name="gmm", source_file="_gmm.py"),
+        ]
+        read: list[str] = []
+
+        def find_output(name: str) -> Path:
+            read.append(name)
+            return Path(f"{name}.csv")
+
+        def load_rows(path: Path):
+            if path.name == "m1.csv":
+                return 3, pd.Series({"D1": 2, "D2": 1}, dtype="int64"), pd.Series(["1", "2", "3"], dtype="string")
+            return 2, pd.Series({"D1": 2}, dtype="int64"), pd.Series(["1", "2"], dtype="string")
+
+        buf = io.StringIO()
+        with (
+            patch("outcome_reader.MODEL_ARTIFACTS_DIR", artifacts_dir),
+            patch("probability.OUTPUT_DIR", out_dir),
+            patch("probability.ENSEMBLE_MODELS", models),
+            patch("probability.project_config.ENSEMBLER_MIN_MODELS", ensembler_min),
+            patch("probability._load_score_baseline", return_value=(3, no_doc_total_counts, score_df)),
+            patch("probability._load_config_contamination", return_value={"m1": 0.01, "m2": 0.01, "gmm": 0.01}),
+            patch("probability._check_config_json_sync"),
+            patch("probability._find_latest_model_output", side_effect=find_output),
+            patch("probability._load_output_rows_and_no_doc_counts", side_effect=load_rows),
+            patch("probability._print_table"),
+            patch(
+                "probability.argparse.ArgumentParser.parse_args",
+                return_value=SimpleNamespace(only_prints=False, phi=0.25, min_voters=min_voters),
+            ),
+            redirect_stdout(buf),
+        ):
+            probability.main()
+        return read, buf.getvalue()
+
+    def test_ineligible_model_excluded_from_statistics(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            (tmp / "gmm_meta.json").write_text(json.dumps({"ensemble_eligible": False, "ensemble_note": "k=1"}), encoding="utf-8")
+            read, out = self._run_main(tmp, tmp, min_voters=2, ensembler_min=2)
+            df = pd.read_csv(tmp / "probabilidades.csv", sep=";")
+            notes = (tmp / "probabilidades_notas.txt").read_text(encoding="utf-8")
+        self.assertEqual(read, ["m1", "m2"])
+        self.assertEqual(df["modelo"].tolist(), ["m1", "m2"])
+        self.assertIn("AVISO: modelo 'gmm' excluido da votacao", out)
+        self.assertNotIn("usando k efetivo", out)
+        self.assertIn("Modelos excluidos da votacao e das estatisticas (ensemble_eligible=false no meta): gmm", notes)
+        self.assertIn("min_voters = 2", notes)
+
+    def test_min_voters_and_ensembler_k_reduced_to_eligible_count(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            (tmp / "gmm_meta.json").write_text(json.dumps({"ensemble_eligible": False}), encoding="utf-8")
+            _read, out = self._run_main(tmp, tmp, min_voters=5, ensembler_min=14)
+            notes = (tmp / "probabilidades_notas.txt").read_text(encoding="utf-8")
+        self.assertIn("menos que --min-voters=5; usando k efetivo = min(5, 2) = 2", out)
+        self.assertIn("menos que ENSEMBLER_MIN_MODELS=14; usando k efetivo = min(14, 2) = 2", out)
+        self.assertIn("min_voters = 2", notes)
+        self.assertIn("k do ensemble efetivo = min(ENSEMBLER_MIN_MODELS, elegiveis) = 2", notes)
+
+    def test_models_without_meta_stay_eligible(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            read, out = self._run_main(tmp, tmp, min_voters=2, ensembler_min=3)
+            df = pd.read_csv(tmp / "probabilidades.csv", sep=";")
+        self.assertEqual(read, ["m1", "m2", "gmm"])
+        self.assertEqual(len(df), 3)
+        self.assertNotIn("excluido da votacao", out)
+        self.assertNotIn("usando k efetivo", out)

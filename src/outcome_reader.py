@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 from dataclasses import dataclass
+import json
 import os
 from pathlib import Path
 from typing import Any, Iterable
@@ -19,6 +20,7 @@ if _RUNTIME_ROOT:
 else:
     ROOT_DIR = Path(__file__).resolve().parents[1]
 OUTPUT_DIR = ROOT_DIR / "output"
+MODEL_ARTIFACTS_DIR = ROOT_DIR / "model_artifacts"
 SCORE_PATH = ROOT_DIR / "input" / "processed" / "painel_score.parquet"
 MIN_MODELS_FOR_ANALYZE_IA = ENSEMBLER_MIN_MODELS
 
@@ -50,10 +52,12 @@ ENSEMBLE_MODELS: list[ModelSpec] = [
 
 def main() -> None:
     args = _parse_args()
-    min_models = max(1, int(args.k))
     phi = _clamp01(float(args.phi))
 
     models = _sorted_models_by_source_file(ENSEMBLE_MODELS)
+    # Modelos com ensemble_eligible=false no meta (ex.: GMM com k=1 por BIC) saem da votacao.
+    models, _excluded = _filter_ensemble_eligible(models)
+    min_models = _resolve_min_models(int(args.k), len(models), label="--k")
     total_score_rows, no_doc_total_counts, score_df = _load_score_baseline()
     total_unique_no_doc = int(len(no_doc_total_counts))
 
@@ -307,6 +311,67 @@ def _export_analyze_ia_csv(
 
 def _sorted_models_by_source_file(models: Iterable[ModelSpec]) -> list[ModelSpec]:
     return sorted(models, key=lambda m: m.source_file)
+
+
+def _load_ensemble_ineligible_models(
+    models: Iterable[ModelSpec],
+    artifacts_dir: Path | None = None,
+) -> dict[str, str]:
+    """{model_name: ensemble_note} dos modelos cujo model_artifacts/<m>_meta.json tem ensemble_eligible == false.
+
+    Meta ausente, ilegivel ou sem a chave -> modelo elegivel (comportamento anterior).
+    Funcao compartilhada com probability.py.
+    """
+    base_dir = MODEL_ARTIFACTS_DIR if artifacts_dir is None else Path(artifacts_dir)
+    ineligible: dict[str, str] = {}
+    for spec in models:
+        meta_path = base_dir / f"{spec.model_name}_meta.json"
+        if not meta_path.exists():
+            continue
+        try:
+            with open(meta_path, "r", encoding="utf-8-sig") as fp:
+                meta = json.load(fp)
+        except (OSError, ValueError) as exc:
+            print(f"AVISO: meta ilegivel {meta_path} ({exc}); modelo '{spec.model_name}' mantido na votacao.")
+            continue
+        if isinstance(meta, dict) and meta.get("ensemble_eligible") is False:
+            ineligible[spec.model_name] = str(meta.get("ensemble_note") or "")
+    return ineligible
+
+
+def _filter_ensemble_eligible(
+    models: Iterable[ModelSpec],
+    artifacts_dir: Path | None = None,
+) -> tuple[list[ModelSpec], list[str]]:
+    """Remove da votacao/estatisticas os modelos com ensemble_eligible == false, com aviso impresso.
+
+    Retorna (modelos elegiveis na ordem original, nomes excluidos). Funcao compartilhada com probability.py.
+    """
+    model_list = list(models)
+    base_dir = MODEL_ARTIFACTS_DIR if artifacts_dir is None else Path(artifacts_dir)
+    ineligible = _load_ensemble_ineligible_models(model_list, base_dir)
+    for name, note in ineligible.items():
+        detail = f" {note}" if note else ""
+        print(
+            f"AVISO: modelo '{name}' excluido da votacao/estatisticas do ensemble "
+            f"(ensemble_eligible=false em {base_dir / f'{name}_meta.json'}).{detail}"
+        )
+    eligible = [spec for spec in model_list if spec.model_name not in ineligible]
+    return eligible, list(ineligible)
+
+
+def _resolve_min_models(requested: int, n_eligible: int, *, label: str) -> int:
+    """k efetivo = min(k, n_elegiveis) (minimo 1), com aviso explicito quando ha menos elegiveis que k."""
+    requested = max(1, int(requested))
+    n_eligible = max(0, int(n_eligible))
+    if n_eligible >= requested:
+        return requested
+    effective = max(1, min(requested, n_eligible))
+    print(
+        f"AVISO: apenas {n_eligible} modelo(s) elegivel(is) para a votacao, menos que {label}={requested}; "
+        f"usando k efetivo = min({requested}, {n_eligible}) = {effective}."
+    )
+    return effective
 
 
 def _parse_args() -> argparse.Namespace:

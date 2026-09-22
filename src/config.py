@@ -46,8 +46,14 @@ DOC_AUTO = [ "00" , "12" , "15" , "16" , "17" , "19" , "1A" , "1C" , "1E" , "1F"
          "TR" , "TS" , "TU" , "TV" , "TW" , "TX" , "TY" , "TZ" , "UA" , "UB" , "UE" , 
          "VC" , "WA" , "WE" , "WI" , "WL" , "WN" , "ZA" , "ZP" , "ZR" , "ZS" , "ZV"]
 
-# proporção do conjunto de teste em relação ao treino (para validação local)
-TEST_TO_TRAIN_RATIO = 0.2
+# Validacao temporal: painel_test = ultimos TEST_HOLDOUT_MONTHS meses do periodo de treino
+# (END_TRAIN - N meses, END_TRAIN]; painel_train = restante. O painel_test mede deriva temporal.
+TEST_HOLDOUT_MONTHS = 3
+
+# Diagnosticos fora da amostra: os modelos que concatenam painel_train + painel_test no ajuste final
+# ajustam tambem um modelo auxiliar SO no painel_train para medir, no painel_test, a taxa de alertas e
+# a estabilidade do threshold. Custo: um ajuste extra por modelo. False = diagnosticos nao calculados.
+HOLDOUT_DIAGNOSTICS = True
 
 # shared tokens and numeric guards
 OOV_TOKEN = "OOV"
@@ -171,7 +177,10 @@ MCD_THRESHOLD_STABILITY_ALERT = 0.10
 # e violacao da premissa gaussiana multivariada para embeddings densos.
 
 # GMM (Gaussian Mixture Model)
-GMM_N_COMPONENTS = 1
+# n_components escolhido por BIC entre os candidatos. Se o escolhido for 1, o GMM equivale a uma
+# distancia de Mahalanobis classica (redundante com o MCD robusto) e sai da votacao do ensemble
+# (meta `ensemble_eligible = false`), continuando a gerar seus outputs.
+GMM_N_COMPONENTS_CANDIDATES = (1, 2, 3, 4, 5, 6)
 GMM_COVARIANCE_TYPE = "full"
 GMM_TOL = 1e-3
 GMM_REG_COVAR = 1e-6
@@ -293,7 +302,7 @@ class AutoencoderConfig:
     learning_rate: float = 1e-3
     weight_decay: float = 5e-4
     scheduler_factor: float = 0.3
-    scheduler_patience: int = 7
+    scheduler_patience: int = 3  # reduz LR ate 2x antes do early stopping (patience 10)
     early_stopping_patience: int = 10
     epochs: int = 100
 

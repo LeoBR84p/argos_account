@@ -17,6 +17,7 @@ import pandas as pd
 import pyarrow as pa
 import pyarrow.parquet as pq
 from pyod.models.gmm import GMM
+from sklearn.mixture import GaussianMixture
 from threadpoolctl import threadpool_limits
 from tqdm import tqdm
 
@@ -25,7 +26,7 @@ from config import (
 	GMM_CONTAMINATION,
 	GMM_COVARIANCE_TYPE,
 	GMM_MAX_ITER,
-	GMM_N_COMPONENTS,
+	GMM_N_COMPONENTS_CANDIDATES,
 	GMM_N_INIT,
 	GMM_RANDOM_STATE,
 	GMM_REG_COVAR,
@@ -33,7 +34,9 @@ from config import (
 	GMM_THRESHOLD_STABILITY_ALERT,
 	GMM_TOL,
 	GMM_TRAINING_ROWS_CAP,
+	HOLDOUT_DIAGNOSTICS,
 	N_JOBS,
+	TEST_HOLDOUT_MONTHS,
 )
 from helpers import get_drift_logger, get_general_logger, log_drift_event, log_execution_event
 from paths import (
@@ -99,6 +102,7 @@ LOAD_COLUMNS = sorted(
 	)
 )
 _BRL_TRANSLATION = str.maketrans({",": ".", ".": ","})
+HOLDOUT_METHOD = "modelo auxiliar ajustado so no painel_train; painel_test = ultimos TEST_HOLDOUT_MONTHS meses"
 
 
 def main(score_only: bool = False) -> None:
@@ -137,6 +141,13 @@ def train_pipeline() -> None:
 		pbar.update(1)
 
 		step_start = datetime.now()
+		holdout_enabled = bool(HOLDOUT_DIAGNOSTICS)
+		X_train_only: np.ndarray | None = None
+		if holdout_enabled:
+			# Mesmo preparo/cap do modelo final, mas so com o painel_train (diagnostico fora da amostra).
+			train_only_fit_df = _downsample_training_frame(_prepare_reference_keys(train_df))
+			X_train_only, _ = _prepare_scalar_matrix(train_only_fit_df)
+			del train_only_fit_df
 		train_full = pd.concat([train_df, test_df], axis=0, ignore_index=True)
 		del train_df
 		train_full = _prepare_reference_keys(train_full)
@@ -145,18 +156,24 @@ def train_pipeline() -> None:
 		train_fit_df = _downsample_training_frame(train_full)
 		del train_full
 		training_meta["training_rows_fit"] = int(len(train_fit_df))
+		training_meta["training_rows_fit_train_only"] = None if X_train_only is None else int(X_train_only.shape[0])
 		_log_step(
 			3,
 			"preparar base de treino",
 			step_start,
-			f"treino_total={training_meta['training_rows_total']}; ajuste={len(train_fit_df)}",
+			(
+				f"treino_total={training_meta['training_rows_total']}; ajuste={len(train_fit_df)}; "
+				f"ajuste_auxiliar_train_only={training_meta['training_rows_fit_train_only']}"
+			),
 		)
 		pbar.update(1)
 
 		step_start = datetime.now()
 		X_train, feature_names = _prepare_scalar_matrix(train_fit_df)
 		del train_fit_df
-		model = _fit_gmm(X_train)
+		selection = _select_n_components_bic(X_train)
+		n_components_selected = int(selection["n_components_selected"])
+		model = _fit_gmm(X_train, n_components=n_components_selected)
 		threshold_train_model = float(getattr(model, "threshold_", 0.0))
 		_require_finite("threshold_train_model", threshold_train_model)
 		train_scores = np.asarray(getattr(model, "decision_scores_", np.asarray([], dtype=np.float64)), dtype=np.float64)
@@ -178,7 +195,7 @@ def train_pipeline() -> None:
 					{
 						"level": "WARNING",
 						"arquivo": Path(__file__).name,
-						"etapa": "4/7 - treinar gmm",
+						"etapa": "4/7 - selecionar k por BIC e treinar gmm",
 						"evento": "gmm_em_not_converged",
 						"converged": False,
 						"n_iter_em": n_iter_em,
@@ -188,11 +205,29 @@ def train_pipeline() -> None:
 					ensure_ascii=False,
 				)
 			)
+		ensemble_eligible = bool(n_components_selected > 1)
+		if not ensemble_eligible:
+			logger.warning(
+				json.dumps(
+					{
+						"level": "WARNING",
+						"arquivo": Path(__file__).name,
+						"etapa": "4/7 - selecionar k por BIC e treinar gmm",
+						"evento": "gmm_fora_da_votacao",
+						"n_components_selected": n_components_selected,
+						"mensagem": "BIC escolheu k=1 (Mahalanobis classica, redundante com o MCD); GMM sai da votacao do ensemble",
+					},
+					ensure_ascii=False,
+				)
+			)
 		_log_step(
 			4,
-			"treinar gmm",
+			"selecionar k por BIC e treinar gmm",
 			step_start,
 			(
+				f"n_components_selected={n_components_selected}; "
+				f"bic_by_k={json.dumps(selection['bic_by_k'])}; "
+				f"ensemble_eligible={ensemble_eligible}; "
 				f"threshold_train_model={threshold_train_model:.6f}; "
 				f"anomaly_rate_train={anomaly_rate_train:.6f}; "
 				f"n_components={weights.size}; "
@@ -204,22 +239,24 @@ def train_pipeline() -> None:
 		pbar.update(1)
 
 		step_start = datetime.now()
-		threshold_test_calibrated, n_test_calibrated, anomaly_rate_test = _calibrate_threshold_test(model, test_df)
+		if X_train_only is not None:
+			holdout = _compute_holdout_diagnostics(X_train_only, test_df, n_components_selected)
+			del X_train_only
+			holdout_result = (
+				f"threshold_train_only={holdout['threshold_train_only']}; "
+				f"threshold_test_calibrated={holdout['threshold_test_calibrated']}; "
+				f"n_test={holdout['n_test']}; "
+				f"anomaly_rate_test={holdout['anomaly_rate_test']}; "
+				f"contamination={float(GMM_CONTAMINATION)}; "
+				f"threshold_delta_rel={holdout['threshold_delta_rel']}; "
+				f"threshold_stability_warning={holdout['threshold_stability_warning']}"
+			)
+		else:
+			holdout = _disabled_holdout_diagnostics()
+			holdout_result = "diagnosticos desativados (HOLDOUT_DIAGNOSTICS=False)"
+			logger.info("GMM: diagnosticos desativados (HOLDOUT_DIAGNOSTICS=False); modelo auxiliar nao ajustado")
 		del test_df
-		threshold_delta_abs, threshold_delta_rel = _compute_threshold_delta(threshold_train_model, threshold_test_calibrated)
-		threshold_stability_warning = bool(threshold_delta_rel > float(GMM_THRESHOLD_STABILITY_ALERT))
-		_log_step(
-			5,
-			"calibrar threshold no painel_test",
-			step_start,
-			(
-				f"threshold_test_calibrated={threshold_test_calibrated:.6f}; "
-				f"n_test_calibrated={n_test_calibrated}; "
-				f"anomaly_rate_test={anomaly_rate_test:.6f}; "
-				f"threshold_delta_rel={threshold_delta_rel:.6f}; "
-				f"threshold_stability_warning={threshold_stability_warning}"
-			),
-		)
+		_log_step(5, "diagnosticos fora da amostra no painel_test", step_start, holdout_result)
 		pbar.update(1)
 
 		step_start = datetime.now()
@@ -241,11 +278,17 @@ def train_pipeline() -> None:
 			stats_anomalies=anomaly_stats,
 			extra={
 				"threshold_train_model": threshold_train_model,
-				"threshold_test_calibrated": threshold_test_calibrated,
 				"contamination": float(GMM_CONTAMINATION),
 				"anomaly_rate_train": anomaly_rate_train,
-				"anomaly_rate_test": anomaly_rate_test,
-				"n_test_calibrated": n_test_calibrated,
+				"n_components_selected": n_components_selected,
+				"ensemble_eligible": ensemble_eligible,
+				"holdout_diagnostics_enabled": bool(holdout["enabled"]),
+				"threshold_train_only": holdout["threshold_train_only"],
+				"threshold_test_calibrated": holdout["threshold_test_calibrated"],
+				"anomaly_rate_test": holdout["anomaly_rate_test"],
+				"n_test_calibrated": holdout["n_test"],
+				"threshold_delta_rel": holdout["threshold_delta_rel"],
+				"threshold_stability_warning": holdout["threshold_stability_warning"],
 				"score_rows": int(len(result_df)),
 				"anomaly_rows": int((result_df["atipico"] == 1).sum()),
 			},
@@ -279,13 +322,9 @@ def train_pipeline() -> None:
 			feature_names=feature_names,
 			training_meta=training_meta,
 			threshold_train_model=threshold_train_model,
-			threshold_test_calibrated=threshold_test_calibrated,
-			n_test_calibrated=n_test_calibrated,
 			anomaly_rate_train=anomaly_rate_train,
-			anomaly_rate_test=anomaly_rate_test,
-			threshold_delta_abs=threshold_delta_abs,
-			threshold_delta_rel=threshold_delta_rel,
-			threshold_stability_warning=threshold_stability_warning,
+			holdout=holdout,
+			selection=selection,
 			converged=converged,
 			n_iter_em=n_iter_em,
 			lower_bound=lower_bound,
@@ -622,9 +661,70 @@ def _prepare_scalar_matrix(df: pd.DataFrame, dtype: Any = np.float64) -> tuple[n
 	return matrix, list(SCALAR_FEATURES)
 
 
-def _fit_gmm(X_train: np.ndarray) -> GMM:
+def _gmm_candidates() -> list[int]:
+	candidates = sorted({int(k) for k in GMM_N_COMPONENTS_CANDIDATES})
+	if not candidates or candidates[0] < 1:
+		raise ValueError(f"GMM_N_COMPONENTS_CANDIDATES invalido: {GMM_N_COMPONENTS_CANDIDATES!r} (esperado inteiros >= 1)")
+	return candidates
+
+
+def _select_n_components_bic(X_train: np.ndarray) -> dict[str, Any]:
+	"""Escolhe n_components pelo menor BIC entre GMM_N_COMPONENTS_CANDIDATES (desempate: menor k).
+
+	Cada candidato e um sklearn GaussianMixture com os mesmos covariance_type/tol/reg_covar/
+	max_iter/n_init/random_state do GMM final, ajustado na mesma matriz. Candidatos com
+	k > n_amostras sao ignorados (bic/aic = None).
+	"""
+	candidates = _gmm_candidates()
+	n_samples = int(X_train.shape[0])
+	bic_by_k: dict[str, float | None] = {}
+	aic_by_k: dict[str, float | None] = {}
+	converged_by_k: dict[str, bool | None] = {}
+	best_k: int | None = None
+	best_bic = float("inf")
+	with threadpool_limits(limits=int(N_JOBS)):
+		for k in candidates:
+			key = str(k)
+			if k > n_samples:
+				bic_by_k[key] = None
+				aic_by_k[key] = None
+				converged_by_k[key] = None
+				continue
+			mixture = GaussianMixture(
+				n_components=k,
+				covariance_type=GMM_COVARIANCE_TYPE,
+				tol=float(GMM_TOL),
+				reg_covar=float(GMM_REG_COVAR),
+				max_iter=int(GMM_MAX_ITER),
+				n_init=int(GMM_N_INIT),
+				random_state=int(GMM_RANDOM_STATE),
+			)
+			mixture.fit(X_train)
+			bic_k = float(mixture.bic(X_train))
+			aic_k = float(mixture.aic(X_train))
+			bic_by_k[key] = _finite_or_none(bic_k)
+			aic_by_k[key] = _finite_or_none(aic_k)
+			converged_by_k[key] = bool(getattr(mixture, "converged_", False))
+			# candidatos em ordem crescente: "<" estrito preserva o menor k em caso de empate
+			if np.isfinite(bic_k) and bic_k < best_bic:
+				best_bic = bic_k
+				best_k = k
+	if best_k is None:
+		raise ValueError(
+			f"Nenhum candidato de GMM_N_COMPONENTS_CANDIDATES={candidates} gerou BIC finito com {n_samples} amostras"
+		)
+	return {
+		"n_components_selected": int(best_k),
+		"candidates": candidates,
+		"bic_by_k": bic_by_k,
+		"aic_by_k": aic_by_k,
+		"converged_by_k": converged_by_k,
+	}
+
+
+def _fit_gmm(X_train: np.ndarray, *, n_components: int) -> GMM:
 	model = GMM(
-		n_components=int(GMM_N_COMPONENTS),
+		n_components=int(n_components),
 		covariance_type=GMM_COVARIANCE_TYPE,
 		tol=float(GMM_TOL),
 		reg_covar=float(GMM_REG_COVAR),
@@ -664,26 +764,82 @@ def _predict_gmm(
 	return score_df
 
 
-def _calibrate_threshold_test(model: Any, test_df: pd.DataFrame) -> tuple[float, int, float]:
+def _calibrate_threshold_test(
+	model: Any,
+	test_df: pd.DataFrame,
+	threshold_reference: float | None = None,
+) -> tuple[float | None, int, float | None]:
+	"""Pontua o painel_test com `model` e devolve (quantil 1 - contamination, n finito, taxa).
+
+	A taxa e a fracao de graus > threshold_reference (threshold do modelo auxiliar ajustado so no
+	painel_train); sem threshold_reference, usa o proprio quantil. Sem graus finitos -> (None, 0, None).
+	"""
 	if len(test_df) == 0:
-		return 0.0, 0, 0.0
+		return None, 0, None
 
 	X_test, _ = _prepare_scalar_matrix(test_df)
 	scores = _decision_scores_batched(model, X_test, int(GMM_SCORE_BATCH_SIZE), progress=False)
 	scores = scores[np.isfinite(scores)]
 	n_test_calibrated = int(scores.size)
 	if n_test_calibrated == 0:
-		return 0.0, 0, 0.0
+		return None, 0, None
 
 	quantile = min(max(1.0 - float(GMM_CONTAMINATION), 0.0), 1.0)
 	threshold_test = float(np.quantile(scores, q=quantile))
-	anomaly_rate_test = float((scores > threshold_test).mean())
+	reference = threshold_test if threshold_reference is None else float(threshold_reference)
+	anomaly_rate_test = float((scores > reference).mean())
 	return threshold_test, n_test_calibrated, anomaly_rate_test
 
 
-def _compute_threshold_delta(threshold_train_model: float, threshold_test_calibrated: float) -> tuple[float, float]:
-	threshold_delta_abs = abs(float(threshold_train_model) - float(threshold_test_calibrated))
-	denominator = abs(float(threshold_train_model))
+def _disabled_holdout_diagnostics() -> dict[str, Any]:
+	return {
+		"enabled": False,
+		"threshold_train_only": None,
+		"threshold_test_calibrated": None,
+		"anomaly_rate_test": None,
+		"n_test": None,
+		"threshold_delta_abs": None,
+		"threshold_delta_rel": None,
+		"threshold_stability_warning": None,
+	}
+
+
+def _compute_holdout_diagnostics(X_train_only: np.ndarray, test_df: pd.DataFrame, n_components: int) -> dict[str, Any]:
+	"""Diagnostico fora da amostra: modelo auxiliar (mesmo k e parametros) ajustado so no painel_train.
+
+	threshold_train_only = threshold do auxiliar; threshold_test_calibrated = quantil (1 - contamination)
+	dos graus do painel_test pelo auxiliar; anomaly_rate_test = fracao do painel_test com grau >
+	threshold_train_only (comparavel a contamination). O auxiliar e descartado (nao persistido).
+	"""
+	aux_model = _fit_gmm(X_train_only, n_components=int(n_components))
+	threshold_train_only = _require_finite("threshold_train_only", getattr(aux_model, "threshold_", float("nan")))
+	threshold_test_calibrated, n_test, anomaly_rate_test = _calibrate_threshold_test(
+		aux_model,
+		test_df,
+		threshold_reference=threshold_train_only,
+	)
+	del aux_model
+	delta_abs: float | None = None
+	delta_rel: float | None = None
+	warning: bool | None = None
+	if threshold_test_calibrated is not None:
+		delta_abs, delta_rel = _compute_threshold_delta(threshold_train_only, threshold_test_calibrated)
+		warning = bool(delta_rel > float(GMM_THRESHOLD_STABILITY_ALERT))
+	return {
+		"enabled": True,
+		"threshold_train_only": threshold_train_only,
+		"threshold_test_calibrated": _finite_or_none(threshold_test_calibrated),
+		"anomaly_rate_test": _finite_or_none(anomaly_rate_test),
+		"n_test": int(n_test),
+		"threshold_delta_abs": _finite_or_none(delta_abs),
+		"threshold_delta_rel": _finite_or_none(delta_rel),
+		"threshold_stability_warning": warning,
+	}
+
+
+def _compute_threshold_delta(threshold_reference: float, threshold_test_calibrated: float) -> tuple[float, float]:
+	threshold_delta_abs = abs(float(threshold_reference) - float(threshold_test_calibrated))
+	denominator = abs(float(threshold_reference))
 	threshold_delta_rel = threshold_delta_abs / denominator if denominator > 0.0 else 0.0
 	return threshold_delta_abs, threshold_delta_rel
 
@@ -797,13 +953,9 @@ def _persist_model(
 	feature_names: list[str],
 	training_meta: dict[str, Any],
 	threshold_train_model: float,
-	threshold_test_calibrated: float,
-	n_test_calibrated: int,
 	anomaly_rate_train: float,
-	anomaly_rate_test: float,
-	threshold_delta_abs: float,
-	threshold_delta_rel: float,
-	threshold_stability_warning: bool,
+	holdout: dict[str, Any],
+	selection: dict[str, Any],
 	converged: bool,
 	n_iter_em: int,
 	lower_bound: float,
@@ -822,11 +974,19 @@ def _persist_model(
 	training_rows_fit = int(training_meta["training_rows_fit"])
 	threshold_degree = _require_finite("threshold_degree", model.threshold_)
 	threshold_train_model = _require_finite("threshold_train_model", threshold_train_model)
-	threshold_test_calibrated = _require_finite("threshold_test_calibrated", threshold_test_calibrated)
-	threshold_delta_abs = _require_finite("threshold_delta_abs", threshold_delta_abs)
-	threshold_delta_rel = _require_finite("threshold_delta_rel", threshold_delta_rel)
 	anomaly_rate_train = _require_finite("anomaly_rate_train", anomaly_rate_train)
-	anomaly_rate_test = _require_finite("anomaly_rate_test", anomaly_rate_test)
+	holdout_enabled = bool(holdout.get("enabled", False))
+	threshold_train_only = _finite_or_none(holdout.get("threshold_train_only"))
+	threshold_test_calibrated = _finite_or_none(holdout.get("threshold_test_calibrated"))
+	anomaly_rate_test = _finite_or_none(holdout.get("anomaly_rate_test"))
+	threshold_delta_abs = _finite_or_none(holdout.get("threshold_delta_abs"))
+	threshold_delta_rel = _finite_or_none(holdout.get("threshold_delta_rel"))
+	stability_raw = holdout.get("threshold_stability_warning")
+	threshold_stability_warning = None if stability_raw is None else bool(stability_raw)
+	n_test_raw = holdout.get("n_test")
+	n_test = None if n_test_raw is None else int(n_test_raw)
+	n_components_selected = int(selection["n_components_selected"])
+	ensemble_eligible = bool(n_components_selected > 1)
 
 	payload = {
 		"model": model,
@@ -862,6 +1022,29 @@ def _persist_model(
 			f"GMM com {n_components_fitted} componentes modela multimodalidade via mistura de gaussianas; "
 			"complementar ao MCD, que modela uma unica estrutura unimodal robusta."
 		)
+	if ensemble_eligible:
+		ensemble_note = (
+			f"BIC escolheu k={n_components_selected} > 1: mistura multimodal, complementar ao MCD; "
+			"o GMM participa da votacao do ensemble (outcome_reader/probability)."
+		)
+	else:
+		ensemble_note = (
+			"BIC escolheu k=1: o GMM equivale a distancia de Mahalanobis classica (versao nao robusta do MCD) "
+			"e fica fora da votacao do ensemble (outcome_reader/probability o excluem); os outputs continuam gerados."
+		)
+	holdout_block = {
+		"enabled": holdout_enabled,
+		"method": HOLDOUT_METHOD,
+		"holdout_months": int(TEST_HOLDOUT_MONTHS),
+		"threshold_train_only": threshold_train_only,
+		"threshold_test_calibrated": threshold_test_calibrated,
+		"anomaly_rate_test": anomaly_rate_test,
+		"contamination": float(GMM_CONTAMINATION),
+		"threshold_delta_abs": threshold_delta_abs,
+		"threshold_delta_rel": threshold_delta_rel,
+		"threshold_stability_warning": threshold_stability_warning,
+		"n_test": n_test,
+	}
 
 	meta = {
 		"model_type": "GMM",
@@ -880,7 +1063,8 @@ def _persist_model(
 			"parquet": str(OUTPUT_PARQUET_PATH),
 		},
 		"parameters": {
-			"n_components": int(GMM_N_COMPONENTS),
+			"n_components": n_components_selected,
+			"n_components_candidates": [int(k) for k in selection.get("candidates", [])],
 			"covariance_type": GMM_COVARIANCE_TYPE,
 			"tol": float(GMM_TOL),
 			"reg_covar": float(GMM_REG_COVAR),
@@ -894,6 +1078,13 @@ def _persist_model(
 			"matrix_dtype": "float64",
 		},
 		"feature_names": feature_names,
+		"n_components_selected": n_components_selected,
+		"n_components_selection": "menor BIC entre GMM_N_COMPONENTS_CANDIDATES (desempate: menor k); sklearn GaussianMixture com os mesmos parametros na matriz de ajuste",
+		"bic_by_k": selection["bic_by_k"],
+		"aic_by_k": selection["aic_by_k"],
+		"converged_by_k": selection.get("converged_by_k", {}),
+		"ensemble_eligible": ensemble_eligible,
+		"ensemble_note": ensemble_note,
 		"n_components_fitted": n_components_fitted,
 		"weights_fitted": weights_fitted,
 		"converged": bool(converged),
@@ -911,24 +1102,26 @@ def _persist_model(
 		},
 		"threshold_degree": threshold_degree,
 		"threshold_train_model": threshold_train_model,
+		"holdout_diagnostics": holdout_block,
+		"threshold_train_only": threshold_train_only,
 		"threshold_test_calibrated": threshold_test_calibrated,
-		"n_test_calibrated": int(n_test_calibrated),
+		"n_test_calibrated": n_test,
 		"anomaly_rate_train": anomaly_rate_train,
 		"anomaly_rate_test": anomaly_rate_test,
 		"threshold_delta_abs": threshold_delta_abs,
 		"threshold_delta_rel": threshold_delta_rel,
-		"threshold_stability_warning": bool(threshold_stability_warning),
+		"threshold_stability_warning": threshold_stability_warning,
 		"training_rows": training_rows_total,
 		"training_rows_fit": training_rows_fit,
+		"training_rows_fit_train_only": training_meta.get("training_rows_fit_train_only"),
 		"score_rows": int(score_rows),
 		"anomaly_rows": int(anomaly_rows),
 		"drift_stats_all": drift_stats_all,
 		"drift_stats_anomalies": drift_stats_anomalies,
 		"anomaly_degree_definition": "atipico_degree = -log p(x | GMM) (log-verossimilhanca negada); MAIOR = MAIS ANOMALO",
-		"signal_note": "atipico=1 quando decision_function > threshold_train_model; -log p(x) pode ser negativo quando p(x) > 1, portanto o sinal do threshold nao e garantido (threshold_delta_rel usa abs(threshold_train_model))",
+		"signal_note": "atipico=1 quando decision_function > threshold_train_model; -log p(x) pode ser negativo quando p(x) > 1, portanto o sinal do threshold nao e garantido (threshold_delta_rel usa abs(threshold_train_only))",
 		"complementarity_note": complementarity_note,
 		"gaussian_assumption_note": "GMM assume mistura de gaussianas. Scores seguem validos para ranking mesmo em dados assimetricos, mas BIC/AIC assumem gaussianidade para selecao de k.",
-		"n_components_note": "GMM_N_COMPONENTS=1 e o padrao conservador no primeiro deploy. Ajustar para k=2 ou k=3 somente apos analise de BIC/AIC nos dados do BNDES.",
 		"embedding_dicts_required": [],
 	}
 	with open(MODEL_META_PATH, "w", encoding="utf-8") as fp:

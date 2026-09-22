@@ -36,9 +36,11 @@ from outcome_reader import (
     ENSEMBLE_MODELS,
     OUTPUT_DIR,
     _compute_model_wi_scores,
+    _filter_ensemble_eligible,
     _find_latest_model_output,
     _load_output_rows_and_no_doc_counts,
     _load_score_baseline,
+    _resolve_min_models,
     _sorted_models_by_source_file,
 )
 
@@ -109,6 +111,12 @@ def main() -> None:
     _check_config_json_sync(logger)
 
     models = _sorted_models_by_source_file(ENSEMBLE_MODELS)
+    # Modelos com ensemble_eligible=false no meta (ex.: GMM com k=1 por BIC) saem da votacao e das estatisticas.
+    models, excluded_models = _filter_ensemble_eligible(models)
+    if excluded_models:
+        logger.warning("Modelos fora da votacao (ensemble_eligible=false): %s", ", ".join(excluded_models))
+    min_voters = _resolve_min_models(int(args.min_voters), len(models), label="--min-voters")
+    ensembler_k = _resolve_min_models(int(project_config.ENSEMBLER_MIN_MODELS), len(models), label="ENSEMBLER_MIN_MODELS")
     coverage_by_model = pd.Series(0, index=no_doc_total_counts.index, dtype="int16")
     fully_atypical_by_model: dict[str, pd.Series] = {}
     raw: list[dict[str, Any]] = []
@@ -191,7 +199,6 @@ def main() -> None:
     k_9999 = _compute_k_for_confidence(wi_list, 0.0001)
 
     phi = _clamp01(float(args.phi))
-    min_voters = max(1, int(args.min_voters))
     # P_err_medio inclui todos os modelos com peso definido (inclusive peso 0).
     defined_p_err = [d["peso_k"] for d in raw if d["peso_k"] is not None]
     has_defined_weight = len(defined_p_err) > 0
@@ -242,6 +249,9 @@ def main() -> None:
         f"pct_k2: {pct_k2 * 100:.4f}%"
     )
     print(f"Modelos listados: {len(raw):,}/{len(models):,}")
+    if excluded_models:
+        print(f"Modelos excluidos da votacao (ensemble_eligible=false): {', '.join(excluded_models)}")
+    print(f"k do ensemble (ENSEMBLER_MIN_MODELS) efetivo: {ensembler_k} de {len(models)} modelo(s) elegivel(is)")
     if missing_outputs:
         logger.warning("Saidas ausentes (usados zeros): %s", ", ".join(sorted(missing_outputs)))
     print("* Contamination nao configurado: valor assumido = % de atipicos do modelo")
@@ -279,6 +289,9 @@ def main() -> None:
             min_voters=min_voters,
             k_blind_99=k_blind_99,
             k_blind_9999=k_blind_9999,
+            excluded_models=excluded_models,
+            n_eligible=len(models),
+            ensembler_k=ensembler_k,
         )
         out_path, notes_path = _save_csv(raw, notes)
         print()
@@ -342,6 +355,9 @@ def _build_notes(
     min_voters: int,
     k_blind_99: int,
     k_blind_9999: int,
+    excluded_models: list[str] | None = None,
+    n_eligible: int | None = None,
+    ensembler_k: int | None = None,
 ) -> list[str]:
     notes = [
         f"C_real (media contaminacoes) = {c_real * 100:.4f}% | pct_k2 = {pct_k2 * 100:.4f}%",
@@ -356,6 +372,10 @@ def _build_notes(
         notes.append(f"k cego para confianca 99.99% = {k_blind_9999} modelo(s)")
     else:
         notes.append("k cego nao aplicavel: nenhum modelo com Peso em K definido para calibragem dinamica")
+    if excluded_models:
+        notes.append(f"Modelos excluidos da votacao e das estatisticas (ensemble_eligible=false no meta): {', '.join(excluded_models)}")
+    if n_eligible is not None and ensembler_k is not None:
+        notes.append(f"Modelos elegiveis = {n_eligible} | k do ensemble efetivo = min(ENSEMBLER_MIN_MODELS, elegiveis) = {ensembler_k}")
     notes.append("contamination_from_config=False: contamination nao configurado; valor assumido = % atipicos do modelo (coluna contamination fica vazia)")
     notes.append("Wi_Score = fracao dos docs totalmente atipicos do modelo confirmados por >= 1 outro modelo; Peso em K = 1 - Wi; vazio = indefinido")
     notes.append(K_MODEL_WARNING)

@@ -55,18 +55,25 @@ Este grupo controla o recorte temporal do pipeline (treino e score), a marcacao 
 **Referência (ABNT):**
 > Lista de códigos determinada por regra de negocio e taxonomia interna de tipo de documento.
 
-#### TEST_TO_TRAIN_RATIO = 0.2
+#### TEST_HOLDOUT_MONTHS = 3
 
-**Intuição:** fracao de holdout local dentro do período de treino para produzir painel_test estratificado por primeiro digito da conta.
-**Efeito de aumentar:** aumenta tamanho do teste local e reduz massa de treino.
-**Efeito de diminuir:** aumenta massa de treino e reduz capacidade de validação local.
-**Premissa subjacente:** 20% e suficiente para validação operacional sem comprometer o ajuste dos detectores.
+**Intuição:** o painel_test são os últimos N meses do período de treino, `(END_TRAIN - N meses, END_TRAIN]`; o painel_train é o restante. Validação temporal: mede deriva entre o passado e o período mais recente.
+**Efeito de aumentar:** teste maior e mais recente; treino com menos meses.
+**Efeito de diminuir:** mais meses no treino; diagnóstico de deriva com menos dados.
+**Premissa subjacente:** 3 meses dão volume suficiente para calibrar thresholds e medir estabilidade. O ajuste final dos modelos continua usando treino + teste.
 **Referência (ABNT):**
-> SCIKIT-LEARN DEVELOPERS. train_test_split. scikit-learn API Reference, 2025. Disponivel em: <https://scikit-learn.org/stable/modules/generated/sklearn.model_selection.train_test_split.html>. Acesso em: 15 mar. 2026.
+> HYNDMAN, R. J.; ATHANASOPOULOS, G. Forecasting: principles and practice. 3. ed. Melbourne: OTexts, 2021. Seção 5.8 (avaliação temporal). Disponível em: <https://otexts.com/fpp3/>.
+
+#### HOLDOUT_DIAGNOSTICS = True
+
+**Intuição:** os modelos que ajustam em treino + teste também ajustam um modelo auxiliar só no painel_train para medir, fora da amostra, a taxa de alertas e a estabilidade do threshold no painel_test.
+**Efeito de desligar:** economiza um ajuste por modelo; os diagnósticos ficam `null` no meta.
+**Premissa subjacente:** o modelo auxiliar é descartado e não altera o score.
 
 ### Como modificar com segurança
 
 - START_TRAIN e END_TRAIN: exigem reexecucao de src/features.py para regenerar painel_train/painel_test, regua (ruler.json) e dict_iqr.json; depois, reexecutar todos os modelos e a camada de consolidacao/análise.
 - START_SCORE e END_SCORE: exigem reexecucao de src/features.py para regenerar painel_score e, em seguida, reexecucao de todos os modelos e da camada de consolidacao/análise; tambem alteram o nome do arquivo final em output/analise_[YYYYMM]-[YYYYMM].
 - DOC_AUTO: exige reexecucao de src/features.py para recalcular tipo_doc_hot em treino/teste/score; como a feature e consumida por multiplos modelos, requer reexecucao completa dos detectores e da camada de consolidacao/análise.
-- TEST_TO_TRAIN_RATIO: altera apenas o split local de treino/teste em features; requer reexecucao de src/features.py e retreino/recalibracao dos modelos para manter comparabilidade.
+- TEST_HOLDOUT_MONTHS: altera o split temporal de treino/teste em features; requer reexecucao de src/features.py e retreino/recalibracao dos modelos para manter comparabilidade.
+- HOLDOUT_DIAGNOSTICS: afeta apenas os diagnosticos fora da amostra dos modelos; nao exige reexecucao de features.

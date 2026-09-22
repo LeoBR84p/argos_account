@@ -1,9 +1,12 @@
 from __future__ import annotations
 
+import io
+import json
 import os
 import sys
 import tempfile
 import unittest
+from contextlib import redirect_stdout
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -371,3 +374,94 @@ class TestMainOutcomeReader(unittest.TestCase):
             ordr.main()
 
         export_mock.assert_called_once()
+
+
+class TestEnsembleEligibility(unittest.TestCase):
+    def _write_meta(self, artifacts_dir: Path, name: str, payload) -> None:
+        text = payload if isinstance(payload, str) else json.dumps(payload)
+        (artifacts_dir / f"{name}_meta.json").write_text(text, encoding="utf-8")
+
+    def test_filter_excludes_only_explicit_false_and_prints_warning(self):
+        models = [ordr.ModelSpec("gmm", "_gmm.py"), ordr.ModelSpec("mcd", "_mcd.py"), ordr.ModelSpec("iqr", "_iqr.py"), ordr.ModelSpec("knn", "_knn.py")]
+        with tempfile.TemporaryDirectory() as tmpdir:
+            art = Path(tmpdir)
+            self._write_meta(art, "gmm", {"ensemble_eligible": False, "ensemble_note": "BIC escolheu k=1"})
+            self._write_meta(art, "mcd", {"ensemble_eligible": True})
+            self._write_meta(art, "knn", "{nao e json")
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                eligible, excluded = ordr._filter_ensemble_eligible(models, art)
+        self.assertEqual([m.model_name for m in eligible], ["mcd", "iqr", "knn"])
+        self.assertEqual(excluded, ["gmm"])
+        out = buf.getvalue()
+        self.assertIn("AVISO: modelo 'gmm' excluido da votacao", out)
+        self.assertIn("BIC escolheu k=1", out)
+        self.assertIn("meta ilegivel", out)
+
+    def test_resolve_min_models_keeps_k_when_enough_models(self):
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            self.assertEqual(ordr._resolve_min_models(3, 14, label="--k"), 3)
+        self.assertEqual(buf.getvalue(), "")
+
+    def test_resolve_min_models_uses_min_and_warns(self):
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            self.assertEqual(ordr._resolve_min_models(14, 13, label="--k"), 13)
+            self.assertEqual(ordr._resolve_min_models(14, 0, label="--k"), 1)
+        out = buf.getvalue()
+        self.assertIn("AVISO: apenas 13 modelo(s) elegivel(is)", out)
+        self.assertIn("min(14, 13) = 13", out)
+
+    def _run_main(self, k: int, artifacts_dir: Path) -> tuple[list[str], MagicMock, str]:
+        total_rows, no_doc_total_counts, score_df = TestMainOutcomeReader()._base_inputs()
+        models = [ordr.ModelSpec("m1", "_a.py"), ordr.ModelSpec("m2", "_b.py"), ordr.ModelSpec("gmm", "_gmm.py")]
+        read_paths: list[str] = []
+
+        def find_output(name: str) -> Path:
+            read_paths.append(name)
+            return Path(f"{name}.csv")
+
+        def load_rows(_path: Path):
+            return 3, pd.Series({"D1": 2, "D2": 1}, dtype="int64"), pd.Series(["1", "2", "3"], dtype="string")
+
+        buf = io.StringIO()
+        with (
+            patch("outcome_reader.MODEL_ARTIFACTS_DIR", artifacts_dir),
+            patch("outcome_reader.ENSEMBLE_MODELS", models),
+            patch("outcome_reader._parse_args", return_value=SimpleNamespace(k=k, only_prints=False, phi=0.25)),
+            patch("outcome_reader._load_score_baseline", return_value=(total_rows, no_doc_total_counts, score_df)),
+            patch("outcome_reader._find_latest_model_output", side_effect=find_output),
+            patch("outcome_reader._load_output_rows_and_no_doc_counts", side_effect=load_rows),
+            patch("outcome_reader._export_analyze_ia_csv", return_value=(Path("fake.csv"), 2)) as export_mock,
+            redirect_stdout(buf),
+        ):
+            ordr.main()
+        return read_paths, export_mock, buf.getvalue()
+
+    def test_main_excludes_ineligible_model_from_votes(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            art = Path(tmpdir)
+            self._write_meta(art, "gmm", {"ensemble_eligible": False})
+            read_paths, export_mock, out = self._run_main(2, art)
+        self.assertEqual(read_paths, ["m1", "m2"])
+        self.assertEqual(export_mock.call_args.kwargs["min_models"], 2)
+        coverage = export_mock.call_args.args[1]
+        self.assertEqual(int(coverage.max()), 2)
+        self.assertIn("excluido da votacao", out)
+        self.assertNotIn("usando k efetivo", out)
+
+    def test_main_reduces_k_when_fewer_eligible_models(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            art = Path(tmpdir)
+            self._write_meta(art, "gmm", {"ensemble_eligible": False})
+            _read_paths, export_mock, out = self._run_main(3, art)
+        self.assertEqual(export_mock.call_args.kwargs["min_models"], 2)
+        self.assertIn("usando k efetivo = min(3, 2) = 2", out)
+
+    def test_main_keeps_model_without_meta(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            read_paths, export_mock, out = self._run_main(3, Path(tmpdir))
+        self.assertEqual(read_paths, ["m1", "m2", "gmm"])
+        self.assertEqual(export_mock.call_args.kwargs["min_models"], 3)
+        self.assertNotIn("AVISO", out)

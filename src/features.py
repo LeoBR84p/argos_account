@@ -14,10 +14,9 @@ from config import (
     END_SCORE,
     END_TRAIN,
     IQR_MULTIPLIER,
-    RANDOM_SEED,
     START_SCORE,
     START_TRAIN,
-    TEST_TO_TRAIN_RATIO,
+    TEST_HOLDOUT_MONTHS,
 )
 from helpers import get_general_logger, log_execution_event
 from paths import DICT_IQR_PATH, PANEL_SCORE_PATH, PANEL_TEST_PATH, PANEL_TRAIN_PATH, PROCESSED_DIR, RAW_LEDGER_PATH, RULER_PATH
@@ -439,41 +438,36 @@ def _add_winsorized_column(
     return df
 
 
-def _stratified_split_positions(no_conta_1d: pd.Series, ratio: float, random_state: int) -> tuple[np.ndarray, np.ndarray, list[tuple[str, int, int, int]]]:
-    """Posicoes (iloc) de treino e teste por estrato de no_conta_1d.
+def _temporal_holdout_cutoff(end_train: str | pd.Timestamp, holdout_months: int) -> pd.Timestamp:
+    """Data de corte do split temporal: END_TRAIN - holdout_months meses.
 
-    Reproduz exatamente grp.sample(frac=1.0, random_state) por estrato (a permutacao
-    depende apenas de n e da semente) e o corte das ultimas int(n*ratio) linhas,
-    sem materializar sub-DataFrames.
+    painel_train = data_lancto <= cutoff; painel_test = data_lancto > cutoff (ate END_TRAIN).
     """
-    indices = pd.Series(np.arange(len(no_conta_1d))).groupby(no_conta_1d.to_numpy(), sort=True).indices
-    train_parts: list[np.ndarray] = []
-    test_parts: list[np.ndarray] = []
-    summary: list[tuple[str, int, int, int]] = []
-    for key in sorted(indices):
-        pos = np.asarray(indices[key], dtype=np.intp)
-        order = pd.Series(pos).sample(frac=1.0, random_state=random_state).to_numpy()
-        grp_n = len(order)
-        grp_test_size = int(grp_n * ratio)
-        if grp_test_size <= 0 and grp_n > 1:
-            grp_test_size = 1
-        if grp_test_size >= grp_n and grp_n > 1:
-            grp_test_size = grp_n - 1
+    months = int(holdout_months)
+    if months < 1:
+        raise ValueError(f"TEST_HOLDOUT_MONTHS deve ser >= 1 (recebido: {holdout_months}).")
+    return pd.Timestamp(end_train) - pd.DateOffset(months=months)
 
-        if grp_test_size > 0:
-            grp_train = order[:-grp_test_size]
-            grp_test = order[-grp_test_size:]
-        else:
-            grp_train = order
-            grp_test = order[0:0]
-        train_parts.append(grp_train)
-        test_parts.append(grp_test)
-        summary.append((str(key), grp_n, len(grp_train), len(grp_test)))
 
-    empty = np.empty(0, dtype=np.intp)
-    train_pos = np.concatenate(train_parts) if train_parts else empty
-    test_pos = np.concatenate(test_parts) if test_parts else empty
-    return train_pos, test_pos, summary
+def _temporal_split_mask(data_lancto: pd.Series, cutoff: pd.Timestamp) -> np.ndarray:
+    """Mascara booleana do painel_test (data_lancto > cutoff); o complemento e o painel_train.
+
+    Levanta ValueError se painel_train ou painel_test ficar vazio.
+    """
+    dates = pd.to_datetime(data_lancto)
+    if dates.isna().any():
+        raise ValueError("data_lancto contem valores nulos; o split temporal exige datas validas.")
+    test_mask = (dates > cutoff).to_numpy(dtype=bool)
+    n_test = int(test_mask.sum())
+    n_train = int(test_mask.size - n_test)
+    if n_train == 0 or n_test == 0:
+        raise ValueError(
+            "Split temporal gerou painel vazio: "
+            f"painel_train={n_train} linhas (data_lancto <= {cutoff.date()}), "
+            f"painel_test={n_test} linhas (data_lancto > {cutoff.date()}). "
+            "Revise START_TRAIN/END_TRAIN e TEST_HOLDOUT_MONTHS."
+        )
+    return test_mask
 
 
 def _write_panel(subset: pd.DataFrame, out_path: Path, label: str) -> None:
@@ -495,6 +489,11 @@ def build_train(df: pd.DataFrame, dias_lookup: pd.DataFrame, var_3m_lookup: pd.D
     período de score. Os lookups sao anexados por alinhamento de indice
     (devem ter sido construidos a partir do mesmo df). area_depto ja deve estar
     normalizado (_fill_area_depto em main).
+
+    Split temporal: painel_test = linhas com data_lancto > END_TRAIN - TEST_HOLDOUT_MONTHS
+    meses; painel_train = as demais (meses mais antigos). ruler.json e calculado so no
+    painel_train; dict_iqr.json usa o periodo de treino inteiro (painel_train + painel_test),
+    coerente com o ajuste final dos modelos em train+test.
     """
     mask = (
         (df["data_lancto"] >= pd.Timestamp(START_TRAIN))
@@ -515,21 +514,31 @@ def build_train(df: pd.DataFrame, dias_lookup: pd.DataFrame, var_3m_lookup: pd.D
     _save_iqr_dictionary(DICT_IQR_PATH, train_df, multiplier=float(IQR_MULTIPLIER))
     LOGGER.info("Dicionario IQR salvo em %s", DICT_IQR_PATH)
 
-    # Split estratificado por no_conta_1d para manter a mesma proporção por grupo (1/2/3/4).
-    ratio = float(TEST_TO_TRAIN_RATIO)
-    no_conta_1d = train_df["no_conta_5d"].astype(str).str[0]
-    train_pos, test_pos, summary = _stratified_split_positions(no_conta_1d, ratio, RANDOM_SEED)
-    for key, grp_n, n_train, n_test in summary:
+    # Split temporal: painel_test = ultimos TEST_HOLDOUT_MONTHS meses (cutoff, END_TRAIN];
+    # painel_train = meses anteriores. Mede deriva temporal e preserva a continuidade das series.
+    cutoff = _temporal_holdout_cutoff(END_TRAIN, TEST_HOLDOUT_MONTHS)
+    test_mask = _temporal_split_mask(train_df["data_lancto"], cutoff)
+    LOGGER.info(
+        "Split temporal: cutoff=%s (END_TRAIN=%s - %s meses); treino: data_lancto <= cutoff; teste: data_lancto > cutoff",
+        cutoff.date(),
+        END_TRAIN,
+        int(TEST_HOLDOUT_MONTHS),
+    )
+    no_conta_1d = train_df["no_conta_5d"].astype(str).str[0].to_numpy()
+    for key in sorted(pd.unique(no_conta_1d)):
+        in_group = no_conta_1d == key
+        n_test_grp = int((in_group & test_mask).sum())
+        n_grp = int(in_group.sum())
         LOGGER.info(
             "Split no_conta_1d=%s: total=%s treino=%s teste=%s",
             key,
-            f"{grp_n:,}",
-            f"{n_train:,}",
-            f"{n_test:,}",
+            f"{n_grp:,}",
+            f"{n_grp - n_test_grp:,}",
+            f"{n_test_grp:,}",
         )
 
-    train_split_df = train_df.iloc[train_pos].reset_index(drop=True)
-    test_split_df = train_df.iloc[test_pos].reset_index(drop=True)
+    train_split_df = train_df.loc[~test_mask].reset_index(drop=True)
+    test_split_df = train_df.loc[test_mask].reset_index(drop=True)
     del train_df
 
     mean_train = float(train_split_df["mont_mi_w"].mean())

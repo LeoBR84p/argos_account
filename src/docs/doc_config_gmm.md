@@ -12,7 +12,7 @@ Parametros do detector GMM (PyOD) para modelagem de densidade gaussiana multivar
 
 | Parametro | Valor | Intuição | Efeito | Premissa | Referência |
 | --- | --- | --- | --- | --- | --- |
-| GMM_N_COMPONENTS | 1 | número de componentes | maior -> modelo mais flexivel | baseline atual e unimodal | PYOD DEVELOPERS. pyod.models.gmm.GMM. <https://pyod.readthedocs.io/en/latest/pyod.models.html#pyod.models.gmm.GMM>. Acesso em: 15 mar. 2026. |
+| GMM_N_COMPONENTS_CANDIDATES | (1, 2, 3, 4, 5, 6) | candidatos de número de componentes | o k com menor BIC é usado; k = 1 tira o GMM da votação (redundante com o MCD) | BIC equilibra ajuste e complexidade | SCHWARZ, G. Estimating the dimension of a model. The Annals of Statistics, v. 6, n. 2, p. 461-464, 1978. |
 | GMM_COVARIANCE_TYPE | full | tipo de covariancia | altera complexidade e flexibilidade | full preserva correlação completa | scikit-learn GaussianMixture |
 | GMM_TOL | 1e-3 | tolerancia de convergencia EM | menor -> mais iteracoes | equilibrio custo/precisão | scikit-learn GaussianMixture |
 | GMM_REG_COVAR | 1e-6 | regularizacao da covariancia | maior -> mais estabilidade, menos fidelidade | evita singularidade | scikit-learn GaussianMixture |

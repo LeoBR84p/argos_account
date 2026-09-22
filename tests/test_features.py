@@ -314,49 +314,97 @@ class TestFeatures(unittest.TestCase):
             old["log1p_var_median_3m"].to_numpy(dtype=np.float64),
         )
 
-    @staticmethod
-    def _old_split(train_df: pd.DataFrame, ratio: float, random_state: int) -> tuple[pd.DataFrame, pd.DataFrame]:
-        """Split anterior (groupby + sample + iloc + concat) copiado como referencia."""
-        train_df = train_df.copy()
-        train_df["no_conta_1d"] = train_df["no_conta_5d"].astype(str).str[0]
-        train_parts: list[pd.DataFrame] = []
-        test_parts: list[pd.DataFrame] = []
-        grouped = train_df.groupby("no_conta_1d", sort=True)
-        for _no_conta_1d, grp in grouped:
-            grp = grp.sample(frac=1.0, random_state=random_state).reset_index(drop=True)
-            grp_n = len(grp)
-            grp_test_size = int(grp_n * ratio)
-            if grp_test_size <= 0 and grp_n > 1:
-                grp_test_size = 1
-            if grp_test_size >= grp_n and grp_n > 1:
-                grp_test_size = grp_n - 1
-            if grp_test_size > 0:
-                grp_train = grp.iloc[:-grp_test_size].copy()
-                grp_test = grp.iloc[-grp_test_size:].copy()
-            else:
-                grp_train = grp.copy()
-                grp_test = grp.iloc[0:0].copy()
-            train_parts.append(grp_train)
-            test_parts.append(grp_test)
-        train_split_df = pd.concat(train_parts, axis=0, ignore_index=True)
-        test_split_df = pd.concat(test_parts, axis=0, ignore_index=True)
-        train_split_df = train_split_df.drop(columns=["no_conta_1d"], errors="ignore")
-        test_split_df = test_split_df.drop(columns=["no_conta_1d"], errors="ignore")
-        return train_split_df, test_split_df
+    def test_temporal_holdout_cutoff(self):
+        """Verifica cutoff = END_TRAIN - N meses e erro para N < 1."""
+        self.assertEqual(features._temporal_holdout_cutoff("2025-12-31", 3), pd.Timestamp("2025-09-30"))
+        self.assertEqual(features._temporal_holdout_cutoff("2025-06-30", 1), pd.Timestamp("2025-05-30"))
+        with self.assertRaises(ValueError):
+            features._temporal_holdout_cutoff("2025-12-31", 0)
 
-    def test_stratified_split_matches_old_implementation(self):
-        """Verifica que o split por posicoes produz exatamente as mesmas linhas e ordem."""
-        df = self._make_synthetic_ledger().reset_index(drop=True)
-        for ratio in (0.2, 0.5, 0.0):
-            old_train, old_test = self._old_split(df, ratio, 67)
-            no_conta_1d = df["no_conta_5d"].astype(str).str[0]
-            train_pos, test_pos, summary = features._stratified_split_positions(no_conta_1d, ratio, 67)
-            new_train = df.iloc[train_pos].reset_index(drop=True)
-            new_test = df.iloc[test_pos].reset_index(drop=True)
-            pd.testing.assert_frame_equal(new_train, old_train)
-            pd.testing.assert_frame_equal(new_test, old_test)
-            self.assertEqual(len(train_pos) + len(test_pos), len(df))
-            self.assertEqual(sorted(k for k, _, _, _ in summary), ["1", "2", "3", "4"])
+    def test_temporal_split_mask_boundary(self):
+        """Verifica fronteira: data == cutoff vai para treino; data > cutoff vai para teste."""
+        cutoff = pd.Timestamp("2025-09-30")
+        dates = pd.Series(pd.to_datetime(["2025-01-15", "2025-09-29", "2025-09-30", "2025-10-01", "2025-12-31"]))
+        mask = features._temporal_split_mask(dates, cutoff)
+        self.assertEqual(mask.tolist(), [False, False, False, True, True])
+
+    def test_temporal_split_mask_accepts_strings(self):
+        """Verifica que datas em texto sao convertidas antes da comparacao."""
+        mask = features._temporal_split_mask(pd.Series(["2025-09-30", "2025-10-01"]), pd.Timestamp("2025-09-30"))
+        self.assertEqual(mask.tolist(), [False, True])
+
+    def test_temporal_split_mask_empty_test_raises(self):
+        """Verifica ValueError claro quando nao ha linhas depois do cutoff."""
+        dates = pd.Series(pd.to_datetime(["2025-01-01", "2025-09-30"]))
+        with self.assertRaisesRegex(ValueError, "painel_test=0"):
+            features._temporal_split_mask(dates, pd.Timestamp("2025-09-30"))
+
+    def test_temporal_split_mask_empty_train_raises(self):
+        """Verifica ValueError claro quando todas as linhas estao depois do cutoff."""
+        dates = pd.Series(pd.to_datetime(["2025-10-01", "2025-12-31"]))
+        with self.assertRaisesRegex(ValueError, "painel_train=0"):
+            features._temporal_split_mask(dates, pd.Timestamp("2025-09-30"))
+
+    def test_temporal_split_mask_null_date_raises(self):
+        """Verifica ValueError quando data_lancto tem nulo."""
+        dates = pd.Series(pd.to_datetime(["2025-01-01", None, "2025-12-31"]))
+        with self.assertRaises(ValueError):
+            features._temporal_split_mask(dates, pd.Timestamp("2025-09-30"))
+
+    def test_build_train_temporal_split_and_ruler_on_train_only(self):
+        """Verifica painel_test = ultimos meses, painel_train = anteriores e regua so no painel_train."""
+        df = self._make_train_df()  # 20 fins de mes: 2020-01-31 .. 2021-08-31
+        ids = df["id"].tolist()
+        dias_lookup = pd.DataFrame({"id": ids, "dias_ultimo": [1] * len(ids), "e_primeiro": [0] * len(ids)})
+        var_3m_lookup = pd.DataFrame({"id": ids, "log1p_var_median_3m": [0.0] * len(ids)})
+        written: dict[str, pd.DataFrame] = {}
+
+        def _capture(subset, out_path, label):
+            written[label] = subset.copy()
+
+        with (
+            patch("features.START_TRAIN", "2020-01-01"),
+            patch("features.END_TRAIN", "2021-08-31"),
+            patch("features.TEST_HOLDOUT_MONTHS", 3),
+            patch("features._save_iqr_dictionary") as iqr_mock,
+            patch("features._save_standardization_ruler") as ruler_mock,
+            patch("features._write_panel", side_effect=_capture),
+            patch("features.PROCESSED_DIR"),
+        ):
+            features.build_train(df, dias_lookup, var_3m_lookup)
+        train_out = written["painel_train.parquet"]
+        test_out = written["painel_test.parquet"]
+        cutoff = pd.Timestamp("2021-05-31")
+        self.assertEqual(len(train_out) + len(test_out), len(df))
+        self.assertTrue((pd.to_datetime(train_out["data_lancto"]) <= cutoff).all())
+        self.assertTrue((pd.to_datetime(test_out["data_lancto"]) > cutoff).all())
+        self.assertEqual(len(test_out), 3)  # 2021-06, 2021-07, 2021-08
+        # dict_iqr no periodo de treino inteiro (train + test).
+        self.assertEqual(len(iqr_mock.call_args[0][1]), len(df))
+        # regua so no painel_train.
+        _path, mean, std = ruler_mock.call_args[0]
+        expected = features._add_winsorized_column(df.copy(), column="mont_mi")
+        expected = expected.loc[pd.to_datetime(expected["data_lancto"]) <= cutoff, "mont_mi_w"]
+        self.assertAlmostEqual(mean, float(expected.mean()), places=10)
+        self.assertAlmostEqual(std, float(expected.std(ddof=0)), places=10)
+
+    def test_build_train_empty_test_panel_raises(self):
+        """Verifica erro claro quando o periodo de teste nao tem linhas."""
+        df = self._make_train_df()
+        ids = df["id"].tolist()
+        dias_lookup = pd.DataFrame({"id": ids, "dias_ultimo": [1] * len(ids), "e_primeiro": [0] * len(ids)})
+        var_3m_lookup = pd.DataFrame({"id": ids, "log1p_var_median_3m": [0.0] * len(ids)})
+        with (
+            patch("features.START_TRAIN", "2020-01-01"),
+            patch("features.END_TRAIN", "2020-06-30"),
+            patch("features.TEST_HOLDOUT_MONTHS", 12),
+            patch("features._save_iqr_dictionary"),
+            patch("features._save_standardization_ruler"),
+            patch("features._write_panel"),
+            patch("features.PROCESSED_DIR"),
+        ):
+            with self.assertRaisesRegex(ValueError, "painel_train=0"):
+                features.build_train(df, dias_lookup, var_3m_lookup)
 
     @staticmethod
     def _old_iqr_rows(df: pd.DataFrame, multiplier: float) -> tuple[list[dict], list[dict]]:
@@ -543,7 +591,7 @@ class TestFeatures(unittest.TestCase):
         )
         with (
             patch("features.START_TRAIN", "2020-01-01"),
-            patch("features.END_TRAIN", "2021-12-31"),
+            patch("features.END_TRAIN", "2021-08-31"),
             patch("features._save_iqr_dictionary"),
             patch("features._save_standardization_ruler"),
             patch("features.pq.write_table"),
