@@ -152,7 +152,7 @@ class TestEcod(unittest.TestCase):
             tmp = Path(tmpdir)
             model_path = tmp / "ecod.joblib"
             meta_path = tmp / "ecod_meta.json"
-            with patch("models._ecod.MODELS_DIR", tmp), patch("models._ecod.MODEL_PATH", model_path), patch("models._ecod.MODEL_META_PATH", meta_path):
+            with patch("models._ecod.MODEL_ARTIFACTS_DIR", tmp), patch("models._ecod.MODEL_PATH", model_path), patch("models._ecod.MODEL_META_PATH", meta_path):
                 ecod._persist_model(
                     model=DummyECOD(contamination=0.2),
                     feature_names=["a", "b"],
@@ -272,3 +272,85 @@ class TestEcodMainRaisesWhenMissing(unittest.TestCase):
 					ecod.main()
 
 
+class TestEcodScoreOnly(unittest.TestCase):
+	def _training_meta(self) -> dict:
+		return {
+			"training_rows_total": 10,
+			"training_period_start": "2024-01-01",
+			"training_period_end": "2024-01-31",
+			"global_avg": 5.0,
+			"global_median": 4.0,
+			"reference_base_column": "mont_mi_w",
+		}
+
+	def test_persist_model_writes_score_only_keys(self):
+		"""Verifica chaves novas do score-only no payload e no meta e limpeza de atributos transitorios."""
+		model = DummyECOD(contamination=0.2)
+		model.fit(np.array([[0.0, 0.0], [1.0, 1.0], [3.0, 3.0], [5.0, 5.0]], dtype=np.float32))
+		model.U_l = np.ones((4, 2), dtype=np.float32)
+		model.O = np.ones((4, 2), dtype=np.float32)
+		with tempfile.TemporaryDirectory() as tmpdir:
+			tmp = Path(tmpdir)
+			model_path = tmp / "ecod.joblib"
+			meta_path = tmp / "ecod_meta.json"
+			with patch("models._ecod.MODEL_ARTIFACTS_DIR", tmp), patch("models._ecod.MODEL_PATH", model_path), patch("models._ecod.MODEL_META_PATH", meta_path):
+				ecod._persist_model(
+					model=model,
+					feature_names=["a", "b"],
+					active_features=["a"],
+					excluded_features=["b"],
+					active_mask=[True, False],
+					feature_variances={"a": 1.0, "b": 0.0},
+					training_meta=self._training_meta(),
+					threshold_degree=float(model.threshold_),
+					score_rows=8,
+					anomaly_rows=2,
+					drift_stats_all={"count": 8.0},
+					drift_stats_anomalies={"count": 2.0},
+					train_rows_after_downsampling=6,
+				)
+				payload = ecod.joblib.load(model_path)
+				with open(meta_path, "r", encoding="utf-8-sig") as fp:
+					meta = json.load(fp)
+		for store in (payload, meta):
+			self.assertEqual(store["score_only_schema_version"], 1)
+			self.assertAlmostEqual(float(store["global_avg"]), 5.0, places=6)
+			self.assertAlmostEqual(float(store["global_median"]), 4.0, places=6)
+			self.assertEqual(store["reference_base_column"], "mont_mi_w")
+			self.assertAlmostEqual(float(store["threshold_degree"]), float(model.threshold_), places=6)
+		self.assertEqual(meta["training_period"], {"start": "2024-01-01", "end": "2024-01-31"})
+		self.assertFalse(hasattr(payload["model"], "U_l"))
+		self.assertFalse(hasattr(payload["model"], "O"))
+
+	def test_score_pipeline_raises_without_schema_version(self):
+		"""Verifica falha clara pedindo retreino quando o meta nao tem score_only_schema_version."""
+		with tempfile.TemporaryDirectory() as tmpdir:
+			tmp = Path(tmpdir)
+			model_path = tmp / "ecod.joblib"
+			meta_path = tmp / "ecod_meta.json"
+			dict_path = tmp / "dict_iqr.json"
+			score_path = tmp / "painel_score.parquet"
+			model_path.write_bytes(b"")
+			dict_path.write_text("{}", encoding="utf-8")
+			pd.DataFrame({"id": ["1"]}).to_parquet(score_path)
+			meta_path.write_text(
+				json.dumps({"model_type": "ECOD", "global_avg": 1.0, "global_median": 1.0, "threshold_degree": 0.5}),
+				encoding="utf-8",
+			)
+			with patch("models._ecod.MODEL_PATH", model_path), patch("models._ecod.MODEL_META_PATH", meta_path), \
+				patch("models._ecod.DICT_IQR_PATH", dict_path), patch("models._ecod.SCORE_PATH", score_path):
+				with self.assertRaises(RuntimeError) as ctx:
+					ecod.score_pipeline()
+		self.assertIn("score_only_schema_version", str(ctx.exception))
+		self.assertIn("python src/models/_ecod.py", str(ctx.exception))
+
+	def test_main_dispatches_to_pipelines(self):
+		"""Verifica que main(score_only=True) chama score_pipeline e main() chama train_pipeline."""
+		with patch("models._ecod.score_pipeline") as score_mock, patch("models._ecod.train_pipeline") as train_mock:
+			ecod.main(score_only=True)
+			score_mock.assert_called_once_with()
+			train_mock.assert_not_called()
+		with patch("models._ecod.score_pipeline") as score_mock, patch("models._ecod.train_pipeline") as train_mock:
+			ecod.main()
+			train_mock.assert_called_once_with()
+			score_mock.assert_not_called()

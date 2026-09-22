@@ -5,6 +5,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+import joblib
 import numpy as np
 import pandas as pd
 
@@ -14,6 +15,54 @@ if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
 
 from models import _kdeadaptive as kde
+
+
+def _training_meta() -> dict:
+    """Metadados de treino sinteticos no formato de kde._collect_training_metadata."""
+    return {
+        "training_rows_total": 12000,
+        "training_period_start": "2024-01-01",
+        "training_period_end": "2025-12-31",
+        "global_avg": 123.45,
+        "global_median": 67.89,
+        "reference_base_column": "mont_mi_w",
+    }
+
+
+def _persist_minimal_model(tmp: Path, threshold: float = 1.2) -> tuple[Path, Path]:
+    """Persiste um artefato minimo via kde._persist_model em `tmp` e devolve (model_path, meta_path)."""
+    model_path = tmp / "kdeadaptive.joblib"
+    meta_path = tmp / "kdeadaptive_meta.json"
+    with patch("models._kdeadaptive.MODEL_ARTIFACTS_DIR", tmp), patch("models._kdeadaptive.MODEL_PATH", model_path), patch("models._kdeadaptive.MODEL_META_PATH", meta_path):
+        kde._persist_model(
+            kde_models={"12345|ADM": {"n_train": 10}},
+            global_kde={"n_train": 50},
+            feature_names=kde.KDE_FEATURE_COLUMNS,
+            threshold=threshold,
+            threshold_global=1.4,
+            thresholds_by_size={"enabled": False, "thresholds": {}, "cuts": {}},
+            threshold_test_calibrated=1.35,
+            threshold_delta_abs=0.15,
+            threshold_delta_rel=0.125,
+            threshold_stability_warning=False,
+            n_kde_models_trained=1,
+            n_kde_models_fallback=0,
+            score_groups_individual=1,
+            n_train_distribution={"p25": 10.0, "p50": 20.0, "p75": 30.0, "max": 200.0},
+            score_groups=1,
+            score_groups_fallback=0,
+            score_rows=10,
+            score_rows_after_merge=10,
+            anomaly_rows=1,
+            anomaly_groups=1,
+            train_rows_total=12000,
+            drift_stats_all={"count": 1.0, "p95": 1.8},
+            drift_stats_anomalies={"count": 1.0, "p95": 2.6},
+            training_meta=_training_meta(),
+        )
+    return model_path, meta_path
+
+
 class TestKDEAdaptive(unittest.TestCase):
     def test_load_columns_include_kde_features(self):
         """Verifica que _read_panel nao descarta features obrigatorias do KDE."""
@@ -138,7 +187,7 @@ class TestKDEAdaptive(unittest.TestCase):
             tmp = Path(tmpdir)
             model_path = tmp / "kdeadaptive.joblib"
             meta_path = tmp / "kdeadaptive_meta.json"
-            with patch("models._kdeadaptive.MODELS_DIR", tmp), patch("models._kdeadaptive.MODEL_PATH", model_path), patch("models._kdeadaptive.MODEL_META_PATH", meta_path):
+            with patch("models._kdeadaptive.MODEL_ARTIFACTS_DIR", tmp), patch("models._kdeadaptive.MODEL_PATH", model_path), patch("models._kdeadaptive.MODEL_META_PATH", meta_path):
                 kde._persist_model(
                     kde_models={"12345|ADM": {"n_train": 10}},
                     global_kde={"n_train": 50},
@@ -169,6 +218,7 @@ class TestKDEAdaptive(unittest.TestCase):
                     train_rows_total=12000,
                     drift_stats_all={"count": 10.0, "p95": 1.8},
                     drift_stats_anomalies={"count": 9.0, "p95": 2.6},
+                    training_meta=_training_meta(),
                 )
                 with open(meta_path, "r", encoding="utf-8-sig") as fp:
                     meta = json.load(fp)
@@ -410,6 +460,68 @@ class TestKdeadaptiveMainRaisesWhenMissing(unittest.TestCase):
             patch.object(kde, "log_execution_event"),
         ):
             kde.main()
+
+
+class TestKdeadaptiveScoreOnly(unittest.TestCase):
+    def test_persist_model_writes_score_only_keys_in_payload_and_meta(self):
+        """Verifica que o treino persiste as chaves exigidas pelo score-only no payload e no meta."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            model_path, meta_path = _persist_minimal_model(Path(tmpdir), threshold=1.2)
+            payload = joblib.load(model_path)
+            with open(meta_path, "r", encoding="utf-8-sig") as fp:
+                meta = json.load(fp)
+        for container in (payload, meta):
+            self.assertEqual(int(container["score_only_schema_version"]), 1)
+            self.assertAlmostEqual(float(container["global_avg"]), 123.45)
+            self.assertAlmostEqual(float(container["global_median"]), 67.89)
+            self.assertEqual(container["reference_base_column"], "mont_mi_w")
+            self.assertAlmostEqual(float(container["threshold_degree"]), 1.2)
+            self.assertAlmostEqual(float(container["threshold"]), 1.2)
+            self.assertAlmostEqual(float(container["threshold_global"]), 1.4)
+            self.assertIn("thresholds_by_size", container)
+        self.assertEqual(meta["training_period"], {"start": "2024-01-01", "end": "2025-12-31"})
+
+    def test_score_pipeline_raises_runtime_error_without_schema_version(self):
+        """Verifica que meta sem score_only_schema_version falha pedindo retreino, sem tocar no artefato."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            model_path, meta_path = _persist_minimal_model(tmp)
+            dict_iqr_path = tmp / "dict_iqr.json"
+            score_path = tmp / "painel_score.parquet"
+            dict_iqr_path.touch()
+            score_path.touch()
+            with open(meta_path, "r", encoding="utf-8-sig") as fp:
+                meta = json.load(fp)
+            meta.pop("score_only_schema_version")
+            meta_path.write_text(json.dumps(meta), encoding="utf-8")
+            model_bytes_before = model_path.read_bytes()
+            with (
+                patch("models._kdeadaptive.MODEL_PATH", model_path),
+                patch("models._kdeadaptive.MODEL_META_PATH", meta_path),
+                patch("models._kdeadaptive.DICT_IQR_PATH", dict_iqr_path),
+                patch("models._kdeadaptive.SCORE_PATH", score_path),
+            ):
+                with self.assertRaises(RuntimeError) as ctx:
+                    kde.score_pipeline()
+            self.assertIn("score_only_schema_version", str(ctx.exception))
+            self.assertIn("Reexecute o treino", str(ctx.exception))
+            self.assertEqual(model_path.read_bytes(), model_bytes_before)
+
+    def test_score_pipeline_raises_file_not_found_when_artifact_missing(self):
+        with patch("models._kdeadaptive.MODEL_PATH", Path("/nonexistent/kdeadaptive.joblib")):
+            with self.assertRaises(FileNotFoundError):
+                kde.score_pipeline()
+
+    def test_main_dispatches_to_score_pipeline_or_train_pipeline(self):
+        """Verifica que main(score_only=True) chama score_pipeline e main() chama train_pipeline."""
+        with patch.object(kde, "score_pipeline") as score_mock, patch.object(kde, "train_pipeline") as train_mock:
+            kde.main(score_only=True)
+            score_mock.assert_called_once_with()
+            train_mock.assert_not_called()
+        with patch.object(kde, "score_pipeline") as score_mock, patch.object(kde, "train_pipeline") as train_mock:
+            kde.main()
+            train_mock.assert_called_once_with()
+            score_mock.assert_not_called()
 
 
 if __name__ == "__main__":

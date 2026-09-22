@@ -175,7 +175,7 @@ class TestHbos(unittest.TestCase):
             tmp = Path(tmpdir)
             model_path = tmp / "hbos.joblib"
             meta_path = tmp / "hbos_meta.json"
-            with patch("models._hbos.MODELS_DIR", tmp), patch("models._hbos.MODEL_PATH", model_path), patch("models._hbos.MODEL_META_PATH", meta_path):
+            with patch("models._hbos.MODEL_ARTIFACTS_DIR", tmp), patch("models._hbos.MODEL_PATH", model_path), patch("models._hbos.MODEL_META_PATH", meta_path):
                 hbos._persist_model(
                     model=cast(Any, DummyHBOS(contamination=0.2)),
                     feature_names=hbos.HBOS_FEATURE_COLUMNS,
@@ -242,6 +242,93 @@ class TestHbosMainRaisesWhenMissing(unittest.TestCase):
                 with patch("models._hbos.TEST_PATH", Path("/nonexistent/test.parquet")):
                     with self.assertRaises(FileNotFoundError):
                         hbos.main()
+
+
+class TestHbosScoreOnly(unittest.TestCase):
+    def _training_meta(self) -> dict:
+        return {
+            "training_rows_total": 10,
+            "training_period_start": "2024-01-01",
+            "training_period_end": "2024-01-31",
+            "global_avg": 5.0,
+            "global_median": 4.0,
+            "reference_base_column": "mont_mi_w",
+        }
+
+    def test_persist_model_writes_score_only_keys(self):
+        """Verifica chaves novas do score-only no payload e no meta."""
+        model = DummyHBOS(contamination=0.2, n_bins="auto")
+        model.fit(np.array([[0.0, 0.0], [1.0, 1.0], [3.0, 3.0], [5.0, 5.0]], dtype=np.float32))
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            model_path = tmp / "hbos.joblib"
+            meta_path = tmp / "hbos_meta.json"
+            with patch("models._hbos.MODEL_ARTIFACTS_DIR", tmp), patch("models._hbos.MODEL_PATH", model_path), patch("models._hbos.MODEL_META_PATH", meta_path):
+                hbos._persist_model(
+                    model=cast(Any, model),
+                    feature_names=hbos.HBOS_FEATURE_COLUMNS,
+                    active_features=["mont_mi_z", "dias_ultimo"],
+                    excluded_features=["tipo_doc_hot", "log1p_var_median_3m"],
+                    active_mask=[True, False, True, False],
+                    feature_variances={"mont_mi_z": 1.0, "log1p_var_median_3m": 0.0, "dias_ultimo": 0.5, "tipo_doc_hot": 0.0},
+                    training_meta=self._training_meta(),
+                    threshold_train_model=float(model.threshold_),
+                    threshold_test_calibrated=0.70,
+                    score_rows=8,
+                    anomaly_rows=2,
+                    drift_stats_all={"count": 8.0},
+                    drift_stats_anomalies={"count": 2.0},
+                    train_rows_after_downsampling=6,
+                    n_bins_effective={"mont_mi_z": 7, "dias_ultimo": 7},
+                    bins_out_of_range_warning={},
+                    bins_strategy_requested="auto",
+                    bins_strategy_applied="auto",
+                    pyod_version="2.0.7",
+                )
+                payload = hbos.joblib.load(model_path)
+                with open(meta_path, "r", encoding="utf-8-sig") as fp:
+                    meta = json.load(fp)
+        for store in (payload, meta):
+            self.assertEqual(store["score_only_schema_version"], 1)
+            self.assertAlmostEqual(float(store["global_avg"]), 5.0, places=6)
+            self.assertAlmostEqual(float(store["global_median"]), 4.0, places=6)
+            self.assertEqual(store["reference_base_column"], "mont_mi_w")
+            self.assertAlmostEqual(float(store["threshold_degree"]), float(model.threshold_), places=6)
+        self.assertAlmostEqual(float(payload["threshold_train_model"]), float(model.threshold_), places=6)
+        self.assertEqual(meta["training_period"], {"start": "2024-01-01", "end": "2024-01-31"})
+
+    def test_score_pipeline_raises_without_schema_version(self):
+        """Verifica falha clara pedindo retreino quando o meta nao tem score_only_schema_version."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            model_path = tmp / "hbos.joblib"
+            meta_path = tmp / "hbos_meta.json"
+            dict_path = tmp / "dict_iqr.json"
+            score_path = tmp / "painel_score.parquet"
+            model_path.write_bytes(b"")
+            dict_path.write_text("{}", encoding="utf-8")
+            pd.DataFrame({"id": ["1"]}).to_parquet(score_path)
+            meta_path.write_text(
+                json.dumps({"model_type": "HBOS", "global_avg": 1.0, "global_median": 1.0, "threshold_degree": 0.5}),
+                encoding="utf-8",
+            )
+            with patch("models._hbos.MODEL_PATH", model_path), patch("models._hbos.MODEL_META_PATH", meta_path), \
+                patch("models._hbos.DICT_IQR_PATH", dict_path), patch("models._hbos.SCORE_PATH", score_path):
+                with self.assertRaises(RuntimeError) as ctx:
+                    hbos.score_pipeline()
+        self.assertIn("score_only_schema_version", str(ctx.exception))
+        self.assertIn("python src/models/_hbos.py", str(ctx.exception))
+
+    def test_main_dispatches_to_pipelines(self):
+        """Verifica que main(score_only=True) chama score_pipeline e main() chama train_pipeline."""
+        with patch("models._hbos.score_pipeline") as score_mock, patch("models._hbos.train_pipeline") as train_mock:
+            hbos.main(score_only=True)
+            score_mock.assert_called_once_with()
+            train_mock.assert_not_called()
+        with patch("models._hbos.score_pipeline") as score_mock, patch("models._hbos.train_pipeline") as train_mock:
+            hbos.main()
+            train_mock.assert_called_once_with()
+            score_mock.assert_not_called()
 
 
 if __name__ == "__main__":

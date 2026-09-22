@@ -39,7 +39,7 @@ from paths import (
 	BENFORDREGRESSION_OUTPUT_CSV_PATH,
 	BENFORDREGRESSION_OUTPUT_PARQUET_PATH,
 	DICT_IQR_PATH,
-	MODELS_DIR,
+	MODEL_ARTIFACTS_DIR,
 	OUTPUT_DIR,
 	PANEL_SCORE_PATH,
 	PANEL_TEST_PATH,
@@ -116,7 +116,14 @@ LOAD_COLUMNS = sorted(
 )
 
 
-def main() -> None:
+def main(score_only: bool = False) -> None:
+	if score_only:
+		score_pipeline()
+		return
+	train_pipeline()
+
+
+def train_pipeline() -> None:
 	logger = get_general_logger(__file__)
 	drift_logger = get_drift_logger()
 	total_steps = 10
@@ -363,12 +370,13 @@ def main() -> None:
 
 		step_start = datetime.now()
 		dict_pair_df, dict_1d_df = _load_iqr_dictionary(DICT_IQR_PATH)
+		training_meta = _collect_training_metadata(train_full)
 		result_df = _enrich_with_reference_stats(
 			result_df,
 			dict_pair_df,
 			dict_1d_df,
-			global_avg=float(pd.to_numeric(train_full["mont_mi"], errors="coerce").mean(skipna=True) if len(train_full) > 0 else 0.0),
-			global_median=float(pd.to_numeric(train_full["mont_mi"], errors="coerce").median(skipna=True) if len(train_full) > 0 else 0.0),
+			global_avg=float(training_meta["global_avg"]),
+			global_median=float(training_meta["global_median"]),
 		)
 		anomaly_rows_before_filter = int((result_df["atipico"] == 1).sum())
 		anomaly_groups = int(score_groups_df.loc[score_groups_df["atipico"] == 1, ["no_conta_5d", "area_depto"]].drop_duplicates().shape[0])
@@ -436,6 +444,7 @@ def main() -> None:
 			fallback_dict=fallback_dict,
 			exceedance_rate_1d=exceedance_rate_1d,
 			exceedance_rate_2d=exceedance_rate_2d,
+			training_meta=training_meta,
 		)
 		_save_outputs(result_df)
 		_log_step(10, "persistir modelo e saidas", step_start, f"modelo={MODEL_PATH.name}; meta={MODEL_META_PATH.name}; parquet_registros={len(result_df)}")
@@ -446,6 +455,245 @@ def main() -> None:
 	print(f"Modelo salvo: {MODEL_PATH}")
 	print(f"Metadados salvos: {MODEL_META_PATH}")
 	print(f"Total de registros atipicos: {len(result_df):,}")
+
+
+def score_pipeline() -> None:
+	"""Pontua apenas painel_score com o artefato treinado; nao altera nada em model_artifacts/."""
+	logger = get_general_logger(__file__)
+	drift_logger = get_drift_logger()
+	total_steps = 5
+
+	def _log_step(step_idx: int, step_name: str, step_start: datetime, result: str) -> None:
+		log_execution_event(
+			logger,
+			executed_file=__file__,
+			process_step=f"score-only {step_idx}/{total_steps} - {step_name}",
+			start_time=step_start,
+			end_time=datetime.now(),
+			result=result,
+		)
+
+	with tqdm(total=total_steps, desc="Pipeline BenfordRegression (score-only)", unit="etapa") as pbar:
+		step_start = datetime.now()
+		payload, meta = _load_score_artifacts()
+		model_1d = payload["model_1d"]
+		model_2d = payload["model_2d"]
+		model_1d_name = str(payload["model_1d_selected"])
+		model_2d_name = str(payload["model_2d_selected"])
+		threshold_1d = float(payload["threshold_1d"])
+		threshold_2d = float(payload["threshold_2d"])
+		area_encoder = payload["area_encoder"]
+		no_conta_1d_map = payload["no_conta_1d_map"]
+		periods_map = payload["periods_map"]
+		fallback_dict = payload["fallback_dict"]
+		_log_step(
+			1,
+			"carregar artefato treinado",
+			step_start,
+			(
+				f"modelo={MODEL_PATH.name}; model_1d={model_1d_name}; model_2d={model_2d_name}; "
+				f"threshold_1d={threshold_1d:.6f}; threshold_2d={threshold_2d:.6f}; "
+				f"periods_map={len(periods_map)}; treinado_em={meta.get('created_at')}"
+			),
+		)
+		pbar.update(1)
+
+		step_start = datetime.now()
+		score_df = _load_score_panel()
+		_validate_required_columns(score_df, "painel_score")
+		score_df = _prepare_reference_keys(score_df)
+		_log_step(2, "carregar e preparar painel_score", step_start, f"score={len(score_df)}")
+		pbar.update(1)
+
+		step_start = datetime.now()
+		score_groups_dataset = _build_regression_dataset(
+			score_df,
+			area_encoder=area_encoder,
+			no_conta_1d_map=no_conta_1d_map,
+			periods_map=periods_map,
+			min_lancamentos=0,
+			aggregate_monthly=False,
+		)
+		score_groups_df = _score_groups(
+			score_groups_dataset=score_groups_dataset,
+			model_1d=model_1d,
+			model_1d_name=model_1d_name,
+			model_2d=model_2d,
+			model_2d_name=model_2d_name,
+			threshold_1d=threshold_1d,
+			threshold_2d=threshold_2d,
+			fallback_dict=fallback_dict,
+		)
+		score_groups_fallback = int(score_groups_df["is_fallback"].sum()) if len(score_groups_df) > 0 else 0
+		score_groups_zero_validos = (
+			int((score_groups_dataset["keys_df"]["total_validos"] == 0).sum())
+			if len(score_groups_dataset["keys_df"]) > 0
+			else 0
+		)
+		stats_groups = _compute_degree_stats(score_groups_df["atipico_degree"].to_numpy(dtype=np.float64, copy=False))
+		_log_step(
+			3,
+			"construir dataset de score e calcular MAD",
+			step_start,
+			(
+				f"score_groups={len(score_groups_df)}; score_groups_fallback={score_groups_fallback}; "
+				f"score_groups_zero_validos={score_groups_zero_validos}; "
+				f"atipico_degree_p95={stats_groups['p95']:.6f}; atipico_degree_p99={stats_groups['p99']:.6f}"
+			),
+		)
+		pbar.update(1)
+
+		step_start = datetime.now()
+		merge_cols = [
+			"no_conta_5d",
+			"area_depto",
+			"atipico",
+			"atipico_degree",
+			"mad_1d",
+			"mad_2d",
+			"mad_1d_norm",
+			"mad_2d_norm",
+			"is_fallback",
+			"is_new_account",
+		]
+		result_df = score_df.merge(
+			score_groups_df[merge_cols],
+			on=["no_conta_5d", "area_depto"],
+			how="left",
+			validate="many_to_one",
+		)
+		score_rows_after_merge = int(len(result_df))
+		if score_rows_after_merge != int(len(score_df)):
+			raise ValueError(
+				"Integridade violada no merge de score por grupo: "
+				f"score_rows={len(score_df)}; score_rows_after_merge={score_rows_after_merge}"
+			)
+
+		result_df["atipico"] = pd.to_numeric(result_df["atipico"], errors="coerce").fillna(0).astype(np.int8)
+		result_df["atipico_degree"] = pd.to_numeric(result_df["atipico_degree"], errors="coerce").fillna(0.0)
+		result_df["mad_1d"] = pd.to_numeric(result_df["mad_1d"], errors="coerce").fillna(0.0)
+		result_df["mad_2d"] = pd.to_numeric(result_df["mad_2d"], errors="coerce").fillna(0.0)
+		result_df["mad_1d_norm"] = pd.to_numeric(result_df["mad_1d_norm"], errors="coerce").fillna(0.0)
+		result_df["mad_2d_norm"] = pd.to_numeric(result_df["mad_2d_norm"], errors="coerce").fillna(0.0)
+		result_df["is_fallback"] = result_df["is_fallback"].fillna(True).astype(bool)
+		result_df["is_new_account"] = result_df["is_new_account"].fillna(False).astype(bool)
+
+		dict_pair_df, dict_1d_df = _load_iqr_dictionary(DICT_IQR_PATH)
+		result_df = _enrich_with_reference_stats(
+			result_df,
+			dict_pair_df,
+			dict_1d_df,
+			global_avg=float(meta["global_avg"]),
+			global_median=float(meta["global_median"]),
+		)
+		anomaly_rows_before_filter = int((result_df["atipico"] == 1).sum())
+		result_df = result_df.loc[result_df["atipico"] == 1, OUTPUT_COLUMNS].copy()
+		_log_step(4, "propagar scores, enriquecer e filtrar", step_start, f"saida_parquet={len(result_df)}")
+		pbar.update(1)
+
+		step_start = datetime.now()
+		all_stats = _compute_degree_stats(pd.to_numeric(score_groups_df["atipico_degree"], errors="coerce").to_numpy(dtype=np.float64, copy=False))
+		anomaly_stats = _compute_degree_stats(
+			score_groups_df.loc[score_groups_df["atipico"] == 1, "atipico_degree"].to_numpy(dtype=np.float64, copy=False)
+		)
+
+		log_drift_event(
+			drift_logger,
+			executed_file=__file__,
+			model_name="benfordregression",
+			stage="score_only",
+			stats_all=all_stats,
+			stats_anomalies=anomaly_stats,
+			extra={
+				"threshold_1d": threshold_1d,
+				"threshold_2d": threshold_2d,
+				"score_rows": int(len(score_df)),
+				"anomaly_rows": anomaly_rows_before_filter,
+				"score_groups": int(len(score_groups_df)),
+				"score_groups_fallback": score_groups_fallback,
+				"artifact_created_at": meta.get("created_at"),
+			},
+		)
+
+		_save_outputs(result_df)
+		_log_step(5, "salvar saidas", step_start, f"parquet_registros={len(result_df)}")
+		pbar.update(1)
+
+	print(f"CSV salvo: {OUTPUT_CSV_PATH}")
+	print(f"Parquet salvo: {OUTPUT_PARQUET_PATH}")
+	print(f"Total de registros atipicos: {len(result_df):,}")
+	print(f"Modo: score-only (artefato: {MODEL_PATH}; treinado em {meta.get('created_at')})")
+
+
+def _load_score_artifacts() -> tuple[dict[str, Any], dict[str, Any]]:
+	"""Carrega payload e meta do artefato treinado, validando suporte a score-only.
+
+	Converte `periods_map` de "conta|area" (formato persistido) para a tupla (conta, area)
+	esperada por `_build_regression_dataset`.
+	"""
+	for path in [MODEL_PATH, MODEL_META_PATH, DICT_IQR_PATH, SCORE_PATH]:
+		if not path.exists():
+			raise FileNotFoundError(f"Arquivo nao encontrado: {path}")
+
+	with open(MODEL_META_PATH, "r", encoding="utf-8-sig") as fp:
+		meta = json.load(fp)
+
+	try:
+		schema_version = int(meta.get("score_only_schema_version", 0))
+	except (TypeError, ValueError):
+		schema_version = 0
+	missing_meta = [key for key in ["global_avg", "global_median", "threshold_1d", "threshold_2d"] if key not in meta]
+	if schema_version < 1 or missing_meta:
+		raise RuntimeError(
+			f"Artefato {MODEL_META_PATH} sem suporte a score-only (score_only_schema_version ausente). "
+			"Reexecute o treino: python src/models/_benfordregression.py"
+		)
+
+	payload = dict(joblib.load(MODEL_PATH))
+	required_payload = [
+		"model_1d",
+		"model_2d",
+		"model_1d_selected",
+		"model_2d_selected",
+		"threshold_1d",
+		"threshold_2d",
+		"feature_names",
+		"area_encoder",
+		"no_conta_1d_map",
+		"periods_map",
+		"fallback_dict",
+	]
+	missing_payload = [key for key in required_payload if key not in payload]
+	if missing_payload:
+		raise ValueError(
+			f"Artefato {MODEL_PATH} sem chaves obrigatorias {missing_payload}. "
+			"Reexecute o treino: python src/models/_benfordregression.py"
+		)
+	feature_names = [str(name) for name in (payload.get("feature_names") or [])]
+	if feature_names != list(FEATURE_NAMES):
+		raise ValueError(
+			f"feature_names do artefato {feature_names} divergem das features do modulo {FEATURE_NAMES}. "
+			"Reexecute o treino: python src/models/_benfordregression.py"
+		)
+
+	periods_map: dict[tuple[str, str], int] = {}
+	for key, value in (payload.get("periods_map") or {}).items():
+		if isinstance(key, tuple):
+			conta, area = str(key[0]), str(key[1])
+		else:
+			conta, _, area = str(key).partition("|")
+		periods_map[(conta, area)] = int(value)
+	payload["periods_map"] = periods_map
+	payload["area_encoder"] = {str(k): int(v) for k, v in (payload.get("area_encoder") or {}).items()}
+	payload["no_conta_1d_map"] = {str(k): int(v) for k, v in (payload.get("no_conta_1d_map") or {}).items()}
+	return payload, meta
+
+
+def _load_score_panel() -> pd.DataFrame:
+	for path in [SCORE_PATH, DICT_IQR_PATH]:
+		if not path.exists():
+			raise FileNotFoundError(f"Arquivo nao encontrado: {path}")
+	return _read_panel(SCORE_PATH)
 
 
 def _load_panels() -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
@@ -1010,6 +1258,34 @@ def _enrich_with_reference_stats(
 	return enriched
 
 
+def _build_global_reference_stats(train_full: pd.DataFrame) -> tuple[float, float]:
+	"""Media e mediana globais de mont_mi do treino (mesma regra usada antes inline no enriquecimento)."""
+	if len(train_full) == 0:
+		return 0.0, 0.0
+	series = pd.to_numeric(train_full["mont_mi"], errors="coerce")
+	return float(series.mean(skipna=True)), float(series.median(skipna=True))
+
+
+def _collect_training_metadata(train_full: pd.DataFrame) -> dict[str, Any]:
+	"""Estatisticas do treino que o score-only precisa; persistidas no payload e no meta."""
+	if "data_lancto" in train_full.columns:
+		train_dates = pd.to_datetime(train_full["data_lancto"], errors="coerce")
+		train_start = train_dates.min()
+		train_end = train_dates.max()
+	else:
+		train_start = pd.NaT
+		train_end = pd.NaT
+	global_avg, global_median = _build_global_reference_stats(train_full)
+	return {
+		"training_rows_total": int(len(train_full)),
+		"training_period_start": None if pd.isna(train_start) else train_start.strftime("%Y-%m-%d"),
+		"training_period_end": None if pd.isna(train_end) else train_end.strftime("%Y-%m-%d"),
+		"global_avg": float(global_avg),
+		"global_median": float(global_median),
+		"reference_base_column": "mont_mi",
+	}
+
+
 def _persist_model(
 	*,
 	model_1d: Ridge | RandomForestRegressor | None,
@@ -1048,8 +1324,9 @@ def _persist_model(
 	fallback_dict: dict[str, Any],
 	exceedance_rate_1d: float,
 	exceedance_rate_2d: float,
+	training_meta: dict[str, Any],
 ) -> None:
-	MODELS_DIR.mkdir(parents=True, exist_ok=True)
+	MODEL_ARTIFACTS_DIR.mkdir(parents=True, exist_ok=True)
 	payload = {
 		"model_1d": model_1d,
 		"model_2d": model_2d,
@@ -1065,6 +1342,10 @@ def _persist_model(
 		"fallback_dict": fallback_dict,
 		"benford_universal_1d": BENFORD_UNIVERSAL_1D.astype(np.float64).tolist(),
 		"benford_universal_2d": BENFORD_UNIVERSAL_2D.astype(np.float64).tolist(),
+		"score_only_schema_version": 1,
+		"global_avg": float(training_meta["global_avg"]),
+		"global_median": float(training_meta["global_median"]),
+		"reference_base_column": str(training_meta["reference_base_column"]),
 	}
 	joblib.dump(payload, MODEL_PATH, compress="lz4")  # type: ignore[arg-type]
 
@@ -1118,6 +1399,14 @@ def _persist_model(
 		"train_rows_total": int(train_rows_total),
 		"drift_stats_all": drift_stats_all,
 		"drift_stats_anomalies": drift_stats_anomalies,
+		"score_only_schema_version": 1,
+		"global_avg": float(training_meta["global_avg"]),
+		"global_median": float(training_meta["global_median"]),
+		"reference_base_column": str(training_meta["reference_base_column"]),
+		"training_period": {
+			"start": training_meta.get("training_period_start"),
+			"end": training_meta.get("training_period_end"),
+		},
 		"scoring_granularity": "por_conta_depto_periodo_score_completo",
 		"score_combination": "mean(mad_1d_norm, mad_2d_norm)",
 		"freq_postprocessing": "clip[0,1]_renormalize_row_uniform_on_non_positive_or_non_finite_sum",
@@ -1166,4 +1455,9 @@ def _format_brl_number(value: Any) -> str:
 
 
 if __name__ == "__main__":
-	main()
+	import argparse
+
+	parser = argparse.ArgumentParser(description='Pipeline BenfordRegression: treino + score (padrao) ou apenas score com --score-only.')
+	parser.add_argument("--score-only", action="store_true", help="Pontua apenas painel_score usando o artefato treinado em model_artifacts/, sem treinar.")
+	args = parser.parse_args()
+	main(score_only=args.score_only)

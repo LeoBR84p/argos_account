@@ -35,7 +35,7 @@ from paths import (
 	ECOD_MODEL_PATH,
 	ECOD_OUTPUT_CSV_PATH,
 	ECOD_OUTPUT_PARQUET_PATH,
-	MODELS_DIR,
+	MODEL_ARTIFACTS_DIR,
 	OUTPUT_DIR,
 	PANEL_SCORE_PATH,
 	PANEL_TEST_PATH,
@@ -57,6 +57,9 @@ MODEL_PATH = ECOD_MODEL_PATH
 MODEL_META_PATH = ECOD_META_PATH
 OUTPUT_CSV_PATH = ECOD_OUTPUT_CSV_PATH
 OUTPUT_PARQUET_PATH = ECOD_OUTPUT_PARQUET_PATH
+
+SCORE_ONLY_SCHEMA_VERSION = 1
+TRANSIENT_MODEL_ATTRIBUTES = ("U_l", "U_r", "U_skew", "O")
 
 OUTPUT_COLUMNS = [
 	"id",
@@ -92,7 +95,14 @@ LOAD_COLUMNS = sorted(
 )
 
 
-def main() -> None:
+def main(score_only: bool = False) -> None:
+	if score_only:
+		score_pipeline()
+		return
+	train_pipeline()
+
+
+def train_pipeline() -> None:
 	logger = get_general_logger(__file__)
 	drift_logger = get_drift_logger()
 	total_steps = 9
@@ -234,6 +244,151 @@ def main() -> None:
 	print(f"Total de registros atipicos: {len(result_df):,}")
 
 
+def score_pipeline() -> None:
+	logger = get_general_logger(__file__)
+	drift_logger = get_drift_logger()
+	total_steps = 5
+
+	def _log_step(step_idx: int, step_name: str, step_start: datetime, result: str) -> None:
+		log_execution_event(
+			logger,
+			executed_file=__file__,
+			process_step=f"score-only {step_idx}/{total_steps} - {step_name}",
+			start_time=step_start,
+			end_time=datetime.now(),
+			result=result,
+		)
+
+	with tqdm(total=total_steps, desc="Pipeline ECOD (score-only)", unit="etapa") as pbar:
+		step_start = datetime.now()
+		meta, payload = _load_score_artifacts()
+		model = payload["model"]
+		feature_names = list(payload["feature_names"])
+		active_features = list(payload["active_features"])
+		excluded_features = list(payload.get("excluded_features", []))
+		threshold_degree = float(payload["threshold_degree"])
+		model.threshold_ = threshold_degree
+		_log_step(
+			1,
+			"carregar artefato",
+			step_start,
+			(
+				f"modelo={MODEL_PATH.name}; treinado_em={meta.get('created_at')}; "
+				f"features_ativas={len(active_features)}; threshold_degree={threshold_degree:.6f}"
+			),
+		)
+		pbar.update(1)
+
+		step_start = datetime.now()
+		score_df = _load_score_panel()
+		_validate_required_columns(score_df, "painel_score")
+		score_df = _prepare_reference_keys(score_df)
+		_log_step(2, "carregar painel_score", step_start, f"score={len(score_df)}")
+		pbar.update(1)
+
+		step_start = datetime.now()
+		result_df, threshold_degree = _predict_ecod(model, score_df, active_features)
+		all_stats = _compute_degree_stats(result_df["atipico_degree"].to_numpy(dtype=np.float32, copy=False))
+		anomaly_stats = _compute_degree_stats(
+			result_df.loc[result_df["atipico"] == 1, "atipico_degree"].to_numpy(dtype=np.float32, copy=False)
+		)
+		log_drift_event(
+			drift_logger,
+			executed_file=__file__,
+			model_name="ecod",
+			stage="score_only",
+			stats_all=all_stats,
+			stats_anomalies=anomaly_stats,
+			extra={
+				"threshold_degree": threshold_degree,
+				"contamination": float(meta.get("parameters", {}).get("contamination", ECOD_CONTAMINATION)),
+				"score_rows": int(len(result_df)),
+				"anomaly_rows": int((result_df["atipico"] == 1).sum()),
+				"feature_count_total": len(feature_names),
+				"feature_count_active": len(active_features),
+				"feature_count_excluded": len(excluded_features),
+				"model_created_at": meta.get("created_at"),
+			},
+		)
+		_log_step(
+			3,
+			"pontuar score",
+			step_start,
+			(
+				f"atipicos={int(result_df['atipico'].sum())}; "
+				f"threshold_degree={threshold_degree:.6f}; "
+				f"p50={all_stats['p50']:.6f}; p90={all_stats['p90']:.6f}; "
+				f"p95={all_stats['p95']:.6f}; p99={all_stats['p99']:.6f}; max={all_stats['max']:.6f}"
+			),
+		)
+		pbar.update(1)
+
+		step_start = datetime.now()
+		dict_pair_df, dict_1d_df = _load_iqr_dictionary(DICT_IQR_PATH)
+		result_df = _enrich_with_reference_stats(
+			result_df,
+			dict_pair_df,
+			dict_1d_df,
+			float(meta["global_avg"]),
+			float(meta["global_median"]),
+		)
+		result_df = result_df.loc[result_df["atipico"] == 1, OUTPUT_COLUMNS].copy()
+		_log_step(4, "enriquecer referencias e filtrar", step_start, f"saida_parquet={len(result_df)}")
+		pbar.update(1)
+
+		step_start = datetime.now()
+		_save_outputs(result_df)
+		_log_step(5, "persistir saidas", step_start, f"parquet_registros={len(result_df)}")
+		pbar.update(1)
+
+	print(f"CSV salvo: {OUTPUT_CSV_PATH}")
+	print(f"Parquet salvo: {OUTPUT_PARQUET_PATH}")
+	print(f"Total de registros atipicos: {len(result_df):,}")
+	print(f"Modo: score-only (artefato: {MODEL_PATH}; treinado em {meta.get('created_at')})")
+
+
+def _load_score_artifacts() -> tuple[dict[str, Any], dict[str, Any]]:
+	for path in [MODEL_PATH, MODEL_META_PATH, DICT_IQR_PATH, SCORE_PATH]:
+		if not path.exists():
+			raise FileNotFoundError(f"Arquivo nao encontrado: {path}")
+
+	with open(MODEL_META_PATH, "r", encoding="utf-8-sig") as fp:
+		meta = json.load(fp)
+	schema_version = int(meta.get("score_only_schema_version", 0) or 0)
+	required_meta = ["global_avg", "global_median", "threshold_degree"]
+	if schema_version < 1 or any(meta.get(key) is None for key in required_meta):
+		raise RuntimeError(
+			f"Artefato {MODEL_META_PATH} sem suporte a score-only (score_only_schema_version ausente). "
+			"Reexecute o treino: python src/models/_ecod.py"
+		)
+
+	payload = joblib.load(MODEL_PATH)
+	if not isinstance(payload, dict) or "model" not in payload:
+		raise ValueError(f"Artefato {MODEL_PATH} invalido (payload sem 'model'). Reexecute o treino: python src/models/_ecod.py")
+	expected_features = list(ECOD_FEATURE_COLUMNS)
+	if list(payload.get("feature_names", [])) != expected_features:
+		raise ValueError(
+			f"feature_names do artefato {MODEL_PATH} divergem das features configuradas para o ECOD "
+			f"(artefato={payload.get('feature_names')}; esperado={expected_features}). "
+			"Reexecute o treino: python src/models/_ecod.py"
+		)
+	active_features = list(payload.get("active_features", []))
+	if not active_features or any(feature not in expected_features for feature in active_features):
+		raise ValueError(
+			f"active_features do artefato {MODEL_PATH} invalidas ({active_features}). "
+			"Reexecute o treino: python src/models/_ecod.py"
+		)
+	if payload.get("threshold_degree") is None:
+		payload["threshold_degree"] = float(meta["threshold_degree"])
+	return meta, payload
+
+
+def _load_score_panel() -> pd.DataFrame:
+	if not SCORE_PATH.exists():
+		raise FileNotFoundError(f"Arquivo nao encontrado: {SCORE_PATH}")
+	return _read_panel(SCORE_PATH)
+
+
 def _load_panels() -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
 	for path in [TRAIN_PATH, TEST_PATH, SCORE_PATH, DICT_IQR_PATH]:
 		if not path.exists():
@@ -293,6 +448,7 @@ def _collect_training_metadata(train_full: pd.DataFrame) -> dict[str, Any]:
 		"training_period_end": None if pd.isna(train_end) else train_end.strftime("%Y-%m-%d"),
 		"global_avg": global_avg,
 		"global_median": global_median,
+		"reference_base_column": _resolve_reference_base_column(train_full),
 	}
 
 
@@ -536,8 +692,12 @@ def _enrich_with_reference_stats(
 	return enriched
 
 
+def _resolve_reference_base_column(train_full: pd.DataFrame) -> str:
+	return "mont_mi_w" if "mont_mi_w" in train_full.columns else "mont_mi"
+
+
 def _build_global_reference_stats(train_full: pd.DataFrame) -> tuple[float, float]:
-	base_col = "mont_mi_w" if "mont_mi_w" in train_full.columns else "mont_mi"
+	base_col = _resolve_reference_base_column(train_full)
 	series = pd.to_numeric(train_full[base_col], errors="coerce").dropna()
 	if series.empty:
 		return 0.0, 0.0
@@ -560,7 +720,11 @@ def _persist_model(
 	drift_stats_anomalies: dict[str, float],
 	train_rows_after_downsampling: int,
 ) -> None:
-	MODELS_DIR.mkdir(parents=True, exist_ok=True)
+	MODEL_ARTIFACTS_DIR.mkdir(parents=True, exist_ok=True)
+	_strip_transient_attributes(model)
+	global_avg = float(training_meta["global_avg"])
+	global_median = float(training_meta["global_median"])
+	reference_base_column = str(training_meta.get("reference_base_column", "mont_mi_w"))
 	payload = {
 		"model": model,
 		"feature_names": feature_names,
@@ -578,13 +742,22 @@ def _persist_model(
 			"e_primeiro": 0.0,
 			"log1p_var_median_3m": 0.0,
 		},
-		"threshold_degree": threshold_degree,
+		"threshold_degree": float(threshold_degree),
+		"score_only_schema_version": SCORE_ONLY_SCHEMA_VERSION,
+		"global_avg": global_avg,
+		"global_median": global_median,
+		"reference_base_column": reference_base_column,
 	}
 	joblib.dump(payload, MODEL_PATH, compress="lz4")  # type: ignore[arg-type]
 
 	meta = {
 		"model_type": "ECOD",
 		"created_at": datetime.now().isoformat(timespec="seconds"),
+		"score_only_schema_version": SCORE_ONLY_SCHEMA_VERSION,
+		"threshold_degree": float(threshold_degree),
+		"global_avg": global_avg,
+		"global_median": global_median,
+		"reference_base_column": reference_base_column,
 		"input_files": {
 			"train": str(TRAIN_PATH),
 			"test": str(TEST_PATH),
@@ -632,6 +805,13 @@ def _persist_model(
 		json.dump(meta, fp, ensure_ascii=True, indent=2)
 
 
+def _strip_transient_attributes(model: Any) -> None:
+	# Matrizes transitorias do ultimo decision_function do pyod; nao afetam scores futuros.
+	for attr in TRANSIENT_MODEL_ATTRIBUTES:
+		if hasattr(model, attr):
+			delattr(model, attr)
+
+
 def _save_outputs(df: pd.DataFrame) -> None:
 	OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
 	_save_parquet(df, OUTPUT_PARQUET_PATH)
@@ -661,4 +841,13 @@ def _format_brl_number(value: Any) -> str:
 
 
 if __name__ == "__main__":
-	main()
+	import argparse
+
+	parser = argparse.ArgumentParser(description="Treina e pontua o ECOD, ou apenas pontua painel_score com o artefato treinado.")
+	parser.add_argument(
+		"--score-only",
+		action="store_true",
+		help="Pontua apenas painel_score usando o artefato treinado em model_artifacts/, sem treinar.",
+	)
+	args = parser.parse_args()
+	main(score_only=args.score_only)
