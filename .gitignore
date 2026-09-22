@@ -4,6 +4,7 @@ output/**
 
 # Model artifacts directory (root level)
 model_artifacts/
+src/models/artifacts/
 
 # Python cache
 **/__pycache__/
@@ -32,6 +33,8 @@ log/coverage_html/**
 # Model artifacts
 *.joblib
 **/*.joblib
+*.pt
+**/*.pt
 
 # Generated numpy arrays (TCN mmap cache)
 *.npy
