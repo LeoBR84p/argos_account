@@ -230,6 +230,91 @@ class TestLofAdditionalBranches(unittest.TestCase):
         self.assertEqual(out["atipico"].tolist(), [0, 1, 1])
 
 
+class TestLofScoreOnly(unittest.TestCase):
+    def _persist_dummy(self, tmp: Path) -> tuple[Path, Path]:
+        import types
+
+        model_path = tmp / "lof.joblib"
+        meta_path = tmp / "lof_meta.json"
+        model = types.SimpleNamespace(offset_=-0.5)
+        scaler, scaling_info = lof._fit_log1p_robust_scaler(pd.DataFrame({lof.ROBUST_SCALE_FEATURE: [0.1, 0.2, 0.3]}))
+        with patch("models._lof.MODEL_ARTIFACTS_DIR", tmp), patch("models._lof.MODEL_PATH", model_path), patch("models._lof.MODEL_META_PATH", meta_path):
+            lof._persist_model(
+                cast(Any, model),
+                [f"f{i}" for i in range(27)],
+                {"no_conta_5d": 10, "area_depto": 10},
+                {"training_rows_total": 1000, "training_period_start": "2024-01-01", "training_period_end": "2025-09-30", "global_avg": 12.5, "global_median": 9.0, "reference_base_column": "mont_mi_w"},
+                {"account_dim": 10, "unit_dim": 10, "account_categories": 100, "unit_categories": 20},
+                scaler,
+                scaling_info,
+            )
+        return model_path, meta_path
+
+    def test_persist_model_writes_score_only_keys(self):
+        """Verifica que payload e meta persistem as chaves exigidas pelo modo score-only."""
+        import joblib
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            model_path, meta_path = self._persist_dummy(Path(tmpdir))
+            payload = joblib.load(model_path)
+            with open(meta_path, "r", encoding="utf-8-sig") as fp:
+                meta = json.load(fp)
+
+        for obj in (payload, meta):
+            self.assertEqual(obj["score_only_schema_version"], 1)
+            self.assertAlmostEqual(obj["threshold_degree"], 0.5, places=8)
+            self.assertAlmostEqual(obj["global_avg"], 12.5, places=8)
+            self.assertAlmostEqual(obj["global_median"], 9.0, places=8)
+            self.assertEqual(obj["reference_base_column"], "mont_mi_w")
+        self.assertEqual(meta["training_period"], {"start": "2024-01-01", "end": "2025-09-30"})
+
+    def test_score_pipeline_raises_without_schema_version(self):
+        """Verifica que artefato antigo (sem score_only_schema_version) falha pedindo retreino."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            model_path, meta_path = self._persist_dummy(tmp)
+            with open(meta_path, "r", encoding="utf-8-sig") as fp:
+                meta = json.load(fp)
+            meta.pop("score_only_schema_version", None)
+            meta_path.write_text(json.dumps(meta), encoding="utf-8")
+
+            score = tmp / "score.parquet"
+            dict_iqr = tmp / "dict_iqr.json"
+            dict_acc = tmp / "dict_account.json"
+            dict_unit = tmp / "dict_unit.json"
+            for p in [score, dict_iqr, dict_acc, dict_unit]:
+                p.write_text("ok", encoding="utf-8")
+
+            with (
+                patch("models._lof.MODEL_PATH", model_path),
+                patch("models._lof.MODEL_META_PATH", meta_path),
+                patch("models._lof.SCORE_PATH", score),
+                patch("models._lof.DICT_IQR_PATH", dict_iqr),
+                patch("models._lof.DICT_ACCOUNT_IK_PATH", dict_acc),
+                patch("models._lof.DICT_UNIT_IK_PATH", dict_unit),
+            ):
+                with self.assertRaises(RuntimeError) as ctx:
+                    lof.score_pipeline()
+        self.assertIn("score_only_schema_version", str(ctx.exception))
+
+    def test_score_pipeline_raises_when_artifact_missing(self):
+        with patch("models._lof.MODEL_PATH", Path("/nonexistent/lof.joblib")):
+            with self.assertRaises(FileNotFoundError):
+                lof.score_pipeline()
+
+    def test_main_dispatches_by_mode(self):
+        """Verifica que main() delega a train_pipeline e main(score_only=True) a score_pipeline."""
+        with patch("models._lof.train_pipeline") as train_mock, patch("models._lof.score_pipeline") as score_mock:
+            lof.main()
+            train_mock.assert_called_once_with()
+            score_mock.assert_not_called()
+
+        with patch("models._lof.train_pipeline") as train_mock, patch("models._lof.score_pipeline") as score_mock:
+            lof.main(score_only=True)
+            score_mock.assert_called_once_with()
+            train_mock.assert_not_called()
+
+
 if __name__ == "__main__":
     __import__("helpers").run_logged_unittest_main(module_name=__name__, module_file=__file__)
 

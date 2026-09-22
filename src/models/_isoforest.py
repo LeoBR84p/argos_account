@@ -42,7 +42,7 @@ from paths import (
     ISOFOREST_MODEL_PATH,
     ISOFOREST_OUTPUT_CSV_PATH,
     ISOFOREST_OUTPUT_PARQUET_PATH,
-    MODELS_DIR,
+    MODEL_ARTIFACTS_DIR,
     OUTPUT_DIR,
     PANEL_SCORE_PATH,
     PANEL_TEST_PATH,
@@ -56,6 +56,8 @@ MODEL_PATH = ISOFOREST_MODEL_PATH
 MODEL_META_PATH = ISOFOREST_META_PATH
 OUTPUT_CSV_PATH = ISOFOREST_OUTPUT_CSV_PATH
 OUTPUT_PARQUET_PATH = ISOFOREST_OUTPUT_PARQUET_PATH
+SCORE_ONLY_SCHEMA_VERSION = 1
+RETRAIN_HINT = "Reexecute o treino: python src/models/_isoforest.py"
 
 SCALAR_FEATURES = [
     "mont_mi_z",
@@ -101,7 +103,15 @@ LOAD_COLUMNS = sorted(
 )
 
 
-def main() -> None:
+def main(score_only: bool = False) -> None:
+    """Ponto de entrada: treino + score (padrao) ou apenas score com o artefato salvo."""
+    if score_only:
+        score_pipeline()
+        return
+    train_pipeline()
+
+
+def train_pipeline() -> None:
     """Treina Isolation Forest com train+test e aplica no score.
 
     Estrategia alinhada ao embedding IK:
@@ -251,6 +261,122 @@ def main() -> None:
     print(f"Total de registros atipicos: {len(result_df):,}")
 
 
+def score_pipeline() -> None:
+    """Pontua apenas painel_score com o artefato treinado em model_artifacts/, sem treinar.
+
+    Nao altera nenhum artefato: grava somente output/isoforest.csv|.parquet e logs.
+    Threshold, media e mediana globais vem do artefato (nunca recalculados).
+    """
+    logger = get_general_logger(__file__)
+    drift_logger = get_drift_logger()
+    total_steps = 6
+
+    def _log_step(step_idx: int, step_name: str, step_start: datetime, result: str) -> None:
+        log_execution_event(
+            logger,
+            executed_file=__file__,
+            process_step=f"score-only {step_idx}/{total_steps} - {step_name}",
+            start_time=step_start,
+            end_time=datetime.now(),
+            result=result,
+        )
+
+    with tqdm(total=total_steps, desc="Pipeline IsoForest (score-only)", unit="etapa") as pbar:
+        step_start = datetime.now()
+        _check_score_only_files()
+        meta = _load_score_meta()
+        payload = _load_model_payload(MODEL_PATH)
+        model = payload["model"]
+        threshold_degree = float(payload.get("threshold_degree", meta["threshold_degree"]))
+        _log_step(
+            1,
+            "carregar artefato",
+            step_start,
+            f"modelo={MODEL_PATH}; treinado_em={meta.get('created_at')}; threshold_degree={threshold_degree:.6f}",
+        )
+        pbar.update(1)
+
+        step_start = datetime.now()
+        score_df = _load_score_panel()
+        _validate_required_columns(score_df, "painel_score")
+        score_df = _prepare_reference_keys(score_df)
+        _log_step(2, "carregar painel_score", step_start, f"score={len(score_df)}")
+        pbar.set_postfix_str(f"score={len(score_df):,}")
+        pbar.update(1)
+
+        step_start = datetime.now()
+        account_dict = _load_embedding_dictionary(DICT_ACCOUNT_IK_PATH, "no_conta_5d")
+        unit_dict = _load_embedding_dictionary(DICT_UNIT_IK_PATH, "area_depto")
+        _validate_score_payload(payload, score_df, account_dict, unit_dict)
+        _log_step(3, "validar compatibilidade do artefato", step_start, f"features={len(payload['feature_names'])}")
+        pbar.update(1)
+
+        step_start = datetime.now()
+        result_df, threshold_degree = _predict_isolation_forest(
+            model,
+            score_df,
+            account_dict,
+            unit_dict,
+            threshold_degree=threshold_degree,
+        )
+        all_stats = _compute_degree_stats(result_df["atipico_degree"].to_numpy(dtype=np.float32, copy=False))
+        anomaly_stats = _compute_degree_stats(
+            result_df.loc[result_df["atipico"] == 1, "atipico_degree"].to_numpy(dtype=np.float32, copy=False)
+        )
+        log_drift_event(
+            drift_logger,
+            executed_file=__file__,
+            model_name="isoforest",
+            stage="score_only",
+            stats_all=all_stats,
+            stats_anomalies=anomaly_stats,
+            extra={
+                "threshold_degree": threshold_degree,
+                "contamination": float(ISOFOR_CONTAMINATION),
+                "score_rows": int(len(result_df)),
+                "anomaly_rows": int((result_df["atipico"] == 1).sum()),
+                "model_created_at": meta.get("created_at"),
+            },
+        )
+        _log_step(
+            4,
+            "pontuar score",
+            step_start,
+            (
+                f"atipicos={int(result_df['atipico'].sum())}; "
+                f"threshold_degree={threshold_degree:.6f}; "
+                f"p50={all_stats['p50']:.6f}; p90={all_stats['p90']:.6f}; "
+                f"p95={all_stats['p95']:.6f}; p99={all_stats['p99']:.6f}; max={all_stats['max']:.6f}"
+            ),
+        )
+        pbar.set_postfix_str(f"atipicos={int(result_df['atipico'].sum()):,}")
+        pbar.update(1)
+
+        step_start = datetime.now()
+        dict_pair_df, dict_1d_df = _load_iqr_dictionary(DICT_IQR_PATH)
+        result_df = _enrich_with_reference_stats(
+            result_df,
+            dict_pair_df,
+            dict_1d_df,
+            float(meta["global_avg"]),
+            float(meta["global_median"]),
+        )
+        result_df = result_df.loc[result_df["atipico"] == 1, OUTPUT_COLUMNS].copy()
+        _log_step(5, "enriquecer referencias e filtrar", step_start, f"saida_parquet={len(result_df)}")
+        pbar.set_postfix_str(f"saida={len(result_df):,}")
+        pbar.update(1)
+
+        step_start = datetime.now()
+        _save_outputs(result_df)
+        _log_step(6, "salvar saidas", step_start, f"parquet_registros={len(result_df)}")
+        pbar.update(1)
+
+    print(f"CSV salvo: {OUTPUT_CSV_PATH}")
+    print(f"Parquet salvo: {OUTPUT_PARQUET_PATH}")
+    print(f"Total de registros atipicos: {len(result_df):,}")
+    print(f"Modo: score-only (artefato: {MODEL_PATH}; treinado em {meta.get('created_at')})")
+
+
 def _load_panels() -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
     for path in [TRAIN_PATH, TEST_PATH, SCORE_PATH, DICT_IQR_PATH, DICT_ACCOUNT_IK_PATH, DICT_UNIT_IK_PATH]:
         if not path.exists():
@@ -260,6 +386,63 @@ def _load_panels() -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
     test_df = _read_panel(TEST_PATH)
     score_df = _read_panel(SCORE_PATH)
     return train_df, test_df, score_df
+
+
+def _check_score_only_files() -> None:
+    for path in [MODEL_PATH, MODEL_META_PATH, DICT_IQR_PATH, SCORE_PATH, DICT_ACCOUNT_IK_PATH, DICT_UNIT_IK_PATH]:
+        if not path.exists():
+            raise FileNotFoundError(f"Arquivo nao encontrado: {path}")
+
+
+def _load_score_panel() -> pd.DataFrame:
+    if not SCORE_PATH.exists():
+        raise FileNotFoundError(f"Arquivo nao encontrado: {SCORE_PATH}")
+    return _read_panel(SCORE_PATH)
+
+
+def _load_score_meta() -> dict[str, Any]:
+    with open(MODEL_META_PATH, "r", encoding="utf-8-sig") as fp:
+        meta = json.load(fp)
+    schema_version = int(meta.get("score_only_schema_version", 0) or 0)
+    if schema_version < SCORE_ONLY_SCHEMA_VERSION:
+        raise RuntimeError(
+            f"Artefato {MODEL_META_PATH} sem suporte a score-only (score_only_schema_version ausente). {RETRAIN_HINT}"
+        )
+    missing = [key for key in ("global_avg", "global_median", "threshold_degree") if meta.get(key) is None]
+    if missing:
+        raise RuntimeError(
+            f"Artefato {MODEL_META_PATH} sem suporte a score-only (chaves ausentes: {missing}). {RETRAIN_HINT}"
+        )
+    return meta
+
+
+def _load_model_payload(path: Path) -> dict[str, Any]:
+    payload = joblib.load(path)
+    if not isinstance(payload, dict) or "model" not in payload:
+        raise ValueError(f"Payload invalido em {path}: esperado dict com chave 'model'. {RETRAIN_HINT}")
+    return payload
+
+
+def _validate_score_payload(
+    payload: dict[str, Any],
+    score_df: pd.DataFrame,
+    account_dict: dict[str, Any],
+    unit_dict: dict[str, Any],
+) -> None:
+    _, feature_names, embedding_sizes = _prepare_model_matrix(score_df.iloc[:1], account_dict, unit_dict)
+    if list(payload.get("feature_names", [])) != feature_names:
+        raise ValueError(
+            "feature_names do artefato divergem das features geradas para painel_score "
+            f"({len(payload.get('feature_names', []))} vs {len(feature_names)}). {RETRAIN_HINT}"
+        )
+    if dict(payload.get("embedding_sizes", {})) != embedding_sizes:
+        raise ValueError(
+            f"embedding_sizes do artefato {payload.get('embedding_sizes')} divergem dos dicionarios atuais {embedding_sizes}. {RETRAIN_HINT}"
+        )
+    if list(payload.get("scalar_features", [])) != list(SCALAR_FEATURES):
+        raise ValueError(
+            f"scalar_features do artefato {payload.get('scalar_features')} divergem de SCALAR_FEATURES {SCALAR_FEATURES}. {RETRAIN_HINT}"
+        )
 
 
 def _read_panel(path: Path) -> pd.DataFrame:
@@ -319,6 +502,7 @@ def _collect_training_metadata(train_full: pd.DataFrame) -> dict[str, Any]:
         "training_period_end": None if pd.isna(train_end) else train_end.strftime("%Y-%m-%d"),
         "global_avg": global_avg,
         "global_median": global_median,
+        "reference_base_column": _reference_base_column(train_full),
     }
 
 
@@ -504,10 +688,12 @@ def _predict_isolation_forest(
     score_df: pd.DataFrame,
     account_dict: dict[str, Any],
     unit_dict: dict[str, Any],
+    threshold_degree: float | None = None,
 ) -> tuple[pd.DataFrame, float]:
     predictions = np.empty(len(score_df), dtype=np.int8)
     atipico_degree = np.empty(len(score_df), dtype=np.float32)
-    threshold_degree = float(-model.offset_)
+    # No score-only o threshold vem do artefato; no treino e derivado do offset_ do modelo.
+    threshold_degree = float(-model.offset_) if threshold_degree is None else float(threshold_degree)
 
     for start in tqdm(range(0, len(score_df), ISOFOR_SCORE_BATCH_SIZE), desc="Aplicando score", unit="lote", leave=False):
         stop = min(start + ISOFOR_SCORE_BATCH_SIZE, len(score_df))
@@ -646,8 +832,12 @@ def _enrich_with_reference_stats(
     return enriched
 
 
+def _reference_base_column(df: pd.DataFrame) -> str:
+    return "mont_mi_w" if "mont_mi_w" in df.columns else "mont_mi"
+
+
 def _build_global_reference_stats(train_full: pd.DataFrame) -> tuple[float, float]:
-    base_col = "mont_mi_w" if "mont_mi_w" in train_full.columns else "mont_mi"
+    base_col = _reference_base_column(train_full)
     series = pd.to_numeric(train_full[base_col], errors="coerce").dropna()
     if series.empty:
         return 0.0, 0.0
@@ -662,9 +852,18 @@ def _persist_model(
     resolved_max_samples: int,
     embedding_meta: dict[str, Any],
 ) -> None:
-    MODELS_DIR.mkdir(parents=True, exist_ok=True)
+    MODEL_ARTIFACTS_DIR.mkdir(parents=True, exist_ok=True)
+    threshold_degree = float(-model.offset_)
+    global_avg = float(training_meta["global_avg"])
+    global_median = float(training_meta["global_median"])
+    reference_base_column = str(training_meta["reference_base_column"])
     payload = {
+        "score_only_schema_version": SCORE_ONLY_SCHEMA_VERSION,
         "model": model,
+        "threshold_degree": threshold_degree,
+        "global_avg": global_avg,
+        "global_median": global_median,
+        "reference_base_column": reference_base_column,
         "feature_names": feature_names,
         "scalar_features": SCALAR_FEATURES,
         "category_features": CATEGORY_FEATURES,
@@ -691,6 +890,7 @@ def _persist_model(
 
     meta = {
         "model_type": "IsolationForest",
+        "score_only_schema_version": SCORE_ONLY_SCHEMA_VERSION,
         "created_at": datetime.now().isoformat(timespec="seconds"),
         "input_files": {
             "train": str(TRAIN_PATH),
@@ -734,6 +934,10 @@ def _persist_model(
             "start": training_meta["training_period_start"],
             "end": training_meta["training_period_end"],
         },
+        "threshold_degree": threshold_degree,
+        "global_avg": global_avg,
+        "global_median": global_median,
+        "reference_base_column": reference_base_column,
         "reference_stats_source": "dict_iqr.json com fallback para no_conta_1d e media/mediana global do treino",
         "anomaly_degree_definition": "-score_samples",
         "output_filter": "apenas registros com atipico = 1",
@@ -770,4 +974,13 @@ def _format_brl_number(value: Any) -> str:
 
 
 if __name__ == "__main__":
-    main()
+    import argparse
+
+    parser = argparse.ArgumentParser(description="Isolation Forest: treino + score (padrao) ou apenas score com --score-only.")
+    parser.add_argument(
+        "--score-only",
+        action="store_true",
+        help="Pontua apenas painel_score usando o artefato treinado em model_artifacts/, sem treinar.",
+    )
+    args = parser.parse_args()
+    main(score_only=args.score_only)

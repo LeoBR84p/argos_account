@@ -153,13 +153,13 @@ class TestEIF(unittest.TestCase):
                 random_state=13,
             )
             model.fit(np.random.default_rng(13).normal(size=(64, 27)).astype(np.float32))
-            with patch("models._eif.MODELS_DIR", tmp), patch("models._eif.MODEL_PATH", model_path), patch("models._eif.MODEL_META_PATH", meta_path):
+            with patch("models._eif.MODEL_ARTIFACTS_DIR", tmp), patch("models._eif.MODEL_PATH", model_path), patch("models._eif.MODEL_META_PATH", meta_path):
                 eif._persist_model(
                     model=model,
                     feature_names=[f"f{i}" for i in range(27)],
                     embedding_sizes={"no_conta_5d": 10, "area_depto": 10},
                     embedding_meta={"account_dim": 10, "unit_dim": 10, "account_categories": 100, "unit_categories": 20},
-                    training_meta={"training_rows_total": 1000, "training_period_start": "2024-01-01", "training_period_end": "2025-09-30"},
+                    training_meta={"training_rows_total": 1000, "training_period_start": "2024-01-01", "training_period_end": "2025-09-30", "global_avg": 10.0, "global_median": 9.0, "reference_base_column": "mont_mi_w"},
                     threshold_degree=0.45,
                     threshold_decision=-0.45,
                     threshold_test_calibrated_decision=-0.50,
@@ -335,6 +335,136 @@ class TestEifMainRaisesWhenMissing(unittest.TestCase):
             patch.object(eif, "log_execution_event"),
         ):
             eif.main()
+
+
+class TestEifScoreOnly(unittest.TestCase):
+    def _persist_kwargs(self, model):
+        return dict(
+            model=model,
+            feature_names=[f"f{i}" for i in range(27)],
+            embedding_sizes={"no_conta_5d": 10, "area_depto": 10},
+            embedding_meta={"account_dim": 10, "unit_dim": 10, "account_categories": 100, "unit_categories": 20},
+            training_meta={
+                "training_rows_total": 1000,
+                "training_period_start": "2024-01-01",
+                "training_period_end": "2025-09-30",
+                "global_avg": 12.5,
+                "global_median": 9.75,
+                "reference_base_column": "mont_mi_w",
+            },
+            threshold_degree=0.45,
+            threshold_decision=-0.45,
+            threshold_test_calibrated_decision=-0.50,
+            threshold_test_calibrated_degree=0.50,
+            threshold_delta_abs=0.05,
+            threshold_delta_rel=0.11,
+            threshold_stability_warning=False,
+            anomaly_rate_train=0.0025,
+            anomaly_rate_test=0.0030,
+            n_test_calibrated=400,
+            score_rows=500,
+            anomaly_rows=12,
+            drift_stats_all={"count": 500.0, "p95": 0.9},
+            drift_stats_anomalies={"count": 12.0, "p95": 1.2},
+        )
+
+    def test_persist_model_writes_score_only_keys(self):
+        """Verifica que payload e meta recebem schema_version, threshold e estatisticas globais."""
+        import joblib
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            model_path = tmp / "eif.joblib"
+            meta_path = tmp / "eif_meta.json"
+            model = eif.ExtendedIsolationForest(n_estimators=4, max_samples=16, max_depth=4, contamination=0.05, random_state=3)
+            model.fit(np.random.default_rng(3).normal(size=(32, 27)).astype(np.float32))
+            with patch("models._eif.MODEL_ARTIFACTS_DIR", tmp), patch("models._eif.MODEL_PATH", model_path), patch("models._eif.MODEL_META_PATH", meta_path):
+                eif._persist_model(**self._persist_kwargs(model))
+            payload = joblib.load(model_path)
+            with open(meta_path, "r", encoding="utf-8-sig") as fp:
+                meta = json.load(fp)
+        for container in (payload, meta):
+            self.assertEqual(container["score_only_schema_version"], 1)
+            self.assertAlmostEqual(float(container["threshold_degree"]), 0.45, places=6)
+            self.assertAlmostEqual(float(container["global_avg"]), 12.5, places=6)
+            self.assertAlmostEqual(float(container["global_median"]), 9.75, places=6)
+            self.assertEqual(container["reference_base_column"], "mont_mi_w")
+        self.assertEqual(meta["training_period"], {"start": "2024-01-01", "end": "2025-09-30"})
+
+    def test_score_pipeline_raises_without_schema_version(self):
+        """Verifica que meta antigo (sem score_only_schema_version) exige retreino."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            meta_path = tmp / "eif_meta.json"
+            meta_path.write_text(json.dumps({"model_type": "EIF", "threshold_degree": 0.4}), encoding="utf-8")
+            touched = {}
+            for name in ("eif.joblib", "painel_score.parquet", "dict_iqr.json", "dict_account_ik.json", "dict_unit_ik.json"):
+                touched[name] = tmp / name
+                touched[name].touch()
+            with (
+                patch("models._eif.MODEL_PATH", touched["eif.joblib"]),
+                patch("models._eif.MODEL_META_PATH", meta_path),
+                patch("models._eif.SCORE_PATH", touched["painel_score.parquet"]),
+                patch("models._eif.DICT_IQR_PATH", touched["dict_iqr.json"]),
+                patch("models._eif.DICT_ACCOUNT_IK_PATH", touched["dict_account_ik.json"]),
+                patch("models._eif.DICT_UNIT_IK_PATH", touched["dict_unit_ik.json"]),
+                patch.object(eif, "log_execution_event"),
+            ):
+                with self.assertRaises(RuntimeError) as ctx:
+                    eif.score_pipeline()
+        self.assertIn("score_only_schema_version", str(ctx.exception))
+        self.assertIn("python src/models/_eif.py", str(ctx.exception))
+
+    def test_score_pipeline_raises_when_artifact_missing(self):
+        with patch("models._eif.MODEL_PATH", Path("/nonexistent/eif.joblib")):
+            with self.assertRaises(FileNotFoundError):
+                eif.score_pipeline()
+
+    def test_main_dispatches_by_score_only_flag(self):
+        """Verifica que main() chama train_pipeline e main(score_only=True) chama score_pipeline."""
+        with patch.object(eif, "train_pipeline") as train_mock, patch.object(eif, "score_pipeline") as score_mock:
+            eif.main()
+            train_mock.assert_called_once_with()
+            score_mock.assert_not_called()
+        with patch.object(eif, "train_pipeline") as train_mock, patch.object(eif, "score_pipeline") as score_mock:
+            eif.main(score_only=True)
+            score_mock.assert_called_once_with()
+            train_mock.assert_not_called()
+
+    def test_load_model_payload_registers_legacy_main_symbols(self):
+        """Verifica o workaround para payloads serializados com classes em __main__."""
+        import joblib
+        import sys as _sys
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            model_path = Path(tmpdir) / "eif.joblib"
+            model = eif.ExtendedIsolationForest(n_estimators=2, max_samples=8, max_depth=3, contamination=0.05, random_state=1)
+            model.fit(np.random.default_rng(1).normal(size=(16, 3)).astype(np.float32))
+            joblib.dump({"model": model, "feature_names": ["a", "b", "c"]}, model_path)
+            main_mod = _sys.modules["__main__"]
+            had_tree = hasattr(main_mod, "EIFTree")
+            had_forest = hasattr(main_mod, "ExtendedIsolationForest")
+            calls = {"n": 0}
+            real_load = joblib.load
+
+            def _flaky_load(path):
+                calls["n"] += 1
+                if calls["n"] == 1:
+                    raise AttributeError("Can't get attribute 'EIFTree' on <module '__main__'>")
+                return real_load(path)
+
+            try:
+                with patch.object(eif.joblib, "load", side_effect=_flaky_load):
+                    payload = eif._load_model_payload(model_path)
+                self.assertEqual(calls["n"], 2)
+                self.assertIs(getattr(main_mod, "EIFTree"), eif.EIFTree)
+                self.assertIs(getattr(main_mod, "ExtendedIsolationForest"), eif.ExtendedIsolationForest)
+                self.assertEqual(payload["feature_names"], ["a", "b", "c"])
+            finally:
+                if not had_tree and hasattr(main_mod, "EIFTree"):
+                    delattr(main_mod, "EIFTree")
+                if not had_forest and hasattr(main_mod, "ExtendedIsolationForest"):
+                    delattr(main_mod, "ExtendedIsolationForest")
 
 
 if __name__ == "__main__":
