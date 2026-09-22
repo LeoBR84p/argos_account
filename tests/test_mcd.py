@@ -1,4 +1,4 @@
-﻿import json
+import json
 import sys
 import tempfile
 import types
@@ -26,12 +26,129 @@ sys.modules.setdefault("pyod.models", fake_pyod_models)
 sys.modules.setdefault("pyod.models.mcd", fake_pyod_models_mcd)
 
 from models import _mcd as mcd
+
+
 class _DummyMCD:
-    def __init__(self, threshold: float, decisions: list[float], location: list[float], covariance: np.ndarray):
+    def __init__(
+        self,
+        threshold: float,
+        decisions: list[float],
+        location: list[float],
+        covariance: np.ndarray,
+        raw_support: list[bool] | None = None,
+        support: list[bool] | None = None,
+    ):
         self.threshold_ = float(threshold)
         self.decision_scores_ = np.asarray(decisions, dtype=np.float64)
         self.location_ = np.asarray(location, dtype=np.float64)
         self.covariance_ = np.asarray(covariance, dtype=np.float64)
+        if raw_support is not None:
+            self.raw_support_ = np.asarray(raw_support, dtype=bool)
+        if support is not None:
+            self.support_ = np.asarray(support, dtype=bool)
+
+
+def _training_meta() -> dict:
+    return {
+        "training_rows_total": 1000,
+        "training_rows_fit": 1000,
+        "training_period_start": "2024-01-01",
+        "training_period_end": "2025-09-30",
+        "global_avg": 12.5,
+        "global_median": 9.75,
+        "reference_base_column": "mont_mi",
+    }
+
+
+def _persist_kwargs(model, **overrides) -> dict:
+    kwargs = dict(
+        model=model,
+        feature_names=list(mcd.SCALAR_FEATURES),
+        training_meta=_training_meta(),
+        threshold_train_model=8.5,
+        threshold_test_calibrated=9.0,
+        n_test_calibrated=400,
+        anomaly_rate_train=0.0025,
+        anomaly_rate_test=0.0030,
+        threshold_delta_abs=0.5,
+        threshold_delta_rel=0.0588235,
+        threshold_stability_warning=False,
+        score_rows=500,
+        anomaly_rows=12,
+        drift_stats_all={"count": 500.0, "p95": 9.0},
+        drift_stats_anomalies={"count": 12.0, "p95": 15.0},
+    )
+    kwargs.update(overrides)
+    return kwargs
+
+
+def _legacy_downsample(train_full: pd.DataFrame, cap: int, random_state: int) -> pd.DataFrame:
+    """Implementacao anterior (com train_full.copy() e groupby -> grp.sample), mantida como referencia."""
+    if cap <= 0 or len(train_full) <= cap:
+        return train_full
+    work = train_full.copy()
+    work["data_lancto"] = pd.to_datetime(work["data_lancto"], errors="coerce")
+    work["period_ym"] = work["data_lancto"].dt.to_period("M").astype(str)
+    work["no_conta_1d"] = work["no_conta_5d"].astype(str).str[0]
+    work["stratum"] = work["period_ym"].fillna("unknown") + "|" + work["no_conta_1d"].fillna("?")
+    total_rows = len(work)
+    by_stratum = work.groupby("stratum", sort=False).size().reset_index(name="n")
+    target = int(cap)
+    by_stratum["quota_float"] = by_stratum["n"] * (target / total_rows)
+    by_stratum["quota"] = np.floor(by_stratum["quota_float"]).astype(int)
+    by_stratum["quota"] = by_stratum[["quota", "n"]].min(axis=1)
+    allocated = int(by_stratum["quota"].sum())
+    remainder = max(target - allocated, 0)
+    if remainder > 0:
+        by_stratum["frac"] = by_stratum["quota_float"] - np.floor(by_stratum["quota_float"])
+        by_stratum = by_stratum.sort_values(by=["frac", "n"], ascending=[False, False], kind="stable").reset_index(drop=True)
+        quota_arr = by_stratum["quota"].to_numpy(dtype=np.int64, copy=True)
+        n_arr = by_stratum["n"].to_numpy(dtype=np.int64, copy=False)
+        for i in range(len(quota_arr)):
+            if remainder <= 0:
+                break
+            if quota_arr[i] < n_arr[i]:
+                quota_arr[i] += 1
+                remainder -= 1
+        by_stratum["quota"] = quota_arr
+    quota_map = dict(zip(by_stratum["stratum"].astype(str).tolist(), by_stratum["quota"].astype(int).tolist()))
+    parts = []
+    for stratum, grp in work.groupby("stratum", sort=False):
+        n_take = int(quota_map.get(str(stratum), 0))
+        if n_take <= 0:
+            continue
+        if n_take >= len(grp):
+            parts.append(grp)
+        else:
+            parts.append(grp.sample(n=n_take, random_state=random_state))
+    sampled = pd.concat(parts, axis=0, ignore_index=False) if parts else work.iloc[0:0].copy()
+    if len(sampled) > target:
+        sampled = sampled.sample(n=target, random_state=random_state)
+    sampled = sampled.sort_index(kind="stable").reset_index(drop=True)
+    return sampled.drop(columns=["period_ym", "stratum"], errors="ignore")
+
+
+def _legacy_format_brl_number(value) -> str:
+    if pd.isna(value):
+        return ""
+    num = float(value)
+    us = f"{num:,.2f}"
+    return us.replace(",", "_").replace(".", ",").replace("_", ".")
+
+
+def _synthetic_train(n: int = 400, seed: int = 11) -> pd.DataFrame:
+    rng = np.random.default_rng(seed)
+    dates = pd.to_datetime("2025-01-01") + pd.to_timedelta(rng.integers(0, 120, n), unit="D")
+    conta = rng.choice(["11001", "21002", "31003", "41004"], size=n)
+    return pd.DataFrame(
+        {
+            "id": [str(i) for i in range(n)],
+            "no_conta_5d": conta,
+            "no_conta_1d": [c[0] for c in conta],
+            "data_lancto": dates,
+            "mont_mi": rng.normal(size=n),
+        }
+    )
 
 
 class TestMCD(unittest.TestCase):
@@ -73,19 +190,21 @@ class TestMCD(unittest.TestCase):
         )
         self.assertTrue((out["atipico"] == np.array([0, 1, 1], dtype=np.int8)).all())
         self.assertTrue(np.allclose(out["atipico_degree"].to_numpy(dtype=np.float32), np.array([2.0, 5.1, 9.8], dtype=np.float32)))
+        self.assertEqual(str(out["atipico_degree"].dtype), "float32")
 
-    def test_degree_extreme_higher_than_normal_in_positive_scale(self):
-        """Verifica escala positiva MCD: valor maior representa mais anomalo."""
-        normal = 2.7
-        extreme = 12.9
-        self.assertGreater(extreme, normal)
+    def test_predict_mcd_compares_in_float64_and_nan_is_not_atipico(self):
+        """Verifica comparacao em float64 (antes do cast para float32) e que score NaN nunca vira atipico."""
+        score_df = self._build_minimal_score_df()
+        threshold = 5.0
 
-    def test_threshold_train_model_is_positive_by_construction(self):
-        """Verifica contrato: threshold_train_model do MCD e positivo."""
-        covariance = np.eye(7, dtype=np.float64)
-        model = _DummyMCD(threshold=7.2, decisions=[1.0, 2.0, 8.0], location=[0.0] * 7, covariance=covariance)
-        threshold_train_model = float(getattr(model, "threshold_", 0.0))
-        self.assertGreater(threshold_train_model, 0.0)
+        class Model:
+            def decision_function(self, X):
+                # 5.0000001 > 5.0 em float64, mas colapsa para 5.0 em float32
+                return np.array([5.0000001, np.nan, 4.9999999], dtype=np.float64)
+
+        out = mcd._predict_mcd(model=Model(), score_df=score_df, threshold_train_model=threshold)
+        self.assertEqual(out["atipico"].tolist(), [1, 0, 0])
+        self.assertTrue(np.isnan(out["atipico_degree"].iloc[1]))
 
     def test_calibrate_threshold_test_outputs(self):
         """Verifica threshold calibrado, n_test_calibrated e anomaly_rate_test em painel_test."""
@@ -93,12 +212,12 @@ class TestMCD(unittest.TestCase):
 
         class Model:
             def decision_function(self, X):
-                return np.array([1.0, 2.0, 5.0, 9.0], dtype=np.float64)
+                return np.array([1.0, 2.0, 5.0], dtype=np.float64)[: len(X)]
 
         threshold, n_test, rate = mcd._calibrate_threshold_test(Model(), test_df)
-        self.assertEqual(n_test, 4)
+        self.assertEqual(n_test, 3)
         self.assertGreaterEqual(threshold, 1.0)
-        self.assertLessEqual(threshold, 9.0)
+        self.assertLessEqual(threshold, 5.0)
         self.assertGreaterEqual(rate, 0.0)
         self.assertLessEqual(rate, 1.0)
 
@@ -122,35 +241,95 @@ class TestMCD(unittest.TestCase):
         full_decision = Model().decision_function(X_full).astype(np.float32)
         self.assertTrue(np.allclose(out_batch["atipico_degree"].to_numpy(dtype=np.float32), full_decision))
 
-    def test_prepare_scalar_matrix_without_embeddings(self):
-        """Verifica que matriz do MCD usa apenas 7 features escalares."""
+    def test_prepare_scalar_matrix_without_embeddings_in_float64(self):
+        """Verifica que matriz do MCD usa apenas 7 features escalares, em float64 por padrao, com fill e clip."""
         df = self._build_minimal_score_df()
+        df.loc[0, "dias_ultimo"] = np.nan
+        df.loc[1, "mont_mi_z"] = np.inf
         X, feature_names = mcd._prepare_scalar_matrix(df)
         self.assertEqual(X.shape[1], 7)
-        self.assertEqual(len(feature_names), 7)
+        self.assertEqual(X.dtype, np.float64)
         self.assertEqual(feature_names, list(mcd.SCALAR_FEATURES))
+        self.assertEqual(X[0, 4], -1.0)
+        self.assertEqual(X[1, 0], 0.0)
+        self.assertTrue(np.isfinite(X).all())
+        X32, _ = mcd._prepare_scalar_matrix(df, dtype=np.float32)
+        self.assertEqual(X32.dtype, np.float32)
 
-    def test_threshold_delta_rel_without_abs_denominator(self):
-        """Verifica formula com threshold positivo: delta_rel = abs(delta)/threshold_train_model."""
-        threshold_train_model = 8.0
-        threshold_test_calibrated = 9.2
-        threshold_delta_abs = abs(threshold_train_model - threshold_test_calibrated)
-        threshold_delta_rel = threshold_delta_abs / threshold_train_model if threshold_train_model > 0 else 0.0
-        self.assertAlmostEqual(threshold_delta_abs, 1.2, places=8)
-        self.assertAlmostEqual(threshold_delta_rel, 0.15, places=8)
+    def test_compute_threshold_delta_uses_abs_denominator(self):
+        """Verifica delta_rel = abs(delta)/abs(threshold_train_model) e guarda para threshold zero."""
+        delta_abs, delta_rel = mcd._compute_threshold_delta(8.0, 9.2)
+        self.assertAlmostEqual(delta_abs, 1.2, places=8)
+        self.assertAlmostEqual(delta_rel, 0.15, places=8)
+        delta_abs, delta_rel = mcd._compute_threshold_delta(0.0, 1.0)
+        self.assertAlmostEqual(delta_abs, 1.0, places=8)
+        self.assertEqual(delta_rel, 0.0)
 
     def test_no_score_samples_in_module(self):
         """Verifica contrato: modulo usa apenas decision_function e nao score_samples."""
         module_text = (SRC / "models" / "_mcd.py").read_text(encoding="utf-8")
         self.assertNotIn("score_samples(", module_text)
 
-    def test_resolve_h_subset_size_none_support_fraction(self):
-        """Verifica calculo de h com support_fraction=None conforme formula teorica minima."""
-        h = mcd._resolve_h_subset_size(training_rows_fit=1000, feature_count=7, support_fraction=None)
-        self.assertEqual(h, int(np.floor((1000 + 7 + 1) / 2.0)))
+    def test_validate_required_columns_requires_amount_base(self):
+        """Verifica que painel sem mont_mi/mont_mi_w e sem mont_mi_z/mont_mi_wz falha com KeyError."""
+        df = self._build_minimal_score_df()
+        mcd._validate_required_columns(df, "painel")
+        with self.assertRaises(KeyError):
+            mcd._validate_required_columns(df.drop(columns=["mont_mi"]), "painel")
+        with self.assertRaises(KeyError):
+            mcd._validate_required_columns(df.drop(columns=["mont_mi_z"]), "painel")
+        self.assertNotIn("sign", mcd.LOAD_COLUMNS)
+        self.assertNotIn("no_conta_1d", mcd.LOAD_COLUMNS)
+
+    def test_reference_base_column_consistent_between_keys_and_global_stats(self):
+        """Verifica que sign/mont_mi e as estatisticas globais usam a mesma coluna base (mont_mi > mont_mi_w)."""
+        df = pd.DataFrame(
+            {
+                "no_conta_5d": ["11001", "21002"],
+                "area_depto": [" ADM ", None],
+                "data_lancto": pd.to_datetime(["2025-01-01", "2025-02-01"]),
+                "mont_mi": [10.0, -30.0],
+                "mont_mi_w": [1.0, 1.0],
+            }
+        )
+        prepared = mcd._prepare_reference_keys(df)
+        self.assertEqual(prepared["area_depto"].tolist(), ["ADM", "AUTO"])
+        self.assertEqual(prepared["sign"].tolist(), ["positive", "negative"])
+        meta = mcd._collect_training_metadata(prepared)
+        self.assertEqual(meta["reference_base_column"], "mont_mi")
+        self.assertAlmostEqual(meta["global_avg"], -10.0)
+        self.assertAlmostEqual(meta["global_median"], -10.0)
+        only_w = df.drop(columns=["mont_mi"])
+        self.assertEqual(mcd._collect_training_metadata(mcd._prepare_reference_keys(only_w))["reference_base_column"], "mont_mi")
+        self.assertEqual(mcd._resolve_reference_base_column(only_w), "mont_mi_w")
+
+    def test_downsample_matches_legacy_implementation(self):
+        """Verifica que o downsample sem copia amostra EXATAMENTE as mesmas linhas da implementacao anterior."""
+        df = _synthetic_train(400)
+        for cap in (37, 120, 399):
+            with patch("models._mcd.MCD_TRAINING_ROWS_CAP", cap):
+                new = mcd._downsample_training_frame(df)
+            legacy = _legacy_downsample(df, cap, mcd.MCD_RANDOM_STATE)
+            self.assertEqual(len(new), cap)
+            pd.testing.assert_frame_equal(new, legacy)
+        with patch("models._mcd.MCD_TRAINING_ROWS_CAP", 0):
+            self.assertIs(mcd._downsample_training_frame(df), df)
+
+    def test_format_brl_series_matches_legacy_formatter(self):
+        """Verifica formatacao BRL vetorizada igual a funcao anterior por valor (inclui NaN e negativos)."""
+        series = pd.Series([1234567.891, -0.5, 0.0, np.nan, 1e9, 12.345, None])
+        expected = [_legacy_format_brl_number(v) for v in series]
+        self.assertEqual(mcd._format_brl_series(series).tolist(), expected)
+
+    def test_safe_covariance_det_none_when_singular(self):
+        """Verifica que covariancia singular devolve None (nao um valor inventado) e regular devolve o det."""
+        singular = _DummyMCD(threshold=1.0, decisions=[1.0], location=[0.0] * 2, covariance=np.array([[1.0, 1.0], [1.0, 1.0]]))
+        self.assertIsNone(mcd._safe_covariance_det(singular))
+        regular = _DummyMCD(threshold=1.0, decisions=[1.0], location=[0.0] * 2, covariance=np.diag([2.0, 3.0]))
+        self.assertAlmostEqual(mcd._safe_covariance_det(regular), 6.0)
 
     def test_persist_model_meta_required_fields(self):
-        """Verifica metadados obrigatorios incluindo location_robust, covariance_det e notas de limitacao."""
+        """Verifica metadados obrigatorios incluindo location_robust, covariance_det, suportes observados e notas."""
         with tempfile.TemporaryDirectory() as tmpdir:
             tmp = Path(tmpdir)
             model_path = tmp / "mcd.joblib"
@@ -161,25 +340,11 @@ class TestMCD(unittest.TestCase):
                 decisions=[1.0, 2.0, 10.0],
                 location=[0.1, 0.2, -0.1, 0.0, 0.3, -0.2, 0.4],
                 covariance=covariance,
+                raw_support=[True, True, False, True],
+                support=[True, True, True, True],
             )
-            with patch("models._mcd.MODELS_DIR", tmp), patch("models._mcd.MODEL_PATH", model_path), patch("models._mcd.MODEL_META_PATH", meta_path):
-                mcd._persist_model(
-                    model=model,
-                    feature_names=["f1", "f2", "f3", "f4", "f5", "f6", "f7"],
-                    training_meta={"training_rows_total": 1000, "training_period_start": "2024-01-01", "training_period_end": "2025-09-30"},
-                    threshold_train_model=8.5,
-                    threshold_test_calibrated=9.0,
-                    n_test_calibrated=400,
-                    anomaly_rate_train=0.0025,
-                    anomaly_rate_test=0.0030,
-                    threshold_delta_abs=0.5,
-                    threshold_delta_rel=0.0588235,
-                    threshold_stability_warning=False,
-                    score_rows=500,
-                    anomaly_rows=12,
-                    drift_stats_all={"count": 500.0, "p95": 9.0},
-                    drift_stats_anomalies={"count": 12.0, "p95": 15.0},
-                )
+            with patch("models._mcd.MODEL_ARTIFACTS_DIR", tmp), patch("models._mcd.MODEL_PATH", model_path), patch("models._mcd.MODEL_META_PATH", meta_path):
+                mcd._persist_model(**_persist_kwargs(model, feature_names=["f1", "f2", "f3", "f4", "f5", "f6", "f7"]))
             with open(meta_path, "r", encoding="utf-8-sig") as fp:
                 meta = json.load(fp)
             self.assertEqual(meta["model_type"], "MCD")
@@ -188,11 +353,16 @@ class TestMCD(unittest.TestCase):
             self.assertIn("covariance_condition_number", meta)
             self.assertIn("covariance_logdet", meta)
             self.assertIn("gaussian_assumption_note", meta)
-            self.assertIn("score_definition", meta)
+            self.assertIn("anomaly_degree_definition", meta)
+            self.assertNotIn("score_definition", meta)
+            self.assertIn("ao quadrado", meta["anomaly_degree_definition"])
             self.assertIn("signal_note", meta)
             self.assertIn("complementarity_note", meta)
             self.assertIn("embedding_dicts_required", meta)
-            self.assertIn("h_subset_size", meta)
+            self.assertEqual(meta["h_subset_size"], 3)
+            self.assertEqual(meta["reweighted_support_size"], 4)
+            self.assertEqual(meta["training_rows_fit"], 1000)
+            self.assertEqual(meta["parameters"]["matrix_dtype"], "float64")
             self.assertEqual(meta["embedding_dicts_required"], [])
             self.assertEqual(len(meta["location_robust"]), 7)
             self.assertGreater(float(meta["covariance_det"]), 0.0)
@@ -200,11 +370,35 @@ class TestMCD(unittest.TestCase):
             self.assertTrue(np.isfinite(float(meta["covariance_logdet"])))
             self.assertGreater(float(meta["threshold_train_model"]), 0.0)
 
+    def test_persist_model_singular_covariance_writes_null_not_nan(self):
+        """Verifica que diagnosticos nao finitos viram null e que thresholds nao finitos abortam a persistencia."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            model_path = tmp / "mcd.joblib"
+            meta_path = tmp / "mcd_meta.json"
+            singular = _DummyMCD(threshold=8.5, decisions=[1.0], location=[0.0] * 7, covariance=np.ones((7, 7)))
+            with patch("models._mcd.MODEL_ARTIFACTS_DIR", tmp), patch("models._mcd.MODEL_PATH", model_path), patch("models._mcd.MODEL_META_PATH", meta_path):
+                mcd._persist_model(**_persist_kwargs(singular))
+                meta_text = meta_path.read_text(encoding="utf-8")
+                self.assertNotIn("NaN", meta_text)
+                self.assertNotIn("Infinity", meta_text)
+                meta = json.loads(meta_text)
+                self.assertIsNone(meta["covariance_det"])
+                self.assertIsNone(meta["h_subset_size"])
+
+                nan_model = _DummyMCD(threshold=float("nan"), decisions=[1.0], location=[0.0] * 7, covariance=np.eye(7))
+                with self.assertRaises(ValueError):
+                    mcd._persist_model(**_persist_kwargs(nan_model))
+                with self.assertRaises(ValueError):
+                    mcd._persist_model(**_persist_kwargs(singular, threshold_test_calibrated=float("inf")))
+                with self.assertRaises(KeyError):
+                    mcd._persist_model(**_persist_kwargs(singular, training_meta={"training_rows_total": 1}))
+
     def _perf_score_1m_points(self):
         """Opcional: benchmark local do score de 1M pontos (nao executado por descoberta padrao)."""
         rng = np.random.default_rng(113)
-        X_train = rng.normal(size=(20_000, 7)).astype(np.float32)
-        X_score = rng.normal(size=(1_000_000, 7)).astype(np.float32)
+        X_train = rng.normal(size=(20_000, 7)).astype(np.float64)
+        X_score = rng.normal(size=(1_000_000, 7)).astype(np.float64)
         model = mcd._fit_mcd(X_train)
         with patch("models._mcd.MCD_SCORE_BATCH_SIZE", 250_000):
             degrees = []
@@ -223,7 +417,6 @@ class TestMcdMainRaisesWhenMissing(unittest.TestCase):
                 mcd.main()
 
     def test_raises_when_test_panel_missing(self):
-        import tempfile
         with tempfile.TemporaryDirectory() as tmpdir:
             fake_train = Path(tmpdir) / "train.parquet"
             fake_train.touch()
@@ -234,37 +427,11 @@ class TestMcdMainRaisesWhenMissing(unittest.TestCase):
 
 
 class TestMcdScoreOnly(unittest.TestCase):
-    def _training_meta(self) -> dict:
-        return {
-            "training_rows_total": 1000,
-            "training_period_start": "2024-01-01",
-            "training_period_end": "2025-09-30",
-            "global_avg": 12.5,
-            "global_median": 9.75,
-            "reference_base_column": "mont_mi_w",
-        }
-
     def _persist_dummy(self, tmp: Path, model) -> tuple[Path, Path]:
         model_path = tmp / "mcd.joblib"
         meta_path = tmp / "mcd_meta.json"
         with patch("models._mcd.MODEL_ARTIFACTS_DIR", tmp), patch("models._mcd.MODEL_PATH", model_path), patch("models._mcd.MODEL_META_PATH", meta_path):
-            mcd._persist_model(
-                model=model,
-                feature_names=list(mcd.SCALAR_FEATURES),
-                training_meta=self._training_meta(),
-                threshold_train_model=8.5,
-                threshold_test_calibrated=9.0,
-                n_test_calibrated=400,
-                anomaly_rate_train=0.0025,
-                anomaly_rate_test=0.0030,
-                threshold_delta_abs=0.5,
-                threshold_delta_rel=0.05,
-                threshold_stability_warning=False,
-                score_rows=500,
-                anomaly_rows=12,
-                drift_stats_all={"count": 500.0, "p95": 9.0},
-                drift_stats_anomalies={"count": 12.0, "p95": 15.0},
-            )
+            mcd._persist_model(**_persist_kwargs(model, threshold_delta_rel=0.05))
         return model_path, meta_path
 
     def test_persist_model_writes_score_only_keys(self):
@@ -279,7 +446,7 @@ class TestMcdScoreOnly(unittest.TestCase):
             self.assertEqual(container["score_only_schema_version"], 1)
             self.assertAlmostEqual(float(container["global_avg"]), 12.5)
             self.assertAlmostEqual(float(container["global_median"]), 9.75)
-            self.assertEqual(container["reference_base_column"], "mont_mi_w")
+            self.assertEqual(container["reference_base_column"], "mont_mi")
             self.assertAlmostEqual(float(container["threshold_degree"]), 8.5)
         self.assertEqual(meta["training_period"], {"start": "2024-01-01", "end": "2025-09-30"})
         self.assertEqual(payload["feature_names"], list(mcd.SCALAR_FEATURES))
@@ -327,6 +494,3 @@ class TestMcdScoreOnly(unittest.TestCase):
 
 if __name__ == "__main__":
     __import__("helpers").run_logged_unittest_main(module_name=__name__, module_file=__file__)
-
-
-
