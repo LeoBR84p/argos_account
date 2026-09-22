@@ -50,3 +50,5 @@ aws.key
 
 # File
 FUTURE.md
+
+.env.local

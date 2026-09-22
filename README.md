@@ -64,7 +64,12 @@ Set-ExecutionPolicy -ExecutionPolicy RemoteSigned -Scope CurrentUser
         - python src/models/_lof.py
         - python src/models/_fastabod.py
 
-9) Analisar contamination
+9) Rodar as redes neurais
+
+        - python src/models/_autoencoder.py
+        - python src/models/_tcnautoencoder.py
+  
+10) Analisar contamination
 
         - python src/analyze_contamination.py
 
@@ -80,7 +85,7 @@ Set-ExecutionPolicy -ExecutionPolicy RemoteSigned -Scope CurrentUser
         - python src/set_contamination.py
         > escolher os arquivos corretos e confirmar
 
-10) Rodar novamente os modelos que usam contamination (exceto iqr, benford e redes neurais)
+11) Rodar novamente os modelos que usam contamination (exceto iqr, benford e redes neurais)
 
         - python src/models/_mcd.py
         - python src/models/_copod.py
@@ -94,11 +99,6 @@ Set-ExecutionPolicy -ExecutionPolicy RemoteSigned -Scope CurrentUser
         - python src/models/_eif.py
         - python src/models/_lof.py
         - python src/models/_fastabod.py
-
-11) Rodar as redes neurais
-
-        - python src/models/_autoencoder.py
-        - python src/models/_tcnautoencoder.py
 
 12) Analisar probabilidades conjuntas de erro e acerto de cada modelo Wi, Peso em K e ScoreR
 
@@ -120,7 +120,9 @@ Set-ExecutionPolicy -ExecutionPolicy RemoteSigned -Scope CurrentUser
 
 14) Analise com IA
 
-    > Inserir login e senha da rede para conexão AWS, além de escolher o arquivo correto de input
+                > Definir token AWS no arquivo .env.local na raiz do projeto
+                        AWS_BEARER_TOKEN_BEDROC=seu_token_aqui
+                > Inserir login e senha da rede para conexão AWS, além de escolher o arquivo correto de input
 
         - python src/proxy.py --run "python src/analyze_ia.py"
 

@@ -233,7 +233,7 @@ def _build_days_since_last_lookup(df: pd.DataFrame) -> pd.DataFrame:
     ref["data_lancto"] = pd.to_datetime(ref["data_lancto"])
     ref = ref.sort_values(["area_depto", "no_conta_5d", "data_lancto", "no_doc"]).copy()
 
-    prev_date = ref.groupby(["area_depto", "no_conta_5d"], dropna=False, observed=False)["data_lancto"].shift(1)
+    prev_date = ref.groupby(["area_depto", "no_conta_5d"], dropna=False, observed=True, sort=False)["data_lancto"].shift(1)
     ref["dias_ultimo"] = (ref["data_lancto"] - prev_date).dt.days.astype("Int64")
     ref["e_primeiro"] = prev_date.isna().astype("Int64")
 

@@ -10,6 +10,7 @@ import re
 import numpy as np
 import pandas as pd
 import pyarrow.parquet as pq
+from config import ENSEMBLER_MIN_MODELS
 
 
 _RUNTIME_ROOT = os.getenv("CONTABIL_RUNTIME_ROOT", "").strip()
@@ -19,7 +20,7 @@ else:
     ROOT_DIR = Path(__file__).resolve().parents[1]
 OUTPUT_DIR = ROOT_DIR / "output"
 SCORE_PATH = ROOT_DIR / "input" / "processed" / "painel_score.parquet"
-MIN_MODELS_FOR_ANALYZE_IA = 13
+MIN_MODELS_FOR_ANALYZE_IA = ENSEMBLER_MIN_MODELS
 
 
 @dataclass(frozen=True)

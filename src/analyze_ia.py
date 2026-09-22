@@ -20,7 +20,7 @@ from tqdm import tqdm
 
 from helpers import get_general_logger, log_execution_event
 
-from paths import ANALYZE_DIR, AWS_KEY_PATH, OUTPUT_DIR, PANEL_SCORE_PATH, RAW_LEDGER_PATH
+from paths import ANALYZE_DIR, OUTPUT_DIR, PANEL_SCORE_PATH, PROJ_DIR, RAW_LEDGER_PATH
 
 DEFAULT_MODEL_ID = "mistral.mistral-large-3-675b-instruct"
 DEFAULT_REGION = "sa-east-1"
@@ -28,6 +28,7 @@ DEFAULT_REGION = "sa-east-1"
 THIS_FILE = Path(__file__).resolve()
 SRC_DIR = THIS_FILE.parent
 ANALYZE_OUTPUT_DIR = ANALYZE_DIR
+ENV_LOCAL_PATH = PROJ_DIR / ".env.local"
 
 
 @dataclass
@@ -128,8 +129,7 @@ def main() -> None:
                 non_interactive=bool(args.non_interactive),
                 skip_proxy_setup=bool(args.skip_proxy_setup),
             )
-            token_file = Path(args.aws_token_file) if args.aws_token_file else AWS_KEY_PATH
-            _prepare_token(token_file)
+            _prepare_token()
             bedrock_client = _build_bedrock_client(args.region)
             invoke_target = inference_profile_id or args.model_id
             mode_result = f"llm_on; invoke_target={invoke_target}; region={args.region}"
@@ -311,11 +311,6 @@ def parse_args() -> argparse.Namespace:
             f"Regiao AWS (padrao: {DEFAULT_REGION}). "
             "Para Mistral Large 3, use regiao com In-Region habilitado (ex.: sa-east-1)."
         ),
-    )
-    parser.add_argument(
-        "--aws-token-file",
-        default=None,
-        help=f"Arquivo de chave AWS. Se omitido, usa {AWS_KEY_PATH.name} no root.",
     )
     parser.add_argument("--limit", type=int, default=None, help="Limita quantidade de registros analisados")
     parser.add_argument(
@@ -1072,20 +1067,38 @@ def _call_llm_reason(
         return LLMOutput(motivo=motivo, confianca=None, bruto=bruto)
 
 
-def _prepare_token(token_file: Path | None) -> None:
-    env_token = os.getenv("AWS_BEARER_TOKEN_BEDROCK", "").strip()
-    if env_token:
+def _load_env_local(path: Path = ENV_LOCAL_PATH) -> None:
+    if not path.exists():
         return
 
-    if token_file is None or not token_file.exists():
+    for raw_line in path.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        key = key.strip()
+        if key.startswith("export "):
+            key = key[len("export "):].strip()
+        if not key:
+            continue
+        value = value.strip().strip('"').strip("'")
+        os.environ[key] = value
+
+
+def _prepare_token() -> None:
+    _load_env_local()
+
+    token_bedroc = os.getenv("AWS_BEARER_TOKEN_BEDROC", "").strip()
+    token_bedrock = os.getenv("AWS_BEARER_TOKEN_BEDROCK", "").strip()
+    token = token_bedroc or token_bedrock
+
+    if not token:
         raise FileNotFoundError(
-            "Chave AWS nao encontrada. Defina AWS_BEARER_TOKEN_BEDROCK ou crie o arquivo aws.key na raiz do projeto."
+            "Token AWS nao encontrado. Defina AWS_BEARER_TOKEN_BEDROC em .env.local no root do projeto."
         )
 
-    token_value = token_file.read_text(encoding="utf-8").strip()
-    if not token_value:
-        raise ValueError(f"Arquivo de chave vazio: {token_file}")
-    os.environ["AWS_BEARER_TOKEN_BEDROCK"] = token_value
+    os.environ["AWS_BEARER_TOKEN_BEDROC"] = token
+    os.environ["AWS_BEARER_TOKEN_BEDROCK"] = token
 
 
 def _build_bedrock_client(region: str) -> Any:

@@ -56,7 +56,7 @@ class TestAnalyzeIA(unittest.TestCase):
 			pq_path.write_text("x", encoding="utf-8")
 			with (
 				patch.object(analyze_ia, "tqdm", _DummyTqdm),
-				patch.object(analyze_ia, "parse_args", return_value=type("Args", (), {"csv": str(csv_path), "parquet": str(pq_path), "output_stem": "out", "model_id": "m", "inference_profile_id": None, "region": "sa-east-1", "aws_token_file": None, "limit": None, "dry_run": True})()),
+				patch.object(analyze_ia, "parse_args", return_value=type("Args", (), {"csv": str(csv_path), "parquet": str(pq_path), "output_stem": "out", "model_id": "m", "inference_profile_id": None, "region": "sa-east-1", "limit": None, "dry_run": True, "non_interactive": False, "skip_proxy_setup": False})()),
 				patch.object(analyze_ia, "_resolve_input_csv_path", return_value=csv_path),
 				patch.object(analyze_ia, "_make_input_parquet_path", return_value=pq_path),
 				patch.object(analyze_ia, "_resolve_output_paths", return_value=(tmp / "r.html", tmp / "r.csv", tmp / "r.parquet")),
@@ -127,7 +127,7 @@ class TestAnalyzeIA(unittest.TestCase):
 			pq_path.write_text("x", encoding="utf-8")
 			with (
 				patch.object(analyze_ia, "tqdm", _DummyTqdm),
-				patch.object(analyze_ia, "parse_args", return_value=type("Args", (), {"csv": str(csv_path), "parquet": str(pq_path), "output_stem": "out", "model_id": "m", "inference_profile_id": None, "region": "sa-east-1", "aws_token_file": None, "limit": None, "dry_run": True})()),
+				patch.object(analyze_ia, "parse_args", return_value=type("Args", (), {"csv": str(csv_path), "parquet": str(pq_path), "output_stem": "out", "model_id": "m", "inference_profile_id": None, "region": "sa-east-1", "limit": None, "dry_run": True, "non_interactive": False, "skip_proxy_setup": False})()),
 				patch.object(analyze_ia, "_resolve_input_csv_path", return_value=csv_path),
 				patch.object(analyze_ia, "_make_input_parquet_path", return_value=pq_path),
 				patch.object(analyze_ia, "_resolve_output_paths", return_value=(tmp / "r2.html", tmp / "r2.csv", tmp / "r2.parquet")),
@@ -531,37 +531,29 @@ class TestAnalyzeIA(unittest.TestCase):
 		result = analyze_ia._extract_text_from_bedrock_response({"output": {"message": {"content": []}}})
 		self.assertEqual(result, "")
 
-	def test_prepare_token_uses_env_var(self):
-		with patch.dict(os.environ, {"AWS_BEARER_TOKEN_BEDROCK": "mytoken"}, clear=False):
-			analyze_ia._prepare_token(None)  # should not raise
+	def test_prepare_token_uses_env_var_bedroc(self):
+		with patch.dict(os.environ, {"AWS_BEARER_TOKEN_BEDROC": "mytoken"}, clear=False):
+			analyze_ia._prepare_token()  # should not raise
 
-	def test_prepare_token_reads_from_file(self):
+	def test_prepare_token_loads_from_env_local(self):
 		import tempfile as _tempfile
-		with _tempfile.NamedTemporaryFile(delete=False, mode="w", suffix=".key", encoding="utf-8") as f:
-			f.write("filetoken\n")
-			fname = f.name
-		token_file = __import__("pathlib").Path(fname)
-		try:
-			old_val = os.environ.pop("AWS_BEARER_TOKEN_BEDROCK", None)
-			try:
-				analyze_ia._prepare_token(token_file)
-				self.assertEqual(os.environ.get("AWS_BEARER_TOKEN_BEDROCK"), "filetoken")
-			finally:
-				if old_val is None:
-					os.environ.pop("AWS_BEARER_TOKEN_BEDROCK", None)
-				else:
-					os.environ["AWS_BEARER_TOKEN_BEDROCK"] = old_val
-		finally:
-			__import__("os").unlink(fname)
+		with _tempfile.TemporaryDirectory() as tmpdir:
+			tmp_path = Path(tmpdir)
+			env_file = tmp_path / ".env.local"
+			env_file.write_text("AWS_BEARER_TOKEN_BEDROC=filetoken\n", encoding="utf-8")
 
-	def test_prepare_token_raises_on_missing_file(self):
-		old_val = os.environ.pop("AWS_BEARER_TOKEN_BEDROCK", None)
-		try:
-			with self.assertRaises((FileNotFoundError, ValueError)):
-				analyze_ia._prepare_token(__import__("pathlib").Path("/nonexistent.key"))
-		finally:
-			if old_val is not None:
-				os.environ["AWS_BEARER_TOKEN_BEDROCK"] = old_val
+			with patch.dict(os.environ, {}, clear=True):
+				analyze_ia._load_env_local(env_file)
+				with patch.object(analyze_ia, "_load_env_local", return_value=None):
+					analyze_ia._prepare_token()
+				self.assertEqual(os.environ.get("AWS_BEARER_TOKEN_BEDROC"), "filetoken")
+				self.assertEqual(os.environ.get("AWS_BEARER_TOKEN_BEDROCK"), "filetoken")
+
+	def test_prepare_token_raises_when_missing(self):
+		with patch.dict(os.environ, {}, clear=True):
+			with patch.object(analyze_ia, "_load_env_local", return_value=None):
+				with self.assertRaises((FileNotFoundError, ValueError)):
+					analyze_ia._prepare_token()
 
 	def test_render_html_groups_rows_by_emp_no_doc_data(self):
 		rows = [
@@ -745,7 +737,20 @@ class TestAnalyzeIA(unittest.TestCase):
 		self.assertEqual(analyze_ia._extract_text_from_bedrock_response(response), "rationale")
 
 	def test_ensure_proxy_configured_uses_env_credentials(self):
-		with patch.dict(os.environ, {"PROXY_USER": "u", "PROXY_PASSWORD": "p"}, clear=False):
+		with patch.dict(
+			os.environ,
+			{
+				"PROXY_USER": "u",
+				"PROXY_PASSWORD": "p",
+				"HTTP_PROXY": "",
+				"HTTPS_PROXY": "",
+				"ALL_PROXY": "",
+				"http_proxy": "",
+				"https_proxy": "",
+				"all_proxy": "",
+			},
+			clear=False,
+		):
 			with (
 				patch("analyze_ia.proxy_helper.configure_proxy", return_value="http://proxy:8080") as cfg,
 				patch("analyze_ia.proxy_helper._mask_proxy_url", return_value="masked"),
@@ -754,7 +759,20 @@ class TestAnalyzeIA(unittest.TestCase):
 		cfg.assert_called_once_with(user_id="u", password="p")
 
 	def test_ensure_proxy_configured_non_interactive_raises(self):
-		with patch.dict(os.environ, {"HTTP_PROXY": "http://127.0.0.1:8080"}, clear=False):
+		with patch.dict(
+			os.environ,
+			{
+				"HTTP_PROXY": "http://127.0.0.1:8080",
+				"HTTPS_PROXY": "",
+				"ALL_PROXY": "",
+				"http_proxy": "",
+				"https_proxy": "",
+				"all_proxy": "",
+				"PROXY_USER": "",
+				"PROXY_PASSWORD": "",
+			},
+			clear=False,
+		):
 			with patch("sys.stdin.isatty", return_value=False):
 				with self.assertRaises(RuntimeError):
 					analyze_ia._ensure_proxy_configured_for_bedrock()

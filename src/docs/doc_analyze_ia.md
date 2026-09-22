@@ -18,7 +18,7 @@ O script src/analyze_ia.py enriquece registros previamente sinalizados como atí
 - Parquet base: output/analise_[período].parquet.
 - Painel de score: input/processed/painel_score.parquet (via paths.PANEL_SCORE_PATH).
 - Ledger bruto: input/lanc_contabeis_sap.parquet (via paths.RAW_LEDGER_PATH).
-- Token AWS: aws.key no root (via paths.AWS_KEY_PATH) quando AWS_BEARER_TOKEN_BEDROCK nao estiver definida.
+- Token AWS: arquivo .env.local no root com AWS_BEARER_TOKEN_BEDROC (ou AWS_BEARER_TOKEN_BEDROCK).
 
 ## 4. Saídas
 
@@ -60,7 +60,6 @@ Argumentos relevantes:
 - --csv (atalho): se informar apenas o nome do arquivo, o script tenta resolver em output/ automaticamente.
 - --parquet: override do parquet de análise.
 - --output-stem: nome base dos artefatos de saída.
-- --aws-token-file: caminho alternativo da chave AWS.
 - --dry-run: não chama LLM.
 - --limit: limita registros processados.
 
