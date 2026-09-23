@@ -92,7 +92,7 @@ def test_score_only_reproduces_training_run(runtime_root: Path, model_name: str,
     proc = run_model_script(runtime_root, script, "--score-only")
     assert output_parquet.exists(), "score-only nao gerou o parquet de saida"
     if artifact_files:
-        assert "score-only" in proc.stdout.lower(), "score-only nao anunciou o modo na saida"
+        assert "score (artefato:" in proc.stdout.lower(), "score-only nao anunciou o artefato carregado na saida"
 
     actual = read_output(runtime_root, model_name)
     assert list(actual.columns) == list(expected.columns)
