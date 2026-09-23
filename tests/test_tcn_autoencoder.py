@@ -18,6 +18,62 @@ if str(SRC) not in sys.path:
 
 sys.modules.setdefault("shap", MagicMock())
 from models import _tcnautoencoder as tcn
+
+
+def _write_dataset(tmp: Path, scalar: np.ndarray, account: np.ndarray, unit: np.ndarray, spec: "tcn.SlidingWindowSpec", prefix: str = "ds") -> "tcn.SlidingWindowDataset":
+    """SlidingWindowDataset real (arquivos .npy em ``tmp``) para os testes de treino e de erro por linha."""
+    scalar_ref = tcn._write_dense_matrix(tmp / f"{prefix}_scalar.npy", np.ascontiguousarray(scalar, dtype=np.float32))
+    account_ref = tcn._write_index_vector(tmp / f"{prefix}_acc.npy", np.asarray(account, dtype=np.int64))
+    unit_ref = tcn._write_index_vector(tmp / f"{prefix}_unit.npy", np.asarray(unit, dtype=np.int64))
+    return tcn.SlidingWindowDataset(scalar_ref, account_ref, unit_ref, spec)
+
+
+def _release(*datasets: "tcn.SlidingWindowDataset") -> None:
+    """Libera os handles mmap antes da limpeza do diretorio temporario (Windows)."""
+    for ds in datasets:
+        ds._scalar_matrix_cache = None
+        ds._account_idx_cache = None
+        ds._unit_idx_cache = None
+
+
+def _single_group_dataset(tmp: Path, n_rows: int = 6, seq: int = 3, scalar_dim: int = 2, seed: int = 0) -> "tcn.SlidingWindowDataset":
+    """Um grupo com ``n_rows`` linhas ja ordenadas (linha i = posicao i)."""
+    rng = np.random.default_rng(seed)
+    scalar = rng.normal(0.0, 1.0, (n_rows, scalar_dim)).astype(np.float32)
+    ones = np.ones(n_rows, dtype=np.int64)
+    spec = tcn.SlidingWindowSpec(
+        sorted_row_idx=np.arange(n_rows, dtype=np.int64),
+        endpoint_sorted_pos=np.arange(seq - 1, n_rows, dtype=np.int64),
+        endpoint_row_idx=np.arange(seq - 1, n_rows, dtype=np.int64),
+        sequence_length=seq,
+    )
+    return _write_dataset(tmp, scalar, ones, ones, spec)
+
+
+class _IterTqdm:
+    def __init__(self, iterable, *args, **kwargs):
+        self._iterable = iterable
+        _ = args, kwargs
+
+    def __iter__(self):
+        return iter(self._iterable)
+
+    def set_postfix_str(self, text):
+        _ = text
+
+
+def _tqdm_passthrough(iterable, *args, **kwargs):
+    return _IterTqdm(iterable, *args, **kwargs)
+
+
+class _ZeroReconModel(tcn.nn.Module):
+    """Modelo stub: reconstrucao identicamente zero, logo o erro de um passo e a media de x^2 nesse passo."""
+
+    def forward(self, scalar_seq, account_seq, unit_seq):
+        _ = account_seq, unit_seq
+        return tcn.torch.zeros_like(scalar_seq), scalar_seq
+
+
 class TestTcnAutoencoder(unittest.TestCase):
     def test_normalize_series(self):
         """Verifica mapeamento vetorizado de categoria nula e vazia para AUTO/OOV no TCN."""
@@ -275,9 +331,10 @@ class TestTcnAutoencoder(unittest.TestCase):
                 patch.object(tcn, "TEST_WINDOWS_NPZ_PATH", test_npz),
                 patch.object(tcn, "SCORE_WINDOWS_NPZ_PATH", score_npz),
             ):
+                short_stats = {"test": {"groups_total": 3, "groups_excluded": 1, "rows_total": 50, "rows_excluded": 2}, "score": {"groups_total": 10, "groups_excluded": 2, "rows_total": 100, "rows_excluded": 7}}
                 tcn._save_preproc_cache(
                     "fp_abc", account_vocab, unit_vocab, names,
-                    10, 2, 100, 5.0, 3.5,
+                    short_stats, 100, 5.0, 3.5,
                     spec, spec, spec,
                 )
                 result = tcn._load_preproc_cache("fp_abc")
@@ -288,6 +345,8 @@ class TestTcnAutoencoder(unittest.TestCase):
         self.assertEqual(result["unit_vocab"], unit_vocab)
         self.assertEqual(result["scalar_feature_names"], names)
         self.assertEqual(result["score_len"], 100)
+        self.assertEqual(result["short_group_stats"]["score"]["rows_excluded"], 7)
+        self.assertEqual(result["cache_version"], tcn.PREPROC_CACHE_VERSION)
         self.assertAlmostEqual(result["global_avg"], 5.0)
         self.assertAlmostEqual(result["global_median"], 3.5)
 
@@ -324,10 +383,16 @@ class TestTcnAutoencoder(unittest.TestCase):
             ):
                 tcn._save_preproc_cache(
                     "fp_original", {}, {}, [],
-                    0, 0, 0, 0.0, 0.0,
+                    {}, 0, 0.0, 0.0,
                     spec, spec, spec,
                 )
                 result = tcn._load_preproc_cache("fp_diferente")
+                self.assertIsNone(result)
+                # Cache de versao anterior (sem cache_version) e descartado mesmo com o fingerprint certo.
+                old = json.loads(cache_path.read_text(encoding="utf-8"))
+                old.pop("cache_version")
+                cache_path.write_text(json.dumps(old), encoding="utf-8")
+                self.assertIsNone(tcn._load_preproc_cache("fp_original"))
         self.assertIsNone(result)
 
     def test_load_preproc_cache_returns_none_when_missing(self):
@@ -449,47 +514,9 @@ class TestTcnAutoencoder(unittest.TestCase):
             ds._account_idx_cache = None
             ds._unit_idx_cache = None
 
-    def test_train_model_and_compute_reconstruction_errors_minimal(self):
-        """Executa treino minimo do TCN e avalia erro de reconstrucao por janela."""
-
-        class _TinyDataset:
-            def __len__(self):
-                return 4
-
-            def __getitem__(self, idx):
-                return idx
-
-            def collate_endpoints(self, batch_endpoints):
-                b = len(batch_endpoints)
-                scalar = tcn.torch.ones((b, 3, 2), dtype=tcn.torch.float32)
-                acc = tcn.torch.zeros((b, 3), dtype=tcn.torch.long)
-                unit = tcn.torch.zeros((b, 3), dtype=tcn.torch.long)
-                return scalar, acc, unit
-
-            def materialize_by_indices(self, idx):
-                b = len(idx)
-                return (
-                    np.ones((b, 3, 2), dtype=np.float32),
-                    np.zeros((b, 3), dtype=np.int64),
-                    np.zeros((b, 3), dtype=np.int64),
-                )
-
-        class _IterTqdm:
-            def __init__(self, iterable, *args, **kwargs):
-                self._iterable = iterable
-                _ = args, kwargs
-
-            def __iter__(self):
-                return iter(self._iterable)
-
-            def set_postfix_str(self, text):
-                _ = text
-
-        def _tqdm_passthrough(iterable, *args, **kwargs):
-            return _IterTqdm(iterable, *args, **kwargs)
-
-        cfg = replace(
-            tcn.TCN_AUTOENCODER_CONFIG,
+    @staticmethod
+    def _tiny_cfg(**overrides):
+        base = dict(
             epochs=1,
             batch_size=2,
             train_num_workers=0,
@@ -498,7 +525,12 @@ class TestTcnAutoencoder(unittest.TestCase):
             patience=1,
             scheduler_patience=1,
         )
-        model = tcn.TcnAutoencoder(
+        base.update(overrides)
+        return replace(tcn.TCN_AUTOENCODER_CONFIG, **base)
+
+    @staticmethod
+    def _tiny_model(dropout: float = 0.0) -> "tcn.TcnAutoencoder":
+        return tcn.TcnAutoencoder(
             scalar_dim=2,
             account_vocab_size=3,
             unit_vocab_size=3,
@@ -506,133 +538,225 @@ class TestTcnAutoencoder(unittest.TestCase):
             bottleneck_channels=2,
             bottleneck_time=1,
             kernel_size=3,
-            dropout=0.0,
+            dropout=dropout,
         )
-        ds = _TinyDataset()
 
+    def test_train_model_and_compute_row_errors_minimal(self):
+        """Executa treino minimo do TCN e avalia o erro de reconstrucao por linha (todas as linhas do grupo pontuadas)."""
+        cfg = self._tiny_cfg()
+        model = self._tiny_model()
         with tempfile.TemporaryDirectory() as tmpdir:
-            ckpt = Path(tmpdir) / "ckpt.pt"
+            tmp = Path(tmpdir)
+            ds = _single_group_dataset(tmp, n_rows=6, seq=3)
             with (
-                patch("models._tcnautoencoder.CHECKPOINT_PATH", ckpt),
+                patch("models._tcnautoencoder.CHECKPOINT_PATH", tmp / "ckpt.pt"),
                 patch("models._tcnautoencoder.tqdm", _tqdm_passthrough),
                 patch("models._tcnautoencoder.log_execution_event"),
             ):
-                history = tcn._train_model(
-                    model,
-                    cast(Any, ds),
-                    cast(Any, ds),
-                    cfg,
-                    tcn.torch.device("cpu"),
-                    logger=MagicMock(),
-                    total_steps=13,
-                    resume_from_checkpoint=False,
-                )
-
-                errs = tcn._compute_reconstruction_errors(
-                    model,
-                    cast(Any, ds),
-                    batch_size=2,
-                    num_workers=0,
-                    device=tcn.torch.device("cpu"),
-                    progress_desc="x",
-                )
+                history = tcn._train_model(model, ds, ds, cfg, tcn.torch.device("cpu"), logger=MagicMock(), total_steps=13, resume_from_checkpoint=False)
+                errs = tcn._compute_row_errors(model, ds, batch_size=2, num_workers=0, device=tcn.torch.device("cpu"), progress_desc="x")
+            _release(ds)
 
         self.assertEqual(history["epochs_ran"], 1)
-        self.assertEqual(errs.shape, (4,))
+        self.assertEqual(history["oov_train_rate"], tcn.OOV_TRAIN_RATE)
+        self.assertEqual(len(history["checkpoint_fingerprint"]), 64)
+        self.assertEqual(errs.shape, (6,))
         self.assertTrue(np.isfinite(errs).all())
 
-    def test_train_model_resumes_from_checkpoint(self):
-        """Verifica caminho de retomada de checkpoint no treino do TCN."""
-
-        class _TinyDataset:
-            def __len__(self):
-                return 2
-
-            def __getitem__(self, idx):
-                return idx
-
-            def collate_endpoints(self, batch_endpoints):
-                b = len(batch_endpoints)
-                scalar = tcn.torch.ones((b, 3, 2), dtype=tcn.torch.float32)
-                acc = tcn.torch.zeros((b, 3), dtype=tcn.torch.long)
-                unit = tcn.torch.zeros((b, 3), dtype=tcn.torch.long)
-                return scalar, acc, unit
-
-        class _IterTqdm:
-            def __init__(self, iterable, *args, **kwargs):
-                self._iterable = iterable
-                _ = args, kwargs
-
-            def __iter__(self):
-                return iter(self._iterable)
-
-            def set_postfix_str(self, text):
-                _ = text
-
-        def _tqdm_passthrough(iterable, *args, **kwargs):
-            return _IterTqdm(iterable, *args, **kwargs)
-
-        cfg = replace(
-            tcn.TCN_AUTOENCODER_CONFIG,
-            epochs=1,
-            batch_size=2,
-            train_num_workers=0,
-            batch_progress=False,
-            log_epoch_metrics=False,
-            patience=1,
-            scheduler_patience=1,
-        )
-
-        model = tcn.TcnAutoencoder(
-            scalar_dim=2,
-            account_vocab_size=3,
-            unit_vocab_size=3,
-            sequence_length=3,
-            bottleneck_channels=2,
-            bottleneck_time=1,
-            kernel_size=3,
-            dropout=0.0,
-        )
+    def test_train_model_resumes_from_checkpoint_with_matching_fingerprint(self):
+        """Checkpoint com o mesmo fingerprint (mesmos dados/config/esquema) e retomado: historico vem do checkpoint."""
+        cfg = self._tiny_cfg()
+        model = self._tiny_model()
         optimizer = tcn.AdamW(model.parameters(), lr=cfg.learning_rate, weight_decay=cfg.weight_decay)
-        scheduler = tcn.ReduceLROnPlateau(
-            optimizer,
-            mode="min",
-            factor=float(cfg.scheduler_factor),
-            patience=int(cfg.scheduler_patience),
-        )
-        checkpoint_payload = {
-            "epoch": 0,
-            "model_state_dict": model.state_dict(),
-            "optimizer_state_dict": optimizer.state_dict(),
-            "scheduler_state_dict": scheduler.state_dict(),
-            "best_val_loss": 0.1,
-            "best_epoch": 1,
-            "patience_counter": 0,
-            "history": [{"epoch": 1, "train_loss": 0.2, "val_loss": 0.1}],
-        }
-
-        ds = _TinyDataset()
+        scheduler = tcn.ReduceLROnPlateau(optimizer, mode="min", factor=float(cfg.scheduler_factor), patience=int(cfg.scheduler_patience))
         with tempfile.TemporaryDirectory() as tmpdir:
-            ckpt = Path(tmpdir) / "checkpoint.pt"
-            ckpt.touch()
+            tmp = Path(tmpdir)
+            ds = _single_group_dataset(tmp, n_rows=4, seq=3)
+            checkpoint_payload = {
+                "fingerprint": tcn._checkpoint_fingerprint(model, ds, ds, cfg),
+                "epoch": 0,
+                "model_state_dict": model.state_dict(),
+                "optimizer_state_dict": optimizer.state_dict(),
+                "scheduler_state_dict": scheduler.state_dict(),
+                "best_val_loss": 0.1,
+                "best_epoch": 1,
+                "patience_counter": 0,
+                "history": [{"epoch": 1, "train_loss": 0.2, "val_loss": 0.1}],
+            }
+            ckpt = tmp / "checkpoint.pt"
+            tcn.torch.save(checkpoint_payload, ckpt)
             with (
                 patch("models._tcnautoencoder.CHECKPOINT_PATH", ckpt),
                 patch("models._tcnautoencoder.tqdm", _tqdm_passthrough),
-                patch("models._tcnautoencoder.torch.load", return_value=checkpoint_payload),
                 patch("models._tcnautoencoder.log_execution_event"),
             ):
-                history = tcn._train_model(
-                    model,
-                    cast(Any, ds),
-                    cast(Any, ds),
-                    cfg,
-                    tcn.torch.device("cpu"),
-                    logger=MagicMock(),
-                    total_steps=13,
-                    resume_from_checkpoint=True,
-                )
+                history = tcn._train_model(model, ds, ds, cfg, tcn.torch.device("cpu"), logger=MagicMock(), total_steps=13, resume_from_checkpoint=True)
+            _release(ds)
 
-        self.assertGreaterEqual(history["epochs_ran"], 1)
+        # epoch 0 concluida no checkpoint e epochs=1: nenhuma epoca nova; historico e best_val vem do checkpoint.
+        self.assertEqual(history["epochs_ran"], 1)
+        self.assertAlmostEqual(history["history"][0]["train_loss"], 0.2)
+        self.assertAlmostEqual(history["best_val_loss"], 0.1)
+
+    def test_train_model_ignores_stale_checkpoint(self):
+        """Evidencia t3_tcn: checkpoint de outra execucao (sem fingerprint, best_state zerado, epoca final) e ignorado:
+        o treino roda do zero, com aviso no log, e os pesos finais nao sao os zeros do checkpoint."""
+        cfg = self._tiny_cfg(epochs=2, patience=5)
+        model = self._tiny_model()
+        bogus = {k: (tcn.torch.zeros_like(v) if v.dtype.is_floating_point else v) for k, v in model.state_dict().items()}
+        optimizer = tcn.AdamW(model.parameters())
+        scheduler = tcn.ReduceLROnPlateau(optimizer)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            ds = _single_group_dataset(tmp, n_rows=8, seq=3)
+            ckpt = tmp / "checkpoint.pt"
+            stale = {
+                "epoch": cfg.epochs - 1, "best_val_loss": 1e-9, "best_epoch": 1, "model_state_dict": model.state_dict(),
+                "optimizer_state_dict": optimizer.state_dict(), "scheduler_state_dict": scheduler.state_dict(),
+                "best_state_dict": bogus, "train_windows": 999999, "val_windows": 1,
+            }
+            for label, payload in (("sem fingerprint", stale), ("fingerprint diferente", {**stale, "fingerprint": "0" * 64})):
+                with self.subTest(label):
+                    tcn.torch.save(payload, ckpt)
+                    fresh = self._tiny_model()
+                    with (
+                        patch("models._tcnautoencoder.CHECKPOINT_PATH", ckpt),
+                        patch("models._tcnautoencoder.tqdm", _tqdm_passthrough),
+                        patch("models._tcnautoencoder.log_execution_event") as log_mock,
+                    ):
+                        history = tcn._train_model(fresh, ds, ds, cfg, tcn.torch.device("cpu"), logger=MagicMock(), total_steps=13, resume_from_checkpoint=True)
+                    self.assertEqual(history["epochs_ran"], cfg.epochs)
+                    self.assertGreater(history["best_val_loss"], 1e-6)
+                    weights_zero = all(
+                        float(v.abs().sum()) == 0 for k, v in fresh.state_dict().items() if v.dtype.is_floating_point and "running_var" not in k
+                    )
+                    self.assertFalse(weights_zero)
+                    warnings = [c.kwargs["result"] for c in log_mock.call_args_list if "ignorado" in str(c.kwargs.get("result", ""))]
+                    self.assertEqual(len(warnings), 1)
+                    self.assertFalse(ckpt.exists(), "checkpoint deve ser removido ao concluir o treino")
+            _release(ds)
+
+    def test_checkpoint_fingerprint_changes_with_data_and_config(self):
+        """Fingerprint deterministico; muda com o conteudo das matrizes e com a config de treino, nao com a de execucao."""
+        cfg = self._tiny_cfg()
+        model = self._tiny_model()
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            (tmp / "a").mkdir()
+            (tmp / "b").mkdir()
+            ds_a = _single_group_dataset(tmp / "a", n_rows=6, seed=0)
+            ds_b = _single_group_dataset(tmp / "b", n_rows=6, seed=1)
+            fp = tcn._checkpoint_fingerprint(model, ds_a, ds_a, cfg)
+            self.assertEqual(fp, tcn._checkpoint_fingerprint(model, ds_a, ds_a, cfg))
+            self.assertNotEqual(fp, tcn._checkpoint_fingerprint(model, ds_b, ds_a, cfg))
+            self.assertNotEqual(fp, tcn._checkpoint_fingerprint(model, ds_a, ds_a, replace(cfg, learning_rate=1e-2)))
+            self.assertEqual(fp, tcn._checkpoint_fingerprint(model, ds_a, ds_a, replace(cfg, batch_progress=True, score_batch_size=7)))
+            _release(ds_a, ds_b)
+
+    def test_apply_oov_dropout_replaces_whole_windows(self):
+        """OOV no treino: fracao ~rate das janelas tem todos os passos trocados por OOV; rate 0 e identidade; sorteio reprodutivel."""
+        idx = tcn.torch.full((2000, 4), 5, dtype=tcn.torch.long)
+        g1 = tcn.torch.Generator().manual_seed(3)
+        g2 = tcn.torch.Generator().manual_seed(3)
+        out1 = tcn._apply_oov_dropout(idx, 0.1, g1)
+        out2 = tcn._apply_oov_dropout(idx, 0.1, g2)
+        self.assertTrue(tcn.torch.equal(out1, out2))
+        self.assertTrue(tcn.torch.equal(idx, tcn.torch.full((2000, 4), 5, dtype=tcn.torch.long)), "entrada nao pode ser alterada")
+        oov_windows = (out1 == tcn.OOV_INDEX).all(dim=1)
+        mixed = (out1 == tcn.OOV_INDEX).any(dim=1) & ~oov_windows
+        self.assertFalse(bool(mixed.any()))
+        self.assertTrue(150 <= int(oov_windows.sum()) <= 250)
+        self.assertIs(tcn._apply_oov_dropout(idx, 0.0, g1), idx)
+
+    def test_row_scoring_map_positions(self):
+        """Cada linha pontuavel mapeia para a janela em que e o ultimo passo; as primeiras T-1 linhas do grupo para a
+        primeira janela do grupo na sua posicao; grupos curtos ficam de fora."""
+        df = pd.DataFrame(
+            {
+                "id": [str(i) for i in range(12)],
+                "emp": ["E"] * 12,
+                "no_conta_5d": ["A"] * 5 + ["B"] * 2 + ["C"] * 5,
+                "area_depto": ["X"] * 12,
+                "data_lancto": pd.date_range("2024-01-01", periods=12),
+            }
+        ).sample(frac=1.0, random_state=1).reset_index(drop=True)
+        spec = tcn._build_sliding_windows(df, 3)
+        rows, windows, positions = tcn._row_scoring_map(spec)
+        self.assertEqual(len(rows), 10)
+        self.assertEqual(len(set(rows.tolist())), 10)
+        id_of = df["id"].to_numpy()
+        # Para cada linha: o id da linha na janela/posicao atribuida e o proprio id.
+        window_rows = spec.sorted_row_idx[(spec.endpoint_sorted_pos[windows] - 2) + positions]
+        self.assertEqual(id_of[window_rows].tolist(), id_of[rows].tolist())
+        by_id = {id_of[r]: (int(w), int(p)) for r, w, p in zip(rows, windows, positions)}
+        self.assertEqual(by_id["0"][1], 0)
+        self.assertEqual(by_id["1"][1], 1)
+        self.assertEqual(by_id["0"][0], by_id["2"][0])
+        self.assertEqual(by_id["4"][1], 2)
+        self.assertNotIn("5", by_id)
+        self.assertNotIn("6", by_id)
+        w, p = tcn._row_window_positions(spec, np.array([rows[0]], dtype=np.int64))
+        self.assertEqual((int(w[0]), int(p[0])), (int(windows[0]), int(positions[0])))
+        short_row = int(np.flatnonzero(id_of == "5")[0])
+        with self.assertRaises(ValueError):
+            tcn._row_window_positions(spec, np.array([short_row], dtype=np.int64))
+
+    def test_row_errors_flag_the_extreme_row_not_the_following_ones(self):
+        """Evidencia da correcao critica: com um lancamento extremo, so a linha extrema passa do threshold
+        (erro do seu passo), e nao as T-1 linhas seguintes cujas janelas o contem (regra antiga, erro medio da janela
+        no endpoint). Vale tambem para uma linha extrema entre as primeiras T-1 linhas do grupo."""
+        seq, n_rows = 24, 80
+        rng = np.random.default_rng(0)
+        for extreme_pos in (40, 5):
+            with self.subTest(extreme_pos=extreme_pos), tempfile.TemporaryDirectory() as tmpdir:
+                scalar = rng.normal(0.0, 0.1, (n_rows, 7)).astype(np.float32)
+                scalar[extreme_pos, 0] = 30.0
+                ones = np.ones(n_rows, dtype=np.int64)
+                spec = tcn.SlidingWindowSpec(
+                    sorted_row_idx=np.arange(n_rows, dtype=np.int64),
+                    endpoint_sorted_pos=np.arange(seq - 1, n_rows, dtype=np.int64),
+                    endpoint_row_idx=np.arange(seq - 1, n_rows, dtype=np.int64),
+                    sequence_length=seq,
+                )
+                ds = _write_dataset(Path(tmpdir), scalar, ones, ones, spec)
+                with patch("models._tcnautoencoder.tqdm", _tqdm_passthrough):
+                    row_err = tcn._compute_row_errors(_ZeroReconModel(), ds, 16, 0, tcn.torch.device("cpu"), "x")
+                self.assertTrue(np.isfinite(row_err).all())
+                assert_array_almost_equal(row_err, (scalar.astype(np.float64) ** 2).mean(axis=1), decimal=5)
+                threshold = 1.0
+                self.assertEqual(np.flatnonzero(row_err > threshold).tolist(), [extreme_pos])
+
+                # Regra antiga (erro medio da janela atribuido ao endpoint): sinalizava o extremo e as linhas seguintes.
+                windows = scalar[spec.endpoint_sorted_pos[:, None] - (seq - 1) + np.arange(seq)[None, :]]
+                old_row_err = np.full(n_rows, np.nan)
+                old_row_err[spec.endpoint_row_idx] = (windows.astype(np.float64) ** 2).mean(axis=(1, 2))
+                old_flagged = np.flatnonzero(old_row_err > threshold).tolist()
+                self.assertEqual(old_flagged, list(range(max(extreme_pos, seq - 1), extreme_pos + seq)))
+                _release(ds)
+
+    def test_row_errors_multi_group_leave_short_groups_unscored(self):
+        """Erro por linha em varios grupos: linhas de grupos curtos ficam NaN; as demais recebem o erro do seu passo."""
+        df = pd.DataFrame(
+            {
+                "id": [str(i) for i in range(12)],
+                "emp": ["E"] * 12,
+                "no_conta_5d": ["A"] * 5 + ["B"] * 2 + ["C"] * 5,
+                "area_depto": ["X"] * 12,
+                "data_lancto": pd.date_range("2024-01-01", periods=12),
+            }
+        ).sample(frac=1.0, random_state=2).reset_index(drop=True)
+        scalar = np.arange(12 * 2, dtype=np.float32).reshape(12, 2) / 10.0
+        spec = tcn._build_sliding_windows(df, 3)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            ones = np.ones(12, dtype=np.int64)
+            ds = _write_dataset(Path(tmpdir), scalar, ones, ones, spec)
+            with patch("models._tcnautoencoder.tqdm", _tqdm_passthrough):
+                row_err = tcn._compute_row_errors(_ZeroReconModel(), ds, 2, 0, tcn.torch.device("cpu"), "x")
+            _release(ds)
+        short = df["no_conta_5d"].eq("B").to_numpy()
+        self.assertTrue(np.isnan(row_err[short]).all())
+        assert_array_almost_equal(row_err[~short], (scalar[~short].astype(np.float64) ** 2).mean(axis=1), decimal=5)
+        self.assertEqual(tcn._calibrate_threshold(row_err, 0.0), float(np.nanmax(row_err)))
 
     def test_compute_shap_values_temporal_raises_on_unexpected_ndim(self):
         """Verifica erro quando SHAP retorna formato inesperado."""
@@ -763,12 +887,12 @@ class TestTcnAutoencoder(unittest.TestCase):
         training_meta = {
             "global_avg": 12.5,
             "global_median": 9.75,
-            "reference_base_column": "mont_mi_w",
             "training_period": {"start": "2024-01-01T00:00:00", "end": "2025-12-31T00:00:00"},
             "feature_mean": np.array([1.5, -2.0], dtype=np.float32),
             "feature_std": np.array([2.0, 1.0], dtype=np.float32),
             "standardize_features": True,
-            "scalar_source_columns": {"train": "mont_mi_wz", "test": "mont_mi_wz", "score": "mont_mi_z"},
+            "short_group_stats": {"score": {"groups_total": 4, "groups_excluded": 1, "rows_total": 90, "rows_excluded": 3}},
+            "bottleneck_time_warning": "aviso x",
         }
         with tempfile.TemporaryDirectory() as tmpdir:
             tmp = Path(tmpdir)
@@ -794,17 +918,21 @@ class TestTcnAutoencoder(unittest.TestCase):
             meta = json.loads(meta_path.read_text(encoding="utf-8"))
 
         self.assertEqual(payload["score_only_schema_version"], tcn.SCORE_ONLY_SCHEMA_VERSION)
-        self.assertGreaterEqual(payload["score_only_schema_version"], 2)
+        self.assertGreaterEqual(payload["score_only_schema_version"], 3)
         assert_array_almost_equal(payload["feature_mean"], np.array([1.5, -2.0], dtype=np.float32), decimal=6)
         assert_array_almost_equal(payload["feature_std"], np.array([2.0, 1.0], dtype=np.float32), decimal=6)
         self.assertTrue(payload["standardize_features"])
-        self.assertEqual(payload["scalar_source_columns"]["score"], "mont_mi_z")
+        self.assertEqual(payload["amount_feature_column"], "mont_mi_z")
+        self.assertEqual(meta["amount_feature_column"], "mont_mi_z")
         self.assertEqual(meta["feature_mean"], [1.5, -2.0])
         self.assertEqual(meta["feature_std"], [2.0, 1.0])
-        self.assertEqual(meta["scalar_source_columns"]["train"], "mont_mi_wz")
+        self.assertEqual(meta["short_group_stats"]["score"]["rows_excluded"], 3)
+        self.assertEqual(meta["bottleneck_time_warning"], "aviso x")
+        self.assertEqual(meta["oov_train_rate"], tcn.OOV_TRAIN_RATE)
+        self.assertIn("erro por linha", meta["threshold_source"])
         self.assertAlmostEqual(payload["global_avg"], 12.5)
         self.assertAlmostEqual(payload["global_median"], 9.75)
-        self.assertEqual(payload["reference_base_column"], "mont_mi_w")
+        self.assertEqual(payload["reference_base_column"], "mont_mi")
         self.assertEqual(payload["training_period"], training_meta["training_period"])
         self.assertEqual(payload["threshold"], 0.5)
         self.assertEqual(payload["shap_background"].shape, (3, 3, model.input_dim))
@@ -813,7 +941,7 @@ class TestTcnAutoencoder(unittest.TestCase):
         self.assertEqual(meta["score_only_schema_version"], tcn.SCORE_ONLY_SCHEMA_VERSION)
         self.assertAlmostEqual(meta["global_avg"], 12.5)
         self.assertAlmostEqual(meta["global_median"], 9.75)
-        self.assertEqual(meta["reference_base_column"], "mont_mi_w")
+        self.assertEqual(meta["reference_base_column"], "mont_mi")
         self.assertEqual(meta["training_period"], training_meta["training_period"])
         self.assertEqual(meta["shap_background_rows"], 3)
         self.assertAlmostEqual(meta["threshold"], 0.5)
@@ -978,8 +1106,8 @@ class TestTcnAutoencoder(unittest.TestCase):
         with self.assertRaises(ValueError):
             tcn._standardize_matrix(m.copy(), mean[:2], std[:2])
 
-    def test_prepare_scalar_matrix_prefers_winsorized_column(self):
-        """Verifica que mont_mi_wz e usada quando existe (senao mont_mi_z) e que a coluna fonte e reportada."""
+    def test_prepare_scalar_matrix_uses_only_mont_mi_z(self):
+        """Contrato de features: a feature de montante e sempre mont_mi_z (mesmo com mont_mi_wz presente); sem ela, KeyError."""
         base = {
             "tipo_doc_hot": [1, 0],
             "sin_data": [0.1, 0.2],
@@ -989,13 +1117,24 @@ class TestTcnAutoencoder(unittest.TestCase):
             "log1p_var_median_3m": [0.5, 0.6],
         }
         both = pd.DataFrame({**base, "mont_mi_z": [100.0, 200.0], "mont_mi_wz": [1.0, 2.0]})
-        only_z = pd.DataFrame({**base, "mont_mi_z": [100.0, 200.0]})
-        self.assertEqual(tcn._scalar_source_column(both), "mont_mi_wz")
-        self.assertEqual(tcn._scalar_source_column(only_z), "mont_mi_z")
-        assert_array_almost_equal(tcn._prepare_scalar_matrix(both)[0][:, 0], np.array([1.0, 2.0], dtype=np.float32), decimal=5)
-        assert_array_almost_equal(tcn._prepare_scalar_matrix(only_z)[0][:, 0], np.array([100.0, 200.0], dtype=np.float32), decimal=5)
+        assert_array_almost_equal(tcn._prepare_scalar_matrix(both)[0][:, 0], np.array([100.0, 200.0], dtype=np.float32), decimal=5)
+        with self.assertRaises(KeyError):
+            tcn._prepare_scalar_matrix(pd.DataFrame({**base, "mont_mi_wz": [1.0, 2.0]}))
+        self.assertFalse(hasattr(tcn, "_scalar_source_column"))
 
-    def test_count_short_groups_ignores_unobserved_categories(self):
+    def test_prepare_reference_keys_uses_raw_amount_and_null_sign(self):
+        """sign vem do mont_mi bruto; montante nulo -> sign nulo (nao 'negative'); conta nula -> OOV (nao 'None')."""
+        df = pd.DataFrame({"no_conta_5d": ["12345", None, "54321"], "area_depto": ["A", None, "B"], "mont_mi": [-3.0, np.nan, 5.0]})
+        out = tcn._prepare_reference_keys(df)
+        self.assertEqual(out["sign"].iloc[0], "negative")
+        self.assertTrue(pd.isna(out["sign"].iloc[1]))
+        self.assertEqual(out["sign"].iloc[2], "positive")
+        self.assertEqual(out["no_conta_5d"].tolist(), ["12345", "OOV", "54321"])
+        self.assertEqual(out["area_depto"].tolist(), ["A", "AUTO", "B"])
+        with self.assertRaises(KeyError):
+            tcn._prepare_reference_keys(pd.DataFrame({"no_conta_5d": ["1"], "area_depto": ["A"], "mont_mi_w": [1.0]}))
+
+    def test_short_group_stats_ignores_unobserved_categories(self):
         """Verifica contagem de grupos observados (sem produto cartesiano de categorias) e de grupos curtos."""
         df = pd.DataFrame(
             {
@@ -1004,10 +1143,12 @@ class TestTcnAutoencoder(unittest.TestCase):
                 "area_depto": pd.Categorical(["A", "A", "A", "B"], categories=["A", "B", "C"]),
             }
         )
-        total, excluded = tcn._count_short_groups(df, 3)
-        self.assertEqual(total, 2)
-        self.assertEqual(excluded, 1)
-        self.assertEqual(tcn._count_short_groups(df.iloc[0:0], 3), (0, 0))
+        stats = tcn._short_group_stats(df, 3)
+        self.assertEqual(stats, {"groups_total": 2, "groups_excluded": 1, "rows_total": 4, "rows_excluded": 1})
+        self.assertEqual(tcn._short_group_stats(df.iloc[0:0], 3), {"groups_total": 0, "groups_excluded": 0, "rows_total": 0, "rows_excluded": 0})
+        text = tcn._format_short_group_stats(stats, "painel_score", 3)
+        self.assertIn("1 de 4 linhas", text)
+        self.assertIn("1 de 2 grupos", text)
 
     def test_validate_required_columns_requires_all_scalar_features(self):
         """Verifica que a validacao exige as 7 features escalares e as colunas de montante."""
@@ -1115,42 +1256,10 @@ class TestTcnAutoencoder(unittest.TestCase):
 
     def test_train_model_recovers_from_corrupt_checkpoint(self):
         """Verifica que falha ao retomar checkpoint reinicia o modelo (sem pesos parciais) e continua o treino."""
-
-        class _TinyDataset:
-            def __len__(self):
-                return 2
-
-            def __getitem__(self, idx):
-                return idx
-
-            def collate_endpoints(self, batch_endpoints):
-                b = len(batch_endpoints)
-                return (
-                    tcn.torch.ones((b, 3, 2), dtype=tcn.torch.float32),
-                    tcn.torch.zeros((b, 3), dtype=tcn.torch.long),
-                    tcn.torch.zeros((b, 3), dtype=tcn.torch.long),
-                )
-
-        class _IterTqdm:
-            def __init__(self, iterable, *args, **kwargs):
-                self._iterable = iterable
-
-            def __iter__(self):
-                return iter(self._iterable)
-
-            def set_postfix_str(self, text):
-                _ = text
-
-        cfg = replace(
-            tcn.TCN_AUTOENCODER_CONFIG,
-            epochs=1, batch_size=2, train_num_workers=0, batch_progress=False, log_epoch_metrics=False,
-            patience=1, scheduler_patience=1,
-        )
-        model = tcn.TcnAutoencoder(scalar_dim=2, account_vocab_size=3, unit_vocab_size=3, sequence_length=3, bottleneck_channels=2, bottleneck_time=1, kernel_size=3, dropout=0.0)
+        cfg = self._tiny_cfg()
+        model = self._tiny_model()
         initial_state = {k: v.clone() for k, v in model.state_dict().items()}
-        other = tcn.TcnAutoencoder(scalar_dim=2, account_vocab_size=3, unit_vocab_size=3, sequence_length=3, bottleneck_channels=2, bottleneck_time=1, kernel_size=3, dropout=0.0)
-        # optimizer_state_dict invalido: load_state_dict do modelo funciona, o do otimizador falha depois.
-        corrupt_payload = {"epoch": 0, "model_state_dict": other.state_dict(), "optimizer_state_dict": {"state": {}, "param_groups": []}}
+        other = self._tiny_model()
 
         restored: dict = {}
 
@@ -1160,16 +1269,26 @@ class TestTcnAutoencoder(unittest.TestCase):
             raise RuntimeError("otimizador invalido")
 
         with tempfile.TemporaryDirectory() as tmpdir:
-            ckpt = Path(tmpdir) / "checkpoint.pt"
+            tmp = Path(tmpdir)
+            ds = _single_group_dataset(tmp, n_rows=4, seq=3)
+            # optimizer_state_dict invalido: load_state_dict do modelo funciona, o do otimizador falha depois.
+            corrupt_payload = {
+                "fingerprint": tcn._checkpoint_fingerprint(model, ds, ds, cfg),
+                "epoch": 0,
+                "model_state_dict": other.state_dict(),
+                "optimizer_state_dict": {"state": {}, "param_groups": []},
+            }
+            ckpt = tmp / "checkpoint.pt"
             ckpt.touch()
             with (
                 patch("models._tcnautoencoder.CHECKPOINT_PATH", ckpt),
-                patch("models._tcnautoencoder.tqdm", lambda it, *a, **k: _IterTqdm(it)),
+                patch("models._tcnautoencoder.tqdm", _tqdm_passthrough),
                 patch("models._tcnautoencoder.torch.load", return_value=corrupt_payload),
                 patch("models._tcnautoencoder.log_execution_event"),
                 patch.object(tcn.AdamW, "load_state_dict", _fake_build),
             ):
-                history = tcn._train_model(model, cast(Any, _TinyDataset()), cast(Any, _TinyDataset()), cfg, tcn.torch.device("cpu"), logger=MagicMock(), total_steps=13, resume_from_checkpoint=True)
+                history = tcn._train_model(model, ds, ds, cfg, tcn.torch.device("cpu"), logger=MagicMock(), total_steps=13, resume_from_checkpoint=True)
+            _release(ds)
 
         # No momento da falha os pesos eram os do checkpoint (parciais); apos a recuperacao o treino
         # partiu do estado inicial (1 epoca a partir de initial_state, nao de other).
@@ -1177,6 +1296,87 @@ class TestTcnAutoencoder(unittest.TestCase):
         self.assertFalse(all(tcn.torch.equal(restored["state"][k], initial_state[k]) for k in initial_state))
         self.assertEqual(history["nonfinite_train_batches"], 0)
         self.assertIn("val_subset_windows", history)
+
+    def test_bottleneck_time_warning(self):
+        """bottleneck_time maior que os passos codificados gera aviso (default mantido); caso contrario, nenhum."""
+        wide = tcn.TcnAutoencoder(scalar_dim=2, account_vocab_size=3, unit_vocab_size=3, sequence_length=24, bottleneck_channels=2, bottleneck_time=5, kernel_size=3, dropout=0.0)
+        narrow = tcn.TcnAutoencoder(scalar_dim=2, account_vocab_size=3, unit_vocab_size=3, sequence_length=24, bottleneck_channels=2, bottleneck_time=3, kernel_size=3, dropout=0.0)
+        warning = tcn._bottleneck_time_warning(wide)
+        self.assertIsNotNone(warning)
+        self.assertIn("bottleneck_time=5", warning)
+        self.assertIn("4 passos", warning)
+        self.assertIsNone(tcn._bottleneck_time_warning(narrow))
+
+    def test_load_score_artifact_requires_current_schema(self):
+        """Score-only exige score_only_schema_version >= a atual (artefato do esquema anterior pede retreino)."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            files = {k: tmp / f"{k}.bin" for k in ("model", "iqr", "score", "acc", "unit")}
+            for path in files.values():
+                path.write_bytes(b"x")
+            meta_path = tmp / "meta.json"
+            meta_path.write_text(
+                json.dumps({"score_only_schema_version": tcn.SCORE_ONLY_SCHEMA_VERSION - 1, "threshold": 0.5, "global_avg": 1.0, "global_median": 1.0, "feature_mean": [0.0], "feature_std": [1.0]}),
+                encoding="utf-8",
+            )
+            with (
+                patch("models._tcnautoencoder.MODEL_PATH", files["model"]),
+                patch("models._tcnautoencoder.MODEL_META_PATH", meta_path),
+                patch("models._tcnautoencoder.DICT_IQR_PATH", files["iqr"]),
+                patch("models._tcnautoencoder.SCORE_PATH", files["score"]),
+                patch("models._tcnautoencoder.DICT_ACCOUNT_TCN_AUTOENCODER_PATH", files["acc"]),
+                patch("models._tcnautoencoder.DICT_UNIT_TCN_AUTOENCODER_PATH", files["unit"]),
+            ):
+                with self.assertRaises(RuntimeError) as ctx:
+                    tcn._load_score_artifact()
+        self.assertIn(f"anterior a {tcn.SCORE_ONLY_SCHEMA_VERSION}", str(ctx.exception))
+
+    def test_compute_shap_values_temporal_explains_each_row_position(self):
+        """Com positions, cada janela e explicada pelo erro do seu passo (um explainer por posicao distinta)."""
+        seen_positions: list = []
+
+        class FakeExplainer:
+            def __init__(self, wrapped, background_tensor):
+                seen_positions.append(wrapped.position)
+                self.position = wrapped.position
+
+            def shap_values(self, target_tensor):
+                b = int(target_tensor.shape[0])
+                arr = np.zeros((b, 3, 4), dtype=np.float32)
+                arr[:, self.position, :] = 1.0 + self.position
+                return arr
+
+        model = self._tiny_model()
+        target = np.zeros((3, 3, model.input_dim), dtype=np.float32)
+        with patch("shap.GradientExplainer", FakeExplainer):
+            values, peak_ts, peak_val = tcn._compute_shap_values_temporal(
+                model, np.zeros((2, 3, model.input_dim), dtype=np.float32), target, 16, tcn.torch.device("cpu"), positions=np.array([2, 0, 2])
+            )
+        self.assertEqual(sorted(seen_positions), [0, 2])
+        self.assertEqual(peak_ts.tolist(), [2, 0, 2])
+        assert_array_almost_equal(peak_val, np.array([3.0, 1.0, 3.0], dtype=np.float32), decimal=6)
+        self.assertEqual(values.shape, (3, 4))
+        wrapped = tcn.ReconstructionErrorTemporalModel(model, position=1)
+        x = tcn.torch.zeros((2, 3, model.input_dim))
+        self.assertEqual(tuple(wrapped(x).shape), (2, 1, 1))
+
+    def test_save_outputs_writes_brl_csv(self):
+        """CSV no formato BRL dos demais modelos: montante/grau/referencias 1.234,56 e data dd/mm/aaaa."""
+        df = pd.DataFrame(
+            {"id": ["1"], "mont_mi": [1234.5], "data_lancto": [pd.Timestamp("2026-03-05")], "atipico": [1], "atipico_degree": [12.3456], "avg": [np.nan], "median": [-9876543.21], "shap_mont_mi_z": [0.125]}
+        )
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            with (
+                patch("models._tcnautoencoder.OUTPUT_DIR", tmp),
+                patch("models._tcnautoencoder.OUTPUT_CSV_PATH", tmp / "o.csv"),
+                patch("models._tcnautoencoder.OUTPUT_PARQUET_PATH", tmp / "o.parquet"),
+            ):
+                tcn._save_outputs(df)
+            text = (tmp / "o.csv").read_text(encoding="utf-8").splitlines()[1]
+            parquet = pd.read_parquet(tmp / "o.parquet")
+        self.assertEqual(text, "1;1.234,50;05/03/2026;1;12,35;;-9.876.543,21;0,125")
+        self.assertAlmostEqual(float(parquet["atipico_degree"].iloc[0]), 12.3456)
 
 
 if __name__ == "__main__":

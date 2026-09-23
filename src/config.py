@@ -351,6 +351,8 @@ class AutoencoderConfig:
 
 
 AUTOENCODER_CONFIG = AutoencoderConfig()
+# Fracao das linhas de cada lote de treino do AE com conta/area trocadas por OOV (treina o embedding OOV).
+AUTOENCODER_OOV_TRAIN_RATE = 0.01
 
 
 @dataclass(frozen=True)
@@ -392,3 +394,5 @@ class TcnAutoencoderConfig:
 
 
 TCN_AUTOENCODER_CONFIG = TcnAutoencoderConfig()
+# Fracao das janelas de cada lote de treino do TCN com conta/area trocadas por OOV (treina o embedding OOV).
+TCN_OOV_TRAIN_RATE = 0.01

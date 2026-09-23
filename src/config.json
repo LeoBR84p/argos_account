@@ -2,11 +2,12 @@
   "_meta": {
     "generator": "convert_config2json.py",
     "source": "config.py",
-    "generated_at": "2026-09-23T04:10:28",
+    "generated_at": "2026-09-23T04:31:27",
     "description": "Parametros globais e por modelo extraidos de config.py",
-    "config_sha256": "b962d76d3ae81e3cac63460b280df9c757587b9dbe1e34f59c91afb50349319a"
+    "config_sha256": "61da5c0e7381a112243204e72b84e2dd8e4000e6b7f41b28c39d864a3da37c38"
   },
   "globals": {
+    "autoencoder_oov_train_rate": 0.01,
     "auto_token": "AUTO",
     "doc_auto": [
       "00",
@@ -246,6 +247,7 @@
     "random_seed": 67,
     "start_score": "2026-04-01",
     "start_train": "2024-01-01",
+    "tcn_oov_train_rate": 0.01,
     "test_holdout_months": 3,
     "torch_num_threads": 4
   },

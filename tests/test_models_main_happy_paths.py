@@ -143,13 +143,13 @@ class TestModelsMainHappyPaths(unittest.TestCase):
         test = _base_df(3)
         score = _base_df(3)
         ds_train = {
-            "X_df": pd.DataFrame([{k: 0.1 for k in breg.FEATURE_NAMES}]),
+            "X_df": pd.DataFrame([{k: 0.1 for k in breg.BASE_FEATURE_NAMES}]),
             "keys_df": pd.DataFrame([{"no_conta_5d": "12345", "area_depto": "ADM", "ano_mes": "2026-01", "no_conta_1d": "1", "total_validos": 1}]),
             "y_1d": np.full((1, 9), 1 / 9, dtype=np.float64),
             "y_2d": np.full((1, 10), 1 / 10, dtype=np.float64),
         }
         ds_score = {
-            "X_df": pd.DataFrame([{k: 0.1 for k in breg.FEATURE_NAMES}]),
+            "X_df": pd.DataFrame([{k: 0.1 for k in breg.BASE_FEATURE_NAMES}]),
             "keys_df": pd.DataFrame([{"no_conta_5d": "12345", "area_depto": "ADM", "ano_mes": "score_full", "no_conta_1d": "1", "total_validos": 1}]),
             "y_1d": np.full((1, 9), 1 / 9, dtype=np.float64),
             "y_2d": np.full((1, 10), 1 / 10, dtype=np.float64),
@@ -159,6 +159,8 @@ class TestModelsMainHappyPaths(unittest.TestCase):
                 {
                     "no_conta_5d": "12345",
                     "area_depto": "ADM",
+                    "ano_mes": "2026-01",
+                    "total_validos": 40,
                     "atipico": 1,
                     "atipico_degree": 1.5,
                     "mad_1d": 0.1,
@@ -232,7 +234,7 @@ class TestModelsMainHappyPaths(unittest.TestCase):
             (eif, {"_predict_eif": result}),
             (hbos, {"_fit_hbos": (simple_model, "auto", "2.0.7"), "_predict_hbos": (result, 0.5)}),
             (fabod, {"_fit_fabod": simple_model, "_predict_fabod": result}),
-            (gmm, {"_fit_gmm": gmm_model, "_predict_gmm": result}),
+            (gmm, {"_fit_gmm": (gmm_model, {"n_components_selected": 1, "candidates": [1], "bic_by_k": {"1": 1.0}, "aic_by_k": {"1": 1.0}, "converged_by_k": {"1": True}}), "_predict_gmm": result}),
             (mcd, {"_fit_mcd": simple_model, "_predict_mcd": result}),
             (knn, {"_fit_knn": simple_model, "_predict_knn": result}),
             (lof, {"_fit_lof": simple_model, "_predict_lof": (result, 0.5)}),
@@ -267,7 +269,7 @@ class TestModelsMainHappyPaths(unittest.TestCase):
                 if hasattr(mod, "_prepare_model_matrix"):
                     patches.append(patch.object(mod, "_prepare_model_matrix", return_value=(np.ones((3, 4), dtype=np.float32), ["f1", "f2", "f3", "f4"], {"a": 2, "b": 2})))
                 if hasattr(mod, "_load_embedding_dictionary"):
-                    patches.append(patch.object(mod, "_load_embedding_dictionary", return_value={"embedding_dim": 2, "total_categories": 3, "category_to_vector": {"OOV": [0.0, 0.0], "AUTO": [0.0, 0.0], "12345": [0.1, 0.1], "ADM": [0.2, 0.2]}}))
+                    patches.append(patch.object(mod, "_load_embedding_dictionary", return_value={"embedding_dim": 2, "total_categories": 3, "category_to_vector": {"OOV": [0.0, 0.0], "AUTO": [0.0, 0.0], "12345": [0.1, 0.1], "ADM": [0.2, 0.2]}, "sha256": "0" * 64}))
                 if hasattr(mod, "_calibrate_threshold_test"):
                     if mod.__name__.endswith("_hbos"):
                         patches.append(patch.object(mod, "_calibrate_threshold_test", return_value=0.4))
@@ -311,6 +313,7 @@ class TestModelsMainHappyPaths(unittest.TestCase):
                     "atipico": 1,
                     "atipico_degree": 1.2,
                     "is_new_account": False,
+                    "is_small_group": False,
                     "is_fallback": False,
                     "score_raw": 1.1,
                 }
@@ -333,9 +336,9 @@ class TestModelsMainHappyPaths(unittest.TestCase):
                     },
                 ),
             ),
-            patch("models._kdeadaptive._stream_group_scores", return_value=(np.array([1.0]), np.array([False]), np.array([10]))),
-            patch("models._kdeadaptive._quantile_threshold", return_value=1.0),
-            patch("models._kdeadaptive._compute_thresholds_by_size_from_arrays", return_value={"enabled": False, "thresholds": {}, "cuts": {}}),
+            patch("models._kdeadaptive._compute_decision_thresholds", return_value=(1.0, 1.0, {"enabled": False, "thresholds": {}, "cuts": {}}, 1)),
+            patch("models._kdeadaptive._compute_holdout_calibration", return_value={"keys": [], "score_raw": np.empty(0), "is_fallback": np.empty(0, dtype=bool), "n_obs": np.empty(0, dtype=np.int64), "holdout": kde._holdout_diagnostics_block(enabled=False)}),
+            patch("models._kdeadaptive._report_problem"),
             patch("models._kdeadaptive._build_score_groups", return_value=score_groups),
             patch("models._kdeadaptive._load_iqr_dictionary", return_value=(pd.DataFrame(), pd.DataFrame())),
             patch("models._kdeadaptive._build_global_reference_stats", return_value=(1.0, 1.0)),
@@ -520,9 +523,9 @@ class TestModelsMainHappyPaths(unittest.TestCase):
                 return scalar
 
         spec = tcn.SlidingWindowSpec(
-            sorted_row_idx=np.array([0, 1], dtype=np.int64),
-            endpoint_sorted_pos=np.array([0], dtype=np.int64),
-            endpoint_row_idx=np.array([0], dtype=np.int64),
+            sorted_row_idx=np.array([0, 1, 2], dtype=np.int64),
+            endpoint_sorted_pos=np.array([1, 2], dtype=np.int64),
+            endpoint_row_idx=np.array([1, 2], dtype=np.int64),
             sequence_length=2,
         )
         dref = tcn.DenseMatrixRef(Path("dummy.npy"), (4, 2), "float32")
@@ -555,7 +558,7 @@ class TestModelsMainHappyPaths(unittest.TestCase):
             patch("models._tcnautoencoder.SlidingWindowDataset", _DummyDataset),
             patch("models._tcnautoencoder.TcnAutoencoder", return_value=_Model()),
             patch("models._tcnautoencoder._train_model", return_value={"epochs_ran": 1, "best_epoch": 1, "best_val_loss": 0.1}),
-            patch("models._tcnautoencoder._compute_reconstruction_errors", side_effect=[np.array([0.1], dtype=np.float32), np.array([1.0], dtype=np.float32)]),
+            patch("models._tcnautoencoder._compute_row_errors", side_effect=[np.array([0.1, 0.2, 0.3], dtype=np.float32), np.array([1.0, 0.2, 0.3], dtype=np.float32)]),
             patch("models._tcnautoencoder._calibrate_threshold", return_value=0.5),
             patch("models._tcnautoencoder._compute_degree_stats", return_value={"count": 1.0, "p50": 1.0, "p90": 1.0, "p95": 1.0, "p99": 1.0, "max": 1.0}),
             patch("models._tcnautoencoder._read_panel", return_value=score),
