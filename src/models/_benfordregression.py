@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 from datetime import datetime
-from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any
 import json
@@ -20,6 +19,7 @@ import pyarrow.parquet as pq
 from sklearn.ensemble import RandomForestRegressor
 from sklearn.linear_model import Ridge
 from sklearn.metrics import r2_score
+from sklearn.model_selection import KFold, cross_val_predict
 from tqdm import tqdm
 
 from config import (
@@ -71,7 +71,7 @@ BENFORD_UNIVERSAL_2D = np.array(
 )
 
 # Features numericas base; area_depto e no_conta_1d entram como one-hot (categorias fixadas no treino,
-# ver _build_feature_names). O nome FEATURE_NAMES e mantido para compatibilidade.
+# ver _build_feature_names).
 BASE_FEATURE_NAMES = [
 	"log_n_lancamentos",
 	"pct_tipo_doc_auto",
@@ -80,7 +80,12 @@ BASE_FEATURE_NAMES = [
 	"cos_mes",
 	"n_periodos_historico",
 ]
-FEATURE_NAMES = BASE_FEATURE_NAMES
+# Numero de folds do K-fold que gera os residuos fora da amostra usados nos thresholds (fixo por desenho:
+# K=5; com menos grupos que K, K = numero de grupos).
+OOF_N_SPLITS = 5
+# Versao do contrato do artefato para o score-only. 2: threshold_final (quantil do degree OOF), thresholds
+# 1d/2d de residuos K-fold, score por (conta, area, ano_mes) e digitos sempre de mont_mi bruto.
+SCORE_ONLY_SCHEMA_VERSION = 2
 _BRL_TRANSLATION = str.maketrans({",": ".", ".": ","})
 HOLDOUT_METHOD = "modelo auxiliar ajustado so no painel_train; painel_test = ultimos TEST_HOLDOUT_MONTHS meses"
 REGRESSOR_NAMES = ("ridge", "random_forest")
@@ -110,16 +115,22 @@ OUTPUT_COLUMNS = [
 	"median",
 ]
 # sign e no_conta_1d sao recalculados em _prepare_reference_keys; nao sao lidos do parquet.
-LOAD_COLUMNS = sorted(
-	set(
-		OUTPUT_COLUMNS
-		+ [
-			"tipo_doc_hot",
-			"mont_mi_w",
-			"mont_mi_wz",
-		]
-	)
-)
+LOAD_COLUMNS = sorted(set(OUTPUT_COLUMNS + ["tipo_doc_hot"]))
+# Colunas de cada grupo (conta, area, ano_mes) pontuado.
+SCORE_GROUP_COLUMNS = [
+	"no_conta_5d",
+	"area_depto",
+	"ano_mes",
+	"total_validos",
+	"atipico",
+	"atipico_degree",
+	"mad_1d",
+	"mad_2d",
+	"mad_1d_norm",
+	"mad_2d_norm",
+	"is_fallback",
+	"is_new_account",
+]
 
 
 def main(score_only: bool = False) -> None:
@@ -206,8 +217,6 @@ def train_pipeline() -> None:
 		step_start = datetime.now()
 		feature_names = [str(col) for col in train_dataset["X_df"].columns]
 		X_train = train_dataset["X_df"].to_numpy(dtype=np.float64, copy=False)
-		y_train_1d = train_dataset["y_1d"]
-		y_train_2d = train_dataset["y_2d"]
 
 		# Selecao Ridge vs RF fora da amostra: ambos ajustados so no painel_train, R2 no painel_test.
 		X_sel_train = selection_train_dataset["X_df"].to_numpy(dtype=np.float64, copy=False)
@@ -220,39 +229,40 @@ def train_pipeline() -> None:
 		)
 
 		# Modelo final: o tipo escolhido e reajustado em train+test.
-		model_1d = _fit_regressor(model_1d_name, X_train, y_train_1d)
-		model_2d = _fit_regressor(model_2d_name, X_train, y_train_2d)
+		model_1d = _fit_regressor(model_1d_name, X_train, train_dataset["y_1d"])
+		model_2d = _fit_regressor(model_2d_name, X_train, train_dataset["y_2d"])
 
-		mad_train_1d = _compute_residual_mad(
-			model=model_1d,
-			model_name=model_1d_name,
-			X=X_train,
-			y_true=y_train_1d,
-			keys_df=train_dataset["keys_df"],
+		# Thresholds a partir de residuos FORA DA AMOSTRA (K-fold com o tipo de modelo escolhido).
+		thresholds = _compute_decision_thresholds(
+			train_dataset,
+			model_1d=model_1d,
+			model_1d_name=model_1d_name,
+			model_2d=model_2d,
+			model_2d_name=model_2d_name,
 			fallback_dict=fallback_dict,
-			test_name="1d",
 		)
-		mad_train_2d = _compute_residual_mad(
-			model=model_2d,
-			model_name=model_2d_name,
-			X=X_train,
-			y_true=y_train_2d,
-			keys_df=train_dataset["keys_df"],
-			fallback_dict=fallback_dict,
-			test_name="2d",
-		)
-
-		threshold_1d = _quantile_threshold(mad_train_1d, BENFORDREGRESSION_CONTAMINATION)
-		threshold_2d = _quantile_threshold(mad_train_2d, BENFORDREGRESSION_CONTAMINATION)
+		threshold_1d = float(thresholds["threshold_1d"])
+		threshold_2d = float(thresholds["threshold_2d"])
+		threshold_final = float(thresholds["threshold_final"])
+		if not thresholds["oof"]:
+			_report_problem(
+				(
+					"AVISO BenfordRegression: menos de 2 grupos no dataset de treino; thresholds calculados com residuos "
+					"dentro da amostra (sem K-fold)."
+				),
+				process_step="aviso - thresholds dentro da amostra",
+				is_error=False,
+			)
 		_log_step(
 			5,
-			"selecionar (fora da amostra) e reajustar modelos 1d e 2d em train+test",
+			"selecionar (fora da amostra), reajustar em train+test e calibrar thresholds com residuos k-fold",
 			step_start,
 			(
 				f"model_1d={model_1d_name}; model_2d={model_2d_name}; "
 				f"r2_1d_ridge_holdout={r2_1d_ridge:.6f}; r2_1d_rf_holdout={r2_1d_rf:.6f}; "
 				f"r2_2d_ridge_holdout={r2_2d_ridge:.6f}; r2_2d_rf_holdout={r2_2d_rf:.6f}; "
-				f"threshold_1d={threshold_1d:.6f}; threshold_2d={threshold_2d:.6f}"
+				f"threshold_1d={threshold_1d:.6f}; threshold_2d={threshold_2d:.6f}; threshold_final={threshold_final:.6f}; "
+				f"oof_n_splits={thresholds['n_splits']}; oof_anomaly_rate={thresholds['oof_anomaly_rate']:.6f}"
 			),
 		)
 		pbar.update(1)
@@ -278,82 +288,38 @@ def train_pipeline() -> None:
 		pbar.update(1)
 
 		step_start = datetime.now()
-		score_groups_dataset = _build_regression_dataset(
+		score_groups_df, score_counts = _score_panel(
 			score_df,
-			area_encoder=area_encoder,
-			no_conta_1d_map=no_conta_1d_map,
-			periods_map=periods_map,
-			min_lancamentos=0,
-			aggregate_monthly=False,
-		)
-		_validate_dataset_columns(score_groups_dataset, feature_names, "painel_score")
-		score_groups_df = _score_groups(
-			score_groups_dataset=score_groups_dataset,
 			model_1d=model_1d,
 			model_1d_name=model_1d_name,
 			model_2d=model_2d,
 			model_2d_name=model_2d_name,
 			threshold_1d=threshold_1d,
 			threshold_2d=threshold_2d,
+			threshold_final=threshold_final,
 			fallback_dict=fallback_dict,
-			min_lancamentos=int(BENFORDREGRESSION_MIN_LANCAMENTOS),
+			area_encoder=area_encoder,
+			no_conta_1d_map=no_conta_1d_map,
+			periods_map=periods_map,
+			feature_names=feature_names,
 		)
-		score_groups_fallback = int(score_groups_df["is_fallback"].sum()) if len(score_groups_df) > 0 else 0
-		score_groups_zero_validos, score_groups_below_min = _count_unscored_groups(
-			score_groups_dataset["keys_df"], int(BENFORDREGRESSION_MIN_LANCAMENTOS)
-		)
-		exceedance_rate_1d = float((score_groups_df["mad_1d_norm"] > 1.0).mean()) if len(score_groups_df) > 0 else 0.0
-		exceedance_rate_2d = float((score_groups_df["mad_2d_norm"] > 1.0).mean()) if len(score_groups_df) > 0 else 0.0
+		scored_mask = score_groups_df["total_validos"].to_numpy(dtype=np.int64) >= int(BENFORDREGRESSION_MIN_LANCAMENTOS) if len(score_groups_df) > 0 else np.zeros((0,), dtype=bool)
+		exceedance_rate_1d = float((score_groups_df.loc[scored_mask, "mad_1d_norm"] > 1.0).mean()) if bool(np.any(scored_mask)) else 0.0
+		exceedance_rate_2d = float((score_groups_df.loc[scored_mask, "mad_2d_norm"] > 1.0).mean()) if bool(np.any(scored_mask)) else 0.0
 		stats_groups = _compute_degree_stats(score_groups_df["atipico_degree"].to_numpy(dtype=np.float64, copy=False))
 		_log_step(
 			7,
-			"construir dataset de score e calcular MAD",
+			"construir dataset de score por (conta, area, mes) e calcular MAD",
 			step_start,
-			(
-				f"score_groups={len(score_groups_df)}; score_groups_fallback={score_groups_fallback}; "
-				f"score_groups_zero_validos={score_groups_zero_validos}; score_groups_below_min={score_groups_below_min}; "
-				f"atipico_degree_p95={stats_groups['p95']:.6f}; atipico_degree_p99={stats_groups['p99']:.6f}"
-			),
+			_format_counts(score_counts) + f"; atipico_degree_p95={stats_groups['p95']:.6f}; atipico_degree_p99={stats_groups['p99']:.6f}",
 		)
 		pbar.update(1)
 
 		step_start = datetime.now()
-		merge_cols = [
-			"no_conta_5d",
-			"area_depto",
-			"atipico",
-			"atipico_degree",
-			"mad_1d",
-			"mad_2d",
-			"mad_1d_norm",
-			"mad_2d_norm",
-			"is_fallback",
-			"is_new_account",
-		]
-		result_df = score_df.merge(
-			score_groups_df[merge_cols],
-			on=["no_conta_5d", "area_depto"],
-			how="left",
-			validate="many_to_one",
-		)
-		score_rows_after_merge = int(len(result_df))
-		if score_rows_after_merge != int(len(score_df)):
-			raise ValueError(
-				"Integridade violada no merge de score por grupo: "
-				f"score_rows={len(score_df)}; score_rows_after_merge={score_rows_after_merge}"
-			)
-
-		result_df["atipico"] = pd.to_numeric(result_df["atipico"], errors="coerce").fillna(0).astype(np.int8)
-		result_df["atipico_degree"] = pd.to_numeric(result_df["atipico_degree"], errors="coerce").fillna(0.0)
-		result_df["mad_1d"] = pd.to_numeric(result_df["mad_1d"], errors="coerce").fillna(0.0)
-		result_df["mad_2d"] = pd.to_numeric(result_df["mad_2d"], errors="coerce").fillna(0.0)
-		result_df["mad_1d_norm"] = pd.to_numeric(result_df["mad_1d_norm"], errors="coerce").fillna(0.0)
-		result_df["mad_2d_norm"] = pd.to_numeric(result_df["mad_2d_norm"], errors="coerce").fillna(0.0)
-		result_df["is_fallback"] = result_df["is_fallback"].fillna(True).astype(bool)
-		result_df["is_new_account"] = result_df["is_new_account"].fillna(False).astype(bool)
+		result_df, score_rows_after_merge = _merge_group_scores(score_df, score_groups_df)
 		_log_step(
 			8,
-			"propagar scores para lancamentos",
+			"propagar scores para lancamentos (grupo do mes de cada lancamento)",
 			step_start,
 			f"score_rows_after_merge={score_rows_after_merge}; atipicos_antes_enriquecimento={int(result_df['atipico'].sum())}",
 		)
@@ -369,7 +335,7 @@ def train_pipeline() -> None:
 			global_median=float(training_meta["global_median"]),
 		)
 		anomaly_rows_before_filter = int((result_df["atipico"] == 1).sum())
-		anomaly_groups = int(score_groups_df.loc[score_groups_df["atipico"] == 1, ["no_conta_5d", "area_depto"]].drop_duplicates().shape[0])
+		anomaly_groups = int((score_groups_df["atipico"] == 1).sum()) if len(score_groups_df) > 0 else 0
 		result_df = result_df.loc[result_df["atipico"] == 1, OUTPUT_COLUMNS].copy()
 		_log_step(9, "enriquecer referencias e filtrar", step_start, f"saida_parquet={len(result_df)}")
 		pbar.update(1)
@@ -390,6 +356,7 @@ def train_pipeline() -> None:
 			extra={
 				"threshold_1d": threshold_1d,
 				"threshold_2d": threshold_2d,
+				"threshold_final": threshold_final,
 				"holdout_diagnostics_enabled": bool(holdout["enabled"]),
 				"threshold_train_only": holdout["threshold_train_only"],
 				"threshold_test_calibrated": holdout["threshold_test_calibrated"],
@@ -399,10 +366,7 @@ def train_pipeline() -> None:
 				"n_test": holdout["n_test"],
 				"score_rows": int(len(score_df)),
 				"anomaly_rows": anomaly_rows_before_filter,
-				"score_groups": int(len(score_groups_df)),
-				"score_groups_fallback": score_groups_fallback,
-				"score_groups_zero_validos": score_groups_zero_validos,
-				"score_groups_below_min": score_groups_below_min,
+				**score_counts,
 			},
 		)
 
@@ -415,15 +379,12 @@ def train_pipeline() -> None:
 			r2_1d_rf=r2_1d_rf,
 			r2_2d_ridge=r2_2d_ridge,
 			r2_2d_rf=r2_2d_rf,
-			threshold_1d=threshold_1d,
-			threshold_2d=threshold_2d,
+			thresholds=thresholds,
 			holdout_diagnostics=holdout,
 			train_groups=int(len(train_dataset["X_df"])),
 			selection_train_groups=selection_train_groups,
 			test_groups=selection_test_groups,
-			score_groups=int(len(score_groups_df)),
-			score_groups_fallback=score_groups_fallback,
-			score_groups_zero_validos=score_groups_zero_validos,
+			score_counts=score_counts,
 			score_rows=int(len(score_df)),
 			score_rows_after_merge=score_rows_after_merge,
 			anomaly_rows=anomaly_rows_before_filter,
@@ -432,7 +393,6 @@ def train_pipeline() -> None:
 			drift_stats_all=all_stats,
 			drift_stats_anomalies=anomaly_stats,
 			feature_names=feature_names,
-			score_groups_below_min=score_groups_below_min,
 			area_encoder=area_encoder,
 			no_conta_1d_map=no_conta_1d_map,
 			periods_map=periods_map,
@@ -471,25 +431,17 @@ def score_pipeline() -> None:
 	with tqdm(total=total_steps, desc="Pipeline BenfordRegression (score-only)", unit="etapa") as pbar:
 		step_start = datetime.now()
 		payload, meta = _load_score_artifacts()
-		model_1d = payload["model_1d"]
-		model_2d = payload["model_2d"]
-		model_1d_name = str(payload["model_1d_selected"])
-		model_2d_name = str(payload["model_2d_selected"])
 		threshold_1d = float(payload["threshold_1d"])
 		threshold_2d = float(payload["threshold_2d"])
-		area_encoder = payload["area_encoder"]
-		no_conta_1d_map = payload["no_conta_1d_map"]
-		periods_map = payload["periods_map"]
-		fallback_dict = payload["fallback_dict"]
-		feature_names = [str(col) for col in payload["feature_names"]]
+		threshold_final = float(payload["threshold_final"])
 		_log_step(
 			1,
 			"carregar artefato treinado",
 			step_start,
 			(
-				f"modelo={MODEL_PATH.name}; model_1d={model_1d_name}; model_2d={model_2d_name}; "
-				f"threshold_1d={threshold_1d:.6f}; threshold_2d={threshold_2d:.6f}; "
-				f"periods_map={len(periods_map)}; treinado_em={meta.get('created_at')}"
+				f"modelo={MODEL_PATH.name}; model_1d={payload['model_1d_selected']}; model_2d={payload['model_2d_selected']}; "
+				f"threshold_1d={threshold_1d:.6f}; threshold_2d={threshold_2d:.6f}; threshold_final={threshold_final:.6f}; "
+				f"periods_map={len(payload['periods_map'])}; treinado_em={meta.get('created_at')}"
 			),
 		)
 		pbar.update(1)
@@ -502,78 +454,18 @@ def score_pipeline() -> None:
 		pbar.update(1)
 
 		step_start = datetime.now()
-		score_groups_dataset = _build_regression_dataset(
-			score_df,
-			area_encoder=area_encoder,
-			no_conta_1d_map=no_conta_1d_map,
-			periods_map=periods_map,
-			min_lancamentos=0,
-			aggregate_monthly=False,
-		)
-		_validate_dataset_columns(score_groups_dataset, feature_names, "painel_score")
-		score_groups_df = _score_groups(
-			score_groups_dataset=score_groups_dataset,
-			model_1d=model_1d,
-			model_1d_name=model_1d_name,
-			model_2d=model_2d,
-			model_2d_name=model_2d_name,
-			threshold_1d=threshold_1d,
-			threshold_2d=threshold_2d,
-			fallback_dict=fallback_dict,
-			min_lancamentos=int(BENFORDREGRESSION_MIN_LANCAMENTOS),
-		)
-		score_groups_fallback = int(score_groups_df["is_fallback"].sum()) if len(score_groups_df) > 0 else 0
-		score_groups_zero_validos, score_groups_below_min = _count_unscored_groups(
-			score_groups_dataset["keys_df"], int(BENFORDREGRESSION_MIN_LANCAMENTOS)
-		)
+		score_groups_df, score_counts = _score_panel_from_payload(score_df, payload)
 		stats_groups = _compute_degree_stats(score_groups_df["atipico_degree"].to_numpy(dtype=np.float64, copy=False))
 		_log_step(
 			3,
-			"construir dataset de score e calcular MAD",
+			"construir dataset de score por (conta, area, mes) e calcular MAD",
 			step_start,
-			(
-				f"score_groups={len(score_groups_df)}; score_groups_fallback={score_groups_fallback}; "
-				f"score_groups_zero_validos={score_groups_zero_validos}; score_groups_below_min={score_groups_below_min}; "
-				f"atipico_degree_p95={stats_groups['p95']:.6f}; atipico_degree_p99={stats_groups['p99']:.6f}"
-			),
+			_format_counts(score_counts) + f"; atipico_degree_p95={stats_groups['p95']:.6f}; atipico_degree_p99={stats_groups['p99']:.6f}",
 		)
 		pbar.update(1)
 
 		step_start = datetime.now()
-		merge_cols = [
-			"no_conta_5d",
-			"area_depto",
-			"atipico",
-			"atipico_degree",
-			"mad_1d",
-			"mad_2d",
-			"mad_1d_norm",
-			"mad_2d_norm",
-			"is_fallback",
-			"is_new_account",
-		]
-		result_df = score_df.merge(
-			score_groups_df[merge_cols],
-			on=["no_conta_5d", "area_depto"],
-			how="left",
-			validate="many_to_one",
-		)
-		score_rows_after_merge = int(len(result_df))
-		if score_rows_after_merge != int(len(score_df)):
-			raise ValueError(
-				"Integridade violada no merge de score por grupo: "
-				f"score_rows={len(score_df)}; score_rows_after_merge={score_rows_after_merge}"
-			)
-
-		result_df["atipico"] = pd.to_numeric(result_df["atipico"], errors="coerce").fillna(0).astype(np.int8)
-		result_df["atipico_degree"] = pd.to_numeric(result_df["atipico_degree"], errors="coerce").fillna(0.0)
-		result_df["mad_1d"] = pd.to_numeric(result_df["mad_1d"], errors="coerce").fillna(0.0)
-		result_df["mad_2d"] = pd.to_numeric(result_df["mad_2d"], errors="coerce").fillna(0.0)
-		result_df["mad_1d_norm"] = pd.to_numeric(result_df["mad_1d_norm"], errors="coerce").fillna(0.0)
-		result_df["mad_2d_norm"] = pd.to_numeric(result_df["mad_2d_norm"], errors="coerce").fillna(0.0)
-		result_df["is_fallback"] = result_df["is_fallback"].fillna(True).astype(bool)
-		result_df["is_new_account"] = result_df["is_new_account"].fillna(False).astype(bool)
-
+		result_df, _ = _merge_group_scores(score_df, score_groups_df)
 		dict_pair_df, dict_1d_df = _load_iqr_dictionary(DICT_IQR_PATH)
 		result_df = _enrich_with_reference_stats(
 			result_df,
@@ -603,12 +495,10 @@ def score_pipeline() -> None:
 			extra={
 				"threshold_1d": threshold_1d,
 				"threshold_2d": threshold_2d,
+				"threshold_final": threshold_final,
 				"score_rows": int(len(score_df)),
 				"anomaly_rows": anomaly_rows_before_filter,
-				"score_groups": int(len(score_groups_df)),
-				"score_groups_fallback": score_groups_fallback,
-				"score_groups_zero_validos": score_groups_zero_validos,
-				"score_groups_below_min": score_groups_below_min,
+				**score_counts,
 				"artifact_created_at": meta.get("created_at"),
 			},
 		)
@@ -621,6 +511,24 @@ def score_pipeline() -> None:
 	print(f"Parquet salvo: {OUTPUT_PARQUET_PATH}")
 	print(f"Total de registros atipicos: {len(result_df):,}")
 	print(f"Modo: score-only (artefato: {MODEL_PATH}; treinado em {meta.get('created_at')})")
+
+
+def _report_problem(message: str, *, process_step: str, is_error: bool) -> None:
+	"""Erro de validacao (stderr) ou aviso (stdout) impresso e registrado como evento JSON no log de execucao."""
+	print(message, file=sys.stderr if is_error else sys.stdout)
+	now = datetime.now()
+	log_execution_event(
+		get_general_logger(__file__),
+		executed_file=__file__,
+		process_step=process_step,
+		start_time=now,
+		end_time=now,
+		result=message,
+	)
+
+
+def _format_counts(counts: dict[str, int]) -> str:
+	return "; ".join(f"{key}={int(value)}" for key, value in counts.items())
 
 
 def _load_score_artifacts() -> tuple[dict[str, Any], dict[str, Any]]:
@@ -640,10 +548,11 @@ def _load_score_artifacts() -> tuple[dict[str, Any], dict[str, Any]]:
 		schema_version = int(meta.get("score_only_schema_version", 0))
 	except (TypeError, ValueError):
 		schema_version = 0
-	missing_meta = [key for key in ["global_avg", "global_median", "threshold_1d", "threshold_2d"] if key not in meta]
-	if schema_version < 1 or missing_meta:
+	missing_meta = [key for key in ["global_avg", "global_median", "threshold_1d", "threshold_2d", "threshold_final"] if key not in meta]
+	if schema_version < SCORE_ONLY_SCHEMA_VERSION or missing_meta:
 		raise RuntimeError(
-			f"Artefato {MODEL_META_PATH} sem suporte a score-only (score_only_schema_version ausente). "
+			f"Artefato {MODEL_META_PATH} sem suporte a score-only nesta versao "
+			f"(score_only_schema_version={schema_version}; exigido >= {SCORE_ONLY_SCHEMA_VERSION}; ausentes={missing_meta}). "
 			"Reexecute o treino: python src/models/_benfordregression.py"
 		)
 
@@ -655,6 +564,7 @@ def _load_score_artifacts() -> tuple[dict[str, Any], dict[str, Any]]:
 		"model_2d_selected",
 		"threshold_1d",
 		"threshold_2d",
+		"threshold_final",
 		"feature_names",
 		"area_encoder",
 		"no_conta_1d_map",
@@ -667,14 +577,7 @@ def _load_score_artifacts() -> tuple[dict[str, Any], dict[str, Any]]:
 			f"Artefato {MODEL_PATH} sem chaves obrigatorias {missing_payload}. "
 			"Reexecute o treino: python src/models/_benfordregression.py"
 		)
-	periods_map: dict[tuple[str, str], int] = {}
-	for key, value in (payload.get("periods_map") or {}).items():
-		if isinstance(key, tuple):
-			conta, area = str(key[0]), str(key[1])
-		else:
-			conta, _, area = str(key).partition("|")
-		periods_map[(conta, area)] = int(value)
-	payload["periods_map"] = periods_map
+	payload["periods_map"] = _normalize_periods_map(payload.get("periods_map") or {})
 	payload["area_encoder"] = {str(k): int(v) for k, v in (payload.get("area_encoder") or {}).items()}
 	payload["no_conta_1d_map"] = {str(k): int(v) for k, v in (payload.get("no_conta_1d_map") or {}).items()}
 
@@ -709,14 +612,17 @@ def _read_panel(path: Path) -> pd.DataFrame:
 
 
 def _validate_required_columns(df: pd.DataFrame, label: str) -> None:
-	required = ["id", "emp", "no_doc", "tipo_doc", "no_conta_5d", "area_depto", "data_lancto", "tipo_doc_hot"]
+	"""Contrato de features: mont_mi BRUTO (fonte dos digitos) e mont_mi_z nos tres paineis, sem fallback."""
+	required = ["id", "emp", "no_doc", "tipo_doc", "no_conta_5d", "area_depto", "data_lancto", "tipo_doc_hot", "mont_mi", "mont_mi_z"]
 	missing = [col for col in required if col not in df.columns]
 	if missing:
-		raise KeyError(f"Colunas obrigatorias ausentes em {label}: {missing}")
-	if "mont_mi" not in df.columns and "mont_mi_w" not in df.columns:
-		raise KeyError(f"Coluna obrigatoria ausente em {label}: esperado 'mont_mi' ou 'mont_mi_w'")
-	if "mont_mi_z" not in df.columns and "mont_mi_wz" not in df.columns:
-		raise KeyError(f"Coluna obrigatoria ausente em {label}: esperado 'mont_mi_z' ou 'mont_mi_wz'")
+		message = (
+			f"Colunas obrigatorias ausentes em {label}: {missing}. "
+			"O BenfordRegression extrai os digitos de mont_mi BRUTO (nunca do winsorizado) e usa mont_mi_z "
+			"(valor bruto na regua do treino); regenere os paineis com src/features.py."
+		)
+		_report_problem(message, process_step=f"validar colunas obrigatorias ({label})", is_error=True)
+		raise KeyError(message)
 
 
 def _prepare_reference_keys(df: pd.DataFrame) -> pd.DataFrame:
@@ -724,17 +630,23 @@ def _prepare_reference_keys(df: pd.DataFrame) -> pd.DataFrame:
 	work["no_conta_5d"] = work["no_conta_5d"].astype(str)
 	work["no_conta_1d"] = work["no_conta_5d"].str[0]
 	work["area_depto"] = work["area_depto"].fillna("AUTO").astype(str).str.strip().replace("", "AUTO")
-	base_col = "mont_mi" if "mont_mi" in work.columns else "mont_mi_w"
-	if base_col not in work.columns:
-		raise KeyError("Coluna obrigatoria ausente para calculo monetario: mont_mi ou mont_mi_w")
-	work["mont_mi"] = pd.to_numeric(work[base_col], errors="coerce")
-	if "mont_mi_z" not in work.columns and "mont_mi_wz" in work.columns:
-		work["mont_mi_z"] = pd.to_numeric(work["mont_mi_wz"], errors="coerce")
+	if "mont_mi" not in work.columns:
+		raise KeyError("Coluna obrigatoria ausente para os digitos de Benford: mont_mi (bruto)")
+	work["mont_mi"] = pd.to_numeric(work["mont_mi"], errors="coerce")
 	if "mont_mi_z" in work.columns:
 		work["mont_mi_z"] = pd.to_numeric(work["mont_mi_z"], errors="coerce")
 	work["data_lancto"] = pd.to_datetime(work["data_lancto"], errors="coerce")
-	work["sign"] = np.where(work["mont_mi"].ge(0) & work["mont_mi"].notna(), "positive", "negative")
+	# mont_mi NaN -> sign ausente (nao "negative"): sem enriquecimento por sinal.
+	sign = np.where(work["mont_mi"].ge(0), "positive", "negative").astype(object)
+	sign[work["mont_mi"].isna().to_numpy()] = None
+	work["sign"] = sign
 	return work
+
+
+def _ano_mes(data_lancto: pd.Series) -> pd.Series:
+	"""Mes do lancamento (AAAA-MM), a mesma chave de grupo do dataset de regressao; NaT -> None."""
+	dates = pd.to_datetime(data_lancto, errors="coerce")
+	return dates.dt.to_period("M").astype(str).where(dates.notna(), None)
 
 
 def _build_label_encoders(train_df: pd.DataFrame) -> tuple[dict[str, int], dict[str, int]]:
@@ -777,32 +689,13 @@ def _count_unscored_groups(keys_df: pd.DataFrame, min_lancamentos: int) -> tuple
 	return zero, below
 
 
-def _extract_digits(value: float) -> tuple[int | None, int | None]:
-	if pd.isna(value):
-		return None, None
-	try:
-		dec = Decimal(str(value))
-	except (InvalidOperation, ValueError):
-		return None, None
-	if not dec.is_finite() or dec == 0:
-		return None, None
-	if dec < 0:
-		dec = -dec
-	text = format(dec, "f")
-	text = text.replace("-", "").replace(".", "").lstrip("0")
-	if len(text) == 0:
-		return None, None
-	first = int(text[0])
-	second = int(text[1]) if len(text) > 1 else 0
-	return first, second
-
-
 def _extract_leading_digits(values: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
 	"""Primeiro e segundo digitos significativos de cada valor, vetorizado e exato.
 
-	Usa a representacao decimal mais curta (a mesma de str(float), como em _extract_digits/Decimal):
-	a sequencia de digitos significativos e a mantissa sem ponto e sem zeros a esquerda; o expoente
-	nao altera os digitos. Invalidos (NaN, inf, zero) recebem -1 nas duas posicoes.
+	Usa a representacao decimal mais curta de cada float (a mesma de str(float)): a sequencia de digitos
+	significativos e a mantissa sem ponto e sem zeros a esquerda; o expoente nao altera os digitos. O sinal
+	e ignorado. Valor com um unico digito significativo tem segundo digito 0 (ex.: 5 -> (5, 0); 0.0045 ->
+	(4, 5)). Invalidos (NaN, inf, zero) recebem -1 nas duas posicoes.
 	"""
 	vals = np.asarray(values, dtype=np.float64).reshape(-1)
 	if vals.size == 0:
@@ -821,22 +714,6 @@ def _extract_leading_digits(values: np.ndarray) -> tuple[np.ndarray, np.ndarray]
 	d1 = np.where(valid, d1, -1)
 	d2 = np.where(valid, d2, -1)
 	return d1, d2
-
-
-def _extract_digit_frequencies(values: np.ndarray, digit_position: int) -> tuple[np.ndarray, int]:
-	if digit_position not in (1, 2):
-		raise ValueError("digit_position deve ser 1 ou 2")
-	d1, d2 = _extract_leading_digits(np.asarray(values, dtype=np.float64))
-	valid = d1 >= 0
-	if digit_position == 1:
-		bins = np.bincount(d1[valid] - 1, minlength=9).astype(np.float64)
-	else:
-		bins = np.bincount(d2[valid], minlength=10).astype(np.float64)
-
-	total = int(bins.sum())
-	if total <= 0:
-		return bins * 0.0, 0
-	return (bins / float(total)).astype(np.float64), total
 
 
 def _postprocess_freq(pred: np.ndarray, expected_dim: int) -> np.ndarray:
@@ -867,10 +744,15 @@ def _build_regression_dataset(
 ) -> dict[str, Any]:
 	"""Dataset de regressao por grupo (conta, area[, ano_mes]) totalmente vetorizado.
 
-	- digitos extraidos UMA vez para o painel (`_extract_leading_digits`), frequencias por grupo via bincount;
+	- digitos extraidos UMA vez de mont_mi BRUTO (`_extract_leading_digits`), frequencias por grupo via bincount;
 	- `log_n_lancamentos` usa total_validos (lancamentos com digito valido);
 	- area_depto e no_conta_1d entram como one-hot com categorias fixadas pelos encoders do treino
-	  (categoria desconhecida -> vetor nulo).
+	  (categoria desconhecida -> vetor nulo);
+	- aggregate_monthly=True (treino e score do modulo): grupos (conta, area, ano_mes), linhas sem data
+	  descartadas; min_lancamentos > 0 mantem so grupos com total_validos >= min_lancamentos, e
+	  min_lancamentos = 0 mantem todos (inclusive sem digito valido, para contagem dos nao pontuados);
+	- aggregate_monthly=False: um grupo (conta, area) sobre o painel inteiro, com ano_mes = "score_full"
+	  (modo do score antigo; o pipeline do modulo nao usa mais, mantido para consumidores externos).
 	"""
 	feature_names = _build_feature_names(area_encoder, no_conta_1d_map)
 	keep = df["no_conta_5d"].notna() & df["area_depto"].notna()
@@ -914,9 +796,7 @@ def _build_regression_dataset(
 	y_2d = np.where(total_validos.reshape(-1, 1) > 0, counts_2d / safe_total, 0.0).astype(np.float64)
 
 	if aggregate_monthly:
-		keep_group = total_validos > 0
-		if int(min_lancamentos) > 0:
-			keep_group &= total_validos >= int(min_lancamentos)
+		keep_group = total_validos >= int(min_lancamentos) if int(min_lancamentos) > 0 else np.ones((n_groups,), dtype=bool)
 		month_num = np.array([int(str(m).split("-")[1]) for m in ano_mes_arr[first_pos]], dtype=np.int64)
 	else:
 		keep_group = np.ones((n_groups,), dtype=bool)
@@ -1079,14 +959,16 @@ def _holdout_diagnostics_block(
 	anomaly_rate_test: float | None = None,
 	n_test: int | None = None,
 ) -> dict[str, Any]:
-	"""Bloco holdout_diagnostics do meta; thresholds por teste ({"1d", "2d"}); None quando desativado/indefinido."""
+	"""Bloco holdout_diagnostics do meta; thresholds por teste ({"1d", "2d", "final"}); None quando desativado/indefinido."""
 	threshold_delta_abs: dict[str, float] | None = None
 	threshold_delta_rel: dict[str, float] | None = None
 	threshold_stability_warning: bool | None = None
 	if threshold_train_only is not None and threshold_test_calibrated is not None:
 		threshold_delta_abs = {}
 		threshold_delta_rel = {}
-		for test_name in ("1d", "2d"):
+		for test_name in threshold_train_only:
+			if test_name not in threshold_test_calibrated:
+				continue
 			reference = float(threshold_train_only[test_name])
 			delta_abs = float(abs(reference - float(threshold_test_calibrated[test_name])))
 			threshold_delta_abs[test_name] = delta_abs
@@ -1108,8 +990,10 @@ def _holdout_diagnostics_block(
 		"n_test": None if n_test is None else int(n_test),
 		"granularity": (
 			"grupos (no_conta_5d, area_depto, ano_mes) do painel_test com total_validos >= min_lancamentos; "
-			"thresholds = quantil 1-contamination do MAD de residuos por teste (1d, 2d); anomaly_rate_test = fracao "
-			"de grupos com mean(mad_1d / threshold_train_only_1d, mad_2d / threshold_train_only_2d) > 1"
+			"threshold_train_only = thresholds do auxiliar (1d/2d: quantil 1-contamination do MAD de residuos K-fold "
+			"no painel_train; final: quantil do degree K-fold); threshold_test_calibrated = mesmos quantis no painel_test "
+			"(final com os thresholds 1d/2d do auxiliar); anomaly_rate_test = fracao de grupos do painel_test com "
+			"mean(mad_1d / t1, mad_2d / t2) > threshold_final do auxiliar"
 		),
 	}
 
@@ -1128,6 +1012,97 @@ def _format_holdout_log(holdout: dict[str, Any]) -> str:
 	return "; ".join(parts)
 
 
+def _oof_residual_mads(
+	dataset: dict[str, Any],
+	*,
+	model_1d_name: str,
+	model_2d_name: str,
+) -> tuple[np.ndarray, np.ndarray, int] | None:
+	"""MAD dos residuos de cada grupo com predicoes FORA DA AMOSTRA (K-fold, K = OOF_N_SPLITS).
+
+	Regressor escolhido (ridge/random_forest): cross_val_predict com um regressor novo do MESMO tipo e
+	hiperparametros. fallback_mean: frequencias de fallback construidas so com os folds de ajuste. Os mesmos
+	folds (KFold embaralhado, semente BENFORDREGRESSION_RANDOM_STATE) servem aos testes 1d e 2d. Com menos de
+	2 grupos nao ha K-fold possivel: devolve None.
+	"""
+	X = dataset["X_df"].to_numpy(dtype=np.float64, copy=False)
+	y_1d = np.asarray(dataset["y_1d"], dtype=np.float64)
+	y_2d = np.asarray(dataset["y_2d"], dtype=np.float64)
+	keys_df = dataset["keys_df"].reset_index(drop=True)
+	n_splits = min(int(OOF_N_SPLITS), int(X.shape[0]))
+	if n_splits < 2:
+		return None
+	cv = KFold(n_splits=n_splits, shuffle=True, random_state=int(BENFORDREGRESSION_RANDOM_STATE))
+	mads: dict[str, np.ndarray] = {}
+	for test_name, model_name, y_true in (("1d", model_1d_name, y_1d), ("2d", model_2d_name, y_2d)):
+		if model_name in REGRESSOR_NAMES:
+			pred = _postprocess_freq(cross_val_predict(_build_regressor(model_name), X, y_true, cv=cv), expected_dim=y_true.shape[1])
+		else:
+			pred = np.empty_like(y_true)
+			for fit_idx, oof_idx in cv.split(X):
+				fold_fallback = _build_fallback_dict(keys_df.iloc[fit_idx].reset_index(drop=True), y_1d[fit_idx], y_2d[fit_idx])
+				pred[oof_idx] = _fallback_predictions(keys_df.iloc[oof_idx].reset_index(drop=True), fold_fallback, test_name)
+		mads[test_name] = np.mean(np.abs(y_true - pred), axis=1).astype(np.float64, copy=False)
+	return mads["1d"], mads["2d"], n_splits
+
+
+def _combined_degree(mad_1d: np.ndarray, mad_2d: np.ndarray, threshold_1d: float, threshold_2d: float) -> np.ndarray:
+	"""degree = mean(mad_1d / t1, mad_2d / t2) (piso 1e-12 nos thresholds)."""
+	return (np.asarray(mad_1d, dtype=np.float64) / max(float(threshold_1d), 1e-12) + np.asarray(mad_2d, dtype=np.float64) / max(float(threshold_2d), 1e-12)) / 2.0
+
+
+def _compute_decision_thresholds(
+	dataset: dict[str, Any],
+	*,
+	model_1d: Ridge | RandomForestRegressor | None,
+	model_1d_name: str,
+	model_2d: Ridge | RandomForestRegressor | None,
+	model_2d_name: str,
+	fallback_dict: dict[str, Any],
+) -> dict[str, Any]:
+	"""Thresholds de decisao a partir de residuos FORA DA AMOSTRA do dataset de ajuste.
+
+	t1, t2 = quantil (1 - contamination) do MAD K-fold de cada teste; degree_oof = mean(mad_1d/t1, mad_2d/t2);
+	threshold_final = quantil (1 - contamination) de degree_oof. A regra do score e degree > threshold_final
+	(atipico_degree = degree / threshold_final > 1), logo a taxa de grupos atipicos fora da amostra bate com
+	contamination (oof_anomaly_rate). Com menos de 2 grupos (sem K-fold), usa os residuos dentro da amostra
+	do modelo final (oof = False).
+	"""
+	oof = _oof_residual_mads(dataset, model_1d_name=model_1d_name, model_2d_name=model_2d_name)
+	if oof is not None:
+		mad_1d, mad_2d, n_splits = oof
+	else:
+		n_splits = 0
+		X = dataset["X_df"].to_numpy(dtype=np.float64, copy=False)
+		mad_1d, mad_2d = (
+			_compute_residual_mad(
+				model=model,
+				model_name=model_name,
+				X=X,
+				y_true=dataset[f"y_{test_name}"],
+				keys_df=dataset["keys_df"],
+				fallback_dict=fallback_dict,
+				test_name=test_name,
+			)
+			for test_name, model, model_name in (("1d", model_1d, model_1d_name), ("2d", model_2d, model_2d_name))
+		)
+	threshold_1d = _quantile_threshold(mad_1d, BENFORDREGRESSION_CONTAMINATION)
+	threshold_2d = _quantile_threshold(mad_2d, BENFORDREGRESSION_CONTAMINATION)
+	degree = _combined_degree(mad_1d, mad_2d, threshold_1d, threshold_2d)
+	threshold_final = _quantile_threshold(degree, BENFORDREGRESSION_CONTAMINATION)
+	finite = np.isfinite(degree)
+	oof_anomaly_rate = float((degree[finite] > max(threshold_final, 1e-12)).mean()) if np.any(finite) else 0.0
+	return {
+		"threshold_1d": float(threshold_1d),
+		"threshold_2d": float(threshold_2d),
+		"threshold_final": float(threshold_final),
+		"oof": oof is not None,
+		"n_splits": int(n_splits),
+		"n_groups": int(len(degree)),
+		"oof_anomaly_rate": oof_anomaly_rate,
+	}
+
+
 def _compute_holdout_diagnostics(
 	*,
 	aux_1d: Ridge | RandomForestRegressor | None,
@@ -1139,48 +1114,50 @@ def _compute_holdout_diagnostics(
 ) -> dict[str, Any]:
 	"""Diagnostico fora da amostra com os modelos da selecao (tipo escolhido, ajustado SO no painel_train).
 
-	Nao ha ajuste extra: os auxiliares sao os proprios modelos da selecao. Com fallback_mean, as
-	frequencias de fallback vem so do painel_train. Os auxiliares sao descartados pelo pipeline.
+	Os thresholds do auxiliar seguem a mesma regra do modelo final (_compute_decision_thresholds: K-fold no
+	painel_train); o painel_test e pontuado pelos auxiliares (sem ajuste extra de regressores). Com
+	fallback_mean, as frequencias de fallback vem so do painel_train. Os auxiliares sao descartados pelo pipeline.
 	"""
 	if len(selection_train_dataset["X_df"]) == 0:
 		return _holdout_diagnostics_block(enabled=True, n_test=int(len(selection_test_dataset["X_df"])))
-	uses_fallback = aux_1d_name not in REGRESSOR_NAMES or aux_2d_name not in REGRESSOR_NAMES
-	fallback_train_only = (
-		_build_fallback_dict(selection_train_dataset["keys_df"], selection_train_dataset["y_1d"], selection_train_dataset["y_2d"])
-		if uses_fallback
-		else {"account_dept": {}, "account_1d": {}, "global": {}}
+	fallback_train_only = _build_fallback_dict(selection_train_dataset["keys_df"], selection_train_dataset["y_1d"], selection_train_dataset["y_2d"])
+	aux = _compute_decision_thresholds(
+		selection_train_dataset,
+		model_1d=aux_1d,
+		model_1d_name=aux_1d_name,
+		model_2d=aux_2d,
+		model_2d_name=aux_2d_name,
+		fallback_dict=fallback_train_only,
 	)
-	models = {"1d": (aux_1d, aux_1d_name), "2d": (aux_2d, aux_2d_name)}
-
-	def _mad(dataset: dict[str, Any], test_name: str) -> np.ndarray:
-		model, model_name = models[test_name]
-		return _compute_residual_mad(
-			model=model,
-			model_name=model_name,
-			X=dataset["X_df"].to_numpy(dtype=np.float64, copy=False),
-			y_true=dataset[f"y_{test_name}"],
-			keys_df=dataset["keys_df"],
-			fallback_dict=fallback_train_only,
-			test_name=test_name,
-		)
-
-	threshold_train_only = {
-		test_name: _quantile_threshold(_mad(selection_train_dataset, test_name), BENFORDREGRESSION_CONTAMINATION)
-		for test_name in ("1d", "2d")
-	}
+	threshold_train_only = {"1d": aux["threshold_1d"], "2d": aux["threshold_2d"], "final": aux["threshold_final"]}
 	n_test = int(len(selection_test_dataset["X_df"]))
 	if n_test == 0:
 		return _holdout_diagnostics_block(enabled=True, threshold_train_only=threshold_train_only, n_test=0)
-	mad_test = {test_name: np.asarray(_mad(selection_test_dataset, test_name), dtype=np.float64) for test_name in ("1d", "2d")}
-	threshold_test_calibrated = {
-		test_name: _quantile_threshold(mad_test[test_name], BENFORDREGRESSION_CONTAMINATION) for test_name in ("1d", "2d")
+	models = {"1d": (aux_1d, aux_1d_name), "2d": (aux_2d, aux_2d_name)}
+	mad_test = {
+		test_name: np.asarray(
+			_compute_residual_mad(
+				model=models[test_name][0],
+				model_name=models[test_name][1],
+				X=selection_test_dataset["X_df"].to_numpy(dtype=np.float64, copy=False),
+				y_true=selection_test_dataset[f"y_{test_name}"],
+				keys_df=selection_test_dataset["keys_df"],
+				fallback_dict=fallback_train_only,
+				test_name=test_name,
+			),
+			dtype=np.float64,
+		)
+		for test_name in ("1d", "2d")
 	}
-	# Mesma regra de decisao de _score_groups: media das razoes MAD / threshold (piso 1e-12) > 1.
-	degree_test = (
-		mad_test["1d"] / max(float(threshold_train_only["1d"]), 1e-12) + mad_test["2d"] / max(float(threshold_train_only["2d"]), 1e-12)
-	) / 2.0
+	# Mesma regra de decisao de _score_groups: mean(mad_1d/t1, mad_2d/t2) > threshold_final.
+	degree_test = _combined_degree(mad_test["1d"], mad_test["2d"], aux["threshold_1d"], aux["threshold_2d"])
+	threshold_test_calibrated = {
+		"1d": _quantile_threshold(mad_test["1d"], BENFORDREGRESSION_CONTAMINATION),
+		"2d": _quantile_threshold(mad_test["2d"], BENFORDREGRESSION_CONTAMINATION),
+		"final": _quantile_threshold(degree_test, BENFORDREGRESSION_CONTAMINATION),
+	}
 	finite = np.isfinite(degree_test)
-	anomaly_rate_test = float((degree_test[finite] > 1.0).mean()) if np.any(finite) else None
+	anomaly_rate_test = float((degree_test[finite] > max(aux["threshold_final"], 1e-12)).mean()) if np.any(finite) else None
 	return _holdout_diagnostics_block(
 		enabled=True,
 		threshold_train_only=threshold_train_only,
@@ -1313,27 +1290,20 @@ def _score_groups(
 	threshold_2d: float,
 	fallback_dict: dict[str, Any],
 	min_lancamentos: int = 0,
+	threshold_final: float = 1.0,
 ) -> pd.DataFrame:
 	"""Score por grupo, vetorizado.
 
+	degree = mean(mad_1d / threshold_1d, mad_2d / threshold_2d); atipico_degree = degree / threshold_final e
+	atipico = atipico_degree > 1 (equivale a degree > threshold_final). threshold_final = 1.0 reproduz a regra
+	sem o quantil final (so para chamadas que nao o informam).
 	Grupos com total_validos == 0 ou total_validos < min_lancamentos nao sao pontuados
 	(atipico=0, atipico_degree=0, is_fallback=True): os thresholds sao calibrados em grupos
 	com pelo menos BENFORDREGRESSION_MIN_LANCAMENTOS lancamentos validos.
+	is_new_account: par (conta, area) sem grupo mensal no treino (fora do fallback_dict por conta+area).
 	"""
-	columns = [
-		"no_conta_5d",
-		"area_depto",
-		"atipico",
-		"atipico_degree",
-		"mad_1d",
-		"mad_2d",
-		"mad_1d_norm",
-		"mad_2d_norm",
-		"is_fallback",
-		"is_new_account",
-	]
 	if len(score_groups_dataset["X_df"]) == 0:
-		return pd.DataFrame(columns=columns)
+		return pd.DataFrame(columns=SCORE_GROUP_COLUMNS)
 
 	X_score = score_groups_dataset["X_df"].to_numpy(dtype=np.float64, copy=False)
 	keys_df = score_groups_dataset["keys_df"].reset_index(drop=True)
@@ -1346,8 +1316,8 @@ def _score_groups(
 	account_dept = fallback_dict["account_dept"]
 	is_new_account = np.array([f"{c}|{a}" not in account_dept for c, a in zip(conta, area)], dtype=bool)
 
-	use_fallback_1d = not (model_1d is not None and model_1d_name in {"ridge", "random_forest"})
-	use_fallback_2d = not (model_2d is not None and model_2d_name in {"ridge", "random_forest"})
+	use_fallback_1d = not (model_1d is not None and model_1d_name in REGRESSOR_NAMES)
+	use_fallback_2d = not (model_2d is not None and model_2d_name in REGRESSOR_NAMES)
 	pred_1d = _fallback_predictions(keys_df, fallback_dict, "1d") if use_fallback_1d else _postprocess_freq(model_1d.predict(X_score), expected_dim=9)
 	pred_2d = _fallback_predictions(keys_df, fallback_dict, "2d") if use_fallback_2d else _postprocess_freq(model_2d.predict(X_score), expected_dim=10)
 
@@ -1355,7 +1325,7 @@ def _score_groups(
 	mad_2d = np.mean(np.abs(y_obs_2d - pred_2d), axis=1)
 	mad_1d_norm = mad_1d / max(float(threshold_1d), 1e-12)
 	mad_2d_norm = mad_2d / max(float(threshold_2d), 1e-12)
-	atipico_degree = (mad_1d_norm + mad_2d_norm) / 2.0
+	atipico_degree = ((mad_1d_norm + mad_2d_norm) / 2.0) / max(float(threshold_final), 1e-12)
 
 	unscored = (total_validos == 0) | (total_validos < int(min_lancamentos))
 	for arr in (mad_1d, mad_2d, mad_1d_norm, mad_2d_norm, atipico_degree):
@@ -1367,6 +1337,8 @@ def _score_groups(
 		{
 			"no_conta_5d": conta.astype(object),
 			"area_depto": area.astype(object),
+			"ano_mes": keys_df["ano_mes"].astype(object).to_numpy(),
+			"total_validos": total_validos,
 			"atipico": atipico,
 			"atipico_degree": atipico_degree.astype(np.float64),
 			"mad_1d": mad_1d.astype(np.float64),
@@ -1376,8 +1348,149 @@ def _score_groups(
 			"is_fallback": is_fallback.astype(bool),
 			"is_new_account": is_new_account,
 		},
-		columns=columns,
+		columns=SCORE_GROUP_COLUMNS,
 	)
+
+
+def _score_panel(
+	score_df: pd.DataFrame,
+	*,
+	model_1d: Any | None,
+	model_1d_name: str,
+	model_2d: Any | None,
+	model_2d_name: str,
+	threshold_1d: float,
+	threshold_2d: float,
+	threshold_final: float,
+	fallback_dict: dict[str, Any],
+	area_encoder: dict[str, int],
+	no_conta_1d_map: dict[str, int],
+	periods_map: dict[tuple[str, str], int],
+	feature_names: list[str],
+) -> tuple[pd.DataFrame, dict[str, int]]:
+	"""Pontua o painel (ja preparado) por (conta, area, ano_mes), como no treino, e devolve (grupos, contagens)."""
+	dataset = _build_regression_dataset(
+		score_df,
+		area_encoder=area_encoder,
+		no_conta_1d_map=no_conta_1d_map,
+		periods_map=periods_map,
+		min_lancamentos=0,
+		aggregate_monthly=True,
+	)
+	_validate_dataset_columns(dataset, feature_names, "painel_score")
+	groups_df = _score_groups(
+		score_groups_dataset=dataset,
+		model_1d=model_1d,
+		model_1d_name=model_1d_name,
+		model_2d=model_2d,
+		model_2d_name=model_2d_name,
+		threshold_1d=threshold_1d,
+		threshold_2d=threshold_2d,
+		fallback_dict=fallback_dict,
+		min_lancamentos=int(BENFORDREGRESSION_MIN_LANCAMENTOS),
+		threshold_final=threshold_final,
+	)
+	zero_validos, below_min = _count_unscored_groups(dataset["keys_df"], int(BENFORDREGRESSION_MIN_LANCAMENTOS))
+	n_groups = int(len(groups_df))
+	scored = n_groups - zero_validos - below_min
+	rows_no_date = int(pd.to_datetime(score_df["data_lancto"], errors="coerce").isna().sum()) if len(score_df) > 0 else 0
+	counts = {
+		"score_groups": n_groups,
+		"score_groups_scored": int(scored),
+		"score_groups_fallback": int(groups_df["is_fallback"].sum()) if n_groups > 0 else 0,
+		"score_groups_zero_validos": int(zero_validos),
+		"score_groups_below_min": int(below_min),
+		"score_groups_new_account": int(groups_df["is_new_account"].sum()) if n_groups > 0 else 0,
+		"score_rows_no_date": rows_no_date,
+		"atipico_groups": int((groups_df["atipico"] == 1).sum()) if n_groups > 0 else 0,
+	}
+	return groups_df, counts
+
+
+def _score_panel_from_payload(score_df: pd.DataFrame, payload: dict[str, Any]) -> tuple[pd.DataFrame, dict[str, int]]:
+	"""_score_panel com os objetos do artefato (payload ja normalizado por _load_score_artifacts)."""
+	return _score_panel(
+		score_df,
+		model_1d=payload["model_1d"],
+		model_1d_name=str(payload["model_1d_selected"]),
+		model_2d=payload["model_2d"],
+		model_2d_name=str(payload["model_2d_selected"]),
+		threshold_1d=float(payload["threshold_1d"]),
+		threshold_2d=float(payload["threshold_2d"]),
+		threshold_final=float(payload["threshold_final"]),
+		fallback_dict=payload["fallback_dict"],
+		area_encoder=payload["area_encoder"],
+		no_conta_1d_map=payload["no_conta_1d_map"],
+		periods_map=payload["periods_map"],
+		feature_names=[str(col) for col in payload["feature_names"]],
+	)
+
+
+def _merge_group_scores(score_df: pd.DataFrame, score_groups_df: pd.DataFrame) -> tuple[pd.DataFrame, int]:
+	"""Cada lancamento herda o score do grupo (conta, area, ano_mes) do SEU mes; sem data ou grupo nao pontuado -> 0."""
+	merge_cols = [
+		"no_conta_5d",
+		"area_depto",
+		"ano_mes",
+		"atipico",
+		"atipico_degree",
+		"mad_1d",
+		"mad_2d",
+		"mad_1d_norm",
+		"mad_2d_norm",
+		"is_fallback",
+		"is_new_account",
+	]
+	work = score_df.copy()
+	work["ano_mes"] = _ano_mes(work["data_lancto"])
+	result_df = work.merge(
+		score_groups_df[merge_cols],
+		on=["no_conta_5d", "area_depto", "ano_mes"],
+		how="left",
+		validate="many_to_one",
+	)
+	score_rows_after_merge = int(len(result_df))
+	if score_rows_after_merge != int(len(score_df)):
+		raise ValueError(
+			"Integridade violada no merge de score por grupo: "
+			f"score_rows={len(score_df)}; score_rows_after_merge={score_rows_after_merge}"
+		)
+	result_df["atipico"] = pd.to_numeric(result_df["atipico"], errors="coerce").fillna(0).astype(np.int8)
+	for col in ["atipico_degree", "mad_1d", "mad_2d", "mad_1d_norm", "mad_2d_norm"]:
+		result_df[col] = pd.to_numeric(result_df[col], errors="coerce").fillna(0.0)
+	result_df["is_fallback"] = result_df["is_fallback"].astype("boolean").fillna(True).astype(bool)
+	result_df["is_new_account"] = result_df["is_new_account"].astype("boolean").fillna(False).astype(bool)
+	return result_df, score_rows_after_merge
+
+
+def score_rows_atipico_degree(score_df: pd.DataFrame, payload: dict[str, Any]) -> np.ndarray:
+	"""atipico_degree de cada linha de score_df (mesma ordem), como no pipeline: grupo (conta, area, ano_mes).
+
+	Para consumidores externos (ex.: analyze_contamination) com o payload do joblib: aceita periods_map em
+	"conta|area" ou tupla. Linhas sem data ou de grupos nao pontuados recebem 0.0.
+	"""
+	normalized = dict(payload)
+	normalized["periods_map"] = _normalize_periods_map(payload.get("periods_map") or {})
+	normalized["area_encoder"] = {str(k): int(v) for k, v in (payload.get("area_encoder") or {}).items()}
+	normalized["no_conta_1d_map"] = {str(k): int(v) for k, v in (payload.get("no_conta_1d_map") or {}).items()}
+	prepared = _prepare_reference_keys(score_df.reset_index(drop=True))
+	groups_df, _ = _score_panel_from_payload(prepared, normalized)
+	if len(groups_df) == 0:
+		return np.zeros((len(prepared),), dtype=np.float64)
+	merged, _ = _merge_group_scores(prepared, groups_df)
+	return merged["atipico_degree"].to_numpy(dtype=np.float64, copy=True)
+
+
+def _normalize_periods_map(raw: dict[Any, Any]) -> dict[tuple[str, str], int]:
+	"""periods_map persistido como "conta|area" (ou ja em tupla) -> {(conta, area): n_periodos}."""
+	periods_map: dict[tuple[str, str], int] = {}
+	for key, value in raw.items():
+		if isinstance(key, tuple):
+			conta, area = str(key[0]), str(key[1])
+		else:
+			conta, _, area = str(key).partition("|")
+		periods_map[(conta, area)] = int(value)
+	return periods_map
 
 
 def _compute_degree_stats(values: np.ndarray) -> dict[str, float]:
@@ -1501,15 +1614,12 @@ def _persist_model(
 	r2_1d_rf: float,
 	r2_2d_ridge: float,
 	r2_2d_rf: float,
-	threshold_1d: float,
-	threshold_2d: float,
+	thresholds: dict[str, Any],
 	holdout_diagnostics: dict[str, Any],
 	train_groups: int,
 	test_groups: int,
 	selection_train_groups: int | None = None,
-	score_groups: int,
-	score_groups_fallback: int,
-	score_groups_zero_validos: int,
+	score_counts: dict[str, int],
 	score_rows: int,
 	score_rows_after_merge: int,
 	anomaly_rows: int,
@@ -1518,7 +1628,6 @@ def _persist_model(
 	drift_stats_all: dict[str, float],
 	drift_stats_anomalies: dict[str, float],
 	feature_names: list[str],
-	score_groups_below_min: int,
 	area_encoder: dict[str, int],
 	no_conta_1d_map: dict[str, int],
 	periods_map: dict[tuple[str, str], int],
@@ -1527,10 +1636,14 @@ def _persist_model(
 	exceedance_rate_2d: float,
 	training_meta: dict[str, Any],
 ) -> None:
+	threshold_1d = float(thresholds["threshold_1d"])
+	threshold_2d = float(thresholds["threshold_2d"])
+	threshold_final = float(thresholds["threshold_final"])
 	_require_finite(
 		{
 			"threshold_1d": threshold_1d,
 			"threshold_2d": threshold_2d,
+			"threshold_final": threshold_final,
 			"r2_1d_ridge_holdout": r2_1d_ridge,
 			"r2_1d_rf_holdout": r2_1d_rf,
 			"r2_2d_ridge_holdout": r2_2d_ridge,
@@ -1548,6 +1661,7 @@ def _persist_model(
 		"model_2d_selected": model_2d_selected,
 		"threshold_1d": threshold_1d,
 		"threshold_2d": threshold_2d,
+		"threshold_final": threshold_final,
 		"feature_names": list(feature_names),
 		"area_encoder": area_encoder,
 		"no_conta_1d_map": no_conta_1d_map,
@@ -1555,7 +1669,7 @@ def _persist_model(
 		"fallback_dict": fallback_dict,
 		"benford_universal_1d": BENFORD_UNIVERSAL_1D.astype(np.float64).tolist(),
 		"benford_universal_2d": BENFORD_UNIVERSAL_2D.astype(np.float64).tolist(),
-		"score_only_schema_version": 1,
+		"score_only_schema_version": SCORE_ONLY_SCHEMA_VERSION,
 		"global_avg": float(training_meta["global_avg"]),
 		"global_median": float(training_meta["global_median"]),
 		"reference_base_column": str(training_meta["reference_base_column"]),
@@ -1585,9 +1699,10 @@ def _persist_model(
 			"rf_max_depth": BENFORDREGRESSION_RF_MAX_DEPTH,
 			"rf_min_samples_leaf": BENFORDREGRESSION_RF_MIN_SAMPLES_LEAF,
 			"random_state": BENFORDREGRESSION_RANDOM_STATE,
-			"min_lancamentos_score": BENFORDREGRESSION_MIN_LANCAMENTOS,
+			"oof_n_splits": int(OOF_N_SPLITS),
 			"n_jobs": int(N_JOBS),
 		},
+		"digits_source": "mont_mi BRUTO (nunca o winsorizado); mont_mi_z entra so na feature media_mont_mi_z",
 		"model_1d_selected": model_1d_selected,
 		"model_2d_selected": model_2d_selected,
 		"model_selection": (
@@ -1606,6 +1721,19 @@ def _persist_model(
 		"r2_2d_rf": r2_2d_rf,
 		"threshold_1d": threshold_1d,
 		"threshold_2d": threshold_2d,
+		"threshold_final": threshold_final,
+		"threshold_calibration": {
+			"source": "residuos_kfold_fora_da_amostra" if bool(thresholds["oof"]) else "residuos_dentro_da_amostra_menos_de_2_grupos",
+			"n_splits": int(thresholds["n_splits"]),
+			"n_groups": int(thresholds["n_groups"]),
+			"oof_anomaly_rate": float(thresholds["oof_anomaly_rate"]),
+			"rule": (
+				"t1, t2 = quantil (1 - contamination) do MAD K-fold (cross_val_predict com o tipo de modelo escolhido; "
+				"fallback_mean com frequencias dos folds de ajuste); degree = mean(mad_1d / t1, mad_2d / t2); "
+				"threshold_final = quantil (1 - contamination) do degree K-fold; atipico_degree = degree / threshold_final; "
+				"atipico = atipico_degree > 1"
+			),
+		},
 		"holdout_diagnostics": holdout_diagnostics,
 		# Chaves top-level mantidas por compatibilidade (mesmos valores de holdout_diagnostics; None se desativado).
 		"threshold_test_calibrated_1d": _holdout_value(holdout_diagnostics, "threshold_test_calibrated", "1d"),
@@ -1618,10 +1746,7 @@ def _persist_model(
 		"train_groups": int(train_groups),
 		"selection_train_groups": None if selection_train_groups is None else int(selection_train_groups),
 		"test_groups": int(test_groups),
-		"score_groups": int(score_groups),
-		"score_groups_fallback": int(score_groups_fallback),
-		"score_groups_zero_validos": int(score_groups_zero_validos),
-		"score_groups_below_min": int(score_groups_below_min),
+		**{key: int(value) for key, value in score_counts.items() if key != "atipico_groups"},
 		"score_rows": int(score_rows),
 		"score_rows_after_merge": int(score_rows_after_merge),
 		"anomaly_rows": int(anomaly_rows),
@@ -1629,7 +1754,7 @@ def _persist_model(
 		"train_rows_total": int(train_rows_total),
 		"drift_stats_all": drift_stats_all,
 		"drift_stats_anomalies": drift_stats_anomalies,
-		"score_only_schema_version": 1,
+		"score_only_schema_version": SCORE_ONLY_SCHEMA_VERSION,
 		"global_avg": float(training_meta["global_avg"]),
 		"global_median": float(training_meta["global_median"]),
 		"reference_base_column": str(training_meta["reference_base_column"]),
@@ -1637,8 +1762,11 @@ def _persist_model(
 			"start": training_meta.get("training_period_start"),
 			"end": training_meta.get("training_period_end"),
 		},
-		"scoring_granularity": "treino por (conta, area, ano_mes); score por (conta, area) sobre o painel_score completo",
-		"score_combination": "mean(mad_1d_norm, mad_2d_norm)",
+		"scoring_granularity": (
+			"treino e score por (conta, area, ano_mes); cada lancamento do painel_score herda o grupo do seu mes "
+			"(lancamento sem data nao e pontuado: score_rows_no_date)"
+		),
+		"score_combination": "atipico_degree = mean(mad_1d / threshold_1d, mad_2d / threshold_2d) / threshold_final",
 		"unscored_groups_policy": (
 			f"grupos do score com total_validos == 0 ou < {int(BENFORDREGRESSION_MIN_LANCAMENTOS)} nao sao pontuados "
 			"(atipico=0, atipico_degree=0, is_fallback=True); contagens em score_groups_zero_validos/score_groups_below_min"
@@ -1649,8 +1777,8 @@ def _persist_model(
 		"exceedance_rate_1d": float(exceedance_rate_1d),
 		"exceedance_rate_2d": float(exceedance_rate_2d),
 		"exceedance_note": (
-			"Se exceedance_rate_1d >> exceedance_rate_2d, pode indicar splitting de valores "
-			"mais do que ruido geral de distribuicao"
+			"fracao dos grupos pontuados do score com mad_1d_norm > 1 / mad_2d_norm > 1; se exceedance_rate_1d >> "
+			"exceedance_rate_2d, pode indicar splitting de valores mais do que ruido geral de distribuicao"
 		),
 	}
 
@@ -1696,6 +1824,7 @@ def _save_parquet(df: pd.DataFrame, path: Path) -> None:
 
 
 def _save_csv_brl(df: pd.DataFrame, path: Path) -> None:
+	"""CSV operacional no formato dos demais modelos: ';', data dd/mm/aaaa e numeros em BRL."""
 	csv_df = df.copy()
 	csv_df["data_lancto"] = pd.to_datetime(csv_df["data_lancto"], errors="coerce").dt.strftime("%d/%m/%Y")
 	for col in ["mont_mi", "mont_mi_z", "atipico_degree", "avg", "median"]:
@@ -1705,12 +1834,12 @@ def _save_csv_brl(df: pd.DataFrame, path: Path) -> None:
 
 
 def _format_brl_series(series: pd.Series) -> pd.Series:
-	"""Formata numeros no padrao BRL (1.234,56) de forma vetorizada; NaN vira string vazia."""
-	numeric = pd.to_numeric(series, errors="coerce")
+	"""Numeros no padrao BRL (1.234,56), como nos demais modelos; NaN/inf viram string vazia."""
+	values = pd.to_numeric(series, errors="coerce").astype(np.float64)
+	mask = np.isfinite(values.to_numpy(dtype=np.float64, copy=False))
 	out = pd.Series("", index=series.index, dtype=object)
-	mask = numeric.notna()
 	if bool(mask.any()):
-		out[mask] = numeric[mask].astype(np.float64).map("{:,.2f}".format).str.translate(_BRL_TRANSLATION)
+		out[mask] = values[mask].map("{:,.2f}".format).str.translate(_BRL_TRANSLATION)
 	return out
 
 

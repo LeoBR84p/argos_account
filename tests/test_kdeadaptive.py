@@ -25,8 +25,23 @@ def _training_meta() -> dict:
         "training_period_end": "2025-12-31",
         "global_avg": 123.45,
         "global_median": 67.89,
-        "reference_base_column": "mont_mi_w",
+        "reference_base_column": "mont_mi",
     }
+
+
+def _score_group_counts(**overrides) -> dict:
+    counts = {
+        "score_groups": 1,
+        "score_groups_with_model": 1,
+        "score_groups_fallback": 0,
+        "score_groups_new_account": 0,
+        "score_groups_small_history": 0,
+        "score_groups_small": 0,
+        "score_groups_no_valid_rows": 0,
+        "atipico_groups": 1,
+    }
+    counts.update(overrides)
+    return counts
 
 
 def _persist_minimal_model(tmp: Path, threshold: float = 1.2) -> tuple[Path, Path]:
@@ -45,11 +60,7 @@ def _persist_minimal_model(tmp: Path, threshold: float = 1.2) -> tuple[Path, Pat
             kde_models_trained=1,
             train_groups_fallback=0,
             n_train_distribution={"p25": 10.0, "p50": 20.0, "p75": 30.0, "max": 200.0},
-            score_groups=1,
-            score_groups_with_model=1,
-            score_groups_fallback=0,
-            score_groups_small=0,
-            score_groups_no_valid_rows=0,
+            score_group_counts=_score_group_counts(),
             score_rows=10,
             score_rows_after_merge=10,
             anomaly_rows=1,
@@ -204,11 +215,9 @@ class TestKDEAdaptive(unittest.TestCase):
                     kde_models_trained=7,
                     train_groups_fallback=2,
                     n_train_distribution={"p25": 10.0, "p50": 20.0, "p75": 30.0, "max": 200.0},
-                    score_groups=10,
-                    score_groups_with_model=7,
-                    score_groups_fallback=3,
-                    score_groups_small=1,
-                    score_groups_no_valid_rows=0,
+                    score_group_counts=_score_group_counts(
+                        score_groups=10, score_groups_with_model=7, score_groups_fallback=3, score_groups_new_account=2, score_groups_small_history=1, score_groups_small=1, atipico_groups=9
+                    ),
                     score_rows=1000,
                     score_rows_after_merge=1000,
                     anomaly_rows=80,
@@ -232,6 +241,12 @@ class TestKDEAdaptive(unittest.TestCase):
                 self.assertEqual(int(meta["kde_models_trained"]), 7)
                 self.assertEqual(int(meta["train_groups_fallback"]), 2)
                 self.assertEqual(int(meta["score_groups_small"]), 1)
+                self.assertEqual(int(meta["score_groups_new_account"]), 2)
+                self.assertEqual(int(meta["score_groups_small_history"]), 1)
+                self.assertNotIn("atipico_groups", meta)
+                self.assertIn("leave-one-out", meta["threshold_calibration"])
+                self.assertIn("n_obs", meta["size_buckets_basis"])
+                self.assertIn("mont_mi_z", meta["amount_feature"])
                 self.assertTrue(bool(meta["thresholds_by_size"]["enabled"]))
                 self.assertIn("size_bucket_q1", meta["parameters"])
                 self.assertEqual(int(meta["parameters"]["random_state"]), int(kde.KDEADAPTIVE_RANDOM_STATE))
@@ -240,8 +255,8 @@ class TestKDEAdaptive(unittest.TestCase):
                 self.assertIn(str(float(kde.KDEADAPTIVE_ALPHA)), meta["bandwidth_strategy"])
                 self.assertNotIn("n_kde_models_trained", meta)
 
-    def test_stream_group_scores_returns_valid_arrays(self):
-        """Verifica que _stream_group_scores retorna 3 arrays coerentes sem materializar DataFrame."""
+    def test_score_panel_groups_returns_valid_arrays(self):
+        """Verifica que _score_panel_groups retorna arrays coerentes por grupo sem materializar DataFrame."""
         df = pd.DataFrame(
             {
                 "no_conta_5d": ["10000", "10000", "20000"],
@@ -264,7 +279,8 @@ class TestKDEAdaptive(unittest.TestCase):
             "h_global": 0.5,
         }
         kde_models = {"10000|ADM": model_entry}
-        scores, is_fallback, n_trains = kde._stream_group_scores(df, kde_models=kde_models, global_kde=model_entry)
+        scored = kde._score_panel_groups(df, kde_models=kde_models, global_kde=model_entry, n_jobs=1)
+        scores, is_fallback, n_trains = scored["score_raw"], scored["is_fallback"], scored["n_train"]
         self.assertEqual(scores.shape[0], 2)
         self.assertEqual(is_fallback.shape[0], 2)
         self.assertEqual(n_trains.shape[0], 2)
@@ -296,13 +312,8 @@ class TestKDEAdaptive(unittest.TestCase):
         idx = np.arange(12, dtype=np.int64)
         data_lancto = pd.Series(pd.to_datetime(["2025-01-01"] * 6 + ["2025-02-01"] * 6))
         sign = pd.Series(["positive", "negative"] * 6)
-        out = kde._sample_group_indices(
-            idx,
-            data_lancto_series=data_lancto,
-            sign_series=sign,
-            cap=5,
-            random_state=11,
-        )
+        months_code, sign_code = kde._stratum_codes(data_lancto, sign)
+        out = kde._sample_group_indices_coded(idx, months_code, sign_code, cap=5, random_state=11)
         self.assertLessEqual(len(out), 5)
         self.assertTrue(np.all(np.diff(out) >= 0))
         self.assertTrue(set(out.tolist()).issubset(set(idx.tolist())))
@@ -342,6 +353,9 @@ class TestKDEAdaptive(unittest.TestCase):
 
         self.assertEqual(len(kde_models), 1)
         self.assertIn("10000|ADM", kde_models)
+        self.assertEqual(int(kde_models["10000|ADM"]["n_train"]), 4)  # cap
+        self.assertEqual(int(kde_models["10000|ADM"]["n_obs"]), 5)  # linhas reais
+        self.assertEqual(global_kde["train_groups_n_obs"], {"10000|ADM": 5, "20000|FIN": 2})
         self.assertEqual(int(stats["train_groups_fallback"]), 1)
         self.assertGreaterEqual(int(global_kde["n_train"]), 1)
         self.assertIn("p50", stats["n_train_distribution"])
@@ -363,8 +377,8 @@ class TestKDEAdaptive(unittest.TestCase):
         with self.assertRaises(ValueError):
             kde._score_adaptive_kde(X_new, X_train, np.ones((2,), dtype=np.float64))
 
-    def test_size_bucket_for_n_train_thresholds_disabled_defaults_medium(self):
-        self.assertEqual(kde._size_bucket_for_n_train(10, None), kde.SIZE_BUCKET_MEDIUM)
+    def test_size_bucket_for_n_obs_thresholds_disabled_defaults_medium(self):
+        self.assertEqual(kde._size_bucket_for_n_obs(10, None), kde.SIZE_BUCKET_MEDIUM)
 
     def test_threshold_for_size_bucket_invalid_value_falls_back(self):
         cfg = {"enabled": True, "thresholds": {kde.SIZE_BUCKET_SMALL: "invalid"}}
@@ -445,6 +459,7 @@ class TestKdeadaptiveMainRaisesWhenMissing(unittest.TestCase):
                     "atipico": 1,
                     "atipico_degree": 1.2,
                     "is_new_account": False,
+                    "is_small_group": False,
                     "is_fallback": False,
                     "score_raw": 1.2,
                 }
@@ -457,8 +472,7 @@ class TestKdeadaptiveMainRaisesWhenMissing(unittest.TestCase):
             patch.object(kde, "_validate_required_columns"),
             patch.object(kde, "_prepare_reference_keys", side_effect=lambda x: x.copy()),
             patch.object(kde, "_train_kde_models", return_value=({}, {"n_train": 1}, {"kde_models_trained": 0, "train_groups_fallback": 0, "n_train_distribution": {"p25": 1.0, "p50": 1.0, "p75": 1.0, "max": 1.0}})),
-            patch.object(kde, "_stream_group_scores", return_value=(np.array([1.0], dtype=np.float64), np.array([False], dtype=bool), np.array([5], dtype=np.int64))),
-            patch.object(kde, "_compute_thresholds_by_size_from_arrays", return_value={"enabled": False, "thresholds": {}, "cuts": {}}),
+            patch.object(kde, "_compute_decision_thresholds", return_value=(1.0, 1.0, {"enabled": False, "thresholds": {}, "cuts": {}}, 1)),
             patch.object(kde, "_build_score_groups", return_value=group_scores),
             patch.object(kde, "_load_iqr_dictionary", return_value=(pd.DataFrame([{"no_conta_5d": "10000", "area_depto": "ADM", "sign": "positive", "avg": 10.0, "median": 10.0}]), pd.DataFrame([{"no_conta_1d": "1", "sign": "positive", "avg": 10.0, "median": 10.0}]))),
             patch.object(kde, "_build_global_reference_stats", return_value=(10.0, 10.0)),
@@ -481,10 +495,10 @@ class TestKdeadaptiveScoreOnly(unittest.TestCase):
             with open(meta_path, "r", encoding="utf-8-sig") as fp:
                 meta = json.load(fp)
         for container in (payload, meta):
-            self.assertEqual(int(container["score_only_schema_version"]), 1)
+            self.assertEqual(int(container["score_only_schema_version"]), kde.SCORE_ONLY_SCHEMA_VERSION)
             self.assertAlmostEqual(float(container["global_avg"]), 123.45)
             self.assertAlmostEqual(float(container["global_median"]), 67.89)
-            self.assertEqual(container["reference_base_column"], "mont_mi_w")
+            self.assertEqual(container["reference_base_column"], "mont_mi")
             self.assertAlmostEqual(float(container["threshold_degree"]), 1.2)
             self.assertAlmostEqual(float(container["threshold"]), 1.2)
             self.assertAlmostEqual(float(container["threshold_global"]), 1.4)
@@ -516,6 +530,28 @@ class TestKdeadaptiveScoreOnly(unittest.TestCase):
             self.assertIn("score_only_schema_version", str(ctx.exception))
             self.assertIn("Reexecute o treino", str(ctx.exception))
             self.assertEqual(model_path.read_bytes(), model_bytes_before)
+
+    def test_score_pipeline_rejects_previous_schema_version(self):
+        """Artefato da versao 1 (sem n_obs/train_groups_n_obs, thresholds com auto-inclusao) exige retreino."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            model_path, meta_path = _persist_minimal_model(tmp)
+            dict_iqr_path = tmp / "dict_iqr.json"
+            score_path = tmp / "painel_score.parquet"
+            dict_iqr_path.touch()
+            score_path.touch()
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            meta["score_only_schema_version"] = 1
+            meta_path.write_text(json.dumps(meta), encoding="utf-8")
+            with (
+                patch("models._kdeadaptive.MODEL_PATH", model_path),
+                patch("models._kdeadaptive.MODEL_META_PATH", meta_path),
+                patch("models._kdeadaptive.DICT_IQR_PATH", dict_iqr_path),
+                patch("models._kdeadaptive.SCORE_PATH", score_path),
+            ):
+                with self.assertRaises(RuntimeError) as ctx:
+                    kde.score_pipeline()
+            self.assertIn("Reexecute o treino", str(ctx.exception))
 
     def test_score_pipeline_raises_file_not_found_when_artifact_missing(self):
         with patch("models._kdeadaptive.MODEL_PATH", Path("/nonexistent/kdeadaptive.joblib")):
@@ -674,6 +710,8 @@ def _legacy_stream_group_scores(df, *, kde_models, global_kde):
 
 
 def _legacy_build_score_groups(df, *, kde_models, global_kde, threshold, threshold_global, thresholds_by_size=None):
+    """Laco por grupo de referencia; faixas por n_obs (linhas reais do treino) como no modulo."""
+    train_groups_n_obs = global_kde.get("train_groups_n_obs", {})
     rows = []
     work = df.reset_index(drop=True)
     X_all_raw, valid_all = kde._extract_kde_features(work, kde.KDE_FEATURE_COLUMNS)
@@ -687,7 +725,8 @@ def _legacy_build_score_groups(df, *, kde_models, global_kde, threshold, thresho
         is_fallback = is_new_account
         kde_entry = kde_models.get(key, global_kde)
         n_train = int(kde_entry.get("n_train", 0)) if isinstance(kde_entry, dict) else 0
-        size_bucket = kde._size_bucket_for_n_train(n_train, thresholds_by_size)
+        n_obs = int(kde_models[key]["n_obs"]) if key in kde_models else int(train_groups_n_obs.get(key, 0))
+        size_bucket = kde._size_bucket_for_n_obs(n_obs, thresholds_by_size)
         raw_score = kde._score_group(X_score, kde_entry)
         if is_fallback:
             threshold_used = float(threshold_global)
@@ -737,7 +776,8 @@ def _synthetic_panel(n_rows: int = 600, seed: int = 7, with_nat: bool = True) ->
 
 
 def _assert_kde_entries_equal(test: unittest.TestCase, left: dict, right: dict) -> None:
-    test.assertEqual(set(left.keys()), set(right.keys()))
+    """Compara as chaves do KDE de referencia (o modulo acrescenta n_obs e, no global, train_groups_n_obs)."""
+    test.assertTrue(set(right.keys()).issubset(set(left.keys())))
     for key in ["X_train_scaled", "h_local", "scaler_mean", "scaler_scale"]:
         np.testing.assert_array_equal(np.asarray(left[key]), np.asarray(right[key]))
     test.assertEqual(int(left["n_train"]), int(right["n_train"]))
@@ -761,9 +801,7 @@ class TestKdeadaptiveVectorizedEquivalence(unittest.TestCase):
         months_code, sign_code = kde._stratum_codes(df["data_lancto"], df["sign"])
         for cap, rs in [(50, 1), (123, 7), (399, 11), (7, 0)]:
             expected = _legacy_sample_group_indices(idx_all, df["data_lancto"], df["sign"], cap, rs)
-            got_wrapper = kde._sample_group_indices(idx_all, df["data_lancto"], df["sign"], cap, rs)
             got_coded = kde._sample_group_indices_coded(idx_all, months_code, sign_code, cap=cap, random_state=rs)
-            np.testing.assert_array_equal(got_wrapper, expected)
             np.testing.assert_array_equal(got_coded, expected)
             self.assertEqual(len(expected), min(cap, len(idx_all)))
         # subconjunto contendo linhas NaT e cap menor que o subconjunto
@@ -799,13 +837,14 @@ class TestKdeadaptiveVectorizedEquivalence(unittest.TestCase):
         score_df = _synthetic_panel(n_rows=500, seed=99, with_nat=False)
         score_df.loc[score_df.index[:40], "no_conta_5d"] = "99999"  # conta nova -> fallback
 
-        scores, is_fallback, n_train = kde._stream_group_scores(score_df, kde_models=kde_models, global_kde=global_kde, n_jobs=1)
+        scored = kde._score_panel_groups(score_df, kde_models=kde_models, global_kde=global_kde, n_jobs=1)
+        scores, is_fallback, n_train = scored["score_raw"], scored["is_fallback"], scored["n_train"]
         l_scores, l_is_fallback, l_n_train = _legacy_stream_group_scores(score_df, kde_models=kde_models, global_kde=global_kde)
         np.testing.assert_allclose(scores, l_scores, rtol=1e-9, atol=1e-12)
         np.testing.assert_array_equal(is_fallback, l_is_fallback)
         np.testing.assert_array_equal(n_train, l_n_train)
 
-        thresholds_by_size = kde._compute_thresholds_by_size_from_arrays(scores, is_fallback, n_train, contamination=0.1)
+        thresholds_by_size = kde._compute_thresholds_by_size_from_arrays(scores, is_fallback, scored["n_obs"], contamination=0.1)
         got = kde._build_score_groups(
             score_df, kde_models=kde_models, global_kde=global_kde, threshold=1.5, threshold_global=1.7, thresholds_by_size=thresholds_by_size, n_jobs=1
         )
@@ -815,8 +854,12 @@ class TestKdeadaptiveVectorizedEquivalence(unittest.TestCase):
         self.assertEqual(got[["no_conta_5d", "area_depto"]].values.tolist(), expected[["no_conta_5d", "area_depto"]].values.tolist())
         for col in ["score_raw", "atipico_degree", "threshold_used"]:
             np.testing.assert_allclose(got[col].to_numpy(dtype=np.float64), expected[col].to_numpy(dtype=np.float64), rtol=1e-9, atol=1e-12)
-        for col in ["atipico", "n_train", "size_bucket", "is_fallback", "is_new_account"]:
+        for col in ["atipico", "n_train", "size_bucket", "is_fallback"]:
             self.assertEqual(got[col].tolist(), expected[col].tolist())
+        # is_new_account = conta ausente do treino (nao "grupo sem modelo"): so a conta 99999 e nova;
+        # os grupos cujos modelos foram removidos continuam com conta conhecida e historico >= minimo.
+        self.assertEqual(sorted(got.loc[got["is_new_account"], "no_conta_5d"].unique().tolist()), ["99999"])
+        self.assertFalse(bool(got["is_small_group"].any()))
         self.assertTrue(bool(got["is_fallback"].any()) and not bool(got["is_fallback"].all()))
         self.assertEqual(got["n_rows_group"].sum(), len(score_df))
         self.assertEqual(got["n_rows_valid"].tolist(), got["n_rows_group"].tolist())
@@ -963,6 +1006,199 @@ class TestKdeadaptiveHoldoutDiagnostics(unittest.TestCase):
         self.assertEqual(meta_on["threshold_global"], meta_off["threshold_global"])
         self.assertGreater(len(out_on), 0)
         pd.testing.assert_frame_equal(out_on.reset_index(drop=True), out_off.reset_index(drop=True))
+
+
+def _groups_panel(n_groups: int, rows: tuple[int, int], seed: int) -> pd.DataFrame:
+    """Mesmo processo gerador do experimento da auditoria (audit_group_nn/e1_kde_insample.py)."""
+    r = np.random.default_rng(seed)
+    parts = []
+    for g in range(n_groups):
+        n = int(r.integers(*rows))
+        parts.append(
+            pd.DataFrame(
+                {
+                    "no_conta_5d": f"{10000 + g}",
+                    "area_depto": "ADM",
+                    "data_lancto": pd.Timestamp("2025-01-01") + pd.to_timedelta(r.integers(0, 365, n), unit="D"),
+                    "mont_mi": r.normal(100, 10, n),
+                    "mont_mi_z": r.normal((g % 7) * 0.3, 1, n),
+                    "log1p_var_median_3m": np.abs(r.normal(0, 0.5, n)),
+                    "dias_ultimo": r.poisson(5, n).astype(float),
+                    "sin_data": r.uniform(-1, 1, n),
+                    "cos_data": r.uniform(-1, 1, n),
+                }
+            )
+        )
+    df = pd.concat(parts, ignore_index=True)
+    df["sign"] = "positive"
+    return df
+
+
+class TestKdeadaptiveLeaveOneOut(unittest.TestCase):
+    """Threshold sem auto-inclusao: densidade leave-one-out para as linhas que sao kernels do proprio KDE."""
+
+    def test_loo_density_matches_bruteforce_refit_without_the_point(self):
+        """Cada kernel i: soma sem o proprio kernel, normalizacao n-1 e bandas locais refeitas sem i (piloto sem i)."""
+        from sklearn.neighbors import KernelDensity
+
+        rng = np.random.default_rng(3)
+        X = rng.normal(size=(25, 3))
+        entry = kde._kde_entry(X, n_obs=25)
+        Xs = np.asarray(entry["X_train_scaled"], dtype=np.float64)
+        hg = float(entry["h_global"])
+        n, d = Xs.shape
+        positions = np.array([0, 7, 24], dtype=np.int64)
+        got = kde._loo_log_density(Xs, hg, positions)
+        for value, i in zip(got, positions):
+            rest = np.delete(Xs, i, axis=0)
+            log_pilot = KernelDensity(kernel="gaussian", bandwidth=hg).fit(rest).score_samples(rest)
+            lam = np.exp(-kde.KDEADAPTIVE_ALPHA * (log_pilot - log_pilot.mean()))
+            h = np.clip(hg * lam, max(hg * kde.KDEADAPTIVE_H_CLIP_MIN, kde.KDEADAPTIVE_H_GLOBAL_MIN), hg * kde.KDEADAPTIVE_H_CLIP_MAX)
+            sq = np.sum((rest - Xs[i]) ** 2, axis=1)
+            log_k = -0.5 * sq / h**2 - 0.5 * d * np.log(2 * np.pi) - d * np.log(h)
+            expected = np.log(np.mean(np.exp(log_k)))
+            self.assertAlmostEqual(float(value), float(expected), places=6)
+        # sem o proprio kernel a densidade e menor que a com auto-inclusao
+        in_sample = kde._score_adaptive_kde(Xs[positions], Xs, np.asarray(entry["h_local"], dtype=np.float64))
+        self.assertTrue(np.all(got < in_sample))
+
+    def test_loo_single_kernel_has_no_density(self):
+        out = kde._loo_log_density(np.zeros((1, 2)), 0.5, np.array([0]))
+        self.assertTrue(np.isneginf(out[0]))
+
+    def test_thresholds_without_self_inclusion_track_out_of_sample_scores(self):
+        """Experimento da auditoria: antes, threshold com auto-inclusao -> ~100% dos grupos novos atipicos."""
+        train = _groups_panel(160, (30, 60), seed=1)
+        fresh = _groups_panel(160, (30, 60), seed=2)  # mesmo processo, sorteio independente
+        models, global_kde, _ = kde._train_kde_models(train)
+        threshold, threshold_global, by_size, _ = kde._compute_decision_thresholds(train, kde_models=models, global_kde=global_kde, n_jobs=1)
+        out = kde._build_score_groups(
+            fresh, kde_models=models, global_kde=global_kde, threshold=threshold, threshold_global=threshold_global, thresholds_by_size=by_size, n_jobs=1
+        )
+        in_sample = kde._score_panel_groups(train, kde_models=models, global_kde=global_kde, n_jobs=1)["score_raw"]
+        loo = kde._score_panel_groups(
+            train.reset_index(drop=True),
+            kde_models=models,
+            global_kde=global_kde,
+            n_jobs=1,
+            self_indices=kde._loo_self_indices(train.reset_index(drop=True), kde_models=models, global_kde=global_kde),
+        )["score_raw"]
+        fresh_median = float(np.median(out["score_raw"]))
+        # score de treino com auto-inclusao fica muito abaixo do de um painel novo; o leave-one-out nao
+        self.assertGreater(fresh_median - float(np.median(in_sample)), 1.0)
+        self.assertLess(abs(fresh_median - float(np.median(loo))), 0.15)
+        # threshold antigo (quantil com auto-inclusao) marcaria praticamente todos os grupos novos
+        old_threshold = kde._quantile_threshold(in_sample, kde.KDEADAPTIVE_CONTAMINATION)
+        self.assertGreater(float((out["score_raw"] > old_threshold).mean()), 0.9)
+        rate = float(out["atipico"].mean())
+        self.assertLess(rate, 0.4)
+
+    def test_decision_thresholds_reject_panel_different_from_fit(self):
+        train = _groups_panel(30, (30, 40), seed=4)
+        models, global_kde, _ = kde._train_kde_models(train)
+        other = train.copy()
+        other["dias_ultimo"] = other["dias_ultimo"] + 1.0
+        with self.assertRaises(ValueError):
+            kde._compute_decision_thresholds(other, kde_models=models, global_kde=global_kde, n_jobs=1)
+
+
+class TestKdeadaptiveRound4(unittest.TestCase):
+    def test_size_buckets_use_real_rows_not_capped_n_train(self):
+        """Com cap de 200 kernels, n_train e o mesmo em todos os grupos; os cortes vem de n_obs (linhas reais)."""
+        rng = np.random.default_rng(0)
+        scores = rng.normal(5.0, 1.0, size=90)
+        is_fallback = np.zeros(90, dtype=bool)
+        n_obs = np.repeat([250, 800, 5000], [31, 31, 28])
+        n_train_capped = np.full(90, 200)
+        by_obs = kde._compute_thresholds_by_size_from_arrays(scores, is_fallback, n_obs, contamination=0.05)
+        self.assertTrue(by_obs["enabled"])
+        self.assertEqual(by_obs["basis"], "n_obs")
+        self.assertEqual(by_obs["cuts"], {"small_max": 250, "medium_max": 800})
+        self.assertEqual(by_obs["counts"], {"small": 31, "medium": 31, "large": 28})
+        # o comportamento antigo (cortes sobre n_train limitado) colapsa: agora desativado com motivo explicito
+        by_capped = kde._compute_thresholds_by_size_from_arrays(scores, is_fallback, n_train_capped, contamination=0.05)
+        self.assertFalse(by_capped["enabled"])
+        self.assertEqual(by_capped["reason"], "degenerate_cuts")
+        self.assertEqual(kde._size_bucket_for_n_obs(10, by_capped), kde.SIZE_BUCKET_MEDIUM)
+        self.assertEqual(kde._threshold_for_size_bucket(kde.SIZE_BUCKET_SMALL, 1.23, by_capped), 1.23)
+
+    def test_degenerate_buckets_emit_warning_event(self):
+        with patch.object(kde, "log_execution_event") as log_mock, patch("builtins.print") as print_mock:
+            kde._warn_if_size_buckets_disabled({"reason": "degenerate_cuts", "cuts": {"small_max": 200, "medium_max": 200}, "counts": {}})
+            kde._warn_if_size_buckets_disabled({"reason": "quantile_by_n_obs_bucket"})
+        self.assertEqual(log_mock.call_count, 1)
+        self.assertEqual(print_mock.call_count, 1)
+        self.assertIn("degenerados", log_mock.call_args.kwargs["result"])
+
+    def test_scott_bandwidth_ignores_constant_features(self):
+        rng = np.random.default_rng(5)
+        X = rng.normal(size=(60, 3))
+        with_constants = np.column_stack([X, np.full(60, 7.0), np.zeros(60)])
+        *_, h_plain = kde._fit_kde_account(X, alpha=0.5, h_clip_min=0.1, h_clip_max=10.0)
+        *_, h_const = kde._fit_kde_account(with_constants, alpha=0.5, h_clip_min=0.1, h_clip_max=10.0)
+        self.assertAlmostEqual(h_plain, 60.0 ** (-1.0 / 7.0), places=9)
+        self.assertAlmostEqual(h_const, h_plain, places=12)
+
+    def test_is_new_account_and_is_small_group(self):
+        train = _groups_panel(1, (40, 41), seed=6)  # 10000|ADM com modelo proprio
+        small = _groups_panel(1, (5, 6), seed=7).assign(area_depto="FIN")  # 10000|FIN abaixo do minimo
+        train = pd.concat([train, small], ignore_index=True)
+        models, global_kde, _ = kde._train_kde_models(train)
+        score = pd.concat(
+            [
+                _groups_panel(1, (5, 6), seed=8),
+                _groups_panel(1, (5, 6), seed=9).assign(area_depto="FIN"),
+                _groups_panel(1, (5, 6), seed=10).assign(area_depto="NOVA"),
+                _groups_panel(1, (5, 6), seed=11).assign(no_conta_5d="77777"),
+            ],
+            ignore_index=True,
+        )
+        out = kde._build_score_groups(score, kde_models=models, global_kde=global_kde, threshold=1.0, threshold_global=1.0, n_jobs=1)
+        flags = {(r.no_conta_5d, r.area_depto): (bool(r.is_new_account), bool(r.is_small_group), bool(r.is_fallback)) for r in out.itertuples()}
+        self.assertEqual(flags[("10000", "ADM")], (False, False, False))
+        self.assertEqual(flags[("10000", "FIN")], (False, True, True))
+        self.assertEqual(flags[("10000", "NOVA")], (False, False, True))
+        self.assertEqual(flags[("77777", "ADM")], (True, False, True))
+
+    def test_validate_required_columns_requires_mont_mi_z_without_fallback(self):
+        df = pd.DataFrame(columns=["id", "emp", "no_doc", "tipo_doc", "no_conta_5d", "area_depto", "data_lancto", "mont_mi", "mont_mi_wz", "log1p_var_median_3m", "dias_ultimo", "sin_data", "cos_data"])
+        with patch.object(kde, "log_execution_event") as log_mock, patch("builtins.print"):
+            with self.assertRaises(KeyError) as ctx:
+                kde._validate_required_columns(df, "painel_score")
+        self.assertIn("mont_mi_z", str(ctx.exception))
+        self.assertEqual(log_mock.call_count, 1)
+        self.assertNotIn("mont_mi_w", kde.LOAD_COLUMNS)
+        self.assertNotIn("mont_mi_wz", kde.LOAD_COLUMNS)
+        with self.assertRaises(KeyError):
+            kde._resolve_feature_series(pd.DataFrame({"mont_mi_wz": [1.0]}), "mont_mi_z")
+
+    def test_prepare_reference_keys_nan_amount_has_no_sign(self):
+        df = pd.DataFrame({"no_conta_5d": ["10000", "10000"], "area_depto": ["ADM", None], "data_lancto": ["2025-01-01", "2025-01-02"], "mont_mi": [np.nan, -3.0], "mont_mi_z": [0.0, 0.1]})
+        out = kde._prepare_reference_keys(df)
+        self.assertIsNone(out["sign"].iloc[0])
+        self.assertEqual(out["sign"].iloc[1], "negative")
+        self.assertEqual(out["area_depto"].iloc[1], "AUTO")
+
+    def test_csv_uses_same_brl_format_as_other_models(self):
+        df = pd.DataFrame(
+            {
+                "id": ["1"],
+                "data_lancto": pd.to_datetime(["2026-04-03"]),
+                "mont_mi": [-1234567.891],
+                "mont_mi_z": [0.5],
+                "atipico": np.array([1], dtype=np.int8),
+                "atipico_degree": [1.005],
+                "is_new_account": [False],
+                "is_small_group": [True],
+                "avg": [np.nan],
+                "median": [2.0],
+            }
+        )
+        with tempfile.TemporaryDirectory() as tmpdir:
+            path = Path(tmpdir) / "kde.csv"
+            kde._save_csv_brl(df, path)
+            row = path.read_text(encoding="utf-8").splitlines()[1].split(";")
+        self.assertEqual(row, ["1", "03/04/2026", "-1.234.567,89", "0,50", "1", "1,00", "False", "True", "", "2,00"])
 
 
 if __name__ == "__main__":

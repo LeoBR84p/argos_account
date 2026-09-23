@@ -29,6 +29,34 @@ def _training_meta() -> dict:
     }
 
 
+def _thresholds(threshold_1d: float = 0.2, threshold_2d: float = 0.3, threshold_final: float = 1.1) -> dict:
+    """Saida sintetica de br._compute_decision_thresholds."""
+    return {
+        "threshold_1d": threshold_1d,
+        "threshold_2d": threshold_2d,
+        "threshold_final": threshold_final,
+        "oof": True,
+        "n_splits": 5,
+        "n_groups": 10,
+        "oof_anomaly_rate": 0.1,
+    }
+
+
+def _score_counts(**overrides) -> dict:
+    counts = {
+        "score_groups": 3,
+        "score_groups_scored": 3,
+        "score_groups_fallback": 0,
+        "score_groups_zero_validos": 0,
+        "score_groups_below_min": 0,
+        "score_groups_new_account": 0,
+        "score_rows_no_date": 0,
+        "atipico_groups": 1,
+    }
+    counts.update(overrides)
+    return counts
+
+
 def _persist_minimal_model(tmp: Path) -> tuple[Path, Path]:
     """Persiste um artefato minimo via br._persist_model em `tmp` e devolve (model_path, meta_path)."""
     model_path = tmp / "benfordregression.joblib"
@@ -43,14 +71,11 @@ def _persist_minimal_model(tmp: Path) -> tuple[Path, Path]:
             r2_1d_rf=-1.0,
             r2_2d_ridge=-1.0,
             r2_2d_rf=-1.0,
-            threshold_1d=0.2,
-            threshold_2d=0.3,
+            thresholds=_thresholds(),
             holdout_diagnostics=br._holdout_diagnostics_block(enabled=False),
             train_groups=10,
             test_groups=4,
-            score_groups=3,
-            score_groups_fallback=0,
-            score_groups_zero_validos=0,
+            score_counts=_score_counts(),
             score_rows=100,
             score_rows_after_merge=100,
             anomaly_rows=5,
@@ -59,7 +84,6 @@ def _persist_minimal_model(tmp: Path) -> tuple[Path, Path]:
             drift_stats_all={"count": 3.0, "p95": 1.8},
             drift_stats_anomalies={"count": 1.0, "p95": 2.5},
             feature_names=br._build_feature_names({"ADM": 0, "FIN": 1}, {str(d): d - 1 for d in range(1, 10)}),
-            score_groups_below_min=0,
             area_encoder={"ADM": 0, "FIN": 1},
             no_conta_1d_map={str(d): d - 1 for d in range(1, 10)},
             periods_map={("12345", "ADM"): 10, ("54321", "FIN"): 3},
@@ -101,7 +125,8 @@ class TestBenfordRegression(unittest.TestCase):
         with self.assertRaises(KeyError):
             br._validate_required_columns(df, "painel_x")
 
-    def test_validate_required_columns_accepts_mont_mi_w_and_mont_mi_wz(self):
+    def test_validate_required_columns_rejects_winsorized_columns_without_raw_amount(self):
+        """Contrato: digitos de mont_mi BRUTO e mont_mi_z; mont_mi_w/mont_mi_wz nao substituem (antes eram aceitos)."""
         df = pd.DataFrame(
             {
                 "id": ["1"],
@@ -116,23 +141,24 @@ class TestBenfordRegression(unittest.TestCase):
                 "mont_mi_wz": [0.1],
             }
         )
-        br._validate_required_columns(df, "painel_ok")
+        with patch.object(br, "log_execution_event") as log_mock, patch("builtins.print"):
+            with self.assertRaises(KeyError) as ctx:
+                br._validate_required_columns(df, "painel_x")
+        self.assertIn("mont_mi", str(ctx.exception))
+        self.assertIn("mont_mi_z", str(ctx.exception))
+        self.assertEqual(log_mock.call_count, 1)
+        self.assertNotIn("mont_mi_w", br.LOAD_COLUMNS)
+        self.assertNotIn("mont_mi_wz", br.LOAD_COLUMNS)
+        with self.assertRaises(KeyError):
+            br._prepare_reference_keys(df.drop(columns=["mont_mi_wz"]))
 
-    def test_extract_digits_handles_invalid_and_negative(self):
-        self.assertEqual(br._extract_digits(-45.67), (4, 5))
-        self.assertEqual(br._extract_digits(0.0045), (4, 5))
-        self.assertEqual(br._extract_digits(0.0), (None, None))
-        self.assertEqual(br._extract_digits(float("nan")), (None, None))
-
-    def test_extract_digit_frequencies_invalid_position_raises(self):
-        with self.assertRaises(ValueError):
-            br._extract_digit_frequencies(np.array([1.0, 2.0], dtype=np.float64), digit_position=3)
-
-    def test_extract_digit_frequencies_returns_zero_total_when_no_valid_digits(self):
-        freq, total = br._extract_digit_frequencies(np.array([0.0, np.nan], dtype=np.float64), digit_position=1)
-        self.assertEqual(total, 0)
-        self.assertEqual(freq.shape[0], 9)
-        self.assertTrue(np.allclose(freq, 0.0))
+    def test_extract_leading_digits_handles_invalid_negative_and_scale(self):
+        values = np.array([-45.67, 0.0045, 0.0, np.nan, np.inf, 5.0, 123456789.0, 1e-7, 9.99, 1234.5], dtype=np.float64)
+        d1, d2 = br._extract_leading_digits(values)
+        self.assertEqual(d1.tolist(), [4, 4, -1, -1, -1, 5, 1, 1, 9, 1])
+        self.assertEqual(d2.tolist(), [5, 5, -1, -1, -1, 0, 2, 0, 9, 2])
+        e1, e2 = br._extract_leading_digits(np.empty((0,), dtype=np.float64))
+        self.assertEqual((e1.size, e2.size), (0, 0))
 
     def test_quantile_threshold_clamps_contamination(self):
         values = np.array([0.0, 1.0, 2.0, 3.0], dtype=np.float64)
@@ -146,9 +172,9 @@ class TestBenfordRegression(unittest.TestCase):
         self.assertEqual(br._quantile_threshold(values, contamination=0.1), 0.0)
 
     def test_train_and_select_returns_fallback_when_test_is_empty(self):
-        X_train = np.array([[0.0] * len(br.FEATURE_NAMES), [1.0] * len(br.FEATURE_NAMES)], dtype=np.float64)
+        X_train = np.array([[0.0] * len(br.BASE_FEATURE_NAMES), [1.0] * len(br.BASE_FEATURE_NAMES)], dtype=np.float64)
         y_train = np.vstack([br.BENFORD_UNIVERSAL_1D, br.BENFORD_UNIVERSAL_1D]).astype(np.float64)
-        X_test = np.empty((0, len(br.FEATURE_NAMES)), dtype=np.float64)
+        X_test = np.empty((0, len(br.BASE_FEATURE_NAMES)), dtype=np.float64)
         y_test = np.empty((0, 9), dtype=np.float64)
 
         model, selected, r2_ridge, r2_rf = br._train_and_select(X_train, y_train, X_test, y_test)
@@ -227,26 +253,37 @@ class TestBenfordRegression(unittest.TestCase):
         self.assertTrue(bool(out.iloc[0]["is_fallback"]))
 
     def test_group_score_propagation_merge_integrity(self):
-        """Verifica que merge por (conta,depto) preserva cardinalidade e propaga score identico."""
+        """Cada lancamento herda o grupo (conta, depto, MES) do seu mes; sem data -> nao pontuado."""
         score_df = pd.DataFrame(
             {
-                "id": ["1", "2", "3"],
-                "no_conta_5d": ["12345", "12345", "99999"],
-                "area_depto": ["ADM", "ADM", "FIN"],
+                "id": ["1", "2", "3", "4"],
+                "no_conta_5d": ["12345", "12345", "12345", "99999"],
+                "area_depto": ["ADM", "ADM", "ADM", "FIN"],
+                "data_lancto": pd.to_datetime(["2026-01-05", "2026-02-10", None, "2026-01-20"]),
             }
         )
         groups = pd.DataFrame(
             {
-                "no_conta_5d": ["12345", "99999"],
-                "area_depto": ["ADM", "FIN"],
-                "atipico": [1, 0],
-                "atipico_degree": [2.2, 0.1],
+                "no_conta_5d": ["12345", "12345", "99999"],
+                "area_depto": ["ADM", "ADM", "FIN"],
+                "ano_mes": ["2026-01", "2026-02", "2026-01"],
+                "total_validos": [40, 40, 40],
+                "atipico": [1, 0, 0],
+                "atipico_degree": [2.2, 0.3, 0.1],
+                "mad_1d": [0.1, 0.1, 0.1],
+                "mad_2d": [0.1, 0.1, 0.1],
+                "mad_1d_norm": [1.0, 1.0, 1.0],
+                "mad_2d_norm": [1.0, 1.0, 1.0],
+                "is_fallback": [False, False, False],
+                "is_new_account": [False, False, True],
             }
         )
-        merged = score_df.merge(groups, on=["no_conta_5d", "area_depto"], how="left", validate="many_to_one")
-        self.assertEqual(len(merged), len(score_df))
-        vals = merged.loc[merged["no_conta_5d"] == "12345", "atipico_degree"].unique().tolist()
-        self.assertEqual(vals, [2.2])
+        merged, rows = br._merge_group_scores(score_df, groups)
+        self.assertEqual(rows, len(score_df))
+        self.assertEqual(merged["id"].tolist(), ["1", "2", "3", "4"])
+        self.assertEqual(merged["atipico_degree"].tolist(), [2.2, 0.3, 0.0, 0.1])
+        self.assertEqual(merged["atipico"].tolist(), [1, 0, 0, 0])
+        self.assertEqual(merged["is_fallback"].tolist(), [False, False, True, False])
 
     def test_score_groups_applies_atipico_threshold_rule(self):
         """Criterio 5: atipico=1 se atipico_degree>1.0 e 0 caso contrario."""
@@ -409,20 +446,17 @@ class TestBenfordRegression(unittest.TestCase):
                     r2_1d_rf=-0.2,
                     r2_2d_ridge=0.2,
                     r2_2d_rf=0.1,
-                    threshold_1d=0.2,
-                    threshold_2d=0.3,
+                    thresholds=_thresholds(),
                     holdout_diagnostics=br._holdout_diagnostics_block(
                         enabled=True,
-                        threshold_train_only={"1d": 0.2, "2d": 0.3},
-                        threshold_test_calibrated={"1d": 0.25, "2d": 0.31},
+                        threshold_train_only={"1d": 0.2, "2d": 0.3, "final": 1.1},
+                        threshold_test_calibrated={"1d": 0.25, "2d": 0.31, "final": 1.12},
                         anomaly_rate_test=0.02,
                         n_test=40,
                     ),
                     train_groups=100,
                     test_groups=40,
-                    score_groups=30,
-                    score_groups_fallback=5,
-                    score_groups_zero_validos=2,
+                    score_counts=_score_counts(score_groups=30, score_groups_scored=24, score_groups_fallback=5, score_groups_zero_validos=2, score_groups_below_min=4),
                     score_rows=1000,
                     score_rows_after_merge=1000,
                     anomaly_rows=45,
@@ -431,7 +465,6 @@ class TestBenfordRegression(unittest.TestCase):
                     drift_stats_all={"count": 30.0, "p95": 1.8},
                     drift_stats_anomalies={"count": 6.0, "p95": 2.5},
                     feature_names=br._build_feature_names({"ADM": 0}, {"1": 0}),
-                    score_groups_below_min=4,
                     area_encoder={"ADM": 0},
                     no_conta_1d_map={"1": 0},
                     periods_map={("12345", "ADM"): 10},
@@ -472,8 +505,14 @@ class TestBenfordRegression(unittest.TestCase):
                 self.assertNotIn("threshold_combined", meta)
                 self.assertNotIn("benford_universal_1d", meta)
                 self.assertEqual(meta["feature_names"], br._build_feature_names({"ADM": 0}, {"1": 0}))
-                self.assertEqual(int(meta["parameters"]["min_lancamentos_score"]), int(br.BENFORDREGRESSION_MIN_LANCAMENTOS))
+                self.assertEqual(int(meta["parameters"]["oof_n_splits"]), 5)
+                self.assertAlmostEqual(float(meta["threshold_final"]), 1.1)
+                self.assertEqual(meta["threshold_calibration"]["source"], "residuos_kfold_fora_da_amostra")
+                self.assertIn("mont_mi BRUTO", meta["digits_source"])
+                self.assertIn("ano_mes", meta["scoring_granularity"])
+                self.assertNotIn("atipico_groups", meta)
                 payload = joblib.load(model_path)
+                self.assertAlmostEqual(float(payload["threshold_final"]), 1.1)
                 self.assertNotIn("threshold_combined", payload)
                 self.assertAlmostEqual(sum(payload["benford_universal_1d"]), 1.0, places=8)
                 self.assertAlmostEqual(sum(payload["benford_universal_2d"]), 1.0, places=8)
@@ -529,7 +568,7 @@ class TestBenfordRegression(unittest.TestCase):
             }
         )
         dataset = {
-            "X_df": pd.DataFrame([{k: 0.0 for k in br.FEATURE_NAMES}]),
+            "X_df": pd.DataFrame([{k: 0.0 for k in br.BASE_FEATURE_NAMES}]),
             "y_1d": np.ones((1, 9), dtype=np.float64) / 9.0,
             "y_2d": np.ones((1, 10), dtype=np.float64) / 10.0,
             "keys_df": pd.DataFrame(
@@ -541,6 +580,8 @@ class TestBenfordRegression(unittest.TestCase):
                 {
                     "no_conta_5d": "12345",
                     "area_depto": "ADM",
+                    "ano_mes": "2025-01",
+                    "total_validos": 40,
                     "atipico": 1,
                     "atipico_degree": 1.5,
                     "mad_1d": 0.1,
@@ -565,6 +606,8 @@ class TestBenfordRegression(unittest.TestCase):
             patch.object(br, "_train_and_select", side_effect=[(None, "fallback_mean", -1.0, -1.0), (None, "fallback_mean", -1.0, -1.0)]),
             patch.object(br, "_compute_residual_mad", return_value=np.array([0.2], dtype=np.float64)),
             patch.object(br, "_score_groups", return_value=score_groups),
+            patch.object(br, "_validate_dataset_columns"),
+            patch.object(br, "_report_problem"),
             patch.object(br, "_load_iqr_dictionary", return_value=(pd.DataFrame([{"no_conta_5d": "12345", "area_depto": "ADM", "sign": "positive", "avg": 10.0, "median": 10.0}]), pd.DataFrame([{"no_conta_1d": "1", "sign": "positive", "avg": 10.0, "median": 10.0}]))),
             patch.object(br, "_enrich_with_reference_stats", side_effect=lambda result_df, *args, **kwargs: result_df.assign(avg=10.0, median=10.0)),
             patch.object(br, "_persist_model"),
@@ -584,7 +627,8 @@ class TestBenfordRegressionScoreOnly(unittest.TestCase):
             with open(meta_path, "r", encoding="utf-8-sig") as fp:
                 meta = json.load(fp)
         for container in (payload, meta):
-            self.assertEqual(int(container["score_only_schema_version"]), 1)
+            self.assertEqual(int(container["score_only_schema_version"]), br.SCORE_ONLY_SCHEMA_VERSION)
+            self.assertAlmostEqual(float(container["threshold_final"]), 1.1)
             self.assertAlmostEqual(float(container["global_avg"]), 123.45)
             self.assertAlmostEqual(float(container["global_median"]), 67.89)
             self.assertEqual(container["reference_base_column"], "mont_mi")
@@ -612,7 +656,29 @@ class TestBenfordRegressionScoreOnly(unittest.TestCase):
                 payload, meta = br._load_score_artifacts()
         self.assertEqual(payload["periods_map"], {("12345", "ADM"): 10, ("54321", "FIN"): 3})
         self.assertEqual(payload["feature_names"], br._build_feature_names({"ADM": 0, "FIN": 1}, {str(d): d - 1 for d in range(1, 10)}))
-        self.assertEqual(int(meta["score_only_schema_version"]), 1)
+        self.assertEqual(int(meta["score_only_schema_version"]), br.SCORE_ONLY_SCHEMA_VERSION)
+
+    def test_load_score_artifacts_rejects_previous_schema_version(self):
+        """Artefato v1 (thresholds dentro da amostra, score por (conta, area) no painel inteiro) exige retreino."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            model_path, meta_path = _persist_minimal_model(tmp)
+            dict_iqr_path = tmp / "dict_iqr.json"
+            score_path = tmp / "painel_score.parquet"
+            dict_iqr_path.touch()
+            score_path.touch()
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            meta["score_only_schema_version"] = 1
+            meta_path.write_text(json.dumps(meta), encoding="utf-8")
+            with (
+                patch("models._benfordregression.MODEL_PATH", model_path),
+                patch("models._benfordregression.MODEL_META_PATH", meta_path),
+                patch("models._benfordregression.DICT_IQR_PATH", dict_iqr_path),
+                patch("models._benfordregression.SCORE_PATH", score_path),
+            ):
+                with self.assertRaises(RuntimeError) as ctx:
+                    br._load_score_artifacts()
+            self.assertIn("Reexecute o treino", str(ctx.exception))
 
     def test_score_pipeline_raises_runtime_error_without_schema_version(self):
         """Verifica que meta sem score_only_schema_version falha pedindo retreino, sem tocar no artefato."""
@@ -787,16 +853,18 @@ class TestBenfordRegressionHoldout(unittest.TestCase):
         block = meta["holdout_diagnostics"]
         self.assertTrue(block["enabled"])
         self.assertEqual(block["n_test"], int(meta["test_groups"]))
-        self.assertEqual(set(block["threshold_train_only"]), {"1d", "2d"})
+        self.assertEqual(set(block["threshold_train_only"]), {"1d", "2d", "final"})
         self.assertIsNotNone(block["anomaly_rate_test"])
         self.assertEqual(meta["threshold_test_calibrated_1d"], block["threshold_test_calibrated"]["1d"])
-        self.assertEqual(mad_calls, 6)  # final (2) + auxiliar no painel_train (2) + auxiliar no painel_test (2)
+        # thresholds (final e auxiliar) vem de residuos K-fold; so o painel_test usa o residuo do auxiliar (1d, 2d)
+        self.assertEqual(mad_calls, 2)
+        self.assertEqual(meta["threshold_calibration"]["source"], "residuos_kfold_fora_da_amostra")
 
     def test_disabled_has_no_extra_fit_and_records_disabled_block(self):
         fits_on, _, _, _, _ = self._run(holdout_enabled=True)
         fits_off, mad_calls, meta, _, _ = self._run(holdout_enabled=False)
         self.assertEqual(fits_off, fits_on)  # selecao fora da amostra independe da flag; nenhum ajuste extra
-        self.assertEqual(mad_calls, 2)
+        self.assertEqual(mad_calls, 0)
         self.assertFalse(meta["holdout_diagnostics"]["enabled"])
         self.assertIsNone(meta["threshold_test_calibrated_1d"])
         self.assertIsNone(meta["threshold_stability_warning"])
@@ -806,9 +874,205 @@ class TestBenfordRegressionHoldout(unittest.TestCase):
         _, _, meta_off, out_off, _ = self._run(holdout_enabled=False)
         self.assertEqual(meta_on["threshold_1d"], meta_off["threshold_1d"])
         self.assertEqual(meta_on["threshold_2d"], meta_off["threshold_2d"])
+        self.assertEqual(meta_on["threshold_final"], meta_off["threshold_final"])
         self.assertEqual(meta_on["model_1d_selected"], meta_off["model_1d_selected"])
         self.assertGreater(len(out_on), 0)
         pd.testing.assert_frame_equal(out_on.reset_index(drop=True), out_off.reset_index(drop=True))
+
+
+def _benford_like_panel(seed: int, months: list[str], n_accounts: int) -> pd.DataFrame:
+    """Mesmo processo gerador do experimento da auditoria (audit_group_nn/e2_br.py): valores ~Benford."""
+    r = np.random.default_rng(seed)
+    parts = []
+    for a in range(n_accounts):
+        for m in months:
+            n = int(r.integers(30, 120))
+            parts.append(
+                pd.DataFrame(
+                    {
+                        "no_conta_5d": f"{(a % 9) + 1}{a:04d}",
+                        "area_depto": ["ADM", "FIN"][a % 2],
+                        "data_lancto": pd.Timestamp(m) + pd.to_timedelta(r.integers(0, 28, n), unit="D"),
+                        "mont_mi": np.round(np.exp(r.normal(7, 2.0, n)), 2),
+                        "mont_mi_z": r.normal(0, 1, n),
+                        "tipo_doc_hot": r.integers(0, 2, n),
+                    }
+                )
+            )
+    return br._prepare_reference_keys(pd.concat(parts, ignore_index=True))
+
+
+def _global_fallback() -> dict:
+    return {"account_dept": {}, "account_1d": {}, "global": {"1d": br.BENFORD_UNIVERSAL_1D.tolist(), "2d": br.BENFORD_UNIVERSAL_2D.tolist()}}
+
+
+class TestBenfordRegressionRound4(unittest.TestCase):
+    def test_build_regression_dataset_monthly_groups_from_raw_amount(self):
+        """Digitos de mont_mi BRUTO (mont_mi_w ignorado), grupos (conta, area, mes) e features por grupo."""
+        df = br._prepare_reference_keys(
+            pd.DataFrame(
+                {
+                    "no_conta_5d": ["12345", "12345", "12345", "12345", "54321", "54321"],
+                    "area_depto": ["ADM", "ADM", "ADM", "ADM", "NOVA", "NOVA"],
+                    "data_lancto": pd.to_datetime(["2025-01-03", "2025-01-20", "2025-02-01", None, "2025-01-10", "2025-01-11"]),
+                    "mont_mi": [123.0, -0.045, 9.0, 7.0, 0.0, np.nan],
+                    "mont_mi_w": [999.0, 999.0, 999.0, 999.0, 999.0, 999.0],
+                    "mont_mi_z": [1.0, 3.0, -2.0, 0.0, 0.5, 0.5],
+                    "tipo_doc_hot": [1, 0, 1, 1, 0, 0],
+                }
+            )
+        )
+        common = dict(area_encoder={"ADM": 0, "FIN": 1}, no_conta_1d_map={str(d): d - 1 for d in range(1, 10)}, periods_map={("12345", "ADM"): 7}, aggregate_monthly=True)
+        ds = br._build_regression_dataset(df, min_lancamentos=0, **common)
+        keys = ds["keys_df"]
+        self.assertEqual(keys[["no_conta_5d", "area_depto", "ano_mes"]].values.tolist(), [["12345", "ADM", "2025-01"], ["12345", "ADM", "2025-02"], ["54321", "NOVA", "2025-01"]])
+        self.assertEqual(keys["total_validos"].tolist(), [2, 1, 0])  # linha sem data descartada; zero e NaN sem digito
+        np.testing.assert_allclose(ds["y_1d"][0], np.eye(9)[0] * 0.5 + np.eye(9)[3] * 0.5)  # 123 -> 1, 0.045 -> 4
+        np.testing.assert_allclose(ds["y_2d"][0], np.eye(10)[2] * 0.5 + np.eye(10)[5] * 0.5)
+        np.testing.assert_allclose(ds["y_1d"][1], np.eye(9)[8])
+        np.testing.assert_allclose(ds["y_1d"][2], np.zeros(9))
+        X = ds["X_df"]
+        self.assertEqual(list(X.columns), br._build_feature_names(common["area_encoder"], common["no_conta_1d_map"]))
+        self.assertAlmostEqual(float(X.loc[0, "log_n_lancamentos"]), float(np.log1p(2)))
+        self.assertAlmostEqual(float(X.loc[0, "pct_tipo_doc_auto"]), 0.5)
+        self.assertAlmostEqual(float(X.loc[0, "media_mont_mi_z"]), 2.0)
+        self.assertAlmostEqual(float(X.loc[1, "sin_mes"]), float(np.sin(2 * np.pi * 2 / 12)))
+        self.assertEqual(X["n_periodos_historico"].tolist(), [7.0, 7.0, 0.0])
+        self.assertEqual(float(X.loc[0, "area_depto=ADM"]), 1.0)
+        self.assertEqual(float(X.loc[2, ["area_depto=ADM", "area_depto=FIN"]].sum()), 0.0)  # area desconhecida -> vetor nulo
+        self.assertEqual(float(X.loc[2, "no_conta_1d=5"]), 1.0)
+        # min_lancamentos > 0 descarta grupos abaixo do minimo (inclusive os sem digito valido)
+        ds_min = br._build_regression_dataset(df, min_lancamentos=2, **common)
+        self.assertEqual(ds_min["keys_df"]["ano_mes"].tolist(), ["2025-01"])
+
+    def test_prepare_reference_keys_nan_amount_has_no_sign(self):
+        df = pd.DataFrame({"no_conta_5d": ["10000", "10000"], "area_depto": [" ADM ", ""], "data_lancto": ["2025-01-01", "2025-01-02"], "mont_mi": [np.nan, 3.0], "mont_mi_z": [0.0, 0.1]})
+        out = br._prepare_reference_keys(df)
+        self.assertIsNone(out["sign"].iloc[0])
+        self.assertEqual(out["sign"].iloc[1], "positive")
+        self.assertEqual(out["area_depto"].tolist(), ["ADM", "AUTO"])
+
+    def test_oof_uses_cross_val_predict_with_the_selected_model_type(self):
+        rng = np.random.default_rng(0)
+        dataset = {
+            "X_df": pd.DataFrame(rng.normal(size=(12, 3)), columns=["a", "b", "c"]),
+            "y_1d": np.tile(br.BENFORD_UNIVERSAL_1D, (12, 1)),
+            "y_2d": np.tile(br.BENFORD_UNIVERSAL_2D, (12, 1)),
+            "keys_df": pd.DataFrame({"no_conta_5d": [f"1{i:04d}" for i in range(12)], "area_depto": "ADM", "ano_mes": "2025-01", "no_conta_1d": "1", "total_validos": 40}),
+        }
+        seen = []
+        real = br.cross_val_predict
+
+        def _spy(estimator, X, y, cv):
+            seen.append((type(estimator).__name__, cv.get_n_splits()))
+            return real(estimator, X, y, cv=cv)
+
+        with patch.object(br, "cross_val_predict", side_effect=_spy):
+            mad_1d, mad_2d, n_splits = br._oof_residual_mads(dataset, model_1d_name="ridge", model_2d_name="random_forest")
+        self.assertEqual(seen, [("Ridge", 5), ("RandomForestRegressor", 5)])
+        self.assertEqual((mad_1d.shape, mad_2d.shape, n_splits), ((12,), (12,), 5))
+        self.assertIsNone(br._oof_residual_mads({**dataset, "X_df": dataset["X_df"].iloc[:1]}, model_1d_name="ridge", model_2d_name="ridge"))
+
+    def test_oof_fallback_mean_predicts_each_group_without_itself(self):
+        """fallback_mean: frequencias dos folds de ajuste; grupo unico da conta cai no global (nao em si mesmo)."""
+        y_1d = np.tile(np.eye(9)[4], (5, 1))
+        y_2d = np.tile(np.eye(10)[0], (5, 1))
+        dataset = {
+            "X_df": pd.DataFrame({"a": np.arange(5.0)}),
+            "y_1d": y_1d,
+            "y_2d": y_2d,
+            "keys_df": pd.DataFrame({"no_conta_5d": [f"{d}0000" for d in range(1, 6)], "area_depto": "ADM", "ano_mes": "2025-01", "no_conta_1d": [str(d) for d in range(1, 6)], "total_validos": 40}),
+        }
+        mad_1d, mad_2d, _ = br._oof_residual_mads(dataset, model_1d_name="fallback_mean", model_2d_name="fallback_mean")
+        np.testing.assert_allclose(mad_1d, np.mean(np.abs(np.eye(9)[4] - br.BENFORD_UNIVERSAL_1D)))
+        np.testing.assert_allclose(mad_2d, np.mean(np.abs(np.eye(10)[0] - br.BENFORD_UNIVERSAL_2D)))
+        # dentro da amostra o proprio grupo seria a previsao (MAD 0): era a fonte do vies dos thresholds
+        in_sample = br._compute_residual_mad(model=None, model_name="fallback_mean", X=dataset["X_df"].to_numpy(), y_true=y_1d, keys_df=dataset["keys_df"], fallback_dict=br._build_fallback_dict(dataset["keys_df"], y_1d, y_2d), test_name="1d")
+        np.testing.assert_allclose(in_sample, 0.0)
+
+    def test_thresholds_from_oof_residuals_match_contamination_out_of_sample(self):
+        """Experimento da auditoria: taxa de grupos atipicos num painel novo do mesmo processo ~ contamination."""
+        months = [f"2024-{m:02d}-01" for m in range(1, 13)]
+        contamination = 0.05
+        train = _benford_like_panel(1, months, n_accounts=60)
+        area_encoder, digit_map = br._build_label_encoders(train)
+        common = dict(area_encoder=area_encoder, no_conta_1d_map=digit_map, periods_map=br._build_periods_history_map(train), aggregate_monthly=True)
+        dataset = br._build_regression_dataset(train, min_lancamentos=30, **common)
+        fallback = br._build_fallback_dict(dataset["keys_df"], dataset["y_1d"], dataset["y_2d"])
+        X = dataset["X_df"].to_numpy(dtype=np.float64)
+        fresh = [br._build_regression_dataset(_benford_like_panel(seed, months, n_accounts=60), min_lancamentos=0, **common) for seed in (2, 3)]
+        with patch.object(br, "BENFORDREGRESSION_CONTAMINATION", contamination), patch.object(br, "N_JOBS", 1), patch.object(br, "BENFORDREGRESSION_RF_N_ESTIMATORS", 40):
+            for name in ("ridge", "random_forest"):
+                m1, m2 = br._fit_regressor(name, X, dataset["y_1d"]), br._fit_regressor(name, X, dataset["y_2d"])
+                th = br._compute_decision_thresholds(dataset, model_1d=m1, model_1d_name=name, model_2d=m2, model_2d_name=name, fallback_dict=fallback)
+                self.assertTrue(th["oof"])
+                self.assertAlmostEqual(th["oof_anomaly_rate"], contamination, delta=0.005)
+                rates = []
+                for ds in fresh:
+                    groups = br._score_groups(
+                        score_groups_dataset=ds, model_1d=m1, model_1d_name=name, model_2d=m2, model_2d_name=name,
+                        threshold_1d=th["threshold_1d"], threshold_2d=th["threshold_2d"], threshold_final=th["threshold_final"],
+                        fallback_dict=fallback, min_lancamentos=30,
+                    )
+                    rates.append(float(groups.loc[groups["total_validos"] >= 30, "atipico"].mean()))
+                self.assertLess(abs(float(np.mean(rates)) - contamination), 0.5 * contamination, msg=f"{name}: {rates}")
+                # atipico_degree > 1 <=> mean(mad_1d/t1, mad_2d/t2) > threshold_final
+                degree = (groups["mad_1d_norm"] + groups["mad_2d_norm"]) / 2.0
+                np.testing.assert_allclose(groups["atipico_degree"], degree / th["threshold_final"])
+
+    def test_score_rows_helper_uses_the_month_of_each_row(self):
+        months = [f"2024-{m:02d}-01" for m in range(1, 7)]
+        train = _benford_like_panel(5, months, n_accounts=12)
+        area_encoder, digit_map = br._build_label_encoders(train)
+        periods_map = br._build_periods_history_map(train)
+        dataset = br._build_regression_dataset(train, area_encoder=area_encoder, no_conta_1d_map=digit_map, periods_map=periods_map, min_lancamentos=30, aggregate_monthly=True)
+        fallback = br._build_fallback_dict(dataset["keys_df"], dataset["y_1d"], dataset["y_2d"])
+        payload = {
+            "model_1d": None,
+            "model_2d": None,
+            "model_1d_selected": "fallback_mean",
+            "model_2d_selected": "fallback_mean",
+            "threshold_1d": 0.01,
+            "threshold_2d": 0.01,
+            "threshold_final": 1.5,
+            "fallback_dict": fallback,
+            "area_encoder": area_encoder,
+            "no_conta_1d_map": digit_map,
+            "periods_map": {f"{k[0]}|{k[1]}": v for k, v in periods_map.items()},
+            "feature_names": list(dataset["X_df"].columns),
+        }
+        score = _benford_like_panel(6, ["2025-01-01", "2025-02-01"], n_accounts=12).sample(frac=1.0, random_state=0)
+        score.loc[score.index[:3], "data_lancto"] = pd.NaT
+        got = br.score_rows_atipico_degree(score, payload)
+        prepared = br._prepare_reference_keys(score.reset_index(drop=True))
+        groups, counts = br._score_panel_from_payload(prepared, {**payload, "periods_map": br._normalize_periods_map(payload["periods_map"])})
+        self.assertEqual(counts["score_groups"], 24)  # 12 contas x 2 meses
+        self.assertEqual(counts["score_rows_no_date"], 3)
+        expected = prepared.assign(ano_mes=br._ano_mes(prepared["data_lancto"])).merge(groups[["no_conta_5d", "area_depto", "ano_mes", "atipico_degree"]], how="left", on=["no_conta_5d", "area_depto", "ano_mes"])["atipico_degree"].fillna(0.0)
+        np.testing.assert_allclose(got, expected.to_numpy())
+        self.assertTrue(np.all(got[:3] == 0.0))
+        per_month = groups.groupby(["no_conta_5d", "area_depto"])["atipico_degree"].nunique()
+        self.assertTrue(bool((per_month == 2).all()))  # meses diferentes -> graus diferentes
+
+    def test_csv_uses_same_brl_format_as_other_models(self):
+        df = pd.DataFrame(
+            {
+                "id": ["1"],
+                "data_lancto": pd.to_datetime(["2026-04-03"]),
+                "mont_mi": [-1234567.891],
+                "mont_mi_z": [np.inf],
+                "atipico": np.array([1], dtype=np.int8),
+                "atipico_degree": [1.005],
+                "is_new_account": [False],
+                "avg": [np.nan],
+                "median": [2.0],
+            }
+        )
+        with tempfile.TemporaryDirectory() as tmpdir:
+            path = Path(tmpdir) / "br.csv"
+            br._save_csv_brl(df, path)
+            row = path.read_text(encoding="utf-8").splitlines()[1].split(";")
+        self.assertEqual(row, ["1", "03/04/2026", "-1.234.567,89", "", "1", "1,00", "False", "", "2,00"])
 
 
 if __name__ == "__main__":

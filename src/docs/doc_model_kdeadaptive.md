@@ -1,6 +1,6 @@
 ﻿# doc_model_kdeadaptive.md
 
-Última versão em: 29/03/2026
+Última versão em: 23/09/2026
 
 ## 1. Identificação
 
@@ -19,8 +19,8 @@ O modelo ajusta KDE por grupo quando ha dados suficientes e usa KDE global para 
 
 No pipeline:
 
-- score_raw = raridade por KDE
-- threshold_used = threshold (grupo conhecido) ou threshold_global (fallback)
+- score_raw = raridade por KDE (media de -log densidade das linhas do grupo)
+- threshold_used = threshold da faixa de tamanho do grupo (grupo com modelo proprio) ou threshold_global (fallback)
 - atipico_degree = score_raw / threshold_used
 - atipico = 1 quando atipico_degree > 1.0
 
@@ -41,7 +41,7 @@ onde $h$ e a largura de banda (bandwidth), $d$ a dimensao e $K$ o kernel.
 
 No modelo adaptativo do projeto:
 
-1. ajusta KDE por grupo (conta, area) quando ha suporte;
+1. ajusta KDE por grupo (conta, area) quando ha suporte (banda piloto de Scott sobre as dimensoes nao constantes do grupo e bandas locais de Abramson, alpha = KDEADAPTIVE_ALPHA);
 2. usa KDE global em fallback para contas novas/raras;
 3. normaliza por threshold do proprio contexto:
 $$
@@ -49,26 +49,30 @@ degree(x)=\frac{score\_raw(x)}{threshold\_used}
 $$
 Assim, degree > 1 significa exceder o limite de raridade daquele contexto.
 
+Calibracao sem auto-inclusao: no painel de ajuste, cada linha que e kernel da amostra do seu KDE teria densidade inflada pelo proprio kernel (e pelas bandas locais que ela encolhe). Os thresholds usam a densidade leave-one-out dessas linhas: o proprio kernel sai da soma, a normalizacao passa de $n$ para $n-1$ e as densidades piloto (logo as bandas locais $h_j$) dos demais kernels sao refeitas sem a linha (`_loo_log_density`). Linhas do grupo fora da amostra (grupos acima do cap) ja sao pontuadas normalmente.
+
 ## 4. Adaptações para o contexto BNDES
 
-1. Treino de KDE por chave (no_conta_5d, area_depto) com mínimo de lancamentos.
+1. Treino de KDE por chave (no_conta_5d, area_depto) com mínimo de lancamentos validos (KDEADAPTIVE_MIN_LANCAMENTOS); ate KDEADAPTIVE_TRAIN_CAP_PER_ACCOUNT kernels por grupo (amostra estratificada por mes/sinal, deterministica).
 2. Fallback para KDE global em contas novas/insuficientes.
-3. Threshold duplo: threshold local e threshold_global.
+3. Threshold duplo: threshold local (por faixa de tamanho) e threshold_global, calibrados sem auto-inclusao (leave-one-out, ver 3.1).
 4. Propagacao de score por grupo para linhas do painel_score.
-5. Campo adicional is_new_account no output final.
-6. Diagnostico fora da amostra (HOLDOUT_DIAGNOSTICS = True): KDEs auxiliares (`_train_kde_models`, mesmos parametros e caps) sao ajustados SO no painel_train (painel_test = ultimos TEST_HOLDOUT_MONTHS meses do treino), com seus proprios thresholds (mesma regra do modelo final). Os grupos (no_conta_5d, area_depto) do painel_test sao pontuados por `_build_score_groups` (a mesma funcao do score) com os KDEs e thresholds auxiliares: threshold_train_only (threshold dos grupos com modelo proprio do auxiliar), threshold_test_calibrated (quantil 1-contamination de score_raw dos grupos do painel_test com modelo proprio; todos, se nao houver), anomaly_rate_test (fracao de grupos do painel_test com atipico_degree > 1 pelos thresholds do auxiliar, comparavel com contamination) e delta/alerta de estabilidade. O auxiliar e descartado; o modelo final continua ajustado em train+test e os thresholds de decisao sao os do modelo final (o score nao muda com a flag).
+5. Campos is_new_account (conta no_conta_5d ausente do treino) e is_small_group (grupo presente no treino com menos de KDEADAPTIVE_MIN_LANCAMENTOS linhas validas, pontuado pelo KDE global) no output final. Um par (conta conhecida, area nova) tem ambos False e is_fallback True.
+6. Faixas de tamanho (small/medium/large) pelos quantis KDEADAPTIVE_SIZE_BUCKET_Q1/Q2 de n_obs = linhas validas reais do grupo no treino (antes: n_train, limitado pelo cap de 200, o que colapsava os cortes). Se os cortes ainda degenerarem (small_max >= medium_max ou faixa vazia), as faixas sao desativadas (`thresholds_by_size.reason = "degenerate_cuts"`) com aviso impresso e registrado no log, e vale o threshold unico.
+7. Diagnostico fora da amostra (HOLDOUT_DIAGNOSTICS = True): KDEs auxiliares (`_train_kde_models`, mesmos parametros e caps) sao ajustados SO no painel_train (painel_test = ultimos TEST_HOLDOUT_MONTHS meses do treino), com seus proprios thresholds (mesma regra do modelo final, inclusive leave-one-out). Os grupos (no_conta_5d, area_depto) do painel_test sao pontuados por `_build_score_groups` (a mesma funcao do score) com os KDEs e thresholds auxiliares: threshold_train_only (threshold dos grupos com modelo proprio do auxiliar), threshold_test_calibrated (quantil 1-contamination de score_raw dos grupos do painel_test com modelo proprio; todos, se nao houver), anomaly_rate_test (fracao de grupos do painel_test com atipico_degree > 1 pelos thresholds do auxiliar, comparavel com contamination) e delta/alerta de estabilidade. O auxiliar e descartado; o modelo final continua ajustado em train+test e os thresholds de decisao sao os do modelo final (o score nao muda com a flag).
 
 ## 5. Premissas adotadas
 
 1. Densidade por grupo explica melhor heterogeneidade contabil.
-2. contamination inicial de 0,25%.
+2. contamination = KDEADAPTIVE_CONTAMINATION (4,4% hoje).
 3. fallback global preserva cobertura para contas novas.
+4. Limitacao conhecida da calibracao (experimento da auditoria, mesmo processo gerador em treino e painel novo): o leave-one-out remove o vies de localizacao (mediana do score_raw de treino = mediana de um painel novo; antes 5,96 vs 7,58), e a taxa fora da amostra caiu de 100% para ~17-23%, mas nao chega a contamination: o score de um grupo novo carrega o erro de ajuste do KDE do grupo (um unico ajuste), que nenhuma estatistica do proprio treino observa (a dispersao entre grupos do score novo e ~1,5-2x a do leave-one-out). Acompanhar `holdout_diagnostics.anomaly_rate_test`; calibrar pelo painel_test (fora da amostra) e uma decisao de desenho pendente.
 
 ## 6. Parâmetros configurados
 
 | Parametro | Valor | Localizacao em config.py | Justificativa |
 | --- | --- | --- | --- |
-| contamination | 0.0025 | KDEADAPTIVE_CONTAMINATION | quantil alvo de thresholds |
+| contamination | 0.044 | KDEADAPTIVE_CONTAMINATION | quantil alvo de thresholds |
 | min_lancamentos | 30 | KDEADAPTIVE_MIN_LANCAMENTOS | critério mínimo por conta |
 | train_cap_per_account | 200 | KDEADAPTIVE_TRAIN_CAP_PER_ACCOUNT | custo por grupo |
 | global_train_cap | 10000 | KDEADAPTIVE_GLOBAL_TRAIN_CAP | custo do fallback |
@@ -77,14 +81,16 @@ Assim, degree > 1 significa exceder o limite de raridade daquele contexto.
 | h_global_min | 1e-3 | KDEADAPTIVE_H_GLOBAL_MIN | piso de banda global |
 | scale_epsilon | 1e-12 | KDEADAPTIVE_SCALE_EPSILON | robustez numerica |
 | score_chunk_size | 2048 | KDEADAPTIVE_SCORE_CHUNK_SIZE | controle de memoria |
-| random_state | 89 | KDEADAPTIVE_RANDOM_STATE | reproducibilidade |
+| random_state | RANDOM_SEED | KDEADAPTIVE_RANDOM_STATE | reproducibilidade |
+| size_bucket_q1 / q2 / min_groups | 1/3 / 2/3 / 20 | KDEADAPTIVE_SIZE_BUCKET_Q1 / Q2 / MIN_GROUPS | cortes de n_obs das faixas; faixa com menos grupos usa o threshold unico |
+| parallel_batch_groups | 64 | KDEADAPTIVE_PARALLEL_BATCH_GROUPS | grupos por lote enviado a cada worker do joblib |
 | threshold_stability_alert | 0.10 | KDEADAPTIVE_THRESHOLD_STABILITY_ALERT | alerta: abs(threshold_train_only - threshold_test_calibrated) / abs(threshold_train_only) |
 | holdout_diagnostics | True | HOLDOUT_DIAGNOSTICS | ajusta os KDEs auxiliares so no painel_train (um treino extra); False = diagnosticos None |
 | holdout_months | 3 | TEST_HOLDOUT_MONTHS | tamanho do painel_test (ultimos meses do treino) usado no diagnostico |
 
 ### 6.1 Fluxo de calibração de contamination na rodada
 
-1. Executar com 0,25%.
+1. Executar com o valor atual de KDEADAPTIVE_CONTAMINATION.
 2. Avaliar em src/analyze_contamination.py.
 3. Persistir ajuste em src/set_contamination.py.
 4. Reexecutar src/models/_kdeadaptive.py.
@@ -93,8 +99,10 @@ Assim, degree > 1 significa exceder o limite de raridade daquele contexto.
 
 | Dataset | Colunas utilizadas | Motivo |
 | --- | --- | --- |
-| painel_train.parquet + painel_test.parquet | mont_mi_z/mont_mi_wz, log1p_var_median_3m, dias_ultimo, sin_data, cos_data, no_conta_5d, area_depto | Treino por grupo do modelo final (train+test); diagnostico fora da amostra (auxiliar so no painel_train, avaliado no painel_test) |
+| painel_train.parquet + painel_test.parquet | mont_mi_z, log1p_var_median_3m, dias_ultimo, sin_data, cos_data, no_conta_5d, area_depto, mont_mi | Treino por grupo do modelo final (train+test); diagnostico fora da amostra (auxiliar so no painel_train, avaliado no painel_test) |
 | painel_score.parquet | mesmas + campos base | Inferencia |
+
+`mont_mi_z = (mont_mi - media_w) / desvio_w` e o valor BRUTO na regua do winsorizado do painel_train, a mesma coluna nos tres paineis (sem fallback para `mont_mi_wz`): o modelo ve as caudas naturais no treino e contamination fica calibrada na escala do score. `mont_mi` (bruto) define o sinal do enriquecimento e o fallback global de avg/median (mesma base do dict_iqr). Coluna ausente gera `KeyError` claro, impresso em stderr e registrado como evento JSON no log de execucao.
 | dict_iqr.json | avg/median por grupo/fallback | Enriquecimento |
 
 ## 8. Saídas produzidas
@@ -114,8 +122,8 @@ As secoes 8.1+ deste arquivo registram os deltas as-is do modelo sobre esse cont
 
 | Arquivo | Formato | Conteúdo |
 | --- | --- | --- |
-| output/kdeadaptive.parquet | Parquet snappy | Registros atipicos com degree e flag de conta nova |
-| output/kdeadaptive.csv | CSV BRL | Saída operacional |
+| output/kdeadaptive.parquet | Parquet snappy | Registros atipicos com degree e flags de conta nova / grupo pequeno |
+| output/kdeadaptive.csv | CSV BRL | Saída operacional (`;`, data dd/mm/aaaa, numeros em BRL, no mesmo formato dos demais modelos) |
 | model_artifacts/kdeadaptive.joblib | joblib lz4 | Modelos KDE por grupo + global |
 | model_artifacts/kdeadaptive_meta.json | JSON | thresholds, contagens de grupos, fallback e drift |
 
@@ -133,8 +141,9 @@ As secoes 8.1+ deste arquivo registram os deltas as-is do modelo sobre esse cont
 | mont_mi | float | Valor monetario | Montante observado |
 | mont_mi_z | float | Valor padronizado | Magnitude relativa |
 | atipico | int8 | Flag | 1 = anomalo |
-| atipico_degree | float32 | Score normalizado | >1 indica acima do threshold usado |
-| is_new_account | bool/int8 | Flag de fallback | 1/True = conta nova (uso de KDE global) |
+| atipico_degree | float | Score normalizado | >1 indica acima do threshold usado |
+| is_new_account | bool | Conta nova | True = no_conta_5d ausente do treino (KDE global) |
+| is_small_group | bool | Historico curto | True = grupo do treino com menos de KDEADAPTIVE_MIN_LANCAMENTOS linhas validas (KDE global) |
 | avg | float | Media referência | Contextualizacao |
 | median | float | Mediana referência | Contextualizacao robusta |
 
@@ -151,8 +160,8 @@ As secoes 8.1+ deste arquivo registram os deltas as-is do modelo sobre esse cont
 1. Carrega paineis e valida colunas.
 2. Prepara chaves e base de treino combinada.
 3. Diagnostico fora da amostra: com HOLDOUT_DIAGNOSTICS, treina os KDEs auxiliares so no painel_train, calcula seus thresholds (`_compute_decision_thresholds`) e pontua os grupos do painel_test; os auxiliares sao descartados antes do treino final. Com False, loga "diagnosticos desativados" e nao treina nada extra.
-4. Treina KDE por grupo e KDE global em train+test.
-5. Calcula threshold, threshold_global e thresholds por faixa de n_train por quantil de contamination (`_compute_decision_thresholds`).
+4. Treina KDE por grupo e KDE global em train+test (`_train_kde_models`; cada kde_entry guarda n_train = kernels e n_obs = linhas validas reais; global_kde guarda `train_groups_n_obs` de todos os grupos do treino).
+5. Calcula threshold, threshold_global e thresholds por faixa de n_obs por quantil de contamination (`_compute_decision_thresholds`), com densidade leave-one-out nas linhas que sao kernels (a amostragem deterministica e reconstruida e conferida contra os kernels persistidos; painel diferente do ajuste -> ValueError).
 6. Pontua grupos do painel_score (score_raw, atipico_degree, atipico).
 7. Propaga score de grupo para linhas, enriquece com dict_iqr e filtra atipicos.
 8. Persiste modelo/meta/saídas.
@@ -160,25 +169,25 @@ As secoes 8.1+ deste arquivo registram os deltas as-is do modelo sobre esse cont
 ### 9.2 Sinal e threshold
 
 - atipico_degree = score_raw / threshold_used
-- threshold_used = threshold_global quando is_fallback=True, senao threshold
+- threshold_used = threshold_global quando is_fallback=True, senao o threshold da faixa de n_obs do grupo (threshold quando as faixas estao desativadas)
 - atipico = 1 quando atipico_degree > 1.0
 
 ### 9.3 Features utilizadas
 
-- KDE_FEATURE_COLUMNS: mont_mi_z/mont_mi_wz, log1p_var_median_3m, dias_ultimo, sin_data, cos_data.
+- KDE_FEATURE_COLUMNS: mont_mi_z, log1p_var_median_3m, dias_ultimo, sin_data, cos_data.
 - Sem embeddings IK.
 
 ## 10. Logging e drift
 
-- execution log em 9 etapas, incluindo contagens de grupos e fallback.
-- drift log com threshold, threshold_global, holdout_diagnostics_enabled, threshold_train_only, threshold_test_calibrated, anomaly_rate_test, threshold_delta_rel, threshold_stability_warning, n_test, score_rows, anomaly_rows, score_groups e score_groups_fallback (campos de diagnostico None quando desativados).
-- meta: bloco `holdout_diagnostics = {enabled, method, holdout_months, threshold_train_only, threshold_test_calibrated, anomaly_rate_test, contamination, threshold_delta_abs, threshold_delta_rel, threshold_stability_warning, n_test, granularity}` (n_test em grupos); as chaves top-level antigas (`threshold_test_calibrated`, `threshold_delta_abs`, `threshold_delta_rel`, `threshold_stability_warning`) repetem os valores do bloco (None quando desativado).
+- execution log em 9 etapas, incluindo contagens de grupos (score_groups, score_groups_with_model, score_groups_fallback, score_groups_new_account, score_groups_small_history, score_groups_small, score_groups_no_valid_rows, atipico_groups) e o motivo das faixas (`size_thresholds_reason`).
+- drift log com threshold, threshold_global, thresholds_by_size, size_bucket_cuts, holdout_diagnostics_enabled, threshold_train_only, threshold_test_calibrated, anomaly_rate_test, threshold_delta_rel, threshold_stability_warning, n_test, score_rows, anomaly_rows e as contagens de grupos acima (campos de diagnostico None quando desativados).
+- meta: bloco `holdout_diagnostics = {enabled, method, holdout_months, threshold_train_only, threshold_test_calibrated, anomaly_rate_test, contamination, threshold_delta_abs, threshold_delta_rel, threshold_stability_warning, n_test, granularity}` (n_test em grupos); `threshold_calibration`, `size_buckets_basis`, `group_flags` e `amount_feature` documentam as regras; as chaves top-level antigas (`threshold_test_calibrated`, `threshold_delta_abs`, `threshold_delta_rel`, `threshold_stability_warning`) repetem os valores do bloco (None quando desativado).
 
 ## 11. Testes disponiveis
 
 | Arquivo de teste | Número de testes | O que cobre |
 | --- | --- | --- |
-| tests/test_kdeadaptive.py | 36 | estabilidade numerica, fallback de conta nova, regra atipico_degree>1, integridade do merge, metadados obrigatorios, equivalencia com a implementacao anterior e diagnostico fora da amostra (KDEs auxiliares treinados so com as linhas do painel_train e finais com train+test; flag False sem treino extra e `holdout_diagnostics.enabled = false`; score identico com a flag True/False) |
+| tests/test_kdeadaptive.py | 48 | estabilidade numerica, fallback de conta nova, regra atipico_degree>1, integridade do merge, metadados obrigatorios, equivalencia com a implementacao anterior, leave-one-out (igual ao reajuste sem o ponto; experimento da auditoria: mediana do treino = do painel novo e taxa << 100%), painel diferente do ajuste rejeitado, faixas por n_obs e cortes degenerados com aviso, Scott sem dimensoes constantes, is_new_account/is_small_group, contrato mont_mi_z sem fallback, CSV BRL, score-only (schema >= 2) e diagnostico fora da amostra (KDEs auxiliares so com o painel_train; flag False sem treino extra; score identico com a flag True/False) |
 
 ### 11.1 Como monitorar o desempenho do modelo
 
@@ -190,7 +199,7 @@ As secoes 8.1+ deste arquivo registram os deltas as-is do modelo sobre esse cont
 ## 12. Modo score-only (inferencia com artefato existente)
 
 - `python src/models/_kdeadaptive.py --score-only` carrega `model_artifacts/kdeadaptive.joblib` + `kdeadaptive_meta.json` (e `dict_iqr.json`), pontua apenas `painel_score` e grava `output/kdeadaptive.csv|.parquet` e os logs, sem treinar e sem alterar nenhum artefato.
-- Exige artefato gerado pela versao atual do codigo (`score_only_schema_version >= 1` no meta, com `global_avg`, `global_median` e o threshold persistidos). Artefato antigo gera erro pedindo retreino.
+- Exige artefato gerado pela versao atual do codigo (`score_only_schema_version >= 2` no meta, com `global_avg`, `global_median` e o threshold persistidos; kde_entry com n_obs e global_kde com train_groups_n_obs). Artefato antigo (v1: thresholds com auto-inclusao, faixas por n_train) gera erro pedindo retreino.
 - O threshold nunca e recalculado no score-only; o `painel_score` deve ter sido gerado com o mesmo `ruler.json`/`dict_iqr.json` do treino (`python src/features.py --score-only`).
 - Teste de ida e volta: `tests/test_score_only_roundtrip.py -k kdeadaptive` (treino+score vs score-only com saida identica e artefato inalterado).
 - Execucao paralela com outros modelos: `python src/run_pipeline.py models --models kdeadaptive,... [--score-only]` (ver README, passo 16).

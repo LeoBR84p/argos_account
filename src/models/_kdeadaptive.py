@@ -30,6 +30,7 @@ from config import (
 	KDEADAPTIVE_H_CLIP_MIN,
 	KDEADAPTIVE_H_GLOBAL_MIN,
 	KDEADAPTIVE_MIN_LANCAMENTOS,
+	KDEADAPTIVE_PARALLEL_BATCH_GROUPS,
 	KDEADAPTIVE_RANDOM_STATE,
 	KDEADAPTIVE_SCORE_CHUNK_SIZE,
 	KDEADAPTIVE_SIZE_BUCKET_MIN_GROUPS,
@@ -72,8 +73,9 @@ SIZE_BUCKET_MEDIUM = "medium"
 SIZE_BUCKET_LARGE = "large"
 SIZE_BUCKETS = [SIZE_BUCKET_SMALL, SIZE_BUCKET_MEDIUM, SIZE_BUCKET_LARGE]
 SIZE_BUCKET_MIN_GROUPS = int(KDEADAPTIVE_SIZE_BUCKET_MIN_GROUPS)
-# TODO(config): tamanho do lote de grupos (com modelo proprio) enviado a cada worker do joblib.Parallel.
-KDEADAPTIVE_PARALLEL_BATCH_GROUPS = 64
+# Versao do contrato do artefato para o score-only. 2: kde_entry com n_obs, global_kde com
+# train_groups_n_obs (is_new_account/is_small_group), faixas por n_obs e thresholds leave-one-out.
+SCORE_ONLY_SCHEMA_VERSION = 2
 _INT64_MIN = int(np.iinfo(np.int64).min)
 # Codigo de mes reservado para data_lancto NaT (estrato "unknown" na amostragem estratificada).
 _STRATUM_UNKNOWN_MONTH = _INT64_MIN
@@ -92,6 +94,7 @@ OUTPUT_COLUMNS = [
 	"atipico",
 	"atipico_degree",
 	"is_new_account",
+	"is_small_group",
 	"avg",
 	"median",
 ]
@@ -103,25 +106,19 @@ SCORE_GROUP_COLUMNS = [
 	"atipico_degree",
 	"score_raw",
 	"n_train",
+	"n_obs",
 	"size_bucket",
 	"threshold_used",
 	"is_fallback",
 	"is_new_account",
+	"is_small_group",
 	"n_rows_group",
 	"n_rows_valid",
 ]
 
 # sign e no_conta_1d sao recalculados em _prepare_reference_keys; nao sao lidos do parquet.
-LOAD_COLUMNS = sorted(
-	set(
-		OUTPUT_COLUMNS
-		+ KDE_FEATURE_COLUMNS
-		+ [
-			"mont_mi_w",
-			"mont_mi_wz",
-		]
-	)
-)
+# is_small_group e colunas de saida calculadas (nao existem no painel; _read_panel ignora as ausentes).
+LOAD_COLUMNS = sorted(set(OUTPUT_COLUMNS + KDE_FEATURE_COLUMNS))
 
 
 def main(score_only: bool = False) -> None:
@@ -198,14 +195,16 @@ def train_pipeline() -> None:
 		threshold, threshold_global, thresholds_by_size, train_groups_count = _compute_decision_thresholds(
 			train_full, kde_models=kde_models, global_kde=global_kde
 		)
+		_warn_if_size_buckets_disabled(thresholds_by_size)
 		_log_step(
 			6,
-			"calcular thresholds",
+			"calcular thresholds (leave-one-out nos pontos da amostra do kde)",
 			step_start,
 			(
 				f"threshold={threshold:.6f}; "
 				f"threshold_global={threshold_global:.6f}; "
 				f"size_thresholds_enabled={bool(thresholds_by_size.get('enabled', False))}; "
+				f"size_thresholds_reason={thresholds_by_size.get('reason')}; "
 				f"train_groups={train_groups_count}"
 			),
 		)
@@ -220,44 +219,12 @@ def train_pipeline() -> None:
 			threshold_global=threshold_global,
 			thresholds_by_size=thresholds_by_size,
 		)
-		score_groups = int(len(score_groups_df))
-		score_groups_fallback = int(score_groups_df["is_fallback"].sum()) if score_groups > 0 else 0
-		score_groups_with_model = int(score_groups - score_groups_fallback)
-		score_groups_small, score_groups_no_valid_rows = _count_small_groups(score_groups_df)
-		_log_step(
-			7,
-			"pontuar score por grupos",
-			step_start,
-			(
-				f"score_groups={score_groups}; "
-				f"score_groups_fallback={score_groups_fallback}; "
-				f"score_groups_small={score_groups_small}; "
-				f"score_groups_no_valid_rows={score_groups_no_valid_rows}; "
-				f"atipico_groups={int((score_groups_df['atipico'] == 1).sum())}"
-			),
-		)
+		counts = _score_group_counts(score_groups_df)
+		_log_step(7, "pontuar score por grupos", step_start, _format_group_counts(counts))
 		pbar.update(1)
 
 		step_start = datetime.now()
-		merge_cols = ["no_conta_5d", "area_depto", "atipico", "atipico_degree", "is_new_account", "is_fallback", "score_raw"]
-		result_df = score_df.merge(
-			score_groups_df[merge_cols],
-			on=["no_conta_5d", "area_depto"],
-			how="left",
-			validate="many_to_one",
-		)
-		score_rows_after_merge = int(len(result_df))
-		if score_rows_after_merge != int(len(score_df)):
-			raise ValueError(
-				"Integridade violada no merge de score por grupo: "
-				f"score_rows={len(score_df)}; score_rows_after_merge={score_rows_after_merge}"
-			)
-
-		result_df["atipico"] = pd.to_numeric(result_df["atipico"], errors="coerce").fillna(0).astype(np.int8)
-		result_df["atipico_degree"] = pd.to_numeric(result_df["atipico_degree"], errors="coerce").fillna(0.0)
-		result_df["is_new_account"] = result_df["is_new_account"].fillna(True).astype(bool)
-		result_df["is_fallback"] = result_df["is_fallback"].fillna(True).astype(bool)
-
+		result_df, score_rows_after_merge = _merge_group_scores(score_df, score_groups_df)
 		dict_pair_df, dict_1d_df = _load_iqr_dictionary(DICT_IQR_PATH)
 		training_meta = _collect_training_metadata(train_full)
 		global_avg = float(training_meta["global_avg"])
@@ -298,10 +265,7 @@ def train_pipeline() -> None:
 				"n_test": holdout["n_test"],
 				"score_rows": int(len(score_df)),
 				"anomaly_rows": anomaly_rows_before_filter,
-				"score_groups": score_groups,
-				"score_groups_fallback": score_groups_fallback,
-				"score_groups_small": score_groups_small,
-				"score_groups_no_valid_rows": score_groups_no_valid_rows,
+				**counts,
 			},
 		)
 
@@ -316,11 +280,7 @@ def train_pipeline() -> None:
 			kde_models_trained=int(train_stats["kde_models_trained"]),
 			train_groups_fallback=int(train_stats["train_groups_fallback"]),
 			n_train_distribution=train_stats["n_train_distribution"],
-			score_groups=score_groups,
-			score_groups_with_model=score_groups_with_model,
-			score_groups_fallback=score_groups_fallback,
-			score_groups_small=score_groups_small,
-			score_groups_no_valid_rows=score_groups_no_valid_rows,
+			score_group_counts=counts,
 			score_rows=int(len(score_df)),
 			score_rows_after_merge=score_rows_after_merge,
 			anomaly_rows=anomaly_rows_before_filter,
@@ -394,43 +354,12 @@ def score_pipeline() -> None:
 			threshold_global=threshold_global,
 			thresholds_by_size=thresholds_by_size,
 		)
-		score_groups = int(len(score_groups_df))
-		score_groups_fallback = int(score_groups_df["is_fallback"].sum()) if score_groups > 0 else 0
-		score_groups_small, score_groups_no_valid_rows = _count_small_groups(score_groups_df)
-		_log_step(
-			3,
-			"pontuar score por grupos",
-			step_start,
-			(
-				f"score_groups={score_groups}; "
-				f"score_groups_fallback={score_groups_fallback}; "
-				f"score_groups_small={score_groups_small}; "
-				f"score_groups_no_valid_rows={score_groups_no_valid_rows}; "
-				f"atipico_groups={int((score_groups_df['atipico'] == 1).sum())}"
-			),
-		)
+		counts = _score_group_counts(score_groups_df)
+		_log_step(3, "pontuar score por grupos", step_start, _format_group_counts(counts))
 		pbar.update(1)
 
 		step_start = datetime.now()
-		merge_cols = ["no_conta_5d", "area_depto", "atipico", "atipico_degree", "is_new_account", "is_fallback", "score_raw"]
-		result_df = score_df.merge(
-			score_groups_df[merge_cols],
-			on=["no_conta_5d", "area_depto"],
-			how="left",
-			validate="many_to_one",
-		)
-		score_rows_after_merge = int(len(result_df))
-		if score_rows_after_merge != int(len(score_df)):
-			raise ValueError(
-				"Integridade violada no merge de score por grupo: "
-				f"score_rows={len(score_df)}; score_rows_after_merge={score_rows_after_merge}"
-			)
-
-		result_df["atipico"] = pd.to_numeric(result_df["atipico"], errors="coerce").fillna(0).astype(np.int8)
-		result_df["atipico_degree"] = pd.to_numeric(result_df["atipico_degree"], errors="coerce").fillna(0.0)
-		result_df["is_new_account"] = result_df["is_new_account"].fillna(True).astype(bool)
-		result_df["is_fallback"] = result_df["is_fallback"].fillna(True).astype(bool)
-
+		result_df, _ = _merge_group_scores(score_df, score_groups_df)
 		dict_pair_df, dict_1d_df = _load_iqr_dictionary(DICT_IQR_PATH)
 		result_df = _enrich_with_reference_stats(
 			result_df,
@@ -466,10 +395,7 @@ def score_pipeline() -> None:
 				"size_bucket_cuts": (thresholds_by_size or {}).get("cuts", {}),
 				"score_rows": int(len(score_df)),
 				"anomaly_rows": anomaly_rows_before_filter,
-				"score_groups": score_groups,
-				"score_groups_fallback": score_groups_fallback,
-				"score_groups_small": score_groups_small,
-				"score_groups_no_valid_rows": score_groups_no_valid_rows,
+				**counts,
 				"artifact_created_at": meta.get("created_at"),
 			},
 		)
@@ -482,6 +408,91 @@ def score_pipeline() -> None:
 	print(f"Parquet salvo: {OUTPUT_PARQUET_PATH}")
 	print(f"Total de registros atipicos: {len(result_df):,}")
 	print(f"Modo: score-only (artefato: {MODEL_PATH}; treinado em {meta.get('created_at')})")
+
+
+def _report_problem(message: str, *, process_step: str, is_error: bool) -> None:
+	"""Erro de validacao (stderr) ou aviso (stdout) impresso e registrado como evento JSON no log de execucao."""
+	print(message, file=sys.stderr if is_error else sys.stdout)
+	now = datetime.now()
+	log_execution_event(
+		get_general_logger(__file__),
+		executed_file=__file__,
+		process_step=process_step,
+		start_time=now,
+		end_time=now,
+		result=message,
+	)
+
+
+def _warn_if_size_buckets_disabled(thresholds_by_size: dict[str, Any]) -> None:
+	"""Aviso quando as faixas de tamanho foram desativadas por cortes degenerados (nao por configuracao)."""
+	if str(thresholds_by_size.get("reason")) != "degenerate_cuts":
+		return
+	cuts = thresholds_by_size.get("cuts", {})
+	_report_problem(
+		(
+			"AVISO KDEAdaptive: faixas de tamanho desativadas (cortes degenerados de n_obs: "
+			f"small_max={cuts.get('small_max')}, medium_max={cuts.get('medium_max')}; "
+			f"contagens={thresholds_by_size.get('counts')}). Usando threshold unico dos grupos com modelo proprio."
+		),
+		process_step="aviso - faixas de tamanho",
+		is_error=False,
+	)
+
+
+def _merge_group_scores(score_df: pd.DataFrame, score_groups_df: pd.DataFrame) -> tuple[pd.DataFrame, int]:
+	"""Propaga o score de cada grupo (no_conta_5d, area_depto) para as suas linhas, validando a cardinalidade."""
+	merge_cols = ["no_conta_5d", "area_depto", "atipico", "atipico_degree", "is_new_account", "is_small_group", "is_fallback", "score_raw"]
+	result_df = score_df.merge(
+		score_groups_df[merge_cols],
+		on=["no_conta_5d", "area_depto"],
+		how="left",
+		validate="many_to_one",
+	)
+	score_rows_after_merge = int(len(result_df))
+	if score_rows_after_merge != int(len(score_df)):
+		raise ValueError(
+			"Integridade violada no merge de score por grupo: "
+			f"score_rows={len(score_df)}; score_rows_after_merge={score_rows_after_merge}"
+		)
+	result_df["atipico"] = pd.to_numeric(result_df["atipico"], errors="coerce").fillna(0).astype(np.int8)
+	result_df["atipico_degree"] = pd.to_numeric(result_df["atipico_degree"], errors="coerce").fillna(0.0)
+	result_df["is_new_account"] = result_df["is_new_account"].astype("boolean").fillna(True).astype(bool)
+	result_df["is_small_group"] = result_df["is_small_group"].astype("boolean").fillna(False).astype(bool)
+	result_df["is_fallback"] = result_df["is_fallback"].astype("boolean").fillna(True).astype(bool)
+	return result_df, score_rows_after_merge
+
+
+def _score_group_counts(score_groups_df: pd.DataFrame) -> dict[str, int]:
+	"""Contagens de grupos do painel pontuado (log, drift e meta)."""
+	score_groups = int(len(score_groups_df))
+	if score_groups == 0:
+		return {
+			"score_groups": 0,
+			"score_groups_with_model": 0,
+			"score_groups_fallback": 0,
+			"score_groups_new_account": 0,
+			"score_groups_small_history": 0,
+			"score_groups_small": 0,
+			"score_groups_no_valid_rows": 0,
+			"atipico_groups": 0,
+		}
+	score_groups_fallback = int(score_groups_df["is_fallback"].astype(bool).sum())
+	score_groups_small, score_groups_no_valid_rows = _count_small_groups(score_groups_df)
+	return {
+		"score_groups": score_groups,
+		"score_groups_with_model": int(score_groups - score_groups_fallback),
+		"score_groups_fallback": score_groups_fallback,
+		"score_groups_new_account": int(score_groups_df["is_new_account"].astype(bool).sum()),
+		"score_groups_small_history": int(score_groups_df["is_small_group"].astype(bool).sum()),
+		"score_groups_small": score_groups_small,
+		"score_groups_no_valid_rows": score_groups_no_valid_rows,
+		"atipico_groups": int((pd.to_numeric(score_groups_df["atipico"], errors="coerce") == 1).sum()),
+	}
+
+
+def _format_group_counts(counts: dict[str, int]) -> str:
+	return "; ".join(f"{key}={int(value)}" for key, value in counts.items())
 
 
 def _load_score_artifacts() -> tuple[dict[str, Any], dict[str, Any]]:
@@ -498,9 +509,10 @@ def _load_score_artifacts() -> tuple[dict[str, Any], dict[str, Any]]:
 	except (TypeError, ValueError):
 		schema_version = 0
 	missing_meta = [key for key in ["global_avg", "global_median", "threshold"] if key not in meta]
-	if schema_version < 1 or missing_meta:
+	if schema_version < SCORE_ONLY_SCHEMA_VERSION or missing_meta:
 		raise RuntimeError(
-			f"Artefato {MODEL_META_PATH} sem suporte a score-only (score_only_schema_version ausente). "
+			f"Artefato {MODEL_META_PATH} sem suporte a score-only nesta versao "
+			f"(score_only_schema_version={schema_version}; exigido >= {SCORE_ONLY_SCHEMA_VERSION}; ausentes={missing_meta}). "
 			"Reexecute o treino: python src/models/_kdeadaptive.py"
 		)
 
@@ -542,12 +554,17 @@ def _read_panel(path: Path) -> pd.DataFrame:
 
 
 def _validate_required_columns(df: pd.DataFrame, label: str) -> None:
-	required = ["id", "emp", "no_doc", "tipo_doc", "no_conta_5d", "area_depto", "data_lancto"] + KDE_FEATURE_COLUMNS
-	missing = [col for col in required if col not in df.columns and not (col == "mont_mi_z" and "mont_mi_wz" in df.columns)]
+	"""Contrato de features: mont_mi (bruto) e mont_mi_z (bruto na regua do treino) nos tres paineis, sem fallback."""
+	required = ["id", "emp", "no_doc", "tipo_doc", "no_conta_5d", "area_depto", "data_lancto", "mont_mi"] + KDE_FEATURE_COLUMNS
+	missing = [col for col in required if col not in df.columns]
 	if missing:
-		raise KeyError(f"Colunas obrigatorias ausentes em {label}: {missing}")
-	if "mont_mi" not in df.columns and "mont_mi_w" not in df.columns:
-		raise KeyError(f"Coluna obrigatoria ausente em {label}: esperado 'mont_mi' ou 'mont_mi_w'")
+		message = (
+			f"Colunas obrigatorias ausentes em {label}: {missing}. "
+			"O KDEAdaptive usa mont_mi_z (valor bruto padronizado pela regua do treino) e mont_mi bruto; "
+			"regenere os paineis com src/features.py."
+		)
+		_report_problem(message, process_step=f"validar colunas obrigatorias ({label})", is_error=True)
+		raise KeyError(message)
 
 
 def _prepare_reference_keys(df: pd.DataFrame) -> pd.DataFrame:
@@ -555,27 +572,23 @@ def _prepare_reference_keys(df: pd.DataFrame) -> pd.DataFrame:
 	work["no_conta_5d"] = work["no_conta_5d"].astype(str)
 	work["no_conta_1d"] = work["no_conta_5d"].str[0]
 	work["area_depto"] = work["area_depto"].fillna("AUTO").astype(str).str.strip().replace("", "AUTO")
-	base_col = "mont_mi" if "mont_mi" in work.columns else "mont_mi_w"
-	if base_col not in work.columns:
-		raise KeyError("Coluna obrigatoria ausente para calculo monetario: mont_mi ou mont_mi_w")
-	work["mont_mi"] = pd.to_numeric(work[base_col], errors="coerce")
-	if "mont_mi_z" not in work.columns and "mont_mi_wz" in work.columns:
-		work["mont_mi_z"] = pd.to_numeric(work["mont_mi_wz"], errors="coerce")
+	if "mont_mi" not in work.columns:
+		raise KeyError("Coluna obrigatoria ausente para calculo monetario: mont_mi")
+	work["mont_mi"] = pd.to_numeric(work["mont_mi"], errors="coerce")
 	if "mont_mi_z" in work.columns:
 		work["mont_mi_z"] = pd.to_numeric(work["mont_mi_z"], errors="coerce")
 	work["data_lancto"] = pd.to_datetime(work["data_lancto"], errors="coerce")
-	work["sign"] = np.where(work["mont_mi"].ge(0) & work["mont_mi"].notna(), "positive", "negative")
+	# mont_mi NaN -> sign ausente (nao "negative"): sem enriquecimento por sinal e estrato de sinal "unknown".
+	sign = np.where(work["mont_mi"].ge(0), "positive", "negative").astype(object)
+	sign[work["mont_mi"].isna().to_numpy()] = None
+	work["sign"] = sign
 	return work
 
 
 def _resolve_feature_series(df: pd.DataFrame, feature_name: str) -> pd.Series:
-	if feature_name == "mont_mi_z":
-		source_col = "mont_mi_z" if "mont_mi_z" in df.columns else "mont_mi_wz"
-	else:
-		source_col = feature_name
-	if source_col not in df.columns:
-		raise KeyError(f"Coluna obrigatoria ausente para KDEAdaptive: {source_col}")
-	return df[source_col]
+	if feature_name not in df.columns:
+		raise KeyError(f"Coluna obrigatoria ausente para KDEAdaptive: {feature_name}")
+	return df[feature_name]
 
 
 def _extract_kde_features(df: pd.DataFrame, feature_names: list[str]) -> tuple[np.ndarray, np.ndarray]:
@@ -608,21 +621,6 @@ def _stratum_codes(data_lancto_series: pd.Series, sign_series: pd.Series) -> tup
 	return months_code, sign_code
 
 
-def _sample_group_indices(
-	indices: np.ndarray,
-	data_lancto_series: pd.Series,
-	sign_series: pd.Series,
-	cap: int,
-	random_state: int,
-) -> np.ndarray:
-	"""Amostragem estratificada por (mes, sinal) com cap; envoltorio de _sample_group_indices_coded."""
-	idx = np.asarray(indices, dtype=np.int64)
-	if cap <= 0 or idx.size <= int(cap):
-		return idx.copy()
-	months_code, sign_code = _stratum_codes(data_lancto_series, sign_series)
-	return _sample_group_indices_coded(idx, months_code, sign_code, cap=cap, random_state=random_state)
-
-
 def _sample_group_indices_coded(
 	indices: np.ndarray,
 	months_code: np.ndarray,
@@ -631,7 +629,11 @@ def _sample_group_indices_coded(
 	cap: int,
 	random_state: int,
 ) -> np.ndarray:
-	"""Amostragem estratificada por (mes, sinal) usando codigos pre-computados (mesmo rng por grupo)."""
+	"""Amostragem estratificada por (mes, sinal) usando codigos pre-computados (mesmo rng por grupo).
+
+	Deterministica: o mesmo painel com os mesmos parametros produz sempre a mesma amostra (usado pelo
+	calculo leave-one-out dos thresholds para localizar os pontos que viraram kernels).
+	"""
 	idx = np.asarray(indices, dtype=np.int64)
 	if cap <= 0 or idx.size <= int(cap):
 		return idx.copy()
@@ -690,18 +692,28 @@ def _sample_group_indices_coded(
 
 
 def _fit_kde_account(X_train: np.ndarray, alpha: float, h_clip_min: float, h_clip_max: float) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, float]:
+	"""KDE adaptativo (Abramson) sobre X padronizado.
+
+	Banda piloto por Scott usando SO as dimensoes nao constantes: d_eff = numero de features com desvio > 0
+	no grupo, h_global = media dos desvios (padronizados) dessas dimensoes * n^(-1/(d_eff+4)). Dimensoes
+	constantes nao contribuem para distancia e nao devem encolher a banda nem entrar no expoente.
+	"""
 	if X_train.ndim != 2 or X_train.shape[0] == 0:
 		raise ValueError("X_train invalido para _fit_kde_account")
 
 	scaler_mean = X_train.mean(axis=0).astype(np.float64, copy=False)
-	scaler_scale = X_train.std(axis=0, ddof=0).astype(np.float64, copy=False)
-	scaler_scale = np.where(scaler_scale < float(KDEADAPTIVE_SCALE_EPSILON), 1.0, scaler_scale)
+	raw_std = X_train.std(axis=0, ddof=0).astype(np.float64, copy=False)
+	non_constant = raw_std >= float(KDEADAPTIVE_SCALE_EPSILON)
+	scaler_scale = np.where(non_constant, raw_std, 1.0)
 	X_scaled = ((X_train - scaler_mean) / scaler_scale).astype(np.float64, copy=False)
 
-	n_train, n_features = X_scaled.shape
-	std_per_feature = np.std(X_scaled, axis=0, ddof=0).astype(np.float64, copy=False)
-	std_mean = float(np.mean(std_per_feature)) if std_per_feature.size > 0 else 1.0
-	h_global = float(std_mean * (float(n_train) ** (-1.0 / float(n_features + 4))))
+	n_train = X_scaled.shape[0]
+	d_eff = int(np.count_nonzero(non_constant))
+	if d_eff > 0:
+		std_mean = float(np.mean(np.std(X_scaled[:, non_constant], axis=0, ddof=0)))
+		h_global = float(std_mean * (float(n_train) ** (-1.0 / float(d_eff + 4))))
+	else:
+		h_global = float(KDEADAPTIVE_H_GLOBAL_MIN)
 	if not np.isfinite(h_global):
 		h_global = float(KDEADAPTIVE_H_GLOBAL_MIN)
 	h_global = max(float(h_global), float(KDEADAPTIVE_H_GLOBAL_MIN))
@@ -746,10 +758,7 @@ def _score_adaptive_kde(
 	inv_h_sq = (1.0 / (h_local_arr * h_local_arr)).reshape(1, -1)
 
 	# Limit memory pressure: avoid large temporary matrices that can freeze the system.
-	bytes_per_float64 = 8
-	target_working_bytes = 256 * 1024 * 1024
-	chunk_cap_by_memory = max(1, target_working_bytes // max(n_train * bytes_per_float64 * 6, 1))
-	chunk_step = max(1, min(int(chunk_size), int(chunk_cap_by_memory)))
+	chunk_step = _chunk_rows(n_train, chunk_size)
 
 	x_train_sq_norm = np.sum(X_train_scaled * X_train_scaled, axis=1, dtype=np.float64).reshape(1, -1)
 
@@ -770,51 +779,113 @@ def _score_adaptive_kde(
 	return out
 
 
-def _score_group(X_score_raw: np.ndarray, kde_entry: dict[str, Any]) -> float:
+def _chunk_rows(n_train: int, chunk_size: int) -> int:
+	"""Linhas por bloco de modo que as matrizes temporarias (bloco x n_train) fiquem em ~256 MB."""
+	bytes_per_float64 = 8
+	target_working_bytes = 256 * 1024 * 1024
+	chunk_cap_by_memory = max(1, target_working_bytes // max(int(n_train) * bytes_per_float64 * 6, 1))
+	return max(1, min(int(chunk_size), int(chunk_cap_by_memory)))
+
+
+def _loo_log_density(
+	X_train_scaled: np.ndarray,
+	h_global: float,
+	kernel_positions: np.ndarray,
+	chunk_size: int = KDEADAPTIVE_SCORE_CHUNK_SIZE,
+) -> np.ndarray:
+	"""log densidade leave-one-out de kernels da propria amostra (sem auto-inclusao).
+
+	Para cada kernel i em kernel_positions, reproduz o KDE adaptativo que teria sido ajustado SEM i:
+	- o proprio kernel sai da soma e a normalizacao passa de n para n-1;
+	- as densidades piloto dos demais kernels j tambem excluem i (S_j - K_piloto(x_j, x_i)), e com elas a
+	  media geometrica e as bandas locais h_j (mesmos alpha e clips do ajuste).
+	A banda piloto h_global e o scaler do grupo sao mantidos (efeito de segunda ordem). Sem a correcao das
+	bandas, a propria linha ainda encolhe a banda dos vizinhos e a densidade fica otimista.
+	Amostra com um unico kernel: -inf (sem densidade leave-one-out).
+	"""
+	X = np.asarray(X_train_scaled, dtype=np.float64)
+	positions = np.asarray(kernel_positions, dtype=np.int64).reshape(-1)
+	n_train, n_features = int(X.shape[0]), int(X.shape[1])
+	out = np.full((positions.size,), -np.inf, dtype=np.float64)
+	if positions.size == 0 or n_train <= 1:
+		return out
+	if np.any((positions < 0) | (positions >= n_train)):
+		raise ValueError("kernel_positions fora da amostra de kernels")
+
+	hg = float(h_global)
+	alpha = float(KDEADAPTIVE_ALPHA)
+	h_floor = max(hg * float(KDEADAPTIVE_H_CLIP_MIN), float(KDEADAPTIVE_H_GLOBAL_MIN))
+	h_ceil = hg * float(KDEADAPTIVE_H_CLIP_MAX)
+	log_norm_const = -0.5 * float(n_features) * np.log(2.0 * np.pi)
+	log_pilot_const = log_norm_const - float(n_features) * np.log(hg) - np.log(float(n_train - 1))
+	sq_norm = np.sum(X * X, axis=1)
+	step = _chunk_rows(n_train, chunk_size)
+
+	def _sq_dist(rows: np.ndarray) -> np.ndarray:
+		return np.maximum(sq_norm[rows].reshape(-1, 1) + sq_norm.reshape(1, -1) - 2.0 * (X[rows, :] @ X.T), 0.0)
+
+	# Soma piloto de cada kernel j sobre toda a amostra (inclui o proprio j, como score_samples no ajuste).
+	pilot_sum = np.empty((n_train,), dtype=np.float64)
+	all_rows = np.arange(n_train, dtype=np.int64)
+	for start in range(0, n_train, step):
+		rows = all_rows[start:start + step]
+		pilot_sum[rows] = np.sum(np.exp(-0.5 * _sq_dist(rows) / (hg * hg)), axis=1)
+
+	for start in range(0, positions.size, step):
+		pos = positions[start:start + step]
+		sq_dist = _sq_dist(pos)
+		self_mask = np.zeros(sq_dist.shape, dtype=bool)
+		self_mask[np.arange(pos.size), pos] = True
+		# Densidade piloto de cada j sem o kernel i (S_j >= 1 + K(x_j, x_i), logo o termo e >= 1 para j != i).
+		pilot_wo_i = np.maximum(pilot_sum.reshape(1, -1) - np.exp(-0.5 * sq_dist / (hg * hg)), 1e-300)
+		log_pilot = np.log(pilot_wo_i) + log_pilot_const
+		log_pilot[self_mask] = 0.0
+		log_g = np.sum(log_pilot, axis=1, keepdims=True) / float(n_train - 1)
+		h_loo = np.clip(hg * np.exp(-alpha * (log_pilot - log_g)), h_floor, h_ceil)
+		log_kernel = -0.5 * sq_dist / (h_loo * h_loo) + log_norm_const - float(n_features) * np.log(h_loo)
+		log_kernel[self_mask] = -np.inf
+		max_kernel = np.max(log_kernel, axis=1, keepdims=True)
+		sum_exp = np.sum(np.exp(log_kernel - max_kernel), axis=1)
+		out[start:start + pos.size] = np.log(sum_exp) + max_kernel.ravel() - np.log(float(n_train - 1))
+	return out
+
+
+def _neg_log_density(X_raw: np.ndarray, kde_entry: dict[str, Any], self_index: np.ndarray | None = None) -> np.ndarray:
+	"""-log densidade de cada linha; linhas com self_index >= 0 (kernels da propria amostra) em leave-one-out."""
 	mean = np.asarray(kde_entry["scaler_mean"], dtype=np.float64)
 	scale = np.asarray(kde_entry["scaler_scale"], dtype=np.float64)
 	X_train_scaled = np.asarray(kde_entry["X_train_scaled"], dtype=np.float64)
 	h_local = np.asarray(kde_entry["h_local"], dtype=np.float64)
-	X_score_scaled = (X_score_raw - mean) / scale
-	log_density = _score_adaptive_kde(X_score_scaled, X_train_scaled, h_local)
-	neg_log_density = -log_density
+	X_scaled = (np.asarray(X_raw, dtype=np.float64) - mean) / scale
+	if self_index is None:
+		return -_score_adaptive_kde(X_scaled, X_train_scaled, h_local)
+	self_index = np.asarray(self_index, dtype=np.int64).reshape(-1)
+	if self_index.shape[0] != X_scaled.shape[0]:
+		raise ValueError("self_index deve ter uma posicao por linha pontuada")
+	out = np.empty((X_scaled.shape[0],), dtype=np.float64)
+	is_kernel = self_index >= 0
+	if np.any(~is_kernel):
+		out[~is_kernel] = -_score_adaptive_kde(X_scaled[~is_kernel, :], X_train_scaled, h_local)
+	if np.any(is_kernel):
+		out[is_kernel] = -_loo_log_density(X_train_scaled, float(kde_entry["h_global"]), self_index[is_kernel])
+	return out
+
+
+def _score_group(X_score_raw: np.ndarray, kde_entry: dict[str, Any], self_index: np.ndarray | None = None) -> float:
+	neg_log_density = _neg_log_density(X_score_raw, kde_entry, self_index)
 	finite = np.isfinite(neg_log_density)
 	if not np.any(finite):
 		return 0.0
 	return float(np.mean(neg_log_density[finite]))
 
 
-def _train_global_kde(
-	train_full: pd.DataFrame,
-	feature_names: list[str],
-	global_cap: int,
-	alpha: float,
-	h_clip_min: float,
-	h_clip_max: float,
-	random_state: int,
-	*,
-	features: tuple[np.ndarray, np.ndarray] | None = None,
-	stratum_codes: tuple[np.ndarray, np.ndarray] | None = None,
-) -> dict[str, Any]:
-	X_raw, valid_mask = features if features is not None else _extract_kde_features(train_full, feature_names)
-	valid_idx = np.flatnonzero(valid_mask).astype(np.int64, copy=False)
-	if valid_idx.size == 0:
-		raise ValueError("Nao foi possivel treinar KDE global: nenhuma linha valida.")
-
-	months_code, sign_code = stratum_codes if stratum_codes is not None else _stratum_codes(train_full["data_lancto"], train_full["sign"])
-	sampled_idx = _sample_group_indices_coded(
-		valid_idx,
-		months_code,
-		sign_code,
-		cap=int(global_cap),
-		random_state=int(random_state),
-	)
-	X_sample = X_raw[sampled_idx, :]
+def _kde_entry(X_sample: np.ndarray, n_obs: int) -> dict[str, Any]:
+	"""Ajusta o KDE adaptativo de uma amostra; n_train = kernels (amostra, com cap), n_obs = linhas validas reais."""
 	X_scaled, h_local, scaler_mean, scaler_scale, h_global = _fit_kde_account(
 		X_sample,
-		alpha=float(alpha),
-		h_clip_min=float(h_clip_min),
-		h_clip_max=float(h_clip_max),
+		alpha=float(KDEADAPTIVE_ALPHA),
+		h_clip_min=float(KDEADAPTIVE_H_CLIP_MIN),
+		h_clip_max=float(KDEADAPTIVE_H_CLIP_MAX),
 	)
 	return {
 		"X_train_scaled": X_scaled,
@@ -822,6 +893,7 @@ def _train_global_kde(
 		"scaler_mean": scaler_mean,
 		"scaler_scale": scaler_scale,
 		"n_train": int(X_sample.shape[0]),
+		"n_obs": int(n_obs),
 		"h_global": float(h_global),
 	}
 
@@ -853,74 +925,121 @@ def _group_positions(work: pd.DataFrame) -> tuple[list[tuple[str, str]], list[np
 	return keys, positions
 
 
-def _train_kde_models(train_full: pd.DataFrame) -> tuple[dict[str, dict[str, Any]], dict[str, Any], dict[str, Any]]:
-	kde_models: dict[str, dict[str, Any]] = {}
-	n_train_values: list[int] = []
-	train_groups_fallback = 0
-	work = train_full.reset_index(drop=True)
+def _sampling_plan(work: pd.DataFrame) -> dict[str, Any]:
+	"""Amostras de kernels do ajuste (por grupo e global), deterministicas para o painel e os parametros vigentes.
+
+	Usado pelo treino (_train_kde_models) e pelo calculo leave-one-out dos thresholds
+	(_compute_decision_thresholds), que precisa saber quais linhas do painel viraram kernels.
+	"""
 	X_all_raw, valid_all = _extract_kde_features(work, KDE_FEATURE_COLUMNS)
 	months_code, sign_code = _stratum_codes(work["data_lancto"], work["sign"])
 	group_keys, group_positions = _group_positions(work)
-
+	group_samples: dict[str, np.ndarray] = {}
+	group_n_obs: dict[str, int] = {}
 	for (no_conta_5d, area_depto), grp_idx in zip(group_keys, group_positions):
+		key = f"{no_conta_5d}|{area_depto}"
 		grp_valid_idx = grp_idx[valid_all[grp_idx]]
+		group_n_obs[key] = int(grp_valid_idx.size)
 		if grp_valid_idx.size < int(KDEADAPTIVE_MIN_LANCAMENTOS):
-			train_groups_fallback += 1
 			continue
-
-		sampled_idx = _sample_group_indices_coded(
+		group_samples[key] = _sample_group_indices_coded(
 			grp_valid_idx,
 			months_code,
 			sign_code,
 			cap=int(KDEADAPTIVE_TRAIN_CAP_PER_ACCOUNT),
 			random_state=int(KDEADAPTIVE_RANDOM_STATE),
 		)
-		X_sample = X_all_raw[sampled_idx, :]
-
-		X_scaled, h_local, scaler_mean, scaler_scale, h_global = _fit_kde_account(
-			X_sample,
-			alpha=float(KDEADAPTIVE_ALPHA),
-			h_clip_min=float(KDEADAPTIVE_H_CLIP_MIN),
-			h_clip_max=float(KDEADAPTIVE_H_CLIP_MAX),
-		)
-		key = f"{no_conta_5d}|{area_depto}"
-		kde_models[key] = {
-			"X_train_scaled": X_scaled,
-			"h_local": h_local,
-			"scaler_mean": scaler_mean,
-			"scaler_scale": scaler_scale,
-			"n_train": int(X_sample.shape[0]),
-			"h_global": float(h_global),
-		}
-		n_train_values.append(int(X_sample.shape[0]))
-
-	global_kde = _train_global_kde(
-		work,
-		feature_names=KDE_FEATURE_COLUMNS,
-		global_cap=int(KDEADAPTIVE_GLOBAL_TRAIN_CAP),
-		alpha=float(KDEADAPTIVE_ALPHA),
-		h_clip_min=float(KDEADAPTIVE_H_CLIP_MIN),
-		h_clip_max=float(KDEADAPTIVE_H_CLIP_MAX),
+	valid_idx = np.flatnonzero(valid_all).astype(np.int64, copy=False)
+	global_sample = _sample_group_indices_coded(
+		valid_idx,
+		months_code,
+		sign_code,
+		cap=int(KDEADAPTIVE_GLOBAL_TRAIN_CAP),
 		random_state=int(KDEADAPTIVE_RANDOM_STATE),
-		features=(X_all_raw, valid_all),
-		stratum_codes=(months_code, sign_code),
 	)
+	return {
+		"X_all_raw": X_all_raw,
+		"valid_all": valid_all,
+		"group_samples": group_samples,
+		"group_n_obs": group_n_obs,
+		"global_sample": global_sample,
+		"n_valid": int(valid_idx.size),
+	}
 
+
+def _train_kde_models(train_full: pd.DataFrame) -> tuple[dict[str, dict[str, Any]], dict[str, Any], dict[str, Any]]:
+	"""KDE por grupo (grupos com >= KDEADAPTIVE_MIN_LANCAMENTOS linhas validas) e KDE global (fallback).
+
+	global_kde["train_groups_n_obs"] guarda as linhas validas de TODOS os grupos do treino (com e sem modelo
+	proprio); o score usa esse mapa para is_new_account (conta ausente do treino) e is_small_group
+	(grupo com historico abaixo do minimo).
+	"""
+	work = train_full.reset_index(drop=True)
+	plan = _sampling_plan(work)
+	X_all_raw = plan["X_all_raw"]
+	kde_models: dict[str, dict[str, Any]] = {}
+	for key, sampled_idx in plan["group_samples"].items():
+		kde_models[key] = _kde_entry(X_all_raw[sampled_idx, :], n_obs=plan["group_n_obs"][key])
+
+	if plan["n_valid"] == 0:
+		raise ValueError("Nao foi possivel treinar KDE global: nenhuma linha valida.")
+	global_kde = _kde_entry(X_all_raw[plan["global_sample"], :], n_obs=plan["n_valid"])
+	global_kde["train_groups_n_obs"] = {key: int(n) for key, n in plan["group_n_obs"].items()}
+
+	n_train_values = np.asarray([entry["n_train"] for entry in kde_models.values()], dtype=np.float64)
 	stats = {
 		"kde_models_trained": int(len(kde_models)),
-		"train_groups_fallback": int(train_groups_fallback),
-		"n_train_distribution": _compute_n_train_distribution(np.asarray(n_train_values, dtype=np.float64)),
+		"train_groups_fallback": int(len(plan["group_n_obs"]) - len(kde_models)),
+		"n_train_distribution": _compute_n_train_distribution(n_train_values),
 	}
 	return kde_models, global_kde, stats
 
 
-def _score_model_group_batch(batch: list[tuple[np.ndarray, dict[str, Any]]]) -> list[float]:
+def _loo_self_indices(
+	work: pd.DataFrame,
+	*,
+	kde_models: dict[str, dict[str, Any]],
+	global_kde: dict[str, Any],
+) -> tuple[np.ndarray, np.ndarray]:
+	"""Posicao de cada linha do painel de ajuste na amostra de kernels do seu grupo e na do KDE global (-1 = fora).
+
+	Reconstroi a amostragem deterministica do ajuste e confere que ela reproduz os kernels persistidos
+	(n_train e coordenadas); divergencia indica painel diferente do usado no ajuste -> ValueError.
+	"""
+	plan = _sampling_plan(work)
+	X_all_raw = plan["X_all_raw"]
+	n_rows = int(len(work))
+	own_self = np.full((n_rows,), -1, dtype=np.int64)
+	global_self = np.full((n_rows,), -1, dtype=np.int64)
+
+	def _check(entry: dict[str, Any], sampled: np.ndarray, label: str) -> None:
+		expected = np.asarray(entry["X_train_scaled"], dtype=np.float32)
+		rebuilt = ((X_all_raw[sampled, :] - np.asarray(entry["scaler_mean"])) / np.asarray(entry["scaler_scale"])).astype(np.float32)
+		if int(entry.get("n_train", -1)) != int(sampled.size) or expected.shape != rebuilt.shape or not np.array_equal(expected, rebuilt):
+			raise ValueError(
+				f"Leave-one-out do KDEAdaptive: a amostra de kernels de {label} nao corresponde ao painel informado "
+				"(os thresholds devem ser calculados sobre o mesmo painel e parametros do ajuste)."
+			)
+
+	for key, entry in kde_models.items():
+		sampled = plan["group_samples"].get(key)
+		if sampled is None:
+			raise ValueError(f"Leave-one-out do KDEAdaptive: grupo {key} com modelo proprio ausente do painel de ajuste.")
+		_check(entry, sampled, f"grupo {key}")
+		own_self[sampled] = np.arange(sampled.size, dtype=np.int64)
+	if plan["n_valid"] > 0:
+		_check(global_kde, plan["global_sample"], "KDE global")
+		global_self[plan["global_sample"]] = np.arange(plan["global_sample"].size, dtype=np.int64)
+	return own_self, global_self
+
+
+def _score_model_group_batch(batch: list[tuple[np.ndarray, dict[str, Any], np.ndarray | None]]) -> list[float]:
 	"""Pontua um lote de grupos com modelo proprio; 1 thread BLAS por worker (matrizes pequenas)."""
 	with threadpool_limits(limits=1):
-		return [_score_group(X_score_raw, kde_entry) for X_score_raw, kde_entry in batch]
+		return [_score_group(X_score_raw, kde_entry, self_index) for X_score_raw, kde_entry, self_index in batch]
 
 
-def _score_model_groups(tasks: list[tuple[np.ndarray, dict[str, Any]]], n_jobs: int) -> list[float]:
+def _score_model_groups(tasks: list[tuple[np.ndarray, dict[str, Any], np.ndarray | None]], n_jobs: int) -> list[float]:
 	"""Pontua grupos com modelo proprio em lotes; paralelo (loky) quando ha mais de um lote e n_jobs > 1.
 
 	O resultado e identico ao sequencial: cada grupo e pontuado pela mesma funcao com 1 thread BLAS.
@@ -945,42 +1064,58 @@ def _score_panel_groups(
 	kde_models: dict[str, dict[str, Any]],
 	global_kde: dict[str, Any],
 	n_jobs: int = N_JOBS,
+	self_indices: tuple[np.ndarray, np.ndarray] | None = None,
 ) -> dict[str, np.ndarray]:
 	"""Pontua todos os grupos (no_conta_5d, area_depto) de um painel.
 
 	- grupos com modelo proprio: lotes de grupos, opcionalmente em paralelo;
 	- grupos sem modelo: UMA chamada de _score_adaptive_kde contra o KDE global, agregada por grupo (bincount);
 	- linhas sem todas as features finitas nao entram no score; grupo sem nenhuma linha valida nao e pontuado
-	  (score_raw=NaN, is_fallback=True).
+	  (score_raw=NaN, is_fallback=True);
+	- self_indices (so no painel de ajuste): posicoes das linhas nas amostras de kernels (ver _loo_self_indices),
+	  para densidade leave-one-out;
+	- is_new_account: conta (no_conta_5d) ausente do treino; is_small_group: grupo presente no treino com
+	  menos de KDEADAPTIVE_MIN_LANCAMENTOS linhas validas (sem modelo proprio).
 	"""
 	work = df.reset_index(drop=True)
 	X_all_raw, valid_all = _extract_kde_features(work, KDE_FEATURE_COLUMNS)
 	keys, positions = _group_positions(work)
 	n_groups = len(keys)
+	own_self, global_self = self_indices if self_indices is not None else (None, None)
+
+	train_groups_n_obs = dict(global_kde.get("train_groups_n_obs") or {}) if isinstance(global_kde, dict) else {}
+	train_accounts = {key.split("|", 1)[0] for key in train_groups_n_obs}
 
 	score_raw = np.full((n_groups,), np.nan, dtype=np.float64)
 	has_model = np.zeros((n_groups,), dtype=bool)
+	is_new_account = np.zeros((n_groups,), dtype=bool)
+	is_small_group = np.zeros((n_groups,), dtype=bool)
 	n_train = np.zeros((n_groups,), dtype=np.int64)
+	n_obs = np.zeros((n_groups,), dtype=np.int64)
 	n_rows_group = np.zeros((n_groups,), dtype=np.int64)
 	n_rows_valid = np.zeros((n_groups,), dtype=np.int64)
 	global_n_train = int(global_kde.get("n_train", 0)) if isinstance(global_kde, dict) else 0
 
 	model_group_ids: list[int] = []
-	model_tasks: list[tuple[np.ndarray, dict[str, Any]]] = []
+	model_tasks: list[tuple[np.ndarray, dict[str, Any], np.ndarray | None]] = []
 	fallback_rows: list[np.ndarray] = []
 	fallback_group_ids: list[np.ndarray] = []
 	for g, ((no_conta_5d, area_depto), pos) in enumerate(zip(keys, positions)):
 		n_rows_group[g] = int(pos.size)
 		valid_pos = pos[valid_all[pos]]
 		n_rows_valid[g] = int(valid_pos.size)
-		kde_entry = kde_models.get(f"{no_conta_5d}|{area_depto}")
+		key = f"{no_conta_5d}|{area_depto}"
+		kde_entry = kde_models.get(key)
 		has_model[g] = kde_entry is not None
+		is_new_account[g] = str(no_conta_5d) not in train_accounts
+		is_small_group[g] = key in train_groups_n_obs and int(train_groups_n_obs[key]) < int(KDEADAPTIVE_MIN_LANCAMENTOS)
 		n_train[g] = int(kde_entry.get("n_train", 0)) if kde_entry is not None else global_n_train
+		n_obs[g] = int(kde_entry.get("n_obs", kde_entry.get("n_train", 0))) if kde_entry is not None else int(train_groups_n_obs.get(key, 0))
 		if valid_pos.size == 0:
 			continue
 		if kde_entry is not None:
 			model_group_ids.append(g)
-			model_tasks.append((X_all_raw[valid_pos, :], kde_entry))
+			model_tasks.append((X_all_raw[valid_pos, :], kde_entry, None if own_self is None else own_self[valid_pos]))
 		else:
 			fallback_rows.append(valid_pos)
 			fallback_group_ids.append(np.full((valid_pos.size,), g, dtype=np.int64))
@@ -988,12 +1123,7 @@ def _score_panel_groups(
 	if fallback_rows:
 		rows = np.concatenate(fallback_rows)
 		gids = np.concatenate(fallback_group_ids)
-		mean = np.asarray(global_kde["scaler_mean"], dtype=np.float64)
-		scale = np.asarray(global_kde["scaler_scale"], dtype=np.float64)
-		X_train_scaled = np.asarray(global_kde["X_train_scaled"], dtype=np.float64)
-		h_local = np.asarray(global_kde["h_local"], dtype=np.float64)
-		X_scaled = (X_all_raw[rows, :] - mean) / scale
-		neg_log_density = -_score_adaptive_kde(X_scaled, X_train_scaled, h_local)
+		neg_log_density = _neg_log_density(X_all_raw[rows, :], global_kde, None if global_self is None else global_self[rows])
 		finite = np.isfinite(neg_log_density)
 		sums = np.bincount(gids[finite], weights=neg_log_density[finite], minlength=n_groups)
 		counts = np.bincount(gids[finite], minlength=n_groups)
@@ -1014,23 +1144,13 @@ def _score_panel_groups(
 		"area_depto": np.array([k[1] for k in keys], dtype=object),
 		"score_raw": score_raw,
 		"is_fallback": is_fallback,
-		"is_new_account": ~has_model,
+		"is_new_account": is_new_account,
+		"is_small_group": is_small_group,
 		"n_train": n_train,
+		"n_obs": n_obs,
 		"n_rows_group": n_rows_group,
 		"n_rows_valid": n_rows_valid,
 	}
-
-
-def _stream_group_scores(
-	df: pd.DataFrame,
-	*,
-	kde_models: dict[str, dict[str, Any]],
-	global_kde: dict[str, Any],
-	n_jobs: int = N_JOBS,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-	"""Retorna (score_raw, is_fallback, n_train) por grupo sem materializar DataFrame de saida."""
-	scored = _score_panel_groups(df, kde_models=kde_models, global_kde=global_kde, n_jobs=n_jobs)
-	return scored["score_raw"], scored["is_fallback"], scored["n_train"]
 
 
 def _build_score_groups(
@@ -1048,7 +1168,7 @@ def _build_score_groups(
 	if n_groups == 0:
 		return pd.DataFrame(columns=SCORE_GROUP_COLUMNS)
 
-	size_bucket = np.array([_size_bucket_for_n_train(int(n), thresholds_by_size) for n in scored["n_train"]], dtype=object)
+	size_bucket = np.array([_size_bucket_for_n_obs(int(n), thresholds_by_size) for n in scored["n_obs"]], dtype=object)
 	threshold_by_bucket = np.array(
 		[float(_threshold_for_size_bucket(str(bucket), threshold, thresholds_by_size)) for bucket in size_bucket],
 		dtype=np.float64,
@@ -1065,10 +1185,12 @@ def _build_score_groups(
 			"atipico_degree": atipico_degree,
 			"score_raw": scored["score_raw"],
 			"n_train": scored["n_train"],
+			"n_obs": scored["n_obs"],
 			"size_bucket": size_bucket,
 			"threshold_used": threshold_used,
 			"is_fallback": scored["is_fallback"],
 			"is_new_account": scored["is_new_account"],
+			"is_small_group": scored["is_small_group"],
 			"n_rows_group": scored["n_rows_group"],
 			"n_rows_valid": scored["n_rows_valid"],
 		},
@@ -1081,14 +1203,22 @@ def _compute_decision_thresholds(
 	*,
 	kde_models: dict[str, dict[str, Any]],
 	global_kde: dict[str, Any],
+	n_jobs: int = N_JOBS,
 ) -> tuple[float, float, dict[str, Any], int]:
 	"""Thresholds de decisao sobre os grupos do proprio painel de ajuste (modelo final ou auxiliar).
 
+	As densidades das linhas que sao kernels da amostra do seu grupo (ou do KDE global, para grupos em
+	fallback) sao leave-one-out: sem auto-inclusao, o score de treino fica na mesma escala de um painel
+	novo e a taxa fora da amostra fica proxima de contamination.
 	threshold: quantil 1-contamination dos grupos com modelo proprio (todos, se nao houver);
-	threshold_global: idem para os grupos em fallback; thresholds_by_size por faixa de n_train.
+	threshold_global: idem para os grupos em fallback; thresholds_by_size por faixa de n_obs.
 	Retorna (threshold, threshold_global, thresholds_by_size, n_grupos).
 	"""
-	stream_scores, stream_is_fallback, stream_n_train = _stream_group_scores(df, kde_models=kde_models, global_kde=global_kde)
+	work = df.reset_index(drop=True)
+	self_indices = _loo_self_indices(work, kde_models=kde_models, global_kde=global_kde)
+	scored = _score_panel_groups(work, kde_models=kde_models, global_kde=global_kde, n_jobs=n_jobs, self_indices=self_indices)
+	stream_scores = scored["score_raw"]
+	stream_is_fallback = scored["is_fallback"]
 	individual_scores = stream_scores[~stream_is_fallback]
 	individual_scores = individual_scores[np.isfinite(individual_scores)]
 	global_scores = stream_scores[stream_is_fallback]
@@ -1098,7 +1228,7 @@ def _compute_decision_thresholds(
 	threshold = _quantile_threshold(individual_scores if individual_scores.size > 0 else all_scores, KDEADAPTIVE_CONTAMINATION)
 	threshold_global = _quantile_threshold(global_scores if global_scores.size > 0 else all_scores, KDEADAPTIVE_CONTAMINATION)
 	thresholds_by_size = _compute_thresholds_by_size_from_arrays(
-		stream_scores, stream_is_fallback, stream_n_train, KDEADAPTIVE_CONTAMINATION
+		stream_scores, stream_is_fallback, scored["n_obs"], KDEADAPTIVE_CONTAMINATION
 	)
 	return threshold, threshold_global, thresholds_by_size, int(len(stream_scores))
 
@@ -1135,7 +1265,8 @@ def _holdout_diagnostics_block(
 		"granularity": (
 			"grupos (no_conta_5d, area_depto) do painel_test; thresholds na escala de score_raw "
 			"(threshold dos grupos com modelo proprio); anomaly_rate_test = fracao de grupos com atipico_degree > 1 "
-			"pelos thresholds do auxiliar (por faixa de n_train e global)"
+			"pelos thresholds do auxiliar (por faixa de n_obs e global); thresholds do auxiliar calculados com "
+			"densidade leave-one-out no painel_train"
 		),
 	}
 
@@ -1199,7 +1330,7 @@ def _count_small_groups(score_groups_df: pd.DataFrame) -> tuple[int, int]:
 	return small, no_valid
 
 
-def _size_bucket_for_n_train(n_train: int, thresholds_by_size: dict[str, Any] | None) -> str:
+def _size_bucket_for_n_obs(n_obs: int, thresholds_by_size: dict[str, Any] | None) -> str:
 	if not isinstance(thresholds_by_size, dict) or not bool(thresholds_by_size.get("enabled", False)):
 		return SIZE_BUCKET_MEDIUM
 
@@ -1209,9 +1340,9 @@ def _size_bucket_for_n_train(n_train: int, thresholds_by_size: dict[str, Any] | 
 
 	small_max = int(cuts.get("small_max", 0) or 0)
 	medium_max = int(cuts.get("medium_max", 0) or 0)
-	if n_train <= small_max:
+	if n_obs <= small_max:
 		return SIZE_BUCKET_SMALL
-	if n_train <= medium_max:
+	if n_obs <= medium_max:
 		return SIZE_BUCKET_MEDIUM
 	return SIZE_BUCKET_LARGE
 
@@ -1239,21 +1370,28 @@ def _threshold_for_size_bucket(size_bucket: str, threshold_default: float, thres
 def _compute_thresholds_by_size_from_arrays(
 	score_raw_arr: np.ndarray,
 	is_fallback_arr: np.ndarray,
-	n_train_arr: np.ndarray,
+	n_obs_arr: np.ndarray,
 	contamination: float,
 ) -> dict[str, Any]:
-	"""Versao sem DataFrame de _compute_thresholds_by_size para uso na etapa de threshold."""
-	indiv_mask = ~is_fallback_arr
-	scores_indiv = score_raw_arr[indiv_mask].astype(np.float64, copy=False)
-	n_train_indiv = n_train_arr[indiv_mask].astype(np.int64, copy=False)
+	"""Thresholds por faixa de tamanho dos grupos com modelo proprio.
+
+	As faixas usam n_obs (linhas validas reais do grupo no treino), nao n_train (kernels, limitado pelo cap
+	KDEADAPTIVE_TRAIN_CAP_PER_ACCOUNT): com o cap, quase todos os grupos teriam o mesmo n_train e os
+	cortes q1/q2 colapsariam. Se ainda assim os cortes degenerarem (small_max >= medium_max ou faixa
+	vazia), as faixas sao desativadas (reason = "degenerate_cuts"; o pipeline avisa) e vale o threshold unico.
+	"""
+	indiv_mask = ~np.asarray(is_fallback_arr, dtype=bool)
+	scores_indiv = np.asarray(score_raw_arr, dtype=np.float64)[indiv_mask]
+	n_obs_indiv = np.asarray(n_obs_arr, dtype=np.int64)[indiv_mask]
 	valid_mask = np.isfinite(scores_indiv)
 	scores_indiv = scores_indiv[valid_mask]
-	n_train_indiv = n_train_indiv[valid_mask]
+	n_obs_indiv = n_obs_indiv[valid_mask]
 
 	if scores_indiv.size == 0:
 		return {
 			"enabled": False,
 			"reason": "no_individual_groups",
+			"basis": "n_obs",
 			"cuts": {"small_max": 0, "medium_max": 0},
 			"thresholds": {},
 			"counts": {},
@@ -1261,12 +1399,12 @@ def _compute_thresholds_by_size_from_arrays(
 
 	q1 = min(max(float(KDEADAPTIVE_SIZE_BUCKET_Q1), 0.05), 0.90)
 	q2 = min(max(float(KDEADAPTIVE_SIZE_BUCKET_Q2), q1 + 0.01), 0.99)
-	small_max = int(np.quantile(n_train_indiv.astype(np.float64), q1))
-	medium_max = int(np.quantile(n_train_indiv.astype(np.float64), q2))
+	small_max = int(np.quantile(n_obs_indiv.astype(np.float64), q1))
+	medium_max = int(np.quantile(n_obs_indiv.astype(np.float64), q2))
 
 	size_bucket = np.full(scores_indiv.shape, SIZE_BUCKET_LARGE, dtype=object)
-	size_bucket[n_train_indiv <= small_max] = SIZE_BUCKET_SMALL
-	size_bucket[(n_train_indiv > small_max) & (n_train_indiv <= medium_max)] = SIZE_BUCKET_MEDIUM
+	size_bucket[n_obs_indiv <= small_max] = SIZE_BUCKET_SMALL
+	size_bucket[(n_obs_indiv > small_max) & (n_obs_indiv <= medium_max)] = SIZE_BUCKET_MEDIUM
 
 	thresholds: dict[str, float] = {}
 	counts: dict[str, int] = {}
@@ -1279,9 +1417,17 @@ def _compute_thresholds_by_size_from_arrays(
 		else:
 			thresholds[bucket] = float(base_threshold)
 
+	degenerate = small_max >= medium_max or any(count == 0 for count in counts.values())
+	if not bool(KDEADAPTIVE_SIZE_BUCKETS_ENABLED):
+		enabled, reason = False, "disabled_by_config"
+	elif degenerate:
+		enabled, reason = False, "degenerate_cuts"
+	else:
+		enabled, reason = True, "quantile_by_n_obs_bucket"
 	return {
-		"enabled": bool(KDEADAPTIVE_SIZE_BUCKETS_ENABLED),
-		"reason": "quantile_by_n_train_bucket",
+		"enabled": enabled,
+		"reason": reason,
+		"basis": "n_obs",
 		"quantiles": {"q1": float(q1), "q2": float(q2)},
 		"min_groups_per_bucket": int(SIZE_BUCKET_MIN_GROUPS),
 		"cuts": {"small_max": int(small_max), "medium_max": int(medium_max)},
@@ -1392,8 +1538,8 @@ def _enrich_with_reference_stats(
 
 
 def _build_global_reference_stats(train_full: pd.DataFrame) -> tuple[float, float]:
-	base_col = "mont_mi_w" if "mont_mi_w" in train_full.columns else "mont_mi"
-	series = pd.to_numeric(train_full[base_col], errors="coerce").dropna()
+	"""Media e mediana globais de mont_mi BRUTO do treino (mesma base do dict_iqr), fallback do enriquecimento."""
+	series = pd.to_numeric(train_full["mont_mi"], errors="coerce").dropna()
 	if series.empty:
 		return 0.0, 0.0
 	return float(series.mean()), float(series.median())
@@ -1415,7 +1561,7 @@ def _collect_training_metadata(train_full: pd.DataFrame) -> dict[str, Any]:
 		"training_period_end": None if pd.isna(train_end) else train_end.strftime("%Y-%m-%d"),
 		"global_avg": float(global_avg),
 		"global_median": float(global_median),
-		"reference_base_column": "mont_mi_w" if "mont_mi_w" in train_full.columns else "mont_mi",
+		"reference_base_column": "mont_mi",
 	}
 
 
@@ -1431,11 +1577,7 @@ def _persist_model(
 	kde_models_trained: int,
 	train_groups_fallback: int,
 	n_train_distribution: dict[str, float],
-	score_groups: int,
-	score_groups_with_model: int,
-	score_groups_fallback: int,
-	score_groups_small: int,
-	score_groups_no_valid_rows: int,
+	score_group_counts: dict[str, int],
 	score_rows: int,
 	score_rows_after_merge: int,
 	anomaly_rows: int,
@@ -1469,7 +1611,7 @@ def _persist_model(
 			"threshold_global": threshold_global,
 			"thresholds_by_size": thresholds_by_size,
 			"threshold_degree": float(threshold),
-			"score_only_schema_version": 1,
+			"score_only_schema_version": SCORE_ONLY_SCHEMA_VERSION,
 			"global_avg": float(training_meta["global_avg"]),
 			"global_median": float(training_meta["global_median"]),
 			"reference_base_column": str(training_meta["reference_base_column"]),
@@ -1513,6 +1655,11 @@ def _persist_model(
 			"parallel_batch_groups": int(KDEADAPTIVE_PARALLEL_BATCH_GROUPS),
 		},
 		"feature_names": feature_names,
+		"amount_feature": (
+			"mont_mi_z = (mont_mi - media_w) / desvio_w: valor BRUTO na regua do winsorizado do painel_train, a mesma "
+			"coluna no treino e no score; o modelo ve as caudas naturais no treino e contamination fica calibrada na "
+			"escala do score"
+		),
 		"kde_models_trained": int(kde_models_trained),
 		"train_groups_fallback": int(train_groups_fallback),
 		"n_train_distribution": n_train_distribution,
@@ -1520,17 +1667,18 @@ def _persist_model(
 		"threshold_global": float(threshold_global),
 		"thresholds_by_size": thresholds_by_size,
 		"threshold_degree": float(threshold),
+		"threshold_calibration": (
+			"quantil 1-contamination do score_raw dos grupos do painel de ajuste (train+test), com densidade "
+			"leave-one-out nas linhas que sao kernels da amostra do seu grupo (ou do KDE global, para grupos em "
+			"fallback): o proprio kernel sai da soma e a normalizacao usa n-1"
+		),
 		"holdout_diagnostics": dict(holdout_diagnostics),
 		# Chaves top-level mantidas por compatibilidade (mesmos valores de holdout_diagnostics; None se desativado).
 		"threshold_test_calibrated": holdout_diagnostics.get("threshold_test_calibrated"),
 		"threshold_delta_abs": holdout_diagnostics.get("threshold_delta_abs"),
 		"threshold_delta_rel": holdout_diagnostics.get("threshold_delta_rel"),
 		"threshold_stability_warning": holdout_diagnostics.get("threshold_stability_warning"),
-		"score_groups": int(score_groups),
-		"score_groups_with_model": int(score_groups_with_model),
-		"score_groups_fallback": int(score_groups_fallback),
-		"score_groups_small": int(score_groups_small),
-		"score_groups_no_valid_rows": int(score_groups_no_valid_rows),
+		**{key: int(value) for key, value in score_group_counts.items() if key != "atipico_groups"},
 		"score_rows": int(score_rows),
 		"score_rows_after_merge": int(score_rows_after_merge),
 		"anomaly_rows": int(anomaly_rows),
@@ -1538,7 +1686,7 @@ def _persist_model(
 		"train_rows_total": int(train_rows_total),
 		"drift_stats_all": drift_stats_all,
 		"drift_stats_anomalies": drift_stats_anomalies,
-		"score_only_schema_version": 1,
+		"score_only_schema_version": SCORE_ONLY_SCHEMA_VERSION,
 		"global_avg": float(training_meta["global_avg"]),
 		"global_median": float(training_meta["global_median"]),
 		"reference_base_column": str(training_meta["reference_base_column"]),
@@ -1547,13 +1695,24 @@ def _persist_model(
 			"end": training_meta.get("training_period_end"),
 		},
 		"scoring_granularity": "por_conta_depto_score_completo",
-		"score_definition": "mean(-log_density_adaptativa sobre linhas com features finitas) / threshold_por_faixa_n_train",
+		"score_definition": "mean(-log_density_adaptativa sobre linhas com features finitas) / threshold_por_faixa_n_obs",
+		"size_buckets_basis": (
+			"n_obs = linhas validas reais do grupo no treino (nao n_train, limitado pelo cap); cortes degenerados "
+			"desativam as faixas (thresholds_by_size.reason = degenerate_cuts)"
+		),
+		"group_flags": {
+			"is_new_account": "no_conta_5d ausente do treino (train+test)",
+			"is_small_group": f"grupo (no_conta_5d, area_depto) presente no treino com menos de {int(KDEADAPTIVE_MIN_LANCAMENTOS)} linhas validas (sem modelo proprio; KDE global)",
+			"is_fallback": "grupo pontuado pelo KDE global (sem modelo proprio) ou sem linha valida",
+		},
 		"small_groups_policy": (
 			f"grupos do score com menos de {int(KDEADAPTIVE_MIN_LANCAMENTOS)} linhas validas sao pontuados pela mesma media "
 			"(sem guarda por tamanho); a contagem esta em score_groups_small"
 		),
 		"no_valid_rows_policy": "grupo sem linha com todas as features finitas: nao pontuado (score_raw=NaN, atipico=0, is_fallback=True)",
-		"bandwidth_strategy": f"pilot_kde_scott + local_bandwidth_alpha_{float(KDEADAPTIVE_ALPHA)}",
+		"bandwidth_strategy": (
+			f"pilot_kde_scott(dimensoes_nao_constantes) + local_bandwidth_alpha_{float(KDEADAPTIVE_ALPHA)}"
+		),
 		"normalization": "StandardScaler por conta+depto, scale=1 para variance=0",
 		"freq_postprocessing": "nao_aplicavel_kde_nao_usa_predicao_de_frequencias",
 	}
@@ -1580,38 +1739,27 @@ def _save_parquet(df: pd.DataFrame, path: Path) -> None:
 	pq.write_table(table, path, compression="snappy")
 
 
+_BRL_TRANSLATION = str.maketrans({",": ".", ".": ","})
+
+
+def _format_brl_series(series: pd.Series) -> pd.Series:
+	"""Numeros no padrao BRL (1.234,56), como nos demais modelos; NaN/inf viram string vazia."""
+	values = pd.to_numeric(series, errors="coerce").astype(np.float64)
+	mask = np.isfinite(values.to_numpy(dtype=np.float64, copy=False))
+	out = pd.Series("", index=series.index, dtype=object)
+	if bool(mask.any()):
+		out[mask] = values[mask].map("{:,.2f}".format).str.translate(_BRL_TRANSLATION)
+	return out
+
+
 def _save_csv_brl(df: pd.DataFrame, path: Path) -> None:
+	"""CSV operacional no formato dos demais modelos: ';', data dd/mm/aaaa e numeros em BRL."""
 	csv_df = df.copy()
 	csv_df["data_lancto"] = pd.to_datetime(csv_df["data_lancto"], errors="coerce").dt.strftime("%d/%m/%Y")
 	for col in ["mont_mi", "mont_mi_z", "atipico_degree", "avg", "median"]:
 		if col in csv_df.columns:
 			csv_df[col] = _format_brl_series(csv_df[col])
-	if "atipico" in csv_df.columns:
-		csv_df["atipico"] = pd.to_numeric(csv_df["atipico"], errors="coerce").fillna(0).astype(np.int8)
-	if "is_new_account" in csv_df.columns:
-		csv_df["is_new_account"] = csv_df["is_new_account"].astype(np.int8)
 	csv_df.to_csv(path, sep=";", encoding="utf-8", index=False)
-
-
-def _format_brl_series(series: pd.Series) -> pd.Series:
-	arr = pd.to_numeric(series, errors="coerce").to_numpy(dtype=np.float64, copy=False)
-	out = np.full(arr.shape, "", dtype=object)
-	finite_mask = np.isfinite(arr)
-	if not np.any(finite_mask):
-		return pd.Series(out, index=series.index, dtype=object)
-
-	vals = arr[finite_mask]
-	scaled = np.rint(np.abs(vals) * 100.0).astype(np.int64)
-	int_part = scaled // 100
-	dec_part = scaled % 100
-
-	int_str = pd.Series(int_part, dtype="int64").astype(str).str.replace(r"(?<=\d)(?=(\d{3})+$)", ".", regex=True)
-	dec_str = pd.Series(dec_part, dtype="int64").astype(str).str.zfill(2)
-	sign_str = pd.Series(np.where((vals < 0.0) & (scaled != 0), "-", ""), dtype=object)
-	formatted = (sign_str + int_str + "," + dec_str).to_numpy(dtype=object, copy=False)
-
-	out[np.flatnonzero(finite_mask)] = formatted
-	return pd.Series(out, index=series.index, dtype=object)
 
 
 if __name__ == "__main__":
