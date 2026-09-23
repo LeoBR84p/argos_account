@@ -1,6 +1,6 @@
 ﻿# doc_set_embedding.md
 
-Última versão em: 29/03/2026
+Última versão em: 23/09/2026
 
 ## 1. Identificação
 
@@ -15,7 +15,7 @@ Aplicar a decisão de IK_EMBEDDING_DIM com validação forte, backup e auditoria
 ## 3. Regras de validação
 
 1. _metadata.approved deve ser true.
-2. _metadata.analysis_file deve corresponder ao analysis selecionado.
+2. _metadata.analysis_file deve corresponder ao analysis selecionado (caminho absoluto normalizado com `os.path.normcase`: ignora a caixa só no Windows).
 3. ik_embedding_dim deve ser numerico inteiro no intervalo [5, 50].
 4. valor atual de IK_EMBEDDING_DIM no config deve ser inteiro valido.
 
@@ -31,13 +31,13 @@ Aplicar a decisão de IK_EMBEDDING_DIM com validação forte, backup e auditoria
 
 | Saída | Conteúdo |
 | --- | --- |
-| alteracao em src/config.py | novo IK_EMBEDDING_DIM |
-| audit/audit_emb_{timestamp}.json | trilha de aplicacao e hashes |
+| alteracao em src/config.py | novo IK_EMBEDDING_DIM (gravação atômica preservando as permissões do arquivo) |
+| audit/audit_emb_{timestamp}.json | trilha de aplicacao e hashes (audit/ na raiz do projeto, `paths.PROJ_DIR`) |
 | backup opcional de config.py | salvo quando ha mudanca efetiva |
 
 ## 6. Modos de uso
 
-- Interativo: seleciona arquivos automaticamente na pasta analyze.
+- Interativo: lista análises e decisões (*embedding*decision*.json) somente em output/analyze.
 - CLI: --analysis-file, --decisions-file e --no-confirm.
 
 ## 7. Fluxo recomendado
@@ -51,10 +51,11 @@ Aplicar a decisão de IK_EMBEDDING_DIM com validação forte, backup e auditoria
 ## 8. Logging
 
 - process_step: set_embedding - pipeline completo.
+- Erros de validação: stderr + evento JSON `set_embedding - validacao` (resultado `erro: ...`); avisos: console + evento `aviso: ...`.
 - Em erro, registra traceback no resultado.
 
 ## 9. Testes disponiveis
 
 | Arquivo de teste | Número de testes | O que cobre |
 | --- | --- | --- |
-| tests/test_set_embedding.py | 6 | validacoes de tipo/faixa, no-change audit, preservacao de comentario e contexto de execução |
+| tests/test_set_embedding.py | 36 | validacoes de tipo/faixa, no-change audit, preservacao de comentario, permissões do config, caixa do caminho, mensagens em stderr/evento JSON e contexto de execução |

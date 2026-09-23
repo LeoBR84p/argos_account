@@ -144,16 +144,12 @@ class TestEmbeddingSize(unittest.TestCase):
 			self.assertIn("cumvar=0.66", payload["justification"])
 			self.assertIn("overlap@10=0.51", payload["justification"])
 
-	# ------------------------------------------------------------------
-	# NEW: covering _load_panel, _prepare_reference_keys, _moving_average_3,
-	#      _knn_overlap_indices, _get_metric_at_k, _consensus_elbow edge cases,
-	#      _build_entity_block, _save_analysis_json, plot panels, and
-	#      criterion edge cases.
-	# ------------------------------------------------------------------
-
 	def test_load_panel_raises_on_missing_file(self):
-		with self.assertRaises(FileNotFoundError):
-			emb._load_panel(Path("/nonexistent/path/panel.parquet"))
+		import train_embedding_ik as trn
+
+		with patch.object(trn, "PANEL_TRAIN_PATH", Path("/nonexistent/path/panel.parquet")):
+			with self.assertRaises(FileNotFoundError):
+				emb._load_panel()
 
 	def test_prepare_reference_keys_basic_string_columns(self):
 		df = self._sample_df()
@@ -167,7 +163,10 @@ class TestEmbeddingSize(unittest.TestCase):
 		"""Verifica que a analise usa exatamente as funcoes e limiares do treino (sem duplicacao)."""
 		import train_embedding_ik as trn
 
+		self.assertIs(emb._load_panel, trn._load_panel)
 		self.assertIs(emb._prepare_reference_keys, trn._prepare_reference_keys)
+		self.assertIs(emb._check_informative_map, trn._check_informative_map)
+		self.assertIs(emb._knn_membership, trn._knn_membership)
 		self.assertIs(emb._compute_entity_profiles, trn._compute_entity_profiles)
 		self.assertIs(emb._build_ik_feature_map, trn._build_ik_feature_map)
 		self.assertIs(emb._resolve_psi, trn._resolve_psi)
@@ -213,24 +212,45 @@ class TestEmbeddingSize(unittest.TestCase):
 		# Middle element should be average of 2,3,4 = 3.0
 		self.assertAlmostEqual(float(result[2]), 3.0, places=6)
 
-	def test_knn_overlap_indices_full_overlap(self):
-		# Identical neighbor indices → overlap = 1.0
-		a = np.array([[1, 2, 3], [0, 2, 3]], dtype=np.int64)
-		b = np.array([[1, 2, 3], [0, 2, 3]], dtype=np.int64)
-		result = emb._knn_overlap_indices(a, b, top_n=3)
-		self.assertAlmostEqual(result, 1.0, places=6)
+	def test_criterion_knn_overlap_degenerate_map_is_undefined(self):
+		"""Mapa com distancias todas iguais: overlap NaN (nao um valor alto vindo da ordem de desempate)."""
+		fm = np.full((40, 30), 0.5, dtype=np.float32)
+		out = emb._criterion_knn_overlap(fm, [3, 5], sample_size=100, n_neighbors=10, random_state=42)
+		self.assertTrue(all(np.isnan(x) for x in out["overlap_at_10"]))
+		self.assertTrue(all(np.isnan(x) for x in out["overlap_at_1"]))
+		block = emb._build_entity_block(
+			n_total=40, n_included=40, n_excluded=0,
+			var={"k_candidates": [3, 5], "cumvar": [0.9, 0.95], "elbow_k": 3},
+			knn=out,
+		)
+		self.assertFalse(block["quality_ok"])
 
-	def test_knn_overlap_indices_no_overlap(self):
-		a = np.array([[0, 1], [2, 3]], dtype=np.int64)
-		b = np.array([[4, 5], [6, 7]], dtype=np.int64)
-		result = emb._knn_overlap_indices(a, b, top_n=2)
-		self.assertAlmostEqual(result, 0.0, places=6)
+	def test_criterion_knn_overlap_full_rank_reaches_one(self):
+		"""Com k igual ao posto do mapa a vizinhanca e preservada (overlap 1 com empates tratados)."""
+		rng = np.random.default_rng(1)
+		fm = rng.integers(0, 2, size=(6, 40)).astype(np.float32)
+		out = emb._criterion_knn_overlap(fm, [2, 5], sample_size=100, n_neighbors=3, random_state=42)
+		self.assertAlmostEqual(out["overlap_at_10"][-1], 1.0, places=9)
 
-	def test_knn_overlap_indices_zero_top_n_returns_zero(self):
-		a = np.array([[1, 2]], dtype=np.int64)
-		b = np.array([[1, 2]], dtype=np.int64)
-		result = emb._knn_overlap_indices(a, b, top_n=0)
-		self.assertEqual(result, 0.0)
+	def test_main_raises_on_degenerate_map(self):
+		"""psi = 1 (todas as particoes degeneradas) -> ValueError, como no treino."""
+		rng = np.random.default_rng(0)
+		n = 600
+		df = pd.DataFrame({
+			"no_conta_5d": np.repeat([f"{i:03d}" for i in range(60)], 10),
+			"area_depto": rng.choice(["A", "B", "C", "D"], n),
+			**{c: rng.normal(size=n) for c in emb.SCALAR_FEATURES},
+		})
+		with tempfile.TemporaryDirectory() as tmpdir:
+			with (
+				patch.object(emb, "OUTPUT_DIR", Path(tmpdir)),
+				patch.object(emb, "_load_panel", return_value=df),
+				patch.object(emb, "IK_PSI", 1),
+				patch.object(emb, "IK_MIN_LANCAMENTOS", 5),
+			):
+				with self.assertRaisesRegex(ValueError, "feature map IK constante"):
+					emb.main()
+			self.assertEqual(list(Path(tmpdir).iterdir()), [])
 
 	def test_get_metric_at_k_found(self):
 		metric = {"k_candidates": [3, 5, 7], "cumvar": [0.4, 0.6, 0.8]}
@@ -390,7 +410,7 @@ class TestEmbeddingSize(unittest.TestCase):
 				patch.object(emb, "OUTPUT_DIR", tmp),
 				patch.object(emb, "_load_panel", return_value=df),
 				patch.object(emb, "_compute_entity_profiles", side_effect=[(np.ones((3, 15), dtype=np.float32), ["10000", "20000"], ["30000"]), (np.ones((2, 15), dtype=np.float32), ["ADM", "FIN"], ["AUTO"])]),
-				patch.object(emb, "_build_ik_feature_map", side_effect=[(np.ones((3, 20), dtype=np.float32), [(0, 0, -1)] * 20), (np.ones((2, 20), dtype=np.float32), [(0, 0, -1)] * 20)]),
+				patch.object(emb, "_build_ik_feature_map", side_effect=[(np.eye(3, 20, dtype=np.float32), [(0, 0.5, 1)] * 20), (np.eye(2, 20, dtype=np.float32), [(0, 0.5, 1)] * 20)]),
 				patch.object(emb, "_effective_k_candidates", return_value=[3, 5]),
 				patch.object(emb, "_criterion_variance", return_value=var),
 				patch.object(emb, "_criterion_knn_overlap", return_value=knn),
@@ -405,5 +425,7 @@ class TestEmbeddingSize(unittest.TestCase):
 			self.assertEqual(params["psi_effective_accounts"], emb._resolve_psi(emb.IK_PSI, 2))
 			self.assertEqual(params["psi_effective_units"], emb._resolve_psi(emb.IK_PSI, 2))
 			self.assertEqual(params["psi_config"], float(emb.IK_PSI))
+			self.assertEqual(params["psi_min"], emb.IK_PSI_MIN)
+			self.assertIn("painel_test_path", analysis)
 			self.assertTrue(params["svd_centered"])
 
