@@ -11,24 +11,32 @@ if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
 
 from models import _benford as benford
+
+
+def _digit(position: int, value):
+    """Digito significativo via _significant_digits: 0 = primeiro, 1 = segundo, 2 = dois primeiros."""
+    digits = benford._significant_digits(value)
+    return None if digits is None else digits[position]
+
+
 class TestBenford(unittest.TestCase):
     def test_get_first_digit(self):
         """Verifica extracao do primeiro digito significativo com zero e nulo."""
-        self.assertEqual(benford._get_first_digit(123.4), 1)
-        self.assertEqual(benford._get_first_digit(0.045), 4)
-        self.assertIsNone(benford._get_first_digit(0))
+        self.assertEqual(_digit(0, 123.4), 1)
+        self.assertEqual(_digit(0, 0.045), 4)
+        self.assertIsNone(_digit(0, 0))
 
     def test_get_second_digit(self):
         """Verifica extracao do segundo digito significativo em valores positivos e negativos."""
-        self.assertEqual(benford._get_second_digit(123.4), 2)
-        self.assertEqual(benford._get_second_digit(-45.6), 5)
-        self.assertIsNone(benford._get_second_digit(0))
+        self.assertEqual(_digit(1, 123.4), 2)
+        self.assertEqual(_digit(1, -45.6), 5)
+        self.assertIsNone(_digit(1, 0))
 
     def test_get_first_two_digits(self):
         """Verifica extracao dos dois primeiros digitos significativos para valores validos."""
-        self.assertEqual(benford._get_first_two_digits(123.4), 12)
-        self.assertEqual(benford._get_first_two_digits(0.456), 45)
-        self.assertIsNone(benford._get_first_two_digits(0))
+        self.assertEqual(_digit(2, 123.4), 12)
+        self.assertEqual(_digit(2, 0.456), 45)
+        self.assertIsNone(_digit(2, 0))
 
     def test_evaluate_mad(self):
         """Verifica classificacao MAD em faixas de conformidade Benford."""
@@ -51,17 +59,44 @@ class TestBenford(unittest.TestCase):
         self.assertAlmostEqual(float(sum(first_two.values())), 1.0, places=10)
 
     def test_get_digits_handles_nan_and_small_values(self):
-        self.assertIsNone(benford._get_first_digit(np.nan))
-        self.assertIsNone(benford._get_second_digit(np.nan))
-        self.assertIsNone(benford._get_first_two_digits(np.nan))
+        self.assertIsNone(_digit(0, np.nan))
+        self.assertIsNone(_digit(1, np.nan))
+        self.assertIsNone(_digit(2, np.nan))
 
-        self.assertEqual(benford._get_first_digit(0.000045), 4)
-        self.assertEqual(benford._get_second_digit(0.000045), 5)
-        self.assertEqual(benford._get_first_two_digits(0.000045), 45)
+        self.assertEqual(_digit(0, 0.000045), 4)
+        self.assertEqual(_digit(1, 0.000045), 5)
+        self.assertEqual(_digit(2, 0.000045), 45)
 
     def test_evaluate_mad_boundary_is_inclusive_upper_limit(self):
         # Para tipo_teste_1, o limite superior da primeira faixa deve ser inclusivo.
         self.assertEqual(benford._evaluate_mad(0.006, 1), "OK")
+
+    def test_second_digit_expected_is_exact_marginal(self):
+        """P(2o digito = d) e a marginal exata da distribuicao conjunta dos dois primeiros digitos."""
+        joint = benford._benford_first_second_digits_expected()
+        second = benford._benford_second_digit_expected()
+        for d in range(10):
+            marginal = sum(joint[10 * k + d] for k in range(1, 10))
+            self.assertAlmostEqual(second[d], marginal, places=15)
+        doc = benford._benford_second_digit_expected.__doc__ or ""
+        self.assertNotIn("Aproxima", doc)
+
+    def test_test_specs_are_type_first_value_and_size(self):
+        """TEST_SPECS = (tipo_teste, primeiro valor do dominio, tamanho); gl = tamanho - 1."""
+        self.assertEqual(benford.TEST_SPECS, [(1, 1, 9), (2, 0, 10), (12, 10, 90)])
+        for tipo, first_value, size in benford.TEST_SPECS:
+            expected = {1: benford._benford_first_digit_expected, 2: benford._benford_second_digit_expected, 12: benford._benford_first_second_digits_expected}[tipo]()
+            self.assertEqual(sorted(expected), list(range(first_value, first_value + size)))
+
+    def test_dead_scalar_digit_helpers_removed(self):
+        for name in ("_get_first_digit", "_get_second_digit", "_get_first_two_digits"):
+            self.assertFalse(hasattr(benford, name), name)
+
+    def test_uniform_two_digit_distribution_is_nonconforming(self):
+        """Distribuicao uniforme nos dois primeiros digitos (MAD ~0.006) nao pode ser OK (limites Nigrini 2012)."""
+        expected = np.array([benford._benford_first_second_digits_expected()[d] for d in range(10, 100)])
+        mad = float(np.mean(np.abs(np.full(90, 1.0 / 90.0) - expected)))
+        self.assertEqual(benford._evaluate_mad(mad, 12, n=100_000), "At\u00edpico")
 
 
 class TestBenfordDigitExtractionExact(unittest.TestCase):
@@ -82,13 +117,13 @@ class TestBenfordDigitExtractionExact(unittest.TestCase):
 
 	def test_scalar_extraction_is_exact(self):
 		for value, (d1, d2, d12) in self.CASES.items():
-			self.assertEqual(benford._get_first_digit(value), d1, msg=value)
-			self.assertEqual(benford._get_second_digit(value), d2, msg=value)
-			self.assertEqual(benford._get_first_two_digits(value), d12, msg=value)
+			self.assertEqual(_digit(0, value), d1, msg=value)
+			self.assertEqual(_digit(1, value), d2, msg=value)
+			self.assertEqual(_digit(2, value), d12, msg=value)
 		for invalid in (0, 0.0, -0.0, np.nan, None, np.inf, -np.inf):
-			self.assertIsNone(benford._get_first_digit(invalid), msg=invalid)
-			self.assertIsNone(benford._get_second_digit(invalid), msg=invalid)
-			self.assertIsNone(benford._get_first_two_digits(invalid), msg=invalid)
+			self.assertIsNone(_digit(0, invalid), msg=invalid)
+			self.assertIsNone(_digit(1, invalid), msg=invalid)
+			self.assertIsNone(_digit(2, invalid), msg=invalid)
 
 	def test_vectorized_matches_scalar(self):
 		rng = np.random.default_rng(5)
@@ -96,8 +131,8 @@ class TestBenfordDigitExtractionExact(unittest.TestCase):
 		fixed = np.array(list(self.CASES.keys()) + [0.0, np.nan, np.nan, 5.0, 0.5, -0.5], dtype=np.float64)
 		values = np.concatenate([fixed, random_values])
 		out = benford._extract_digits_vectorized(values)
-		for key, fn in (("first_digit", benford._get_first_digit), ("second_digit", benford._get_second_digit), ("first_two_digits", benford._get_first_two_digits)):
-			expected = np.array([(-1 if fn(v) is None else fn(v)) for v in values], dtype=np.int64)
+		for key, position in (("first_digit", 0), ("second_digit", 1), ("first_two_digits", 2)):
+			expected = np.array([(-1 if _digit(position, v) is None else _digit(position, v)) for v in values], dtype=np.int64)
 			self.assertTrue(np.array_equal(out[key], expected), msg=key)
 		self.assertEqual(len(benford._extract_digits_vectorized(np.array([], dtype=np.float64))["first_digit"]), 0)
 
@@ -195,7 +230,17 @@ class TestBenfordMainEndToEnd(unittest.TestCase):
 				patch("models._benford.BENFORD_RESULT_JSON_PATH", artifacts / "result_benford.json"),
 				patch("models._benford.log_execution_event"),
 			):
-				benford.main()
+				import contextlib
+				import io
+
+				stdout = io.StringIO()
+				with contextlib.redirect_stdout(stdout):
+					benford.main()
+			printed = [line.strip() for line in stdout.getvalue().splitlines()]
+			# sem prints de depuracao (so os caminhos gravados e os resumos)
+			for debug_line in ("CSV", "Parquet", "JSON", "Salvando resultados..."):
+				self.assertNotIn(debug_line, printed)
+			self.assertTrue(any(line.startswith("CSV: ") for line in printed))
 
 			self.assertTrue(artifacts.is_dir())
 			parquet = pd.read_parquet(out_dir / "benford.parquet")

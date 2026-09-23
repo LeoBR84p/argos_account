@@ -13,7 +13,6 @@ Parametros do detector COPOD, com foco em score full-batch, controle de variânc
 | Parametro | Valor | Intuição | Efeito | Premissa | Referência |
 | --- | --- | --- | --- | --- | --- |
 | COPOD_CONTAMINATION | 0.0025 | taxa alvo inicial | maior -> mais atipicos | 0,25% e baseline operacional | PYOD DEVELOPERS. pyod.models.copod.COPOD. <https://pyod.readthedocs.io/en/latest/pyod.models.html#pyod.models.copod.COPOD>. Acesso em: 15 mar. 2026. |
-| COPOD_N_JOBS | -1 | paralelismo | menor -> menor uso de CPU | padrão operacional do projeto | PYOD doc COPOD |
 | COPOD_TRAINING_ROWS_CAP | 1000000 | limite de treino | maior -> maior custo | cap para estabilidade | Decisão de dominio no config.py |
 | COPOD_ZERO_VARIANCE_EPSILON | 1e-12 | remover variância zero | maior -> mais exclusao de colunas | evita ruido numerico | Decisão de dominio no config.py |
 | COPOD_RANDOM_STATE | 79 | reproducibilidade de downsample | muda amostra sob cap | auditoria e repetibilidade | SCIKIT-LEARN random_state docs |

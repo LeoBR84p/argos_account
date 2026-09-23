@@ -9,21 +9,33 @@ SRC_DIR = _THIS.parents[1]
 if str(SRC_DIR) not in sys.path:
 	sys.path.insert(0, str(SRC_DIR))
 
+import numpy as np
 import pandas as pd
 import pyarrow as pa
 import pyarrow.parquet as pq
 from tqdm import tqdm
 
+from config import IQR_MIN_GROUP_N
 from helpers import get_general_logger, log_execution_event
 from paths import DICT_IQR_PATH, IQR_OUTPUT_CSV_PATH, IQR_OUTPUT_PARQUET_PATH, OUTPUT_DIR, PANEL_SCORE_PATH
+
+LEVEL_PAIR = "par_no_conta_5d_area_depto"
+LEVEL_FALLBACK_1D = "fallback_no_conta_1d"
+LEVEL_NO_MATCH = "no_match"
 
 
 def main(score_only: bool = False) -> None:
 	"""Gera arquivo de atipicos por IQR com base no dicionario do treino.
 
 	O IQR nao possui etapa de treino neste modulo: os limites vem de dict_iqr.json
-	(gerado por features.py). Logo, `score_only` e aceito apenas por paridade de CLI
-	com os demais modelos e nao altera o comportamento.
+	(gerado por features.py sobre mont_mi BRUTO do treino, com n/q1/q3 por grupo). Logo,
+	`score_only` e aceito apenas por paridade de CLI com os demais modelos e nao altera o
+	comportamento.
+
+	Nivel usado por linha (coluna iqr_nivel): par (no_conta_5d, area_depto, sign) com
+	n >= IQR_MIN_GROUP_N; senao fallback (no_conta_1d, sign) com n >= IQR_MIN_GROUP_N; senao
+	no_match (sem limites; nunca atipico). Com n muito pequeno o IQR e ~0 e qualquer valor
+	diferente viraria atipico. As contagens por nivel sao impressas e registradas no log.
 	"""
 	logger = get_general_logger(__file__)
 	total_steps = 6
@@ -67,9 +79,7 @@ def main(score_only: bool = False) -> None:
 		pbar.update(1)
 
 		step_start = datetime.now()
-		df["mont_mi"] = pd.to_numeric(df["mont_mi"], errors="coerce")
 		df = _prepare_account_keys(df)
-		df["area_depto"] = df["area_depto"].astype(str)
 		step_end = datetime.now()
 		log_execution_event(
 			logger,
@@ -90,21 +100,28 @@ def main(score_only: bool = False) -> None:
 			process_step=f"4/{total_steps} - carregar dicionario iqr",
 			start_time=step_start,
 			end_time=step_end,
-			result=f"pares={len(dict_df)}; fallback_1d={len(dict_1d_df)}",
+			result=f"pares={len(dict_df)}; fallback_1d={len(dict_1d_df)}; min_group_n={int(IQR_MIN_GROUP_N)}",
 		)
 		pbar.update(1)
 
 		step_start = datetime.now()
-		out_df = _build_output(df, dict_df, dict_1d_df)
+		out_df, level_counts = _build_output(df, dict_df, dict_1d_df, return_level_counts=True)
 		step_end = datetime.now()
+		counts_text = "; ".join(f"{key}={value}" for key, value in level_counts.items())
 		log_execution_event(
 			logger,
 			executed_file=__file__,
 			process_step=f"5/{total_steps} - detectar atipicos",
 			start_time=step_start,
 			end_time=step_end,
-			result=f"atipicos={len(out_df)}",
+			result=f"atipicos={len(out_df)}; {counts_text}",
 		)
+		print(f"Niveis de referencia IQR: {counts_text}")
+		if level_counts[LEVEL_NO_MATCH] > 0:
+			print(
+				f"AVISO [{Path(__file__).name}]: {level_counts[LEVEL_NO_MATCH]:,} linhas sem referencia no dict_iqr "
+				f"(nem par nem no_conta_1d com n >= {int(IQR_MIN_GROUP_N)}); nao sao avaliadas pelo IQR"
+			)
 		pbar.set_postfix_str(f"atipicos={len(out_df):,}")
 		pbar.update(1)
 
@@ -145,17 +162,20 @@ def _validate_required_columns(df: pd.DataFrame) -> None:
 		raise KeyError(f"Colunas obrigatorias ausentes: {missing}")
 
 
+def _normalize_area(series: pd.Series) -> pd.Series:
+	"""Mesma normalizacao de area_depto dos modelos: strip; nulo/vazio -> "AUTO"."""
+	return series.fillna("AUTO").astype(str).str.strip().replace("", "AUTO")
+
+
 def _prepare_account_keys(df: pd.DataFrame) -> pd.DataFrame:
+	"""Chaves do dict_iqr no painel: no_conta_5d/no_conta_1d, area_depto normalizada e sinal do mont_mi BRUTO."""
 	df = df.copy()
 	df["no_conta_5d"] = df["no_conta_5d"].astype(str)
-	if "no_conta" in df.columns:
-		df["no_conta_1d"] = df["no_conta"].astype(str).str[0]
-	else:
-		df["no_conta_1d"] = df["no_conta_5d"].str[0]
-
+	df["no_conta_1d"] = df["no_conta_5d"].str[0]
+	df["area_depto"] = _normalize_area(df["area_depto"])
 	df["mont_mi"] = pd.to_numeric(df["mont_mi"], errors="coerce")
-	df["sign"] = df["mont_mi"].apply(lambda x: "positive" if pd.notna(x) and x >= 0 else "negative")
-
+	# mont_mi NaN nao tem sinal: fica sem referencia (no_match) e nunca e atipico
+	df["sign"] = np.where(df["mont_mi"].isna(), None, np.where(df["mont_mi"].ge(0), "positive", "negative"))
 	return df
 
 
@@ -172,42 +192,50 @@ def _load_iqr_dictionary(path: Path) -> tuple[pd.DataFrame, pd.DataFrame]:
 
 	dict_df = pd.DataFrame(rows)
 	dict_1d_df = pd.DataFrame(rows_1d)
-	required_cols = ["no_conta_5d", "area_depto", "sign", "iqr", "lower_bound", "upper_bound", "avg", "median"]
+	feature = payload.get("feature")
+	if feature is not None and str(feature) != "mont_mi":
+		raise ValueError(
+			f"dict_iqr.json calculado sobre {feature!r}; o contrato exige mont_mi BRUTO (sinal e quartis do valor real). "
+			"Reexecute src/features.py"
+		)
+	required_cols = ["no_conta_5d", "area_depto", "sign", "n", "iqr", "lower_bound", "upper_bound", "avg", "median"]
 	missing = [c for c in required_cols if c not in dict_df.columns]
 	if missing:
-		raise KeyError(f"Colunas obrigatorias ausentes no dicionario IQR: {missing}")
-	required_cols_1d = ["no_conta_1d", "sign", "iqr", "lower_bound", "upper_bound", "avg", "median"]
+		raise KeyError(f"Colunas obrigatorias ausentes no dicionario IQR: {missing}. Reexecute src/features.py")
+	required_cols_1d = ["no_conta_1d", "sign", "n", "iqr", "lower_bound", "upper_bound", "avg", "median"]
 	missing_1d = [c for c in required_cols_1d if c not in dict_1d_df.columns]
 	if missing_1d:
-		raise KeyError(f"Colunas obrigatorias ausentes no dicionario IQR global: {missing_1d}")
+		raise KeyError(f"Colunas obrigatorias ausentes no dicionario IQR global: {missing_1d}. Reexecute src/features.py")
 
 	dict_df["no_conta_5d"] = dict_df["no_conta_5d"].astype(str)
-	dict_df["area_depto"] = dict_df["area_depto"].astype(str)
+	dict_df["area_depto"] = _normalize_area(dict_df["area_depto"])
 	dict_df["sign"] = dict_df["sign"].astype(str)
 	dict_1d_df["no_conta_1d"] = dict_1d_df["no_conta_1d"].astype(str)
 	dict_1d_df["sign"] = dict_1d_df["sign"].astype(str)
-	for col in ["iqr", "lower_bound", "upper_bound", "avg", "median"]:
+	for col in ["n", "iqr", "lower_bound", "upper_bound", "avg", "median"]:
 		dict_df[col] = pd.to_numeric(dict_df[col], errors="coerce")
 		dict_1d_df[col] = pd.to_numeric(dict_1d_df[col], errors="coerce")
 
 	return dict_df, dict_1d_df
 
 
-def _build_output(df: pd.DataFrame, dict_df: pd.DataFrame, dict_1d_df: pd.DataFrame) -> pd.DataFrame:
-	dict_pair = dict_df.rename(columns={
-		"iqr": "iqr_pair",
-		"lower_bound": "lower_bound_pair",
-		"upper_bound": "upper_bound_pair",
-		"avg": "avg_pair",
-		"median": "median_pair",
-	})
-	dict_global = dict_1d_df.rename(columns={
-		"iqr": "iqr_1d",
-		"lower_bound": "lower_bound_1d",
-		"upper_bound": "upper_bound_1d",
-		"avg": "avg_1d",
-		"median": "median_1d",
-	})
+def _build_output(
+	df: pd.DataFrame,
+	dict_df: pd.DataFrame,
+	dict_1d_df: pd.DataFrame,
+	*,
+	return_level_counts: bool = False,
+) -> pd.DataFrame | tuple[pd.DataFrame, dict[str, int]]:
+	"""Aplica os limites do dict_iqr ao painel e devolve so as linhas atipicas.
+
+	Nivel por linha: par (no_conta_5d, area_depto, sign) se n_par >= IQR_MIN_GROUP_N; senao
+	(no_conta_1d, sign) se n_1d >= IQR_MIN_GROUP_N; senao no_match (sem limites, nunca atipico).
+	Com return_level_counts=True devolve tambem a contagem de linhas por nivel (inclui
+	`fallback_1d_por_n_pequeno`: linhas cujo par existe mas tem n < IQR_MIN_GROUP_N).
+	"""
+	value_cols = ["iqr", "lower_bound", "upper_bound", "avg", "median"]
+	dict_pair = dict_df.rename(columns={col: f"{col}_pair" for col in ["n", *value_cols]})
+	dict_global = dict_1d_df.rename(columns={col: f"{col}_1d" for col in ["n", *value_cols]})
 
 	enriched = df.merge(
 		dict_pair,
@@ -222,20 +250,19 @@ def _build_output(df: pd.DataFrame, dict_df: pd.DataFrame, dict_1d_df: pd.DataFr
 		validate="many_to_one",
 	)
 
-	enriched["iqr"] = enriched["iqr_pair"].combine_first(enriched["iqr_1d"])
-	enriched["lower_bound"] = enriched["lower_bound_pair"].combine_first(enriched["lower_bound_1d"])
-	enriched["upper_bound"] = enriched["upper_bound_pair"].combine_first(enriched["upper_bound_1d"])
-	enriched["avg"] = enriched["avg_pair"].combine_first(enriched["avg_1d"])
-	enriched["median"] = enriched["median_pair"].combine_first(enriched["median_1d"])
-	enriched["iqr_nivel"] = "no_match"
-	enriched.loc[enriched["iqr_pair"].notna(), "iqr_nivel"] = "par_no_conta_5d_area_depto"
-	enriched.loc[enriched["iqr_pair"].isna() & enriched["iqr_1d"].notna(), "iqr_nivel"] = "fallback_no_conta_1d"
+	min_n = int(IQR_MIN_GROUP_N)
+	pair_found = enriched["iqr_pair"].notna()
+	use_pair = pair_found & (enriched["n_pair"] >= min_n)
+	use_1d = ~use_pair & enriched["iqr_1d"].notna() & (enriched["n_1d"] >= min_n)
+	for col in value_cols:
+		enriched[col] = np.where(use_pair, enriched[f"{col}_pair"], np.where(use_1d, enriched[f"{col}_1d"], np.nan))
+	enriched["iqr_nivel"] = np.where(use_pair, LEVEL_PAIR, np.where(use_1d, LEVEL_FALLBACK_1D, LEVEL_NO_MATCH))
 
+	# NaN (no_match ou mont_mi ausente) nunca e atipico: comparacoes com NaN sao False
 	enriched["atipico"] = (
 		(enriched["mont_mi"] > enriched["upper_bound"])
 		| (enriched["mont_mi"] < enriched["lower_bound"])
 	).astype("int8")
-	enriched["atipico"] = enriched["atipico"].fillna(0).astype("int8")
 
 	selected_cols = [
 		"id",
@@ -257,7 +284,15 @@ def _build_output(df: pd.DataFrame, dict_df: pd.DataFrame, dict_1d_df: pd.DataFr
 
 	out_df = enriched.loc[enriched["atipico"] == 1, selected_cols].copy()
 	out_df["data_lancto"] = pd.to_datetime(out_df["data_lancto"], errors="coerce")
-	return out_df
+	if not return_level_counts:
+		return out_df
+	level_counts = {
+		LEVEL_PAIR: int(use_pair.sum()),
+		LEVEL_FALLBACK_1D: int(use_1d.sum()),
+		"fallback_1d_por_n_pequeno": int((use_1d & pair_found).sum()),
+		LEVEL_NO_MATCH: int((~use_pair & ~use_1d).sum()),
+	}
+	return out_df, level_counts
 
 
 def _save_parquet(df: pd.DataFrame, path: Path) -> None:

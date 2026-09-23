@@ -13,14 +13,10 @@ SRC = ROOT / "src"
 if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
 
-# Outros testes instalam stubs de pyod em sys.modules (modulos sem __file__); aqui o pyod real e obrigatorio.
-for _name in [name for name in list(sys.modules) if name == "pyod" or name.startswith("pyod.")]:
-    if getattr(sys.modules[_name], "__file__", None) is None:
-        del sys.modules[_name]
-
+# pyod real (instalado no .venv): nenhum arquivo de teste deixa stubs de pyod em sys.modules.
 from pyod.models.abod import ABOD  # noqa: E402
 
-from models._abod_core import AbodVectorized, abof_variance_from_neighbors  # noqa: E402
+from models._abod_core import MIN_DISTINCT_TRAIN_ROWS, AbodVectorized, abof_variance_from_neighbors  # noqa: E402
 
 
 def _synthetic(n_train: int = 300, n_test: int = 120, seed: int = 7) -> tuple[np.ndarray, np.ndarray]:
@@ -145,6 +141,8 @@ class TestAbodVectorizedEqualsPyod(unittest.TestCase):
             AbodVectorized(contamination=0.0)
         with self.assertRaises(ValueError):
             AbodVectorized(n_neighbors=1)
+        with self.assertRaises(ValueError):
+            AbodVectorized(n_neighbors=3)
         with self.assertRaises(RuntimeError):
             AbodVectorized().decision_function(X_test)
 
@@ -157,6 +155,22 @@ class TestAbodVectorizedEqualsPyod(unittest.TestCase):
         self.assertTrue(any(issubclass(w.category, RuntimeWarning) for w in caught))
         ref = _fit_pyod(X_train, 0.1, 10)
         np.testing.assert_allclose(ours.decision_scores_, ref.decision_scores_, rtol=1e-9, atol=0.0)
+
+    def test_minimum_distinct_rows_is_five(self):
+        """Com 4 linhas distintas (k efetivo 3) todo score de treino e NaN: o fit falha com mensagem clara; com 5 e finito."""
+        self.assertEqual(MIN_DISTINCT_TRAIN_ROWS, 5)
+        rng = np.random.default_rng(0)
+        X4 = rng.normal(size=(4, 3))
+        with self.assertRaises(ValueError) as ctx:
+            AbodVectorized(contamination=0.1, n_neighbors=10, n_jobs=1).fit(np.vstack([X4, X4[:2]]))
+        self.assertIn("4 linhas distintas", str(ctx.exception))
+        self.assertIn("ao menos 5", str(ctx.exception))
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            ours = AbodVectorized(contamination=0.1, n_neighbors=10, n_jobs=1).fit(rng.normal(size=(5, 3)))
+        self.assertEqual(ours.n_neighbors_, 4)
+        self.assertTrue(np.isfinite(ours.decision_scores_).all())
+        self.assertTrue(np.isfinite(ours.threshold_))
 
 
 if __name__ == "__main__":

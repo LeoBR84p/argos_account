@@ -70,7 +70,7 @@ SMOKE_TEST_BY_FILE = {
     "test_benfordregression.py": "test_universal_vectors_sum_to_one",
     "test_config.py": "test_autoencoder_config",
     "test_copod.py": "test_prepare_scalar_matrix_uses_7_features",
-    "test_ecod.py": "test_prepare_scalar_matrix_uses_fallback_column",
+    "test_ecod.py": "test_prepare_scalar_matrix_requires_mont_mi_z",
     "test_eif.py": "test_c_factor_non_negative",
     "test_fastabod.py": "test_predict_fastabod_rule_and_degree_signal",
     "test_features.py": "test_normalize_category",

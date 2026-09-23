@@ -1,8 +1,10 @@
-﻿import json
+﻿import io
+import json
+import logging
 import sys
 import tempfile
-import types
 import unittest
+from contextlib import ExitStack, redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
@@ -11,6 +13,8 @@ import pandas as pd
 
 
 class DummyECOD:
+    """Modelo substituto (soma das features) para testar o fluxo do modulo sem depender do scorer real."""
+
     def __init__(self, contamination: float = 0.1, n_jobs: int = 1):
         self.contamination = contamination
         self.n_jobs = n_jobs
@@ -26,15 +30,6 @@ class DummyECOD:
     def decision_function(self, X: np.ndarray) -> np.ndarray:
         return np.asarray(X, dtype=np.float32).sum(axis=1)
 
-
-fake_pyod = types.ModuleType("pyod")
-fake_pyod_models = types.ModuleType("pyod.models")
-fake_pyod_models_ecod = types.ModuleType("pyod.models.ecod")
-setattr(fake_pyod_models_ecod, "ECOD", DummyECOD)
-setattr(fake_pyod, "models", fake_pyod_models)
-sys.modules.setdefault("pyod", fake_pyod)
-sys.modules.setdefault("pyod.models", fake_pyod_models)
-sys.modules.setdefault("pyod.models.ecod", fake_pyod_models_ecod)
 
 ROOT = Path(__file__).resolve().parents[1]
 SRC = ROOT / "src"
@@ -119,8 +114,8 @@ def _synthetic_training_frame(n: int = 400, seed: int = 11) -> pd.DataFrame:
 
 
 class TestEcod(unittest.TestCase):
-    def test_prepare_scalar_matrix_uses_fallback_column(self):
-        """Verifica fallback de mont_mi_wz quando mont_mi_z nao esta disponivel."""
+    def test_prepare_scalar_matrix_requires_mont_mi_z(self):
+        """Contrato de montante: SEM fallback para mont_mi_wz; mont_mi_z ausente -> KeyError; presente -> coluna 0."""
         df = pd.DataFrame(
             {
                 "mont_mi_wz": [1.0, 2.0],
@@ -132,9 +127,13 @@ class TestEcod(unittest.TestCase):
                 "log1p_var_median_3m": [0.3, 0.4],
             }
         )
+        with self.assertRaises(KeyError) as ctx:
+            ecod._prepare_scalar_matrix(df)
+        self.assertIn("mont_mi_z", str(ctx.exception))
+        df["mont_mi_z"] = [3.0, 4.0]
         matrix, feature_names = ecod._prepare_scalar_matrix(df)
         self.assertEqual(matrix.shape, (2, len(feature_names)))
-        self.assertAlmostEqual(float(matrix[0, 0]), 1.0, places=4)
+        self.assertAlmostEqual(float(matrix[0, 0]), 3.0, places=4)
 
     def test_prepare_scalar_matrix_applies_clip(self):
         """Verifica clipping de magnitude identico ao contrato dos demais modulos."""
@@ -244,6 +243,7 @@ class TestEcod(unittest.TestCase):
                         "global_median": 4.0,
                     },
                     threshold_degree=0.75,
+                    holdout=ecod._build_holdout_diagnostics(enabled=False),
                     score_rows=8,
                     anomaly_rows=2,
                     drift_stats_all={"count": 8.0, "p95": 1.2},
@@ -261,20 +261,22 @@ class TestEcod(unittest.TestCase):
                 self.assertNotIn("features_dropped_constant", meta)
                 self.assertEqual(meta["score_rows"], 8)
                 self.assertEqual(meta["anomaly_rows"], 2)
-                self.assertEqual(meta["train_rows_after_downsampling"], 6)
+                self.assertEqual(meta["training_rows_fit"], 6)
+                self.assertNotIn("train_rows_after_downsampling", meta)
+                self.assertNotIn("threshold_degree", meta["parameters"])
+                self.assertNotIn("fill_values", payload)
+                self.assertEqual(meta["feature_fill_values"], {})
                 self.assertEqual(meta["drift_stats_all"], {"count": 8.0, "p95": 1.2})
                 self.assertEqual(meta["drift_stats_anomalies"], {"count": 2.0, "p95": 2.4})
 
 
-if __name__ == "__main__":
-    __import__("helpers").run_logged_unittest_main(module_name=__name__, module_file=__file__)
-
-
 class TestEcodResolveFeatureSeries(unittest.TestCase):
-	def test_uses_mont_mi_wz_when_z_missing(self):
+	def test_no_fallback_to_mont_mi_wz(self):
+		"""Contrato de montante: treino e score usam mont_mi_z; mont_mi_wz nao substitui a coluna ausente."""
 		df = pd.DataFrame({"mont_mi_wz": [1.0, 2.0]})
-		result = ecod._resolve_feature_series(df, "mont_mi_z")
-		self.assertEqual(list(result), [1.0, 2.0])
+		with self.assertRaises(KeyError):
+			ecod._resolve_feature_series(df, "mont_mi_z")
+		self.assertEqual(list(ecod._resolve_feature_series(df.assign(mont_mi_z=[5.0, 6.0]), "mont_mi_z")), [5.0, 6.0])
 
 	def test_raises_when_column_missing(self):
 		df = pd.DataFrame({"other_col": [1.0]})
@@ -356,7 +358,6 @@ class TestEcodScoreOnly(unittest.TestCase):
 			"training_period_end": "2024-01-31",
 			"global_avg": 5.0,
 			"global_median": 4.0,
-			"reference_base_column": "mont_mi_w",
 		}
 
 	def test_persist_model_writes_score_only_keys(self):
@@ -377,6 +378,7 @@ class TestEcodScoreOnly(unittest.TestCase):
 					feature_variances={"a": 1.0, "b": 0.0},
 					training_meta=self._training_meta(),
 					threshold_degree=float(model.threshold_),
+					holdout=ecod._build_holdout_diagnostics(enabled=False),
 					score_rows=8,
 					anomaly_rows=2,
 					drift_stats_all={"count": 8.0},
@@ -390,11 +392,14 @@ class TestEcodScoreOnly(unittest.TestCase):
 			self.assertEqual(store["score_only_schema_version"], ecod.SCORE_ONLY_SCHEMA_VERSION)
 			self.assertAlmostEqual(float(store["global_avg"]), 5.0, places=6)
 			self.assertAlmostEqual(float(store["global_median"]), 4.0, places=6)
-			self.assertEqual(store["reference_base_column"], "mont_mi_w")
 			self.assertAlmostEqual(float(store["threshold_degree"]), float(model.threshold_), places=6)
 		self.assertEqual(meta["training_period"], {"start": "2024-01-01", "end": "2024-01-31"})
 		self.assertEqual(meta["implementation"], ecod.IMPLEMENTATION_NOTE)
 		self.assertIsNone(meta["parameters"]["n_jobs"])
+		self.assertEqual(ecod.SCORE_ONLY_SCHEMA_VERSION, 3)
+		self.assertNotIn("reference_base_column", meta)
+		self.assertIn("mont_mi_z", meta["amount_contract"])
+		self.assertFalse(meta["holdout_diagnostics"]["enabled"])
 
 	def test_score_pipeline_raises_without_schema_version(self):
 		"""Verifica falha clara pedindo retreino quando o meta nao tem score_only_schema_version."""
@@ -456,20 +461,35 @@ class TestEcodFixes(unittest.TestCase):
 		self.assertEqual(ecod._format_brl_series(series).tolist(), expected)
 
 	def test_validate_required_columns_requires_used_features(self):
-		"""C7: todas as features usadas sao obrigatorias; mont_mi|mont_mi_w tambem."""
+		"""C7: todas as features usadas sao obrigatorias; contrato de montante exige mont_mi e mont_mi_z (sem mont_mi_w/wz)."""
 		base = {
 			"id": ["1"], "emp": ["E"], "no_doc": ["D"], "tipo_doc": ["AA"], "no_conta_5d": ["11001"],
 			"area_depto": ["ADM"], "data_lancto": ["2024-01-01"], "tipo_doc_hot": [0], "sin_data": [0.0],
 			"cos_data": [1.0], "dias_ultimo": [1], "e_primeiro": [0], "log1p_var_median_3m": [0.1],
-			"mont_mi_wz": [0.1], "mont_mi_w": [10.0],
+			"mont_mi_z": [0.1], "mont_mi": [10.0],
 		}
 		ecod._validate_required_columns(pd.DataFrame(base), "ok")
 		with self.assertRaises(KeyError):
 			ecod._validate_required_columns(pd.DataFrame({k: v for k, v in base.items() if k != "sin_data"}), "x")
-		with self.assertRaises(KeyError):
-			ecod._validate_required_columns(pd.DataFrame({k: v for k, v in base.items() if k != "mont_mi_w"}), "x")
+		for amount in ("mont_mi", "mont_mi_z"):
+			legacy = {k: v for k, v in base.items() if k != amount}
+			legacy["mont_mi_w" if amount == "mont_mi" else "mont_mi_wz"] = [1.0]
+			with self.assertRaises(KeyError):
+				ecod._validate_required_columns(pd.DataFrame(legacy), "x")
 		self.assertNotIn("sign", ecod.LOAD_COLUMNS)
 		self.assertNotIn("no_conta_1d", ecod.LOAD_COLUMNS)
+		self.assertNotIn("mont_mi_w", ecod.LOAD_COLUMNS)
+		self.assertNotIn("mont_mi_wz", ecod.LOAD_COLUMNS)
+
+	def test_sign_from_raw_mont_mi_and_nan_without_sign(self):
+		"""sign vem do mont_mi bruto; NaN fica sem sinal (nao vira 'negative')."""
+		df = pd.DataFrame({"no_conta_5d": ["11001"] * 3, "area_depto": [" ADM ", None, ""], "mont_mi": [5.0, -2.0, np.nan]})
+		out = ecod._prepare_reference_keys(df)
+		self.assertEqual(out["sign"].tolist()[:2], ["positive", "negative"])
+		self.assertTrue(pd.isna(out["sign"].iloc[2]))
+		self.assertEqual(out["area_depto"].tolist(), ["ADM", "AUTO", "AUTO"])
+		with self.assertRaises(KeyError):
+			ecod._prepare_reference_keys(df.drop(columns=["mont_mi"]).assign(mont_mi_w=[1.0, 2.0, 3.0]))
 
 	def test_predict_assigns_in_place_and_compares_in_float64(self):
 		"""C3/C9: sem copia do painel; comparacao com threshold em float64."""
@@ -516,7 +536,8 @@ class TestEcodFixes(unittest.TestCase):
 						model=DummyECOD(), feature_names=["a"], active_features=["a"], excluded_features=[],
 						active_mask=[True], feature_variances={"a": 1.0},
 						training_meta={"training_rows_total": 1, "training_period_start": None, "training_period_end": None, "global_avg": 1.0, "global_median": 1.0},
-						threshold_degree=float("nan"), score_rows=1, anomaly_rows=0, drift_stats_all={}, drift_stats_anomalies={},
+						threshold_degree=float("nan"), holdout=ecod._build_holdout_diagnostics(enabled=False),
+						score_rows=1, anomaly_rows=0, drift_stats_all={}, drift_stats_anomalies={},
 						train_rows_after_downsampling=1,
 					)
 
@@ -528,3 +549,161 @@ class TestEcodFixes(unittest.TestCase):
 		self.assertEqual(model.mode, "ecod")
 		self.assertTrue(np.isfinite(model.threshold_))
 		np.testing.assert_array_equal(model.decision_function(X), model.decision_scores_)
+
+
+def _holdout_panel(n: int, seed: int, start: str, days: int, z_shift: float = 0.0) -> pd.DataFrame:
+	rng = np.random.default_rng(seed)
+	dates = pd.Timestamp(start) + pd.to_timedelta(rng.integers(0, days, size=n), unit="D")
+	return pd.DataFrame(
+		{
+			"id": [f"{seed}-{i}" for i in range(n)],
+			"emp": ["E1"] * n,
+			"no_doc": [f"D{seed}-{i}" for i in range(n)],
+			"tipo_doc": ["AA"] * n,
+			"no_conta_5d": rng.choice(["11001", "21002"], size=n),
+			"area_depto": ["ADM"] * n,
+			"data_lancto": dates,
+			"mont_mi": rng.normal(100.0, 10.0, size=n),
+			"mont_mi_z": rng.normal(size=n) + z_shift,
+			"tipo_doc_hot": rng.integers(0, 2, size=n).astype(float),
+			"sin_data": rng.uniform(-1.0, 1.0, size=n),
+			"cos_data": rng.uniform(-1.0, 1.0, size=n),
+			"dias_ultimo": rng.integers(1, 30, size=n).astype(float),
+			"e_primeiro": rng.integers(0, 2, size=n).astype(float),
+			"log1p_var_median_3m": rng.normal(0.0, 0.1, size=n),
+		}
+	)
+
+
+_HOLDOUT_IQR_PAYLOAD = {
+	"feature": "mont_mi",
+	"rows": [{"no_conta_5d": "11001", "area_depto": "ADM", "sign": "positive", "avg": 100.0, "median": 99.0}],
+	"rows_no_conta_1d": [
+		{"no_conta_1d": "1", "sign": "positive", "avg": 100.0, "median": 99.0},
+		{"no_conta_1d": "2", "sign": "positive", "avg": 100.0, "median": 99.0},
+	],
+}
+# painel_test com mont_mi_z deslocado: permite verificar que o auxiliar nao viu nenhuma linha do painel_test
+_HOLDOUT_TEST_SHIFT = 50.0
+_HOLDOUT_N_TRAIN = 120
+_HOLDOUT_N_TEST = 40
+
+
+def _run_ecod_train_pipeline(tmp: Path, holdout_enabled: bool) -> tuple[list[np.ndarray], pd.DataFrame, dict]:
+	"""Executa o train_pipeline real em diretorio temporario; devolve (matrizes recebidas pelo fit, saida, meta)."""
+	train_path, test_path, score_path = tmp / "train.parquet", tmp / "test.parquet", tmp / "score.parquet"
+	iqr_path = tmp / "dict_iqr.json"
+	_holdout_panel(_HOLDOUT_N_TRAIN, 1, "2024-01-01", 270).to_parquet(train_path, index=False)
+	_holdout_panel(_HOLDOUT_N_TEST, 2, "2024-10-01", 90, z_shift=_HOLDOUT_TEST_SHIFT).to_parquet(test_path, index=False)
+	score = _holdout_panel(60, 3, "2025-01-01", 90)
+	score.loc[score.index[:5], "mont_mi_z"] = 500.0
+	score.to_parquet(score_path, index=False)
+	iqr_path.write_text(json.dumps(_HOLDOUT_IQR_PAYLOAD), encoding="utf-8")
+	fit_inputs: list[np.ndarray] = []
+	real_fit = ecod._fit_ecod
+
+	def _spy_fit(X):
+		fit_inputs.append(np.array(X, copy=True))
+		return real_fit(X)
+
+	null_logger = logging.getLogger("ecod_holdout_test")
+	null_logger.addHandler(logging.NullHandler())
+	null_logger.propagate = False
+	patchers = [
+		patch.object(ecod, "TRAIN_PATH", train_path),
+		patch.object(ecod, "TEST_PATH", test_path),
+		patch.object(ecod, "SCORE_PATH", score_path),
+		patch.object(ecod, "DICT_IQR_PATH", iqr_path),
+		patch.object(ecod, "MODEL_PATH", tmp / "model.joblib"),
+		patch.object(ecod, "MODEL_META_PATH", tmp / "meta.json"),
+		patch.object(ecod, "OUTPUT_CSV_PATH", tmp / "out.csv"),
+		patch.object(ecod, "OUTPUT_PARQUET_PATH", tmp / "out.parquet"),
+		patch.object(ecod, "MODEL_ARTIFACTS_DIR", tmp),
+		patch.object(ecod, "OUTPUT_DIR", tmp),
+		patch.object(ecod, "HOLDOUT_DIAGNOSTICS", holdout_enabled),
+		patch.object(ecod, "get_general_logger", return_value=null_logger),
+		patch.object(ecod, "get_drift_logger", return_value=null_logger),
+		patch.object(ecod, "_fit_ecod", side_effect=_spy_fit),
+	]
+	with ExitStack() as stack:
+		for p in patchers:
+			stack.enter_context(p)
+		stack.enter_context(redirect_stdout(io.StringIO()))
+		ecod.train_pipeline()
+	output = pd.read_parquet(tmp / "out.parquet")
+	meta = json.loads((tmp / "meta.json").read_text(encoding="utf-8"))
+	return fit_inputs, output, meta
+
+
+class TestEcodHoldoutDiagnostics(unittest.TestCase):
+	def test_auxiliary_fit_uses_only_train_panel(self):
+		"""HOLDOUT_DIAGNOSTICS=True: modelo final em train+test e auxiliar SO no painel_train (padrao COPOD/HBOS)."""
+		with tempfile.TemporaryDirectory() as tmpdir:
+			fit_inputs, _, meta = _run_ecod_train_pipeline(Path(tmpdir), holdout_enabled=True)
+		self.assertEqual(len(fit_inputs), 2)
+		final_X, aux_X = fit_inputs
+		self.assertEqual(final_X.shape[0], _HOLDOUT_N_TRAIN + _HOLDOUT_N_TEST)
+		self.assertEqual(aux_X.shape[0], _HOLDOUT_N_TRAIN)
+		# coluna 0 = mont_mi_z; o painel_test esta deslocado em +_HOLDOUT_TEST_SHIFT
+		self.assertLess(float(aux_X[:, 0].max()), _HOLDOUT_TEST_SHIFT / 2)
+		self.assertGreater(float(final_X[:, 0].max()), _HOLDOUT_TEST_SHIFT / 2)
+		holdout = meta["holdout_diagnostics"]
+		self.assertTrue(holdout["enabled"])
+		self.assertEqual(holdout["n_test"], _HOLDOUT_N_TEST)
+		self.assertEqual(holdout["holdout_months"], ecod.TEST_HOLDOUT_MONTHS)
+		self.assertIsNotNone(holdout["threshold_train_only"])
+		self.assertIsNotNone(holdout["threshold_test_calibrated"])
+		# painel_test deslocado (deriva): taxa fora da amostra acima da contamination configurada
+		self.assertGreater(float(holdout["anomaly_rate_test"]), float(holdout["contamination"]))
+		self.assertAlmostEqual(
+			float(holdout["threshold_delta_abs"]),
+			abs(float(holdout["threshold_train_only"]) - float(holdout["threshold_test_calibrated"])),
+			places=8,
+		)
+		self.assertEqual(holdout["stability_alert"], ecod.ECOD_THRESHOLD_STABILITY_ALERT)
+
+	def test_disabled_skips_auxiliary_fit(self):
+		"""HOLDOUT_DIAGNOSTICS=False: um unico ajuste e diagnosticos nulos no meta."""
+		with tempfile.TemporaryDirectory() as tmpdir:
+			fit_inputs, _, meta = _run_ecod_train_pipeline(Path(tmpdir), holdout_enabled=False)
+		self.assertEqual(len(fit_inputs), 1)
+		holdout = meta["holdout_diagnostics"]
+		self.assertFalse(holdout["enabled"])
+		for key in ["threshold_train_only", "threshold_test_calibrated", "anomaly_rate_test", "threshold_delta_abs",
+					"threshold_delta_rel", "threshold_stability_warning"]:
+			self.assertIsNone(holdout[key])
+
+	def test_score_identical_with_or_without_diagnostics(self):
+		"""O score (atipico e threshold de decisao) nao depende de HOLDOUT_DIAGNOSTICS."""
+		with tempfile.TemporaryDirectory() as tmp_on, tempfile.TemporaryDirectory() as tmp_off:
+			_, out_on, meta_on = _run_ecod_train_pipeline(Path(tmp_on), holdout_enabled=True)
+			_, out_off, meta_off = _run_ecod_train_pipeline(Path(tmp_off), holdout_enabled=False)
+		self.assertEqual(meta_on["threshold_degree"], meta_off["threshold_degree"])
+		self.assertGreater(len(out_on), 0)
+		pd.testing.assert_frame_equal(out_on, out_off)
+
+	def test_score_holdout_test_quantile_and_rate(self):
+		"""threshold calibrado = quantil (1 - contamination) dos graus do painel_test; taxa vs threshold do auxiliar."""
+		model = DummyECOD(contamination=0.25)
+		model.fit(np.array([[0.0, 0.0], [1.0, 1.0], [3.0, 3.0], [5.0, 5.0]], dtype=np.float32))
+		test_df = pd.DataFrame({"mont_mi_z": [0.0, 2.0, 8.0], "tipo_doc_hot": [0.0, 1.0, 1.0]})
+		with patch("models._ecod.ECOD_CONTAMINATION", 0.25):
+			threshold, rate = ecod._score_holdout_test(model, test_df, ["mont_mi_z", "tipo_doc_hot"])
+		degrees = np.array([0.0, 3.0, 9.0])
+		self.assertAlmostEqual(threshold, float(np.quantile(degrees, 0.75)), places=5)
+		self.assertAlmostEqual(rate, float((degrees > model.threshold_).mean()), places=8)
+		self.assertNotIn("atipico", test_df.columns)
+		self.assertEqual(ecod._score_holdout_test(model, test_df.iloc[0:0], ["mont_mi_z", "tipo_doc_hot"]), (None, None))
+
+
+class TestEcodDownsampleNaT(unittest.TestCase):
+	def test_nat_rows_form_unknown_stratum_with_same_rows_as_legacy(self):
+		"""Datas NaT formam o estrato 'unknown' (antes caiam em 'NaT' e o fillna era morto); linhas amostradas identicas."""
+		df = _synthetic_training_frame()
+		with patch("models._ecod.ECOD_TRAINING_ROWS_CAP", 137), patch("models._ecod.ECOD_RANDOM_STATE", 67):
+			new = ecod._downsample_training_frame(df)
+		pd.testing.assert_frame_equal(new, _legacy_downsample_training_frame(df, 137, 67))
+
+
+if __name__ == "__main__":
+	__import__("helpers").run_logged_unittest_main(module_name=__name__, module_file=__file__)

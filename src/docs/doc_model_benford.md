@@ -1,6 +1,6 @@
 ﻿# doc_model_benford.md
 
-Última versão em: 29/03/2026
+Última versão em: 23/09/2026
 
 ## 1. Identificação
 
@@ -29,6 +29,12 @@ $$
 P(D_1=d)=\log_{10}\left(1+\frac{1}{d}\right)
 $$
 Ou seja, 1 aparece muito mais que 9 como primeiro digito em muitos conjuntos reais.
+
+Para os dois primeiros digitos $dd\in\{10,\dots,99\}$: $P(D_1D_2=dd)=\log_{10}(1+1/dd)$. O segundo digito usa a marginal EXATA dessa distribuicao conjunta (nao e aproximacao):
+$$
+P(D_2=d)=\sum_{k=1}^{9}\log_{10}\left(1+\frac{1}{10k+d}\right),\quad d\in\{0,\dots,9\}
+$$
+No codigo, `TEST_SPECS` lista (tipo_teste, primeiro valor do dominio, tamanho do dominio): (1, 1, 9), (2, 0, 10), (12, 10, 90); graus de liberdade = tamanho - 1.
 
 Para medir aderencia em um grupo:
 
@@ -135,7 +141,7 @@ As secoes 8.1+ deste arquivo registram os deltas as-is do modelo sobre esse cont
 
 | Arquivo de teste | Número de testes | O que cobre |
 | --- | --- | --- |
-| tests/test_benford.py | 4 | extracao de digitos e classificação MAD |
+| tests/test_benford.py | 18 | extracao exata de digitos (escalar e vetorizada), distribuicoes esperadas (2o digito = marginal exata), TEST_SPECS, classificação MAD (limites Nigrini 2012, insuficiente abaixo de BENFORD_MIN_N), estatisticas por grupo e main ponta a ponta (sem prints de depuracao) |
 
 ### 11.1 Como monitorar o desempenho do modelo
 

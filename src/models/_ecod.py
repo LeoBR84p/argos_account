@@ -23,9 +23,12 @@ from config import (
 	ECOD_FEATURE_COLUMNS,
 	ECOD_RANDOM_STATE,
 	ECOD_SCORE_BATCH_SIZE,
+	ECOD_THRESHOLD_STABILITY_ALERT,
 	ECOD_TRAINING_ROWS_CAP,
 	ECOD_ZERO_VARIANCE_EPSILON,
 	FEATURE_ABS_CLIP,
+	HOLDOUT_DIAGNOSTICS,
+	TEST_HOLDOUT_MONTHS,
 )
 from helpers import get_drift_logger, get_general_logger, log_drift_event, log_execution_event
 from models._scoring_core import EcdfOutlierScorer
@@ -59,9 +62,17 @@ OUTPUT_CSV_PATH = ECOD_OUTPUT_CSV_PATH
 OUTPUT_PARQUET_PATH = ECOD_OUTPUT_PARQUET_PATH
 
 # 2: artefato passa a conter EcdfOutlierScorer (ECDF do treino); artefatos com objeto pyod exigem retreino.
-SCORE_ONLY_SCHEMA_VERSION = 2
+# 3: contrato de montante (mont_mi_z bruto padronizado no treino e no score; sinal/referencias de mont_mi bruto).
+SCORE_ONLY_SCHEMA_VERSION = 3
 IMPLEMENTATION_NOTE = "EcdfOutlierScorer (ECDF do treino, searchsorted)"
 BRL_TRANSLATION = str.maketrans({",": ".", ".": ","})
+HOLDOUT_METHOD_NOTE = "modelo auxiliar ajustado so no painel_train; painel_test = ultimos TEST_HOLDOUT_MONTHS meses"
+AMOUNT_COLUMNS = ["mont_mi", "mont_mi_z"]
+AMOUNT_CONTRACT_NOTE = (
+	"mont_mi_z = (mont_mi bruto - media) / desvio da regua (winsorizado do painel_train), mesma coluna no treino e "
+	"no score: o modelo ve as caudas naturais no treino e contamination fica calibrada na escala do score. "
+	"mont_mi bruto define sign e as referencias avg/median."
+)
 
 FEATURE_FILL_VALUES = {
 	"mont_mi_z": 0.0,
@@ -98,8 +109,6 @@ LOAD_COLUMNS = sorted(
 			"dias_ultimo",
 			"e_primeiro",
 			"log1p_var_median_3m",
-			"mont_mi_w",
-			"mont_mi_wz",
 		]
 	)
 )
@@ -115,7 +124,7 @@ def main(score_only: bool = False) -> None:
 def train_pipeline() -> None:
 	logger = get_general_logger(__file__)
 	drift_logger = get_drift_logger()
-	total_steps = 9
+	total_steps = 10
 
 	def _log_step(step_idx: int, step_name: str, step_start: datetime, result: str) -> None:
 		log_execution_event(
@@ -142,7 +151,9 @@ def train_pipeline() -> None:
 
 		step_start = datetime.now()
 		train_full = pd.concat([train_df, test_df], axis=0, ignore_index=True)
-		del train_df, test_df
+		# painel_train isolado so e mantido quando o modelo auxiliar dos diagnosticos fora da amostra sera ajustado
+		holdout_train_df = train_df if HOLDOUT_DIAGNOSTICS else None
+		del train_df
 		train_full = _prepare_reference_keys(train_full)
 		score_df = _prepare_reference_keys(score_df)
 		score_rows = int(len(score_df))
@@ -182,6 +193,15 @@ def train_pipeline() -> None:
 		pbar.update(1)
 
 		step_start = datetime.now()
+		if holdout_train_df is not None:
+			holdout = _compute_holdout_diagnostics(holdout_train_df, test_df)
+		else:
+			holdout = _build_holdout_diagnostics(enabled=False)
+		del holdout_train_df, test_df
+		_log_step(6, "diagnosticos fora da amostra (modelo auxiliar)", step_start, _format_holdout_log(holdout))
+		pbar.update(1)
+
+		step_start = datetime.now()
 		result_df, threshold_degree = _predict_ecod(model, score_df, active_features)
 		del score_df
 		all_stats = _compute_degree_stats(result_df["atipico_degree"].to_numpy(dtype=np.float32, copy=False))
@@ -198,6 +218,13 @@ def train_pipeline() -> None:
 			stats_anomalies=anomaly_stats,
 			extra={
 				"threshold_degree": threshold_degree,
+				"holdout_diagnostics_enabled": holdout["enabled"],
+				"threshold_train_only": holdout["threshold_train_only"],
+				"threshold_test_calibrated": holdout["threshold_test_calibrated"],
+				"anomaly_rate_test": holdout["anomaly_rate_test"],
+				"threshold_delta_abs": holdout["threshold_delta_abs"],
+				"threshold_delta_rel": holdout["threshold_delta_rel"],
+				"threshold_stability_warning": holdout["threshold_stability_warning"],
 				"contamination": float(ECOD_CONTAMINATION),
 				"score_rows": int(len(result_df)),
 				"anomaly_rows": anomaly_rows,
@@ -207,7 +234,7 @@ def train_pipeline() -> None:
 			},
 		)
 		_log_step(
-			6,
+			7,
 			"pontuar score",
 			step_start,
 			(
@@ -221,7 +248,7 @@ def train_pipeline() -> None:
 
 		step_start = datetime.now()
 		result_df = _enrich_anomalies(result_df, training_meta["global_avg"], training_meta["global_median"])
-		_log_step(7, "enriquecer referencias e filtrar", step_start, f"saida_parquet={len(result_df)}")
+		_log_step(8, "enriquecer referencias e filtrar", step_start, f"saida_parquet={len(result_df)}")
 		pbar.update(1)
 
 		step_start = datetime.now()
@@ -234,18 +261,19 @@ def train_pipeline() -> None:
 			feature_variances=feature_variances,
 			training_meta=training_meta,
 			threshold_degree=threshold_degree,
+			holdout=holdout,
 			score_rows=score_rows,
 			anomaly_rows=anomaly_rows,
 			drift_stats_all=all_stats,
 			drift_stats_anomalies=anomaly_stats,
 			train_rows_after_downsampling=train_rows_fit,
 		)
-		_log_step(8, "persistir modelo e metadados", step_start, f"modelo={MODEL_PATH.name}; meta={MODEL_META_PATH.name}")
+		_log_step(9, "persistir modelo e metadados", step_start, f"modelo={MODEL_PATH.name}; meta={MODEL_META_PATH.name}")
 		pbar.update(1)
 
 		step_start = datetime.now()
 		_save_outputs(result_df)
-		_log_step(9, "persistir saidas", step_start, f"parquet_registros={len(result_df)}")
+		_log_step(10, "persistir saidas", step_start, f"parquet_registros={len(result_df)}")
 		pbar.update(1)
 
 	print(f"CSV salvo: {OUTPUT_CSV_PATH}")
@@ -437,15 +465,13 @@ def _validate_required_columns(df: pd.DataFrame, label: str) -> None:
 	if missing:
 		raise KeyError(f"Colunas obrigatorias ausentes em {label}: {missing}")
 
-	if "mont_mi_z" not in df.columns and "mont_mi_wz" not in df.columns:
-		raise KeyError(f"Coluna obrigatoria ausente em {label}: esperado 'mont_mi_z' ou 'mont_mi_wz'")
-	if "mont_mi" not in df.columns and "mont_mi_w" not in df.columns:
-		raise KeyError(f"Coluna obrigatoria ausente em {label}: esperado 'mont_mi' ou 'mont_mi_w'")
-
-
-def _resolve_reference_base_column(df: pd.DataFrame) -> str:
-	# mesma regra de _prepare_reference_keys para mont_mi/sign
-	return "mont_mi" if "mont_mi" in df.columns else "mont_mi_w"
+	# contrato de montante: mont_mi_z (feature, mesma coluna no treino e no score) e mont_mi bruto (sinal/referencias)
+	missing_amount = [col for col in AMOUNT_COLUMNS if col not in df.columns]
+	if missing_amount:
+		raise KeyError(
+			f"Colunas de montante ausentes em {label}: {missing_amount}. O contrato exige mont_mi (bruto) e "
+			"mont_mi_z = (mont_mi - media) / desvio da regua do painel_train; reexecute src/features.py"
+		)
 
 
 def _prepare_reference_keys(df: pd.DataFrame) -> pd.DataFrame:
@@ -453,11 +479,11 @@ def _prepare_reference_keys(df: pd.DataFrame) -> pd.DataFrame:
 	work["no_conta_5d"] = work["no_conta_5d"].astype(str)
 	work["no_conta_1d"] = work["no_conta_5d"].str[0]
 	work["area_depto"] = work["area_depto"].fillna("AUTO").astype(str).str.strip().replace("", "AUTO")
-	base_col = _resolve_reference_base_column(work)
-	if base_col not in work.columns:
-		raise KeyError("Coluna obrigatoria ausente para inferencia de sinal: mont_mi ou mont_mi_w")
-	work["mont_mi"] = pd.to_numeric(work[base_col], errors="coerce")
-	work["sign"] = np.where(work["mont_mi"].ge(0) & work["mont_mi"].notna(), "positive", "negative")
+	if "mont_mi" not in work.columns:
+		raise KeyError("Coluna obrigatoria ausente para inferencia de sinal: mont_mi (valor bruto)")
+	work["mont_mi"] = pd.to_numeric(work["mont_mi"], errors="coerce")
+	# mont_mi NaN nao tem sinal: fica sem par no dict_iqr e recebe as referencias globais
+	work["sign"] = np.where(work["mont_mi"].isna(), None, np.where(work["mont_mi"].ge(0), "positive", "negative"))
 	return work
 
 
@@ -471,7 +497,6 @@ def _collect_training_metadata(train_full: pd.DataFrame) -> dict[str, Any]:
 		"training_period_end": None if pd.isna(train_end) else train_end.strftime("%Y-%m-%d"),
 		"global_avg": global_avg,
 		"global_median": global_median,
-		"reference_base_column": _resolve_reference_base_column(train_full),
 	}
 
 
@@ -492,9 +517,11 @@ def _downsample_training_frame(train_full: pd.DataFrame) -> pd.DataFrame:
 	if total_rows == 0:
 		return train_full
 
-	period_ym = pd.to_datetime(train_full["data_lancto"], errors="coerce").dt.to_period("M").astype(str)
+	dates = pd.to_datetime(train_full["data_lancto"], errors="coerce")
+	# NaT vira o estrato "unknown" (to_period(...).astype(str) daria "NaT", que fillna nao alcanca)
+	period_ym = dates.dt.to_period("M").astype(str).mask(dates.isna(), "unknown")
 	no_conta_1d = train_full["no_conta_5d"].astype(str).str[0]
-	stratum = (period_ym.fillna("unknown") + "|" + no_conta_1d.fillna("?")).rename("stratum")
+	stratum = (period_ym + "|" + no_conta_1d).rename("stratum")
 
 	grouped = train_full.groupby(stratum, sort=False)
 	by_stratum = grouped.size().reset_index(name="n")
@@ -545,13 +572,10 @@ def _downsample_training_frame(train_full: pd.DataFrame) -> pd.DataFrame:
 
 
 def _resolve_feature_series(df: pd.DataFrame, feature_name: str) -> pd.Series:
-	if feature_name == "mont_mi_z":
-		source_col = "mont_mi_z" if "mont_mi_z" in df.columns else "mont_mi_wz"
-	else:
-		source_col = feature_name
-	if source_col not in df.columns:
-		raise KeyError(f"Coluna obrigatoria ausente para o ECOD: {source_col}")
-	return df[source_col]
+	# sem fallback para mont_mi_wz: treino e score usam a mesma coluna mont_mi_z (contrato de montante)
+	if feature_name not in df.columns:
+		raise KeyError(f"Coluna obrigatoria ausente para o ECOD: {feature_name}")
+	return df[feature_name]
 
 
 def _to_float32_feature(series: pd.Series, fill_value: float) -> np.ndarray:
@@ -622,6 +646,117 @@ def _predict_ecod(model: Any, score_df: pd.DataFrame, active_features: list[str]
 	return score_df, threshold_degree
 
 
+def _finite_or_none(value: Any) -> float | None:
+	if value is None:
+		return None
+	value = float(value)
+	return value if np.isfinite(value) else None
+
+
+def _build_holdout_diagnostics(
+	*,
+	enabled: bool,
+	threshold_train_only: float | None = None,
+	threshold_test_calibrated: float | None = None,
+	anomaly_rate_test: float | None = None,
+	n_test: int | None = None,
+) -> dict[str, Any]:
+	"""Bloco holdout_diagnostics do meta. Campos ausentes/nao finitos viram None (JSON null)."""
+	threshold_train_only = _finite_or_none(threshold_train_only)
+	threshold_test_calibrated = _finite_or_none(threshold_test_calibrated)
+	anomaly_rate_test = _finite_or_none(anomaly_rate_test)
+	threshold_delta_abs: float | None = None
+	threshold_delta_rel: float | None = None
+	threshold_stability_warning: bool | None = None
+	if threshold_train_only is not None and threshold_test_calibrated is not None:
+		threshold_delta_abs = abs(threshold_train_only - threshold_test_calibrated)
+		denominator = abs(threshold_train_only)
+		threshold_delta_rel = threshold_delta_abs / denominator if denominator > 0.0 else 0.0
+		threshold_stability_warning = bool(threshold_delta_rel > float(ECOD_THRESHOLD_STABILITY_ALERT))
+	return {
+		"enabled": bool(enabled),
+		"method": HOLDOUT_METHOD_NOTE,
+		"holdout_months": int(TEST_HOLDOUT_MONTHS),
+		"threshold_train_only": threshold_train_only,
+		"threshold_test_calibrated": threshold_test_calibrated,
+		"anomaly_rate_test": anomaly_rate_test,
+		"contamination": float(ECOD_CONTAMINATION),
+		"threshold_delta_abs": threshold_delta_abs,
+		"threshold_delta_rel": threshold_delta_rel,
+		"threshold_stability_warning": threshold_stability_warning,
+		"stability_alert": float(ECOD_THRESHOLD_STABILITY_ALERT),
+		"n_test": None if n_test is None else int(n_test),
+	}
+
+
+def _score_holdout_test(model: Any, test_df: pd.DataFrame, active_features: list[str]) -> tuple[float | None, float | None]:
+	"""Graus do painel_test pelo modelo auxiliar (mesma funcao de score do modelo final).
+
+	Retorna (threshold_test_calibrated, anomaly_rate_test): quantil (1 - contamination) dos graus finitos e
+	fracao do painel_test com grau > threshold do auxiliar (NaN nunca conta como atipico).
+	"""
+	if len(test_df) == 0:
+		return None, None
+	# copia rasa: as colunas atipico/atipico_degree nao vazam para o painel_test do chamador
+	scored, _ = _predict_ecod(model, test_df.copy(deep=False), active_features)
+	anomaly_rate_test = float(np.mean(scored["atipico"].to_numpy(dtype=np.float64, copy=False)))
+	degree = scored["atipico_degree"].to_numpy(dtype=np.float64, copy=False)
+	degree = degree[np.isfinite(degree)]
+	if degree.size == 0:
+		return None, anomaly_rate_test
+	quantile = min(max(1.0 - float(ECOD_CONTAMINATION), 0.0), 1.0)
+	return float(np.quantile(degree, q=quantile)), anomaly_rate_test
+
+
+def _compute_holdout_diagnostics(train_df: pd.DataFrame, test_df: pd.DataFrame) -> dict[str, Any]:
+	"""Ajusta um ECOD auxiliar SO no painel_train (mesmo preparo, cap e selecao de features do modelo final)
+	e mede no painel_test (ultimos TEST_HOLDOUT_MONTHS meses) a estabilidade do threshold e a taxa de alertas
+	fora da amostra. O auxiliar e descartado; o modelo final e o threshold de decisao nao mudam.
+	"""
+	n_test = int(len(test_df))
+	train_prepared = _prepare_reference_keys(train_df)
+	train_fit_df = _downsample_training_frame(train_prepared)
+	del train_prepared
+	X_all, feature_names = _prepare_scalar_matrix(train_fit_df)
+	del train_fit_df
+	X_aux, aux_active_features, _, _, _ = _select_active_features(X_all, feature_names)
+	del X_all
+	# EcdfOutlierScorer exige ao menos 2 linhas de treino
+	if X_aux.shape[0] < 2 or X_aux.shape[1] == 0:
+		return _build_holdout_diagnostics(enabled=True, n_test=n_test)
+	aux_model = _fit_ecod(X_aux)
+	del X_aux
+	threshold_train_only = float(getattr(aux_model, "threshold_", 0.0))
+	threshold_test_calibrated, anomaly_rate_test = _score_holdout_test(aux_model, test_df, aux_active_features)
+	return _build_holdout_diagnostics(
+		enabled=True,
+		threshold_train_only=threshold_train_only,
+		threshold_test_calibrated=threshold_test_calibrated,
+		anomaly_rate_test=anomaly_rate_test,
+		n_test=n_test,
+	)
+
+
+def _format_holdout_log(holdout: dict[str, Any]) -> str:
+	if not holdout.get("enabled"):
+		return "diagnosticos desativados (HOLDOUT_DIAGNOSTICS=False)"
+	keys = [
+		"threshold_train_only",
+		"threshold_test_calibrated",
+		"anomaly_rate_test",
+		"contamination",
+		"threshold_delta_abs",
+		"threshold_delta_rel",
+		"threshold_stability_warning",
+		"n_test",
+	]
+	parts = []
+	for key in keys:
+		value = holdout.get(key)
+		parts.append(f"{key}={value:.6f}" if isinstance(value, float) else f"{key}={value}")
+	return "; ".join(parts)
+
+
 def _compute_degree_stats(values: np.ndarray) -> dict[str, float]:
 	arr = np.asarray(values, dtype=np.float64)
 	arr = arr[np.isfinite(arr)]
@@ -668,7 +803,8 @@ def _load_iqr_dictionary(path: Path) -> tuple[pd.DataFrame, pd.DataFrame]:
 	dict_pair_df = dict_pair_df[["no_conta_5d", "area_depto", "sign", "avg", "median"]].copy()
 	dict_1d_df = dict_1d_df[["no_conta_1d", "sign", "avg", "median"]].copy()
 	dict_pair_df["no_conta_5d"] = dict_pair_df["no_conta_5d"].astype(str)
-	dict_pair_df["area_depto"] = dict_pair_df["area_depto"].astype(str)
+	# mesma normalizacao do painel (_prepare_reference_keys): strip; nulo/vazio -> "AUTO"
+	dict_pair_df["area_depto"] = dict_pair_df["area_depto"].fillna("AUTO").astype(str).str.strip().replace("", "AUTO")
 	dict_pair_df["sign"] = dict_pair_df["sign"].astype(str)
 	dict_1d_df["no_conta_1d"] = dict_1d_df["no_conta_1d"].astype(str)
 	dict_1d_df["sign"] = dict_1d_df["sign"].astype(str)
@@ -714,15 +850,15 @@ def _enrich_anomalies(result_df: pd.DataFrame, global_avg: float, global_median:
 
 
 def _build_global_reference_stats(train_full: pd.DataFrame) -> tuple[float, float]:
-	base_col = _resolve_reference_base_column(train_full)
-	series = pd.to_numeric(train_full[base_col], errors="coerce").dropna()
+	series = pd.to_numeric(train_full["mont_mi"], errors="coerce").dropna()
 	if series.empty:
 		return 0.0, 0.0
 	return float(series.mean()), float(series.median())
 
 
-def _require_finite(values: dict[str, float]) -> None:
-	invalid = {key: value for key, value in values.items() if not np.isfinite(float(value))}
+def _require_finite(values: dict[str, float | None]) -> None:
+	# None (diagnostico nao calculado) e aceito e gravado como null
+	invalid = {key: value for key, value in values.items() if value is not None and not np.isfinite(float(value))}
 	if invalid:
 		raise ValueError(f"Valores nao finitos nao podem ser persistidos no meta do ECOD: {invalid}")
 
@@ -737,6 +873,7 @@ def _persist_model(
 	feature_variances: dict[str, float],
 	training_meta: dict[str, Any],
 	threshold_degree: float,
+	holdout: dict[str, Any],
 	score_rows: int,
 	anomaly_rows: int,
 	drift_stats_all: dict[str, float],
@@ -747,8 +884,19 @@ def _persist_model(
 	threshold_degree = float(threshold_degree)
 	global_avg = float(training_meta["global_avg"])
 	global_median = float(training_meta["global_median"])
-	reference_base_column = str(training_meta.get("reference_base_column", "mont_mi"))
-	_require_finite({"threshold_degree": threshold_degree, "global_avg": global_avg, "global_median": global_median})
+	holdout = dict(holdout)
+	_require_finite(
+		{
+			"threshold_degree": threshold_degree,
+			"threshold_train_only": holdout.get("threshold_train_only"),
+			"threshold_test_calibrated": holdout.get("threshold_test_calibrated"),
+			"anomaly_rate_test": holdout.get("anomaly_rate_test"),
+			"threshold_delta_abs": holdout.get("threshold_delta_abs"),
+			"threshold_delta_rel": holdout.get("threshold_delta_rel"),
+			"global_avg": global_avg,
+			"global_median": global_median,
+		}
+	)
 	payload = {
 		"model": model,
 		"feature_names": feature_names,
@@ -756,12 +904,10 @@ def _persist_model(
 		"excluded_features": excluded_features,
 		"active_mask": active_mask,
 		"feature_variances": feature_variances,
-		"fill_values": dict(FEATURE_FILL_VALUES),
 		"threshold_degree": threshold_degree,
 		"score_only_schema_version": SCORE_ONLY_SCHEMA_VERSION,
 		"global_avg": global_avg,
 		"global_median": global_median,
-		"reference_base_column": reference_base_column,
 		"implementation": IMPLEMENTATION_NOTE,
 	}
 	joblib.dump(payload, MODEL_PATH, compress="lz4")  # type: ignore[arg-type]
@@ -773,7 +919,6 @@ def _persist_model(
 		"threshold_degree": threshold_degree,
 		"global_avg": global_avg,
 		"global_median": global_median,
-		"reference_base_column": reference_base_column,
 		"implementation": IMPLEMENTATION_NOTE,
 		"pyod_version": PYOD_VERSION,
 		"pyod_role": "referencia da formulacao; nao usado no fit nem no scoring",
@@ -796,8 +941,10 @@ def _persist_model(
 			"sample_cap": ECOD_TRAINING_ROWS_CAP,
 			"score_batch_size": ECOD_SCORE_BATCH_SIZE,
 			"zero_variance_epsilon": ECOD_ZERO_VARIANCE_EPSILON,
-			"threshold_degree": threshold_degree,
 		},
+		"amount_contract": AMOUNT_CONTRACT_NOTE,
+		"feature_fill_values": {name: float(FEATURE_FILL_VALUES[name]) for name in feature_names if name in FEATURE_FILL_VALUES},
+		"feature_fill_note": "valores ausentes ou infinitos de cada feature sao substituidos por feature_fill_values antes do fit e do score",
 		"configured_features": feature_names,
 		"active_features": active_features,
 		"excluded_features": excluded_features,
@@ -805,11 +952,12 @@ def _persist_model(
 		"feature_variances": feature_variances,
 		"training_rows": training_meta["training_rows_total"],
 		"training_rows_fit": int(train_rows_after_downsampling),
-		"train_rows_after_downsampling": int(train_rows_after_downsampling),
 		"score_rows": int(score_rows),
 		"anomaly_rows": int(anomaly_rows),
 		"drift_stats_all": drift_stats_all,
 		"drift_stats_anomalies": drift_stats_anomalies,
+		"holdout_diagnostics": holdout,
+		"threshold_decision_note": "threshold de decisao = threshold do modelo final (painel_train + painel_test); holdout_diagnostics e apenas informativo",
 		"training_period": {
 			"start": training_meta["training_period_start"],
 			"end": training_meta["training_period_end"],

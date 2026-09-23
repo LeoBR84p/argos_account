@@ -1,13 +1,13 @@
 ﻿# doc_model_ecod.md
 
-Última versão em: 29/03/2026
+Última versão em: 23/09/2026
 
 ## 1. Identificação
 
 - **Arquivo:** src/models/_ecod.py
 - **Tipo:** Detector de anomalia por distribuição empirica (ECOD)
 - **Posicao no ensemble:** votante 6 de 15 elegiveis (catálogo com 16 modelos; Benford padrão e check estrutural)
-- **Execução típica:** 3 min - calculado pelo log/pipeline_log.jsonl da ultima execução completa (inicio da etapa 1/9 ate fim da etapa 9/9) - AMD Ryzen 3 5400U (4 nucleos e 8 threads), 16 GB de memoria RAM DDR4 de 3200 MHz, placa de video integrada AMD Radeon Graphics e SSD de 238 GB, rodando sistema operacional de 64 bits (tempo medido ANTES das otimizacoes de 2026-09-22; recalcular apos nova execucao)
+- **Execução típica:** 3 min - calculado pelo log/pipeline_log.jsonl da ultima execução completa (inicio da etapa 1/10 ate fim da etapa 10/10) - AMD Ryzen 3 5400U (4 nucleos e 8 threads), 16 GB de memoria RAM DDR4 de 3200 MHz, placa de video integrada AMD Radeon Graphics e SSD de 238 GB, rodando sistema operacional de 64 bits (tempo medido ANTES das otimizacoes de 2026-09-22; recalcular apos nova execucao)
 
 ## 2. Objetivo
 
@@ -32,7 +32,7 @@ No pipeline:
 
 ECOD e um metodo nao parametrico: ele nao assume distribuição normal, t de Student etc. Em vez disso, usa a distribuição empirica observada em cada feature.
 
-Para uma feature $X_j$, calcula-se a CDF empirica $\hat{F}_j(x_j)$. A raridade de cauda pode ser representada por:
+Para uma feature $X_j$, calcula-se a CDF empirica do treino $\hat{F}_j(x_j)$ (implementacao `EcdfOutlierScorer`, em `models/_scoring_core.py`: esquerda $F_l = \#\{x \le x_{ij}\}/n$, direita $F_r = \#\{x \ge x_{ij}\}/n$, $U_l = -\log F_l$, $U_r = -\log F_r$; $U_{skew} = U_l$ se a assimetria da coluna e negativa, $U_r$ se positiva e $U_l + U_r$ se e zero, inclusive coluna constante; score = soma por feature de $\max(U_l, U_r, U_{skew})$). A raridade de cauda pode ser representada por:
 $$
 r_j(x)=\min\{\hat{F}_j(x_j),\ 1-\hat{F}_j(x_j)\}
 $$
@@ -46,27 +46,32 @@ Intuição: um ponto pode nao ser extremo em media/desvio global, mas pode ser e
 2. Exclusao automática de features com variância zero.
 3. Score em lotes para controle de memoria.
 4. Enriquecimento de saída com avg/median via dict_iqr.
+5. Contrato de montante: a feature e `mont_mi_z = (mont_mi bruto - media) / desvio` da regua (winsorizado do painel_train), a MESMA coluna no treino e no score (sem fallback para `mont_mi_wz`; ausente -> `KeyError`). O modelo ve as caudas naturais no treino e `contamination` fica calibrada na escala do score. `mont_mi` bruto define `sign` (NaN fica sem sinal e recebe as referencias globais) e as referencias avg/median.
+6. Diagnosticos fora da amostra (secao 9.3): ECOD auxiliar ajustado so no painel_train e avaliado no painel_test (ultimos `TEST_HOLDOUT_MONTHS` meses), mesmo padrao de COPOD/HBOS.
 
 ## 5. Premissas adotadas
 
 1. Caudas empiricas das features capturam anomalia operacional.
-2. O valor inicial de contamination e 0,25% (0.0025).
+2. O valor de contamination vigente e o de `ECOD_CONTAMINATION` (config.py; atualizado por set_contamination.py).
 3. Treino sob cap preserva representatividade mínima.
 
 ## 6. Parâmetros configurados
 
 | Parametro | Valor | Localizacao em config.py | Justificativa |
 | --- | --- | --- | --- |
-| contamination | 0.0025 | ECOD_CONTAMINATION | taxa alvo inicial |
-| n_jobs | -1 | ECOD_N_JOBS | paralelismo |
+| contamination | 0.0111 | ECOD_CONTAMINATION | taxa alvo (calibrada por analyze/set_contamination) |
 | training_rows_cap | 1000000 | ECOD_TRAINING_ROWS_CAP | custo controlado |
 | score_batch_size | 250000 | ECOD_SCORE_BATCH_SIZE | memoria/throughput |
-| random_state | 71 | ECOD_RANDOM_STATE | reproducibilidade |
+| random_state | 67 | ECOD_RANDOM_STATE (= RANDOM_SEED) | reproducibilidade da amostragem |
 | zero_variance_epsilon | 1e-12 | ECOD_ZERO_VARIANCE_EPSILON | estabilidade numerica |
+| holdout_diagnostics | True | HOLDOUT_DIAGNOSTICS | liga o modelo auxiliar so no painel_train |
+| threshold_stability_alert | 0.10 | ECOD_THRESHOLD_STABILITY_ALERT (config.py) | alerta de estabilidade do threshold fora da amostra |
+
+O `EcdfOutlierScorer` pontua com `searchsorted` single-thread: nao ha `n_jobs`.
 
 ### 6.1 Fluxo de calibração de contamination na rodada
 
-1. Executar com 0,25% (0.0025).
+1. Executar com o valor vigente de `ECOD_CONTAMINATION`.
 2. Rodar src/analyze_contamination.py.
 3. Aplicar com src/set_contamination.py.
 4. Reexecutar src/models/_ecod.py.
@@ -75,7 +80,7 @@ Intuição: um ponto pode nao ser extremo em media/desvio global, mas pode ser e
 
 | Dataset | Colunas utilizadas | Motivo |
 | --- | --- | --- |
-| painel_train.parquet + painel_test.parquet | mont_mi_z/mont_mi_wz, tipo_doc_hot, sin_data, cos_data, dias_ultimo, e_primeiro, log1p_var_median_3m | Treino |
+| painel_train.parquet + painel_test.parquet | mont_mi (bruto), mont_mi_z, tipo_doc_hot, sin_data, cos_data, dias_ultimo, e_primeiro, log1p_var_median_3m | Treino |
 | painel_score.parquet | mesmas features + campos base | Inferencia |
 | dict_iqr.json | avg/median por grupo/fallback | Enriquecimento |
 
@@ -99,7 +104,7 @@ As secoes 8.1+ deste arquivo registram os deltas as-is do modelo sobre esse cont
 | output/ecod.parquet | Parquet snappy | Registros atipicos com degree |
 | output/ecod.csv | CSV BRL | Saída operacional |
 | model_artifacts/ecod.joblib | joblib lz4 | Modelo + metadados de features ativas |
-| model_artifacts/ecod_meta.json | JSON | Parametros, threshold e drift |
+| model_artifacts/ecod_meta.json | JSON | Parametros, `threshold_degree`, bloco `holdout_diagnostics`, `amount_contract`, `feature_fill_values` e drift (`score_only_schema_version = 3`) |
 
 **Padroes de serializacao aplicados:** parquet snappy, joblib lz4, CSV BRL (utf-8, ;, data e número BR).
 
@@ -131,30 +136,38 @@ As secoes 8.1+ deste arquivo registram os deltas as-is do modelo sobre esse cont
 
 ### 9.1 Pipeline
 
-1. Carrega paineis e valida colunas.
+1. Carrega paineis e valida colunas (inclui `mont_mi` e `mont_mi_z`).
 2. Concatena train+test, prepara chaves e cap de treino.
 3. Monta matriz escalar e remove colunas de variância zero.
 4. Treina ECOD e obtém threshold_degree.
-5. Pontua painel_score em lotes.
-6. Loga drift stats (all/anomalies).
-7. Enriquece com dict_iqr, filtra atipicos e persiste artefatos.
+5. Diagnosticos fora da amostra (se `HOLDOUT_DIAGNOSTICS`), secao 9.3.
+6. Pontua painel_score em lotes.
+7. Loga drift stats (all/anomalies).
+8. Enriquece com dict_iqr, filtra atipicos e persiste artefatos.
 
 ### 9.2 Features utilizadas
 
-- mont_mi_z/mont_mi_wz, tipo_doc_hot, sin_data, cos_data, dias_ultimo, e_primeiro, log1p_var_median_3m.
-- Fill values: 0.0 (geral) e -1.0 para dias_ultimo.
+- mont_mi_z, tipo_doc_hot, sin_data, cos_data, dias_ultimo, e_primeiro, log1p_var_median_3m.
+- Fill values (NaN/inf): 0.0 (geral) e -1.0 para dias_ultimo; gravados no meta em `feature_fill_values`.
 - Sem uso de embeddings neste modelo.
+
+### 9.3 Diagnosticos fora da amostra (HOLDOUT_DIAGNOSTICS)
+
+- O modelo final continua ajustado em painel_train + painel_test e o threshold de decisao (`threshold_degree`) e o do modelo final: o score e identico com a flag ligada ou desligada.
+- Com `HOLDOUT_DIAGNOSTICS = True`, um ECOD auxiliar e ajustado SO no painel_train com o mesmo preparo, cap e selecao de features (`_prepare_reference_keys`, `_downsample_training_frame`, `_prepare_scalar_matrix`, `_select_active_features`, `_fit_ecod`), pontua o painel_test e e descartado.
+- Bloco `holdout_diagnostics` do meta: `threshold_train_only`, `threshold_test_calibrated` (quantil 1 - contamination dos graus do painel_test), `anomaly_rate_test` (fracao do painel_test com grau > `threshold_train_only`; comparar com `contamination`), `threshold_delta_abs`, `threshold_delta_rel` (denominador `|threshold_train_only|`), `threshold_stability_warning` (`delta_rel > stability_alert`), `enabled`, `method`, `holdout_months`, `contamination`, `n_test`.
+- Com `HOLDOUT_DIAGNOSTICS = False`: nenhum ajuste extra; campos `null` e log "diagnosticos desativados".
 
 ## 10. Logging e drift
 
-- execution log em 9 etapas.
-- drift log com threshold_degree, contamination, score_rows, anomaly_rows e contagem de features ativas/excluidas.
+- execution log em 10 etapas.
+- drift log com threshold_degree, holdout_diagnostics_enabled, threshold_train_only, threshold_test_calibrated, anomaly_rate_test, threshold_delta_abs/rel, threshold_stability_warning, contamination, score_rows, anomaly_rows e contagem de features ativas/excluidas. No score-only, `contamination` e a do artefato.
 
 ## 11. Testes disponiveis
 
 | Arquivo de teste | Número de testes | O que cobre |
 | --- | --- | --- |
-| tests/test_ecod.py | 7 | matriz escalar, clipping, exclusao de variância zero, score em lote, downsample e persistência de metadados |
+| tests/test_ecod.py | 34 | matriz escalar (sem fallback para mont_mi_wz), clipping, exclusao de variância zero, score em lote, downsample (estrato de NaT), sinal do mont_mi bruto, colunas obrigatorias do contrato, diagnosticos fora da amostra (auxiliar so no painel_train, flag desligada, score identico), persistência de metadados e score-only |
 
 ### 11.1 Como monitorar o desempenho do modelo
 
@@ -166,7 +179,7 @@ As secoes 8.1+ deste arquivo registram os deltas as-is do modelo sobre esse cont
 ## 12. Modo score-only (inferencia com artefato existente)
 
 - `python src/models/_ecod.py --score-only` carrega `model_artifacts/ecod.joblib` + `ecod_meta.json` (e `dict_iqr.json`), pontua apenas `painel_score` e grava `output/ecod.csv|.parquet` e os logs, sem treinar e sem alterar nenhum artefato.
-- Exige artefato gerado pela versao atual do codigo (`score_only_schema_version >= 1` no meta, com `global_avg`, `global_median` e o threshold persistidos). Artefato antigo gera erro pedindo retreino.
+- Exige artefato gerado pela versao atual do codigo (`score_only_schema_version >= 3` no meta, com `global_avg`, `global_median` e o threshold persistidos). Artefato antigo gera erro pedindo retreino.
 - O threshold nunca e recalculado no score-only; o `painel_score` deve ter sido gerado com o mesmo `ruler.json`/`dict_iqr.json` do treino (`python src/features.py --score-only`).
 - Teste de ida e volta: `tests/test_score_only_roundtrip.py -k ecod` (treino+score vs score-only com saida identica e artefato inalterado).
 - Execucao paralela com outros modelos: `python src/run_pipeline.py models --models ecod,... [--score-only]` (ver README, passo 16).

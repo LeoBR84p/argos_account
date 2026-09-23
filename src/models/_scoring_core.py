@@ -25,7 +25,9 @@ class EcdfOutlierScorer:
 
 	Reproduz o pyod (ECOD/COPOD 2.0.7) no treino: para cada coluna j e amostra i,
 	esquerda  F_l = #{x <= x_ij} / n, direita F_r = #{x >= x_ij} / n,
-	U_l = -log F_l, U_r = -log F_r, U_skew = U_l se skew < 0, U_r se skew > 0, 0 se skew == 0,
+	U_l = -log F_l, U_r = -log F_r,
+	U_skew = U_l se skew < 0, U_r se skew > 0 e U_l + U_r se skew == 0 (inclui coluna constante,
+	em que skew() e NaN e e tratado como 0; formula do pyod: U_l * -sign(s - 1) + U_r * sign(s + 1)),
 	ECOD  O = max(U_l, U_r, U_skew); COPOD O = max(U_skew, (U_l + U_r) / 2); score = soma_j O_ij.
 	`threshold_ = percentile(decision_scores_, 100 * (1 - contamination))`.
 

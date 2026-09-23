@@ -31,7 +31,7 @@ from paths import (
 LEDGER_COLUMNS = ["emp", "no_conta", "data_lancto", "mont_mi"]
 INSUFFICIENT_LABEL = "insuficiente"
 
-# (tipo_teste, primeiro digito do dominio, tamanho do dominio, graus de liberdade)
+# (tipo_teste, primeiro valor do dominio, tamanho do dominio); graus de liberdade = tamanho - 1
 TEST_SPECS: list[tuple[int, int, int]] = [
     (1, 1, 9),     # 1o digito: 1..9
     (2, 0, 10),    # 2o digito: 0..9
@@ -93,7 +93,6 @@ def main() -> None:
 
         # Um unico laco (vetorizado por bincount): frequencias, n, chi2 e MAD por grupo e teste.
         step_start = datetime.now()
-        print("Calculando frequências, chi-quadrado e MAD por grupo e tipo de teste...")
         group_id = train_df.groupby(["emp", "no_conta_1d"], sort=True, observed=True).ngroup().to_numpy(dtype=np.int64)
         keys_df = (
             train_df[["emp", "no_conta_1d"]]
@@ -140,12 +139,10 @@ def main() -> None:
         pbar.update(1)
 
         # Criar pastas de output se não existirem (JSON vai para MODEL_ARTIFACTS_DIR)
-        print("Salvando resultados...")
         OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
         MODEL_ARTIFACTS_DIR.mkdir(parents=True, exist_ok=True)
 
         step_start = datetime.now()
-        print("CSV")
         csv_path = BENFORD_OUTPUT_CSV_PATH
         result_df.to_csv(
             csv_path,
@@ -155,7 +152,6 @@ def main() -> None:
         )
         print(f"CSV: {csv_path}")
 
-        print("Parquet")
         out_parquet_path = BENFORD_OUTPUT_PARQUET_PATH
         table = pa.Table.from_pandas(result_df, preserve_index=False)
         pq.write_table(table, out_parquet_path, compression="snappy")
@@ -172,7 +168,6 @@ def main() -> None:
         pbar.update(1)
 
         step_start = datetime.now()
-        print("JSON")
         json_path = BENFORD_RESULT_JSON_PATH
         with open(json_path, "w", encoding="utf-8") as f:
             json.dump(benford_results, f, indent=2, ensure_ascii=False, allow_nan=False)
@@ -313,7 +308,8 @@ def _benford_first_digit_expected() -> dict[int, float]:
 def _benford_second_digit_expected() -> dict[int, float]:
     """Frequência esperada pela Lei de Benford para o segundo dígito (0-9).
 
-    Aproximação com soma sobre todos os primeiros dígitos possíveis.
+    Valor exato: P(2o = d) = soma_{k=1..9} log10(1 + 1/(10k + d)), a marginal da distribuição
+    conjunta dos dois primeiros dígitos (não é aproximação).
     """
     result = {}
     for d in range(0, 10):
@@ -384,24 +380,6 @@ def _extract_digits_vectorized(values: np.ndarray) -> dict[str, np.ndarray]:
         "second_digit": second_u[inverse],
         "first_two_digits": both_u[inverse],
     }
-
-
-def _get_first_digit(value: float) -> int | None:
-    """Extrai o primeiro dígito significativo de um número (exato, via Decimal)."""
-    digits = _significant_digits(value)
-    return None if digits is None else digits[0]
-
-
-def _get_second_digit(value: float) -> int | None:
-    """Extrai o segundo dígito significativo de um número (0 quando so ha um digito)."""
-    digits = _significant_digits(value)
-    return None if digits is None else digits[1]
-
-
-def _get_first_two_digits(value: float) -> int | None:
-    """Extrai os dois primeiros dígitos significativos de um número (10..99)."""
-    digits = _significant_digits(value)
-    return None if digits is None else digits[2]
 
 
 def _evaluate_mad(mad_value: float, tipo_teste: int, n: int | None = None) -> str:

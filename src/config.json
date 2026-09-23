@@ -2,9 +2,9 @@
   "_meta": {
     "generator": "convert_config2json.py",
     "source": "config.py",
-    "generated_at": "2026-09-23T03:33:08",
+    "generated_at": "2026-09-23T04:10:28",
     "description": "Parametros globais e por modelo extraidos de config.py",
-    "config_sha256": "f1b6c5aa46a75e77aff4e2cf299bbb7195c3cf3cae9fccd316cefe2611ae52ae"
+    "config_sha256": "b962d76d3ae81e3cac63460b280df9c757587b9dbe1e34f59c91afb50349319a"
   },
   "globals": {
     "auto_token": "AUTO",
@@ -368,6 +368,7 @@
       ],
       "random_state": 67,
       "score_batch_size": 250000,
+      "threshold_stability_alert": 0.1,
       "training_rows_cap": 1000000,
       "zero_variance_epsilon": 1e-12
     },
@@ -456,6 +457,7 @@
       "random_state": 67,
       "score_batch_size": 250000,
       "score_max_batch_rows": 125000,
+      "threshold_stability_alert": 0.1,
       "training_rows_cap": 1000000
     },
     "kdeadaptive": {
@@ -500,6 +502,7 @@
       "p": 2,
       "random_state": 67,
       "score_batch_size": 250000,
+      "threshold_stability_alert": 0.1,
       "training_rows_cap": 1000000
     },
     "mcd": {
