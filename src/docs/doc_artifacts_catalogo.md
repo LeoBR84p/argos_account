@@ -59,6 +59,7 @@ Observacao operacional (kdeadaptive): o payload joblib inclui threshold, thresho
 - dict_iqr.json
 - ruler.json
 - result_benford.json
+- output/benford_score.json
 - dict_account_autoencoder.json
 - dict_unit_autoencoder.json
 - dict_account_ik.json

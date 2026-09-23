@@ -99,11 +99,12 @@ Uso:
 - resultado da análise Benford classica (modulo _benford.py)
 - artefato forense estrutural, fora da pontuacao do ensemble
 
-Schema as-is observado:
+Schema (score_only_schema_version=1):
 
-- chaves por grupo (ex.: BNDE_1, BNDE_2)
-- subchaves por teste (1, 2, 12)
-- campos por teste: tipo_teste, df, calc_x2, x2_0.01, x2_0.05, mad, mad_result
+- envelope: score_only_schema_version, created_at, train_window, contagens, benford_min_n, groups
+- groups: por (emp, no_conta_1d), com blocos por teste (1, 2, 12)
+- campos por teste: n, df, calc_x2, x2_0.01, x2_0.05, mad, mad_result, freq_real
+- contem so dados de START_TRAIN..END_TRAIN; o score (output/benford_score.json) e comparado a esta referencia
 
 ## 7. Arrays .npy do TCN
 

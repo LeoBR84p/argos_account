@@ -55,7 +55,8 @@ Documentar as constantes de caminhos de src/paths.py e seu papel no fluxo de dad
 | FABOD_MODEL_PATH / FABOD_META_PATH | model_artifacts/fastabod.joblib, fastabod_meta.json | src/models/_fastabod.py | Reexecução do próprio modelo e análise técnica |
 | MCD_MODEL_PATH / MCD_META_PATH | model_artifacts/mcd.joblib, mcd_meta.json | src/models/_mcd.py | Reexecução do próprio modelo e análise técnica |
 | GMM_MODEL_PATH / GMM_META_PATH | model_artifacts/gmm.joblib, gmm_meta.json | src/models/_gmm.py | Reexecução do próprio modelo e análise técnica |
-| BENFORD_RESULT_JSON_PATH | model_artifacts/result_benford.json | src/models/_benford.py | Consulta analítica de resultados Benford |
+| BENFORD_RESULT_JSON_PATH | model_artifacts/result_benford.json | src/models/_benford.py | Referência Benford do treino (START_TRAIN..END_TRAIN) |
+| BENFORD_SCORE_JSON_PATH | output/benford_score.json | src/models/_benford.py | Benford do período de score comparado à referência do treino |
 
 ### Outputs de modelos e do ensemble
 
