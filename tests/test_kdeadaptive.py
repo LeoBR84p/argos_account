@@ -34,9 +34,10 @@ def _calibration_info() -> dict:
     return {
         "threshold_source": "holdout_painel_test",
         "threshold_global_source": "loo_in_sample",
-        "calibration_unit": "(no_conta_5d, area_depto, janela do painel_test)",
-        "window_months": 1,
-        "n_windows": 3,
+        "calibration_unit": kde.CALIBRATION_UNIT,
+        "calibration_unit_keys": ["no_conta_5d", "area_depto", kde.UNIT_MONTH_COLUMN],
+        "n_months": 3,
+        "units_no_date_excluded": 0,
         "holdout_groups_with_model": 120,
         "holdout_groups_fallback": 0,
         "min_groups": 20,
@@ -265,7 +266,11 @@ class TestKDEAdaptive(unittest.TestCase):
                 self.assertIn("leave-one-out", meta["threshold_calibration"]["rule"])
                 self.assertEqual(meta["threshold_source"], "holdout_painel_test")
                 self.assertEqual(meta["threshold_global_source"], "loo_in_sample")
-                self.assertEqual(int(meta["threshold_calibration"]["window_months"]), 1)
+                self.assertEqual(meta["threshold_calibration"]["calibration_unit"], "grupo_mes")
+                self.assertEqual(meta["calibration_unit"], "grupo_mes")
+                self.assertNotIn("window_months", meta["threshold_calibration"])
+                self.assertEqual(meta["scoring_granularity"], "por_conta_depto_mes")
+                self.assertIn(kde.UNIT_NO_DATE, meta["no_date_policy"])
                 self.assertIn("n_obs", meta["size_buckets_basis"])
                 self.assertIn("mont_mi_z", meta["amount_feature"])
                 self.assertTrue(bool(meta["thresholds_by_size"]["enabled"]))
@@ -477,6 +482,7 @@ class TestKdeadaptiveMainRaisesWhenMissing(unittest.TestCase):
                 {
                     "no_conta_5d": "10000",
                     "area_depto": "ADM",
+                    "mes_lancto": "2025-01",
                     "atipico": 1,
                     "atipico_degree": 1.2,
                     "is_new_account": False,
@@ -555,7 +561,7 @@ class TestKdeadaptiveScoreOnly(unittest.TestCase):
             self.assertEqual(model_path.read_bytes(), model_bytes_before)
 
     def test_score_pipeline_rejects_previous_schema_version(self):
-        """Artefato da versao 1 (sem n_obs/train_groups_n_obs, thresholds com auto-inclusao) exige retreino."""
+        """Artefatos das versoes 1 e 2 (2: thresholds calibrados em janelas do periodo de score) exigem retreino."""
         with tempfile.TemporaryDirectory() as tmpdir:
             tmp = Path(tmpdir)
             model_path, meta_path = _persist_minimal_model(tmp)
@@ -563,18 +569,20 @@ class TestKdeadaptiveScoreOnly(unittest.TestCase):
             score_path = tmp / "painel_score.parquet"
             dict_iqr_path.touch()
             score_path.touch()
-            meta = json.loads(meta_path.read_text(encoding="utf-8"))
-            meta["score_only_schema_version"] = 1
-            meta_path.write_text(json.dumps(meta), encoding="utf-8")
-            with (
-                patch("models._kdeadaptive.MODEL_PATH", model_path),
-                patch("models._kdeadaptive.MODEL_META_PATH", meta_path),
-                patch("models._kdeadaptive.DICT_IQR_PATH", dict_iqr_path),
-                patch("models._kdeadaptive.SCORE_PATH", score_path),
-            ):
-                with self.assertRaises(RuntimeError) as ctx:
-                    kde.score_pipeline()
-            self.assertIn("Reexecute o treino", str(ctx.exception))
+            self.assertEqual(kde.SCORE_ONLY_SCHEMA_VERSION, 3)
+            for old_version in (1, 2):
+                meta = json.loads(meta_path.read_text(encoding="utf-8"))
+                meta["score_only_schema_version"] = old_version
+                meta_path.write_text(json.dumps(meta), encoding="utf-8")
+                with (
+                    patch("models._kdeadaptive.MODEL_PATH", model_path),
+                    patch("models._kdeadaptive.MODEL_META_PATH", meta_path),
+                    patch("models._kdeadaptive.DICT_IQR_PATH", dict_iqr_path),
+                    patch("models._kdeadaptive.SCORE_PATH", score_path),
+                ):
+                    with self.assertRaises(RuntimeError) as ctx:
+                        kde.score_pipeline()
+                self.assertIn("Reexecute o treino", str(ctx.exception))
 
     def test_score_pipeline_raises_file_not_found_when_artifact_missing(self):
         with patch("models._kdeadaptive.MODEL_PATH", Path("/nonexistent/kdeadaptive.joblib")):
@@ -717,7 +725,8 @@ def _legacy_stream_group_scores(df, *, kde_models, global_kde):
     score_raw_list, is_fallback_list, n_train_list = [], [], []
     work = df.reset_index(drop=True)
     X_all_raw, valid_all = kde._extract_kde_features(work, kde.KDE_FEATURE_COLUMNS)
-    for (no_conta_5d, area_depto), grp in work.groupby(["no_conta_5d", "area_depto"], sort=False):
+    work["_mes"] = pd.to_datetime(work["data_lancto"]).dt.to_period("M")
+    for (no_conta_5d, area_depto, _mes), grp in work.groupby(["no_conta_5d", "area_depto", "_mes"], sort=False, dropna=False):
         grp_idx = grp.index.to_numpy(dtype=np.int64, copy=False)
         X_grp_raw = X_all_raw[grp_idx, :]
         grp_valid_mask = valid_all[grp_idx]
@@ -733,12 +742,13 @@ def _legacy_stream_group_scores(df, *, kde_models, global_kde):
 
 
 def _legacy_build_score_groups(df, *, kde_models, global_kde, threshold, threshold_global, thresholds_by_size=None):
-    """Laco por grupo de referencia; faixas por n_obs (linhas reais do treino) como no modulo."""
+    """Laco por unidade (grupo, mes-calendario) de referencia; faixas por n_obs (linhas reais do treino) como no modulo."""
     train_groups_n_obs = global_kde.get("train_groups_n_obs", {})
     rows = []
     work = df.reset_index(drop=True)
     X_all_raw, valid_all = kde._extract_kde_features(work, kde.KDE_FEATURE_COLUMNS)
-    for (no_conta_5d, area_depto), grp in work.groupby(["no_conta_5d", "area_depto"], sort=False):
+    work["_mes"] = pd.to_datetime(work["data_lancto"]).dt.to_period("M")
+    for (no_conta_5d, area_depto, mes), grp in work.groupby(["no_conta_5d", "area_depto", "_mes"], sort=False, dropna=False):
         grp_idx = grp.index.to_numpy(dtype=np.int64, copy=False)
         X_grp_raw = X_all_raw[grp_idx, :]
         grp_valid_mask = valid_all[grp_idx]
@@ -760,6 +770,7 @@ def _legacy_build_score_groups(df, *, kde_models, global_kde, threshold, thresho
             {
                 "no_conta_5d": str(no_conta_5d),
                 "area_depto": str(area_depto),
+                "mes_lancto": kde.UNIT_NO_DATE if pd.isna(mes) else str(mes),
                 "atipico": int(atipico_degree > 1.0),
                 "atipico_degree": atipico_degree,
                 "score_raw": float(raw_score),
@@ -874,7 +885,9 @@ class TestKdeadaptiveVectorizedEquivalence(unittest.TestCase):
         expected = _legacy_build_score_groups(
             score_df, kde_models=kde_models, global_kde=global_kde, threshold=1.5, threshold_global=1.7, thresholds_by_size=thresholds_by_size
         )
-        self.assertEqual(got[["no_conta_5d", "area_depto"]].values.tolist(), expected[["no_conta_5d", "area_depto"]].values.tolist())
+        self.assertEqual(
+            got[["no_conta_5d", "area_depto", "mes_lancto"]].values.tolist(), expected[["no_conta_5d", "area_depto", "mes_lancto"]].values.tolist()
+        )
         for col in ["score_raw", "atipico_degree", "threshold_used"]:
             np.testing.assert_allclose(got[col].to_numpy(dtype=np.float64), expected[col].to_numpy(dtype=np.float64), rtol=1e-9, atol=1e-12)
         for col in ["atipico", "n_train", "size_bucket", "is_fallback"]:
@@ -910,15 +923,17 @@ class TestKdeadaptiveVectorizedEquivalence(unittest.TestCase):
         self.assertGreater(int(mask.sum()), 0)
         score_df.loc[mask, "mont_mi_z"] = np.nan
         out = kde._build_score_groups(score_df, kde_models=kde_models, global_kde=global_kde, threshold=1.0, threshold_global=1.0, n_jobs=1)
-        row = out.loc[(out["no_conta_5d"] == conta) & (out["area_depto"] == area)].iloc[0]
-        self.assertTrue(bool(row["is_fallback"]))
-        self.assertFalse(bool(row["is_new_account"]))
-        self.assertTrue(np.isnan(float(row["score_raw"])))
-        self.assertEqual(int(row["atipico"]), 0)
-        self.assertEqual(int(row["n_rows_valid"]), 0)
-        self.assertGreater(int(row["n_rows_group"]), 0)
+        target = out.loc[(out["no_conta_5d"] == conta) & (out["area_depto"] == area)]
+        # uma unidade (grupo, mes) por mes com linhas do grupo, todas sem linha valida
+        self.assertEqual(len(target), int(score_df.loc[mask, "data_lancto"].dt.to_period("M").nunique()))
+        self.assertTrue(target["is_fallback"].astype(bool).all())
+        self.assertFalse(target["is_new_account"].astype(bool).any())
+        self.assertTrue(np.all(np.isnan(target["score_raw"].to_numpy(dtype=np.float64))))
+        self.assertTrue((target["atipico"] == 0).all())
+        self.assertTrue((target["n_rows_valid"] == 0).all())
+        self.assertEqual(int(target["n_rows_group"].sum()), int(mask.sum()))
         small, no_valid = kde._count_small_groups(out)
-        self.assertEqual(no_valid, 1)
+        self.assertEqual(no_valid, len(target))
         self.assertGreaterEqual(small, 1)
         others = out.loc[~((out["no_conta_5d"] == conta) & (out["area_depto"] == area))]
         self.assertTrue(np.all(np.isfinite(others["score_raw"].to_numpy(dtype=np.float64))))
@@ -1113,9 +1128,9 @@ class TestKdeadaptiveLeaveOneOut(unittest.TestCase):
         # score de treino com auto-inclusao fica muito abaixo do de um painel novo; o leave-one-out nao
         self.assertGreater(fresh_median - float(np.median(in_sample)), 1.0)
         self.assertLess(abs(fresh_median - float(np.median(loo))), 0.15)
-        # threshold antigo (quantil com auto-inclusao) marcaria praticamente todos os grupos novos
+        # threshold antigo (quantil com auto-inclusao) marcaria a grande maioria das unidades (grupo, mes) novas
         old_threshold = kde._quantile_threshold(in_sample, kde.KDEADAPTIVE_CONTAMINATION)
-        self.assertGreater(float((out["score_raw"] > old_threshold).mean()), 0.9)
+        self.assertGreater(float((out["score_raw"] > old_threshold).mean()), 0.8)
         rate = float(out["atipico"].mean())
         self.assertLess(rate, 0.4)
 
@@ -1236,16 +1251,15 @@ def _dated_groups_panel(n_groups: int, rows: tuple[int, int], seed: int, start: 
 
 
 class TestKdeadaptiveHoldoutCalibration(unittest.TestCase):
-    """Threshold de decisao calibrado fora da amostra: unidades (grupo, janela) do painel_test sob o auxiliar."""
+    """Threshold de decisao calibrado fora da amostra: unidades (grupo, mes) do painel_test sob o auxiliar."""
 
     def test_decision_threshold_from_painel_test_tracks_contamination_out_of_sample(self):
         """Experimento da auditoria na proporcao real (21 meses de treino, 3 de teste, score de 1 mes)."""
         train = _dated_groups_panel(150, (84, 168), 1, "2024-01-01", 640)
         test = _dated_groups_panel(150, (12, 24), 5, "2025-10-01", 92)
-        with patch.object(kde, "START_SCORE", "2026-04-01"), patch.object(kde, "END_SCORE", "2026-04-30"):
-            calibration = kde._compute_holdout_calibration(train, test, diagnostics=False, n_jobs=1)
-        self.assertEqual(calibration["window_months"], 1)
-        self.assertEqual(calibration["n_windows"], 3)
+        calibration = kde._compute_holdout_calibration(train, test, diagnostics=False, n_jobs=1)
+        self.assertEqual(calibration["n_months"], 3)
+        self.assertEqual(calibration["units_no_date_excluded"], 0)
         self.assertGreater(len(calibration["keys"]), 440)  # ~150 grupos x 3 meses
         full = pd.concat([train, test], ignore_index=True)
         models, global_kde, _ = kde._train_kde_models(full)
@@ -1265,10 +1279,11 @@ class TestKdeadaptiveHoldoutCalibration(unittest.TestCase):
             rates.append(float(out["atipico"].mean()))
             rates_loo.append(float(out_loo["atipico"].mean()))
         self.assertLess(abs(float(np.mean(rates)) - kde.KDEADAPTIVE_CONTAMINATION), 0.025, msg=str(rates))
-        self.assertGreater(float(np.mean(rates_loo)), 0.2)  # so leave-one-out: bem acima de contamination
+        # leave-one-out (mesma unidade grupo x mes, sem o erro de ajuste de cada KDE): otimista, acima do holdout
+        self.assertGreater(float(np.mean(rates_loo)), float(np.mean(rates)), msg=f"{rates_loo} vs {rates}")
 
     def test_few_painel_test_units_fall_back_to_loo_with_warning(self):
-        calibration = {"keys": ["1|A"] * 5, "score_raw": np.linspace(1.0, 2.0, 5), "is_fallback": np.zeros(5, dtype=bool), "n_obs": np.full(5, 40), "window_months": 1, "n_windows": 1}
+        calibration = {"keys": ["1|A"] * 5, "score_raw": np.linspace(1.0, 2.0, 5), "is_fallback": np.zeros(5, dtype=bool), "n_obs": np.full(5, 40), "n_months": 1, "units_no_date_excluded": 0}
         loo_by_size = {"enabled": False, "reason": "no_individual_groups", "thresholds": {}, "cuts": {}}
         threshold, threshold_global, by_size, info = kde._holdout_decision_thresholds(calibration, kde_models={}, loo_thresholds=(3.0, 4.0, loo_by_size))
         self.assertEqual((threshold, threshold_global, by_size), (3.0, 4.0, loo_by_size))
@@ -1283,19 +1298,149 @@ class TestKdeadaptiveHoldoutCalibration(unittest.TestCase):
     def test_size_thresholds_use_final_model_n_obs(self):
         rng = np.random.default_rng(0)
         keys = [f"{i}|A" for i in range(90)]
-        calibration = {"keys": keys, "score_raw": rng.normal(5.0, 1.0, 90), "is_fallback": np.zeros(90, dtype=bool), "n_obs": np.full(90, 30), "window_months": 1, "n_windows": 1}
+        calibration = {"keys": keys, "score_raw": rng.normal(5.0, 1.0, 90), "is_fallback": np.zeros(90, dtype=bool), "n_obs": np.full(90, 30), "n_months": 1, "units_no_date_excluded": 0}
         final_n_obs = np.repeat([100, 400, 900], 30)
         kde_models = {key: {"n_obs": int(n)} for key, n in zip(keys, final_n_obs)}
         _, _, by_size, _ = kde._holdout_decision_thresholds(calibration, kde_models=kde_models, loo_thresholds=(1.0, 1.0, {}))
         self.assertTrue(by_size["enabled"])
         self.assertEqual(by_size["counts"], {"small": 30, "medium": 30, "large": 30})
 
-    def test_calibration_windows_follow_score_period_length(self):
-        dates = pd.Series(pd.to_datetime(["2025-10-03", "2025-11-20", "2025-12-31", None, "2025-10-31"]))
-        np.testing.assert_array_equal(kde._calibration_windows(dates, 1), [0, 1, 2, -1, 0])
-        np.testing.assert_array_equal(kde._calibration_windows(dates, 3), [0, 0, 0, -1, 0])
-        with patch.object(kde, "START_SCORE", "2026-01-15"), patch.object(kde, "END_SCORE", "2026-03-10"):
-            self.assertEqual(kde._score_window_months(), 3)
+    def test_training_does_not_read_score_period(self):
+        """Treino apartado do score: o modulo nao importa START_SCORE/END_SCORE e a calibracao nao muda com eles."""
+        self.assertFalse(hasattr(kde, "START_SCORE"))
+        self.assertFalse(hasattr(kde, "END_SCORE"))
+        self.assertFalse(hasattr(kde, "_score_window_months"))
+        import config
+
+        train = _dated_groups_panel(30, (40, 60), 1, "2024-01-01", 365)
+        test = _dated_groups_panel(30, (6, 12), 5, "2025-01-01", 90)
+        base = kde._compute_holdout_calibration(train, test, diagnostics=False, n_jobs=1)
+        with patch.object(config, "START_SCORE", "2026-01-01"), patch.object(config, "END_SCORE", "2026-06-30"):
+            other = kde._compute_holdout_calibration(train, test, diagnostics=False, n_jobs=1)
+        self.assertEqual(base["keys"], other["keys"])
+        np.testing.assert_array_equal(base["score_raw"], other["score_raw"])
+        self.assertEqual(base["n_months"], 3)
+
+    def test_calibration_excludes_units_without_date(self):
+        train = _dated_groups_panel(30, (40, 60), 1, "2024-01-01", 365)
+        test = _dated_groups_panel(30, (6, 12), 5, "2025-01-01", 90)
+        test.loc[test.index[:15], "data_lancto"] = pd.NaT
+        n_groups_with_nat = int(test.iloc[:15][["no_conta_5d", "area_depto"]].drop_duplicates().shape[0])
+        calibration = kde._compute_holdout_calibration(train, test, diagnostics=False, n_jobs=1)
+        self.assertEqual(calibration["units_no_date_excluded"], n_groups_with_nat)
+        full = kde._score_panel_groups(test, kde_models={}, global_kde=kde._train_kde_models(train)[1], n_jobs=1)
+        self.assertEqual(len(calibration["keys"]), int(full["has_date"].sum()))
+
+
+def _six_month_setup():
+    """Modelos treinados + painel novo de 6 meses (com contas novas e grupos sem modelo)."""
+    train = _dated_groups_panel(40, (40, 80), 1, "2024-01-01", 640)
+    models, global_kde, _ = kde._train_kde_models(train)
+    threshold, threshold_global, by_size, _ = kde._compute_decision_thresholds(train, kde_models=models, global_kde=global_kde, n_jobs=1)
+    for key in list(models.keys())[:4]:
+        models.pop(key)  # parte dos grupos em fallback global
+    panel = _dated_groups_panel(40, (18, 36), 9, "2026-01-01", 181)  # jan..jun/2026
+    panel.loc[panel.index[:30], "no_conta_5d"] = "99999"  # conta nova
+    panel["id"] = [f"r{i}" for i in range(len(panel))]
+    payload = {"kde_models": models, "global_kde": global_kde, "threshold": threshold, "threshold_global": threshold_global, "thresholds_by_size": by_size}
+    return panel, payload
+
+
+class TestKdeadaptiveMonthUnit(unittest.TestCase):
+    """Unidade de decisao fixa (grupo, mes-calendario): score de N meses == concatenacao de N scores mensais."""
+
+    def _score_rows(self, panel: pd.DataFrame, payload: dict, n_jobs: int = 1) -> tuple[pd.DataFrame, pd.DataFrame]:
+        groups = kde._build_score_groups(
+            panel,
+            kde_models=payload["kde_models"],
+            global_kde=payload["global_kde"],
+            threshold=payload["threshold"],
+            threshold_global=payload["threshold_global"],
+            thresholds_by_size=payload["thresholds_by_size"],
+            n_jobs=n_jobs,
+        )
+        rows, n_after = kde._merge_group_scores(panel.reset_index(drop=True), groups)
+        self.assertEqual(n_after, len(panel))
+        return rows, groups
+
+    def test_six_months_at_once_equals_concatenated_monthly_scores(self):
+        panel, payload = _six_month_setup()
+        months = panel["data_lancto"].dt.to_period("M")
+        self.assertEqual(months.nunique(), 6)
+        rows_6m, groups_6m = self._score_rows(panel, payload)
+        monthly_rows, monthly_groups = [], []
+        for month in sorted(months.unique()):
+            rows_m, groups_m = self._score_rows(panel.loc[months == month], payload)
+            monthly_rows.append(rows_m)
+            monthly_groups.append(groups_m)
+        rows_concat = pd.concat(monthly_rows, ignore_index=True)
+        groups_concat = pd.concat(monthly_groups, ignore_index=True)
+
+        # mesmas linhas, mesmos graus (linha a linha, por id)
+        a = rows_6m.set_index("id").sort_index()
+        b = rows_concat.set_index("id").sort_index()
+        self.assertEqual(a.index.tolist(), b.index.tolist())
+        self.assertEqual(len(a), len(panel))
+        np.testing.assert_allclose(a["atipico_degree"].to_numpy(dtype=np.float64), b["atipico_degree"].to_numpy(dtype=np.float64), rtol=1e-12, atol=0.0)
+        np.testing.assert_allclose(a["score_raw"].to_numpy(dtype=np.float64), b["score_raw"].to_numpy(dtype=np.float64), rtol=1e-12, atol=0.0)
+        for col in ["atipico", "is_fallback", "is_new_account", "is_small_group", kde.UNIT_MONTH_COLUMN]:
+            self.assertEqual(a[col].tolist(), b[col].tolist(), col)
+        self.assertGreater(int(a["atipico"].sum()), 0)
+        self.assertTrue(bool(a["is_fallback"].any()) and not bool(a["is_fallback"].all()))
+
+        # mesmas unidades, mesmos scores e thresholds por unidade
+        keys = ["no_conta_5d", "area_depto", kde.UNIT_MONTH_COLUMN]
+        g6 = groups_6m.sort_values(keys).reset_index(drop=True)
+        gc = groups_concat.sort_values(keys).reset_index(drop=True)
+        self.assertEqual(g6[keys].values.tolist(), gc[keys].values.tolist())
+        self.assertFalse(g6.duplicated(keys).any())
+        for col in ["score_raw", "atipico_degree", "threshold_used"]:
+            np.testing.assert_allclose(g6[col].to_numpy(dtype=np.float64), gc[col].to_numpy(dtype=np.float64), rtol=1e-12, atol=0.0)
+        for col in ["atipico", "n_obs", "n_train", "size_bucket", "n_rows_group", "n_rows_valid", "is_fallback"]:
+            self.assertEqual(g6[col].tolist(), gc[col].tolist(), col)
+
+        # helper por linha (usado por consumidores externos) = mesma propagacao
+        degree = kde.score_rows_atipico_degree(panel, payload, n_jobs=1)
+        np.testing.assert_allclose(degree, rows_6m["atipico_degree"].to_numpy(dtype=np.float64), rtol=0.0, atol=0.0)
+
+    def test_parallel_scoring_matches_sequential_by_unit(self):
+        panel, payload = _six_month_setup()
+        with patch("models._kdeadaptive.KDEADAPTIVE_PARALLEL_BATCH_GROUPS", 3):
+            _, seq = self._score_rows(panel, payload, n_jobs=1)
+            _, par = self._score_rows(panel, payload, n_jobs=2)
+        pd.testing.assert_frame_equal(seq, par)
+
+    def test_each_row_gets_degree_of_its_month_unit(self):
+        panel, payload = _six_month_setup()
+        rows, groups = self._score_rows(panel, payload)
+        expected_month = rows["data_lancto"].dt.strftime("%Y-%m")
+        self.assertEqual(rows[kde.UNIT_MONTH_COLUMN].tolist(), expected_month.tolist())
+        lookup = groups.set_index(["no_conta_5d", "area_depto", kde.UNIT_MONTH_COLUMN])["atipico_degree"]
+        idx = pd.MultiIndex.from_frame(rows[["no_conta_5d", "area_depto", kde.UNIT_MONTH_COLUMN]])
+        np.testing.assert_array_equal(lookup.reindex(idx).to_numpy(dtype=np.float64), rows["atipico_degree"].to_numpy(dtype=np.float64))
+        # um mesmo grupo recebe graus diferentes em meses diferentes
+        per_group = groups.groupby(["no_conta_5d", "area_depto"])["atipico_degree"].nunique()
+        self.assertGreater(int(per_group.max()), 1)
+
+    def test_rows_without_date_form_their_own_unit_and_are_not_dropped(self):
+        panel, payload = _six_month_setup()
+        panel.loc[panel.index[40:52], "data_lancto"] = pd.NaT
+        rows, groups = self._score_rows(panel, payload)
+        self.assertEqual(len(rows), len(panel))
+        no_date_rows = rows.loc[rows["data_lancto"].isna()]
+        self.assertEqual(len(no_date_rows), 12)
+        self.assertTrue((no_date_rows[kde.UNIT_MONTH_COLUMN] == kde.UNIT_NO_DATE).all())
+        self.assertTrue(np.all(np.isfinite(no_date_rows["score_raw"].to_numpy(dtype=np.float64))))
+        counts = kde._score_group_counts(groups)
+        n_groups_nat = int(panel.loc[panel["data_lancto"].isna(), ["no_conta_5d", "area_depto"]].drop_duplicates().shape[0])
+        self.assertEqual(counts["score_units_no_date"], n_groups_nat)
+        self.assertEqual(counts["score_rows_no_date"], 12)
+        self.assertEqual(counts["score_accounts_areas"], int(panel[["no_conta_5d", "area_depto"]].drop_duplicates().shape[0]))
+        with patch.object(kde, "log_execution_event") as log_mock, patch("builtins.print"):
+            kde._warn_if_no_date_units(counts)
+            kde._warn_if_no_date_units({"score_units_no_date": 0})
+        self.assertEqual(log_mock.call_count, 1)
+        self.assertIn(kde.UNIT_NO_DATE, log_mock.call_args.kwargs["result"])
 
 
 if __name__ == "__main__":

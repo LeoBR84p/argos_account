@@ -932,29 +932,77 @@ class TestAnalyzeContamination(unittest.TestCase):
 		arrow_series = pd.Series(["x", None, " y"], dtype=pd.ArrowDtype(__import__("pyarrow").string()))
 		self.assertEqual(ac._normalize_category_series(arrow_series, True).tolist(), ["x", ac.AUTO_TOKEN, "y"])
 
-	def test_score_kdeadaptive_uses_payload_thresholds_and_degree(self):
-		score_df = ac._prepare_reference_keys(self._build_score_df())
-		captured: dict[str, Any] = {}
-
-		def fake_build_score_groups(df, **kwargs):
-			captured.update(kwargs)
-			return pd.DataFrame(
-				{
-					"no_conta_5d": ["10000", "20000"],
-					"area_depto": ["ADM", "FIN"],
-					"atipico_degree": [2.0, 0.5],
-					"score_raw": [4.0, 1.0],
-				}
-			)
-
+	def test_score_kdeadaptive_delegates_to_row_level_helper(self):
+		"""KDEAdaptive pontua por (conta, area, MES): o score por linha vem do helper do modulo, com o payload real."""
 		import types as _types
-		fake_module = _types.SimpleNamespace(_build_score_groups=fake_build_score_groups)
+
+		score_df = ac._prepare_reference_keys(self._build_score_df())
+		calls: list[Any] = []
+
+		def fake_helper(df, payload):
+			calls.append((len(df), payload))
+			return np.array([2.0, 0.0, 0.5])
+
+		fake_module = _types.SimpleNamespace(score_rows_atipico_degree=fake_helper)
 		payload = {"kde_models": {}, "global_kde": {}, "threshold": 2.0, "threshold_global": 2.0, "thresholds_by_size": None}
 		with patch.dict(sys.modules, {"models._kdeadaptive": cast(Any, fake_module)}):
 			out = ac._score_kdeadaptive(payload, score_df)
-		self.assertEqual(captured["threshold"], 2.0)
-		self.assertEqual(captured["threshold_global"], 2.0)
+		self.assertEqual(calls, [(3, payload)])
 		self.assertTrue(np.allclose(out, np.array([2.0, 0.0, 0.5])))
+
+	def test_score_kdeadaptive_multi_month_panel_aligns_by_row(self):
+		"""painel_score com 3 meses + linhas sem data: cada linha recebe o grau da sua unidade (conta, area, mes)."""
+		from models import _kdeadaptive as kde
+
+		rng = np.random.default_rng(0)
+
+		def panel(n: int, start: str, days: int) -> pd.DataFrame:
+			return pd.DataFrame(
+				{
+					"id": [f"{start}-{i}" for i in range(n)],
+					"no_conta_5d": rng.choice(["10000", "20000", "30000"], n),
+					"area_depto": rng.choice(["ADM", "FIN"], n),
+					"data_lancto": pd.Timestamp(start) + pd.to_timedelta(rng.integers(0, days, n), unit="D"),
+					"mont_mi": rng.normal(100.0, 10.0, n),
+					"mont_mi_z": rng.normal(0.0, 1.0, n),
+					"log1p_var_median_3m": np.abs(rng.normal(0.0, 0.5, n)),
+					"dias_ultimo": rng.poisson(5, n).astype(float),
+					"sin_data": rng.uniform(-1, 1, n),
+					"cos_data": rng.uniform(-1, 1, n),
+				}
+			)
+
+		train = kde._prepare_reference_keys(panel(600, "2025-01-01", 365))
+		models, global_kde, _ = kde._train_kde_models(train)
+		threshold, threshold_global, by_size, _ = kde._compute_decision_thresholds(train, kde_models=models, global_kde=global_kde, n_jobs=1)
+		payload = {"kde_models": models, "global_kde": global_kde, "threshold": threshold, "threshold_global": threshold_global, "thresholds_by_size": by_size}
+
+		score = panel(150, "2026-01-01", 90)  # jan..mar/2026
+		score.loc[score.index[:6], "data_lancto"] = pd.NaT
+		score = score.sample(frac=1.0, random_state=1).reset_index(drop=True)  # meses intercalados
+		score_df = ac._prepare_reference_keys(score)
+		self.assertGreaterEqual(score_df["data_lancto"].dt.to_period("M").nunique(), 3)
+
+		out = ac._score_kdeadaptive(payload, score_df)
+		self.assertEqual(out.shape, (len(score_df),))
+		self.assertTrue(np.all(np.isfinite(out)))
+
+		groups = kde._build_score_groups(
+			score_df, kde_models=models, global_kde=global_kde, threshold=threshold, threshold_global=threshold_global, thresholds_by_size=by_size, n_jobs=1
+		)
+		self.assertFalse(groups.duplicated(["no_conta_5d", "area_depto", kde.UNIT_MONTH_COLUMN]).any())
+		self.assertTrue(groups.duplicated(["no_conta_5d", "area_depto"]).any())  # mesmo grupo em varios meses
+		months = score_df["data_lancto"].dt.strftime("%Y-%m").fillna(kde.UNIT_NO_DATE)
+		idx = pd.MultiIndex.from_arrays([score_df["no_conta_5d"], score_df["area_depto"], months])
+		expected = groups.set_index(["no_conta_5d", "area_depto", kde.UNIT_MONTH_COLUMN])["atipico_degree"].reindex(idx)
+		np.testing.assert_array_equal(out, expected.to_numpy(dtype=np.float64))
+		# um mesmo grupo recebe graus diferentes em meses diferentes
+		per_group = pd.Series(out).groupby([score_df["no_conta_5d"], score_df["area_depto"]]).nunique()
+		self.assertGreater(int(per_group.max()), 1)
+		# o mes pontuado sozinho da os mesmos graus que dentro do painel de 3 meses
+		jan = (months == "2026-01").to_numpy()
+		out_jan = ac._score_kdeadaptive(payload, score_df.loc[jan].reset_index(drop=True))
+		np.testing.assert_allclose(out_jan, out[jan], rtol=1e-12, atol=0.0)
 
 	def test_plot_model_panel_accepts_meta_threshold_and_curve(self):
 		scores = self._synthetic_tail_scores()

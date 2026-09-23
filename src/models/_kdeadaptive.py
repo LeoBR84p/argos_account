@@ -40,9 +40,7 @@ from config import (
 	KDEADAPTIVE_SCALE_EPSILON,
 	KDEADAPTIVE_THRESHOLD_STABILITY_ALERT,
 	KDEADAPTIVE_TRAIN_CAP_PER_ACCOUNT,
-	END_SCORE,
 	N_JOBS,
-	START_SCORE,
 	TEST_HOLDOUT_MONTHS,
 )
 from helpers import get_drift_logger, get_general_logger, log_drift_event, log_execution_event
@@ -77,10 +75,19 @@ SIZE_BUCKETS = [SIZE_BUCKET_SMALL, SIZE_BUCKET_MEDIUM, SIZE_BUCKET_LARGE]
 SIZE_BUCKET_MIN_GROUPS = int(KDEADAPTIVE_SIZE_BUCKET_MIN_GROUPS)
 # Versao do contrato do artefato para o score-only. 2: kde_entry com n_obs, global_kde com
 # train_groups_n_obs (is_new_account/is_small_group), faixas por n_obs e thresholds leave-one-out.
-SCORE_ONLY_SCHEMA_VERSION = 2
+# 3: unidade de decisao (no_conta_5d, area_depto, mes-calendario de data_lancto) na calibracao E no score;
+# thresholds calibrados nessa unidade (artefatos da versao 2 usavam janelas do periodo de score: retreino).
+SCORE_ONLY_SCHEMA_VERSION = 3
 _INT64_MIN = int(np.iinfo(np.int64).min)
 # Codigo de mes reservado para data_lancto NaT (estrato "unknown" na amostragem estratificada).
 _STRATUM_UNKNOWN_MONTH = _INT64_MIN
+# Unidade de decisao: (grupo, mes-calendario de data_lancto). Fixa e independente do periodo de score: pontuar
+# N meses de uma vez e o mesmo que concatenar N scores mensais. Linhas sem data (NaT) formam a unidade
+# (grupo, UNIT_NO_DATE): no score sao pontuadas e decididas como qualquer unidade (contadas e avisadas); na
+# calibracao (painel_test e leave-one-out) ficam fora dos quantis, porque nao sao um mes-calendario.
+CALIBRATION_UNIT = "grupo_mes"
+UNIT_MONTH_COLUMN = "mes_lancto"
+UNIT_NO_DATE = "sem_data"
 HOLDOUT_METHOD = "modelo auxiliar ajustado so no painel_train; painel_test = ultimos TEST_HOLDOUT_MONTHS meses"
 
 OUTPUT_COLUMNS = [
@@ -101,9 +108,11 @@ OUTPUT_COLUMNS = [
 	"median",
 ]
 
+# Uma linha por unidade (no_conta_5d, area_depto, mes_lancto); n_rows_group/n_rows_valid sao linhas da unidade.
 SCORE_GROUP_COLUMNS = [
 	"no_conta_5d",
 	"area_depto",
+	UNIT_MONTH_COLUMN,
 	"atipico",
 	"atipico_degree",
 	"score_raw",
@@ -174,9 +183,12 @@ def train_pipeline() -> None:
 		holdout = calibration["holdout"]
 		holdout_result = (
 			_format_holdout_log(holdout) if HOLDOUT_DIAGNOSTICS else "diagnosticos desativados (HOLDOUT_DIAGNOSTICS=False)"
-		) + f"; grupos_painel_test={len(calibration['keys'])}"
+		) + (
+			f"; unidades_grupo_mes_painel_test={len(calibration['keys'])}; meses_painel_test={calibration.get('n_months')}; "
+			f"unidades_sem_data_excluidas={calibration.get('units_no_date_excluded')}"
+		)
 		del train_df, test_df
-		_log_step(4, "calibracao fora da amostra (kdes auxiliares so no painel_train, scores do painel_test)", step_start, holdout_result)
+		_log_step(4, "calibracao fora da amostra (kdes auxiliares so no painel_train, unidades (grupo, mes) do painel_test)", step_start, holdout_result)
 		pbar.update(1)
 
 		step_start = datetime.now()
@@ -215,7 +227,7 @@ def train_pipeline() -> None:
 				f"threshold_loo={threshold_loo:.6f}; "
 				f"size_thresholds_enabled={bool(thresholds_by_size.get('enabled', False))}; "
 				f"size_thresholds_reason={thresholds_by_size.get('reason')}; "
-				f"train_groups={train_groups_count}"
+				f"train_units_grupo_mes={train_groups_count}"
 			),
 		)
 		pbar.update(1)
@@ -230,7 +242,8 @@ def train_pipeline() -> None:
 			thresholds_by_size=thresholds_by_size,
 		)
 		counts = _score_group_counts(score_groups_df)
-		_log_step(7, "pontuar score por grupos", step_start, _format_group_counts(counts))
+		_warn_if_no_date_units(counts)
+		_log_step(7, "pontuar score por unidades (grupo, mes)", step_start, _format_group_counts(counts))
 		pbar.update(1)
 
 		step_start = datetime.now()
@@ -369,7 +382,8 @@ def score_pipeline() -> None:
 			thresholds_by_size=thresholds_by_size,
 		)
 		counts = _score_group_counts(score_groups_df)
-		_log_step(3, "pontuar score por grupos", step_start, _format_group_counts(counts))
+		_warn_if_no_date_units(counts)
+		_log_step(3, "pontuar score por unidades (grupo, mes)", step_start, _format_group_counts(counts))
 		pbar.update(1)
 
 		step_start = datetime.now()
@@ -455,11 +469,17 @@ def _warn_if_size_buckets_disabled(thresholds_by_size: dict[str, Any]) -> None:
 
 
 def _merge_group_scores(score_df: pd.DataFrame, score_groups_df: pd.DataFrame) -> tuple[pd.DataFrame, int]:
-	"""Propaga o score de cada grupo (no_conta_5d, area_depto) para as suas linhas, validando a cardinalidade."""
-	merge_cols = ["no_conta_5d", "area_depto", "atipico", "atipico_degree", "is_new_account", "is_small_group", "is_fallback", "score_raw"]
-	result_df = score_df.merge(
+	"""Propaga o score de cada unidade (no_conta_5d, area_depto, mes_lancto) para as suas linhas, validando a cardinalidade.
+
+	mes_lancto de cada linha vem de data_lancto (_unit_month_labels); linha sem data recebe a unidade UNIT_NO_DATE.
+	"""
+	unit_keys = ["no_conta_5d", "area_depto", UNIT_MONTH_COLUMN]
+	merge_cols = unit_keys + ["atipico", "atipico_degree", "is_new_account", "is_small_group", "is_fallback", "score_raw"]
+	left = score_df.copy()
+	left[UNIT_MONTH_COLUMN] = _unit_month_labels(left["data_lancto"])
+	result_df = left.merge(
 		score_groups_df[merge_cols],
-		on=["no_conta_5d", "area_depto"],
+		on=unit_keys,
 		how="left",
 		validate="many_to_one",
 	)
@@ -478,11 +498,19 @@ def _merge_group_scores(score_df: pd.DataFrame, score_groups_df: pd.DataFrame) -
 
 
 def _score_group_counts(score_groups_df: pd.DataFrame) -> dict[str, int]:
-	"""Contagens de grupos do painel pontuado (log, drift e meta)."""
+	"""Contagens do painel pontuado (log, drift e meta).
+
+	score_groups* contam UNIDADES (no_conta_5d, area_depto, mes_lancto), a unidade de decisao; score_accounts_areas
+	conta os pares (no_conta_5d, area_depto) distintos; score_units_no_date/score_rows_no_date, as unidades e linhas
+	sem data_lancto (unidade UNIT_NO_DATE).
+	"""
 	score_groups = int(len(score_groups_df))
 	if score_groups == 0:
 		return {
 			"score_groups": 0,
+			"score_accounts_areas": 0,
+			"score_units_no_date": 0,
+			"score_rows_no_date": 0,
 			"score_groups_with_model": 0,
 			"score_groups_fallback": 0,
 			"score_groups_new_account": 0,
@@ -493,8 +521,20 @@ def _score_group_counts(score_groups_df: pd.DataFrame) -> dict[str, int]:
 		}
 	score_groups_fallback = int(score_groups_df["is_fallback"].astype(bool).sum())
 	score_groups_small, score_groups_no_valid_rows = _count_small_groups(score_groups_df)
+	if UNIT_MONTH_COLUMN in score_groups_df.columns:
+		no_date = (score_groups_df[UNIT_MONTH_COLUMN].astype(str) == UNIT_NO_DATE).to_numpy(dtype=bool)
+	else:
+		no_date = np.zeros((score_groups,), dtype=bool)
+	rows_unit = (
+		pd.to_numeric(score_groups_df["n_rows_group"], errors="coerce").fillna(0).to_numpy(dtype=np.int64)
+		if "n_rows_group" in score_groups_df.columns
+		else np.zeros((score_groups,), dtype=np.int64)
+	)
 	return {
 		"score_groups": score_groups,
+		"score_accounts_areas": int(score_groups_df[["no_conta_5d", "area_depto"]].drop_duplicates().shape[0]),
+		"score_units_no_date": int(no_date.sum()),
+		"score_rows_no_date": int(rows_unit[no_date].sum()),
 		"score_groups_with_model": int(score_groups - score_groups_fallback),
 		"score_groups_fallback": score_groups_fallback,
 		"score_groups_new_account": int(score_groups_df["is_new_account"].astype(bool).sum()),
@@ -507,6 +547,23 @@ def _score_group_counts(score_groups_df: pd.DataFrame) -> dict[str, int]:
 
 def _format_group_counts(counts: dict[str, int]) -> str:
 	return "; ".join(f"{key}={int(value)}" for key, value in counts.items())
+
+
+def _warn_if_no_date_units(counts: dict[str, int]) -> None:
+	"""Aviso explicito quando o painel pontuado tem linhas sem data_lancto (unidade (grupo, sem_data))."""
+	n_units = int(counts.get("score_units_no_date", 0))
+	if n_units <= 0:
+		return
+	_report_problem(
+		(
+			f"AVISO KDEAdaptive: {int(counts.get('score_rows_no_date', 0))} linhas sem data_lancto em {n_units} unidades "
+			f"(grupo, {UNIT_NO_DATE}); pontuadas como uma unidade propria de cada grupo com os mesmos thresholds "
+			"(nao descartadas). Essas unidades nao sao um mes-calendario: a igualdade score de N meses = concatenacao "
+			"de N scores mensais nao se aplica a elas."
+		),
+		process_step="aviso - linhas sem data_lancto",
+		is_error=False,
+	)
 
 
 def _load_score_artifacts() -> tuple[dict[str, Any], dict[str, Any]]:
@@ -633,6 +690,31 @@ def _stratum_codes(data_lancto_series: pd.Series, sign_series: pd.Series) -> tup
 	sign_arr = sign_series.fillna("unknown").astype(str).to_numpy(copy=False)
 	sign_code = np.where(sign_arr == "positive", 1, 0).astype(np.int64, copy=False)
 	return months_code, sign_code
+
+
+def _month_codes(data_lancto_series: pd.Series) -> np.ndarray:
+	"""Mes-calendario de cada linha (meses desde 1970-01, datetime64[M]); NaT -> _STRATUM_UNKNOWN_MONTH."""
+	dates = pd.to_datetime(data_lancto_series, errors="coerce").to_numpy(dtype="datetime64[ns]")
+	codes = dates.astype("datetime64[M]").astype(np.int64, copy=False)
+	return np.where(np.isnat(dates), _STRATUM_UNKNOWN_MONTH, codes).astype(np.int64, copy=False)
+
+
+def _month_code_labels(codes: np.ndarray) -> np.ndarray:
+	"""Rotulo "AAAA-MM" de cada codigo de mes; _STRATUM_UNKNOWN_MONTH -> UNIT_NO_DATE."""
+	codes = np.asarray(codes, dtype=np.int64)
+	if codes.size == 0:
+		return np.empty((0,), dtype=object)
+	uniq, inverse = np.unique(codes, return_inverse=True)
+	labels = np.array(
+		[UNIT_NO_DATE if int(c) == _STRATUM_UNKNOWN_MONTH else str(np.datetime64(int(c), "M")) for c in uniq],
+		dtype=object,
+	)
+	return labels[inverse.reshape(-1)]
+
+
+def _unit_month_labels(data_lancto_series: pd.Series) -> np.ndarray:
+	"""mes_lancto de cada linha ("AAAA-MM" de data_lancto; UNIT_NO_DATE sem data): chave de mes da unidade de decisao."""
+	return _month_code_labels(_month_codes(data_lancto_series))
 
 
 def _sample_group_indices_coded(
@@ -893,6 +975,31 @@ def _score_group(X_score_raw: np.ndarray, kde_entry: dict[str, Any], self_index:
 	return float(np.mean(neg_log_density[finite]))
 
 
+def _unit_means(values: np.ndarray, unit_local: np.ndarray, n_units: int) -> np.ndarray:
+	"""Media dos valores finitos por unidade; unidade sem valor finito -> 0.0 (mesma regra de _score_group)."""
+	values = np.asarray(values, dtype=np.float64)
+	unit_local = np.asarray(unit_local, dtype=np.int64)
+	finite = np.isfinite(values)
+	sums = np.bincount(unit_local[finite], weights=values[finite], minlength=int(n_units))
+	counts = np.bincount(unit_local[finite], minlength=int(n_units))
+	return np.where(counts > 0, sums / np.maximum(counts, 1), 0.0)
+
+
+def _score_units(
+	X_score_raw: np.ndarray,
+	kde_entry: dict[str, Any],
+	self_index: np.ndarray | None,
+	unit_local: np.ndarray,
+	n_units: int,
+) -> np.ndarray:
+	"""score_raw das unidades (grupo, mes) de um grupo: densidade de cada linha uma vez, media por unidade.
+
+	A densidade de uma linha so depende do KDE do treino (nao das outras linhas pontuadas), logo o score de uma
+	unidade nao depende de quais outros meses estao no painel.
+	"""
+	return _unit_means(_neg_log_density(X_score_raw, kde_entry, self_index), unit_local, n_units)
+
+
 def _kde_entry(X_sample: np.ndarray, n_obs: int) -> dict[str, Any]:
 	"""Ajusta o KDE adaptativo de uma amostra; n_train = kernels (amostra, com cap), n_obs = linhas validas reais."""
 	X_scaled, h_local, scaler_mean, scaler_scale, h_global = _fit_kde_account(
@@ -1047,13 +1154,16 @@ def _loo_self_indices(
 	return own_self, global_self
 
 
-def _score_model_group_batch(batch: list[tuple[np.ndarray, dict[str, Any], np.ndarray | None]]) -> list[float]:
-	"""Pontua um lote de grupos com modelo proprio; 1 thread BLAS por worker (matrizes pequenas)."""
+_UnitTask = tuple[np.ndarray, dict[str, Any], "np.ndarray | None", np.ndarray, int]
+
+
+def _score_model_group_batch(batch: list[_UnitTask]) -> list[np.ndarray]:
+	"""Pontua um lote de grupos com modelo proprio (score_raw por unidade de cada grupo); 1 thread BLAS por worker."""
 	with threadpool_limits(limits=1):
-		return [_score_group(X_score_raw, kde_entry, self_index) for X_score_raw, kde_entry, self_index in batch]
+		return [_score_units(X_score_raw, kde_entry, self_index, unit_local, n_units) for X_score_raw, kde_entry, self_index, unit_local, n_units in batch]
 
 
-def _score_model_groups(tasks: list[tuple[np.ndarray, dict[str, Any], np.ndarray | None]], n_jobs: int) -> list[float]:
+def _score_model_groups(tasks: list[_UnitTask], n_jobs: int) -> list[np.ndarray]:
 	"""Pontua grupos com modelo proprio em lotes; paralelo (loky) quando ha mais de um lote e n_jobs > 1.
 
 	O resultado e identico ao sequencial: cada grupo e pontuado pela mesma funcao com 1 thread BLAS.
@@ -1080,88 +1190,110 @@ def _score_panel_groups(
 	n_jobs: int = N_JOBS,
 	self_indices: tuple[np.ndarray, np.ndarray] | None = None,
 ) -> dict[str, np.ndarray]:
-	"""Pontua todos os grupos (no_conta_5d, area_depto) de um painel.
+	"""Pontua todas as unidades (no_conta_5d, area_depto, mes-calendario de data_lancto) de um painel.
 
-	- grupos com modelo proprio: lotes de grupos, opcionalmente em paralelo;
-	- grupos sem modelo: UMA chamada de _score_adaptive_kde contra o KDE global, agregada por grupo (bincount);
-	- linhas sem todas as features finitas nao entram no score; grupo sem nenhuma linha valida nao e pontuado
+	A unidade de decisao e fixa (grupo, mes), independente do periodo pontuado: o score_raw de uma unidade e a media
+	de -log densidade das suas linhas sob o KDE do GRUPO, e cada linha so depende do treino. Linhas sem data formam
+	a unidade (grupo, UNIT_NO_DATE) (has_date=False).
+	- grupos com modelo proprio: densidade das linhas do grupo uma vez, media por unidade; lotes de grupos,
+	  opcionalmente em paralelo;
+	- grupos sem modelo: UMA chamada de _score_adaptive_kde contra o KDE global, agregada por unidade (bincount);
+	- linhas sem todas as features finitas nao entram no score; unidade sem nenhuma linha valida nao e pontuada
 	  (score_raw=NaN, is_fallback=True);
 	- self_indices (so no painel de ajuste): posicoes das linhas nas amostras de kernels (ver _loo_self_indices),
 	  para densidade leave-one-out;
 	- is_new_account: conta (no_conta_5d) ausente do treino; is_small_group: grupo presente no treino com
-	  menos de KDEADAPTIVE_MIN_LANCAMENTOS linhas validas (sem modelo proprio).
+	  menos de KDEADAPTIVE_MIN_LANCAMENTOS linhas validas (sem modelo proprio); n_train/n_obs sao do grupo.
 	"""
 	work = df.reset_index(drop=True)
 	X_all_raw, valid_all = _extract_kde_features(work, KDE_FEATURE_COLUMNS)
-	keys, positions = _group_positions(work)
-	n_groups = len(keys)
+	group_keys, group_positions = _group_positions(work)
+	n_groups = len(group_keys)
 	own_self, global_self = self_indices if self_indices is not None else (None, None)
 
 	train_groups_n_obs = dict(global_kde.get("train_groups_n_obs") or {}) if isinstance(global_kde, dict) else {}
 	train_accounts = {key.split("|", 1)[0] for key in train_groups_n_obs}
-
-	score_raw = np.full((n_groups,), np.nan, dtype=np.float64)
-	has_model = np.zeros((n_groups,), dtype=bool)
-	is_new_account = np.zeros((n_groups,), dtype=bool)
-	is_small_group = np.zeros((n_groups,), dtype=bool)
-	n_train = np.zeros((n_groups,), dtype=np.int64)
-	n_obs = np.zeros((n_groups,), dtype=np.int64)
-	n_rows_group = np.zeros((n_groups,), dtype=np.int64)
-	n_rows_valid = np.zeros((n_groups,), dtype=np.int64)
 	global_n_train = int(global_kde.get("n_train", 0)) if isinstance(global_kde, dict) else 0
 
-	model_group_ids: list[int] = []
-	model_tasks: list[tuple[np.ndarray, dict[str, Any], np.ndarray | None]] = []
+	# Unidades (grupo, mes) em ordem de primeira aparicao das linhas.
+	n_rows = int(len(work))
+	month_code = _month_codes(work["data_lancto"]) if n_rows > 0 else np.empty((0,), dtype=np.int64)
+	group_of_row = np.full((n_rows,), -1, dtype=np.int64)
+	for g, pos in enumerate(group_positions):
+		group_of_row[pos] = g
+	# Linhas sem grupo (chave nula) ficam fora, como em _group_positions.
+	in_group = np.flatnonzero(group_of_row >= 0)
+	unit_code = np.full((n_rows,), -1, dtype=np.int64)
+	if in_group.size > 0:
+		unit_code[in_group] = (
+			pd.DataFrame({"g": group_of_row[in_group], "m": month_code[in_group]})
+			.groupby(["g", "m"], sort=False)
+			.ngroup()
+			.to_numpy(dtype=np.int64, copy=False)
+		)
+	n_units = int(unit_code[in_group].max()) + 1 if in_group.size > 0 else 0
+	unit_order = in_group[np.argsort(unit_code[in_group], kind="stable")]
+	n_rows_group = np.bincount(unit_code[in_group], minlength=n_units).astype(np.int64)
+	in_group_valid = in_group[valid_all[in_group]]
+	n_rows_valid = np.bincount(unit_code[in_group_valid], minlength=n_units).astype(np.int64)
+	unit_first_row = unit_order[np.concatenate([[0], np.cumsum(n_rows_group)[:-1]])] if n_units > 0 else np.empty((0,), dtype=np.int64)
+	unit_group = group_of_row[unit_first_row]
+	unit_month = month_code[unit_first_row]
+
+	# Atributos por grupo (replicados nas unidades do grupo).
+	g_has_model = np.zeros((n_groups,), dtype=bool)
+	g_is_new_account = np.zeros((n_groups,), dtype=bool)
+	g_is_small_group = np.zeros((n_groups,), dtype=bool)
+	g_n_train = np.zeros((n_groups,), dtype=np.int64)
+	g_n_obs = np.zeros((n_groups,), dtype=np.int64)
+
+	score_raw = np.full((n_units,), np.nan, dtype=np.float64)
+	model_units: list[np.ndarray] = []
+	model_tasks: list[_UnitTask] = []
 	fallback_rows: list[np.ndarray] = []
-	fallback_group_ids: list[np.ndarray] = []
-	for g, ((no_conta_5d, area_depto), pos) in enumerate(zip(keys, positions)):
-		n_rows_group[g] = int(pos.size)
-		valid_pos = pos[valid_all[pos]]
-		n_rows_valid[g] = int(valid_pos.size)
+	for g, ((no_conta_5d, area_depto), pos) in enumerate(zip(group_keys, group_positions)):
 		key = f"{no_conta_5d}|{area_depto}"
 		kde_entry = kde_models.get(key)
-		has_model[g] = kde_entry is not None
-		is_new_account[g] = str(no_conta_5d) not in train_accounts
-		is_small_group[g] = key in train_groups_n_obs and int(train_groups_n_obs[key]) < int(KDEADAPTIVE_MIN_LANCAMENTOS)
-		n_train[g] = int(kde_entry.get("n_train", 0)) if kde_entry is not None else global_n_train
-		n_obs[g] = int(kde_entry.get("n_obs", kde_entry.get("n_train", 0))) if kde_entry is not None else int(train_groups_n_obs.get(key, 0))
+		g_has_model[g] = kde_entry is not None
+		g_is_new_account[g] = str(no_conta_5d) not in train_accounts
+		g_is_small_group[g] = key in train_groups_n_obs and int(train_groups_n_obs[key]) < int(KDEADAPTIVE_MIN_LANCAMENTOS)
+		g_n_train[g] = int(kde_entry.get("n_train", 0)) if kde_entry is not None else global_n_train
+		g_n_obs[g] = int(kde_entry.get("n_obs", kde_entry.get("n_train", 0))) if kde_entry is not None else int(train_groups_n_obs.get(key, 0))
+		valid_pos = pos[valid_all[pos]]
 		if valid_pos.size == 0:
 			continue
 		if kde_entry is not None:
-			model_group_ids.append(g)
-			model_tasks.append((X_all_raw[valid_pos, :], kde_entry, None if own_self is None else own_self[valid_pos]))
+			units_here, unit_local = np.unique(unit_code[valid_pos], return_inverse=True)
+			model_units.append(units_here)
+			model_tasks.append(
+				(X_all_raw[valid_pos, :], kde_entry, None if own_self is None else own_self[valid_pos], unit_local.reshape(-1), int(units_here.size))
+			)
 		else:
 			fallback_rows.append(valid_pos)
-			fallback_group_ids.append(np.full((valid_pos.size,), g, dtype=np.int64))
 
 	if fallback_rows:
 		rows = np.concatenate(fallback_rows)
-		gids = np.concatenate(fallback_group_ids)
 		neg_log_density = _neg_log_density(X_all_raw[rows, :], global_kde, None if global_self is None else global_self[rows])
-		finite = np.isfinite(neg_log_density)
-		sums = np.bincount(gids[finite], weights=neg_log_density[finite], minlength=n_groups)
-		counts = np.bincount(gids[finite], minlength=n_groups)
-		fallback_groups = np.unique(gids)
-		score_raw[fallback_groups] = np.where(
-			counts[fallback_groups] > 0,
-			sums[fallback_groups] / np.maximum(counts[fallback_groups], 1),
-			0.0,
-		)
+		fallback_units = np.unique(unit_code[rows])
+		score_raw[fallback_units] = _unit_means(neg_log_density, unit_code[rows], n_units)[fallback_units]
 
 	if model_tasks:
-		model_scores = _score_model_groups(model_tasks, n_jobs=n_jobs)
-		score_raw[np.asarray(model_group_ids, dtype=np.int64)] = np.asarray(model_scores, dtype=np.float64)
+		for units_here, unit_scores in zip(model_units, _score_model_groups(model_tasks, n_jobs=n_jobs)):
+			score_raw[units_here] = np.asarray(unit_scores, dtype=np.float64)
 
+	has_model = g_has_model[unit_group]
 	is_fallback = (~has_model) | (n_rows_valid == 0)
 	return {
-		"no_conta_5d": np.array([k[0] for k in keys], dtype=object),
-		"area_depto": np.array([k[1] for k in keys], dtype=object),
+		"no_conta_5d": np.array([group_keys[g][0] for g in unit_group], dtype=object),
+		"area_depto": np.array([group_keys[g][1] for g in unit_group], dtype=object),
+		UNIT_MONTH_COLUMN: _month_code_labels(unit_month),
+		"has_date": unit_month != _STRATUM_UNKNOWN_MONTH,
 		"score_raw": score_raw,
 		"is_fallback": is_fallback,
-		"is_new_account": is_new_account,
-		"is_small_group": is_small_group,
-		"n_train": n_train,
-		"n_obs": n_obs,
+		"is_new_account": g_is_new_account[unit_group],
+		"is_small_group": g_is_small_group[unit_group],
+		"n_train": g_n_train[unit_group],
+		"n_obs": g_n_obs[unit_group],
 		"n_rows_group": n_rows_group,
 		"n_rows_valid": n_rows_valid,
 	}
@@ -1177,8 +1309,31 @@ def _build_score_groups(
 	thresholds_by_size: dict[str, Any] | None = None,
 	n_jobs: int = N_JOBS,
 ) -> pd.DataFrame:
+	"""Uma linha por unidade (no_conta_5d, area_depto, mes_lancto) com score_raw, threshold aplicado e decisao."""
 	scored = _score_panel_groups(df, kde_models=kde_models, global_kde=global_kde, n_jobs=n_jobs)
 	return _apply_group_thresholds(scored, threshold=threshold, threshold_global=threshold_global, thresholds_by_size=thresholds_by_size)
+
+
+def score_rows_atipico_degree(score_df: pd.DataFrame, payload: dict[str, Any], n_jobs: int = N_JOBS) -> np.ndarray:
+	"""atipico_degree por linha de score_df (mesma ordem), como no modulo: cada linha herda o grau da sua unidade
+	(no_conta_5d, area_depto, mes-calendario de data_lancto), com os thresholds do payload (limiar 1.0).
+
+	score_df ja preparado (_prepare_reference_keys ou equivalente: chaves como str, data_lancto datetime).
+	"""
+	work = score_df.reset_index(drop=True)
+	groups_df = _build_score_groups(
+		work,
+		kde_models=payload["kde_models"],
+		global_kde=payload["global_kde"],
+		threshold=float(payload["threshold"]),
+		threshold_global=float(payload["threshold_global"]),
+		thresholds_by_size=payload.get("thresholds_by_size"),
+		n_jobs=n_jobs,
+	)
+	if len(groups_df) == 0:
+		return np.zeros((len(work),), dtype=np.float64)
+	result_df, _ = _merge_group_scores(work, groups_df)
+	return result_df["atipico_degree"].to_numpy(dtype=np.float64, copy=True)
 
 
 def _apply_group_thresholds(
@@ -1206,6 +1361,7 @@ def _apply_group_thresholds(
 		{
 			"no_conta_5d": scored["no_conta_5d"],
 			"area_depto": scored["area_depto"],
+			UNIT_MONTH_COLUMN: scored[UNIT_MONTH_COLUMN],
 			"atipico": atipico,
 			"atipico_degree": atipico_degree,
 			"score_raw": scored["score_raw"],
@@ -1230,20 +1386,21 @@ def _compute_decision_thresholds(
 	global_kde: dict[str, Any],
 	n_jobs: int = N_JOBS,
 ) -> tuple[float, float, dict[str, Any], int]:
-	"""Thresholds de decisao sobre os grupos do proprio painel de ajuste (modelo final ou auxiliar).
+	"""Thresholds de decisao sobre as unidades (grupo, mes) do proprio painel de ajuste (modelo final ou auxiliar).
 
 	As densidades das linhas que sao kernels da amostra do seu grupo (ou do KDE global, para grupos em
 	fallback) sao leave-one-out: sem auto-inclusao, o score de treino fica na mesma escala de um painel
-	novo e a taxa fora da amostra fica proxima de contamination.
-	threshold: quantil 1-contamination dos grupos com modelo proprio (todos, se nao houver);
-	threshold_global: idem para os grupos em fallback; thresholds_by_size por faixa de n_obs.
-	Retorna (threshold, threshold_global, thresholds_by_size, n_grupos).
+	novo. Mesma unidade do score: (no_conta_5d, area_depto, mes-calendario); unidades sem data ficam fora.
+	threshold: quantil 1-contamination das unidades com modelo proprio (todas, se nao houver);
+	threshold_global: idem para as unidades em fallback; thresholds_by_size por faixa de n_obs do grupo.
+	Retorna (threshold, threshold_global, thresholds_by_size, n_unidades).
 	"""
 	work = df.reset_index(drop=True)
 	self_indices = _loo_self_indices(work, kde_models=kde_models, global_kde=global_kde)
 	scored = _score_panel_groups(work, kde_models=kde_models, global_kde=global_kde, n_jobs=n_jobs, self_indices=self_indices)
-	stream_scores = scored["score_raw"]
-	stream_is_fallback = scored["is_fallback"]
+	dated = np.asarray(scored["has_date"], dtype=bool)
+	stream_scores = np.asarray(scored["score_raw"], dtype=np.float64)[dated]
+	stream_is_fallback = np.asarray(scored["is_fallback"], dtype=bool)[dated]
 	individual_scores = stream_scores[~stream_is_fallback]
 	individual_scores = individual_scores[np.isfinite(individual_scores)]
 	global_scores = stream_scores[stream_is_fallback]
@@ -1253,7 +1410,7 @@ def _compute_decision_thresholds(
 	threshold = _quantile_threshold(individual_scores if individual_scores.size > 0 else all_scores, KDEADAPTIVE_CONTAMINATION)
 	threshold_global = _quantile_threshold(global_scores if global_scores.size > 0 else all_scores, KDEADAPTIVE_CONTAMINATION)
 	thresholds_by_size = _compute_thresholds_by_size_from_arrays(
-		stream_scores, stream_is_fallback, scored["n_obs"], KDEADAPTIVE_CONTAMINATION
+		stream_scores, stream_is_fallback, np.asarray(scored["n_obs"])[dated], KDEADAPTIVE_CONTAMINATION
 	)
 	return threshold, threshold_global, thresholds_by_size, int(len(stream_scores))
 
@@ -1288,8 +1445,8 @@ def _holdout_diagnostics_block(
 		"threshold_stability_warning": threshold_stability_warning,
 		"n_test": None if n_test is None else int(n_test),
 		"granularity": (
-			"unidades (no_conta_5d, area_depto, janela do painel_test com o tamanho do periodo de score); thresholds "
-			"na escala de score_raw; threshold_train_only = threshold leave-one-out do auxiliar no painel_train; "
+			"unidades (no_conta_5d, area_depto, mes-calendario de data_lancto) do painel_test, a mesma unidade do "
+			"score; unidades sem data fora; thresholds na escala de score_raw; threshold_train_only = threshold leave-one-out do auxiliar no painel_train; "
 			"threshold_test_calibrated = quantil das unidades com modelo proprio (o threshold de decisao quando "
 			"threshold_source = holdout_painel_test, antes da troca para o n_obs do modelo final nas faixas); "
 			"anomaly_rate_test = fracao de unidades acima dos thresholds leave-one-out do auxiliar"
@@ -1307,56 +1464,29 @@ def _format_holdout_log(holdout: dict[str, Any]) -> str:
 	return "; ".join(parts)
 
 
-def _score_window_months() -> int:
-	"""Meses do periodo de score configurado (START_SCORE..END_SCORE), minimo 1: tamanho da janela de calibracao."""
-	start = pd.Timestamp(START_SCORE)
-	end = pd.Timestamp(END_SCORE)
-	return max(1, (end.year * 12 + end.month) - (start.year * 12 + start.month) + 1)
-
-
-def _calibration_windows(data_lancto: pd.Series, window_months: int) -> np.ndarray:
-	"""Janela de cada linha do painel_test em blocos consecutivos de window_months meses (-1 = sem data)."""
-	dates = pd.to_datetime(data_lancto, errors="coerce")
-	month_index = (dates.dt.year * 12 + dates.dt.month).to_numpy(dtype=np.float64, na_value=np.nan)
-	windows = np.full(month_index.shape, -1, dtype=np.int64)
-	valid = np.isfinite(month_index)
-	if np.any(valid):
-		first = float(np.min(month_index[valid]))
-		windows[valid] = ((month_index[valid] - first) // max(int(window_months), 1)).astype(np.int64)
-	return windows
-
-
 def _compute_holdout_calibration(
 	train_df: pd.DataFrame,
 	test_df: pd.DataFrame,
 	*,
 	diagnostics: bool,
 	n_jobs: int = N_JOBS,
-	window_months: int | None = None,
 ) -> dict[str, Any]:
-	"""KDEs auxiliares ajustados SO no painel_train (mesmos parametros e caps) e grupos do painel_test pontuados por eles.
+	"""KDEs auxiliares ajustados SO no painel_train (mesmos parametros e caps) e unidades do painel_test pontuadas por eles.
 
 	Os scores do painel_test sao fora da amostra (incluem o erro de ajuste de cada KDE, que nenhuma estatistica do
 	treino observa) e calibram os thresholds de DECISAO (_holdout_decision_thresholds); por isso o auxiliar e sempre
-	ajustado, independentemente de HOLDOUT_DIAGNOSTICS. A unidade de calibracao e (grupo, janela): o painel_test e
-	dividido em janelas consecutivas com o tamanho do periodo de score (window_months, padrao _score_window_months()),
-	porque o score_raw e uma media sobre as linhas do grupo e sua dispersao depende de quantas linhas entram (um
-	grupo com 3 meses de linhas e menos disperso que o mesmo grupo com 1 mes). Linhas sem data ficam fora.
+	ajustado, independentemente de HOLDOUT_DIAGNOSTICS. A unidade de calibracao e a unidade de decisao do score:
+	(no_conta_5d, area_depto, mes-calendario de data_lancto). E fixa e nao depende do periodo de score (o treino nao
+	le START_SCORE/END_SCORE): o score_raw e uma media sobre as linhas da unidade e sua dispersao depende de
+	quantas linhas entram, entao calibracao e score precisam da mesma unidade. Unidades sem data (NaT) sao
+	pontuadas mas ficam fora dos quantis (nao sao um mes-calendario; contadas em units_no_date_excluded).
 	Com diagnostics=True, mede tambem a regra leave-one-out do auxiliar nessas unidades (threshold_train_only,
 	anomaly_rate_test). O auxiliar e descartado ao final; guardam-se so os arrays por unidade.
 	"""
-	window_months = _score_window_months() if window_months is None else max(int(window_months), 1)
 	aux_models, aux_global_kde, _ = _train_kde_models(train_df)
-	work = test_df.reset_index(drop=True)
-	windows = _calibration_windows(work["data_lancto"], window_months)
-	parts: list[dict[str, np.ndarray]] = []
-	for window in np.unique(windows[windows >= 0]):
-		parts.append(_score_panel_groups(work.loc[windows == window], kde_models=aux_models, global_kde=aux_global_kde, n_jobs=n_jobs))
-	fields = ["no_conta_5d", "area_depto", "score_raw", "is_fallback", "n_obs", "n_train", "is_new_account", "is_small_group", "n_rows_group", "n_rows_valid"]
-	scored = {
-		field: (np.concatenate([part[field] for part in parts]) if parts else np.empty((0,), dtype=object if field in ("no_conta_5d", "area_depto") else np.float64))
-		for field in fields
-	}
+	scored_all = _score_panel_groups(test_df, kde_models=aux_models, global_kde=aux_global_kde, n_jobs=n_jobs)
+	dated = np.asarray(scored_all["has_date"], dtype=bool)
+	scored = {field: np.asarray(values)[dated] for field, values in scored_all.items()}
 	score_raw = np.asarray(scored["score_raw"], dtype=np.float64)
 	is_fallback = np.asarray(scored["is_fallback"], dtype=bool)
 	finite = np.isfinite(score_raw)
@@ -1391,8 +1521,8 @@ def _compute_holdout_calibration(
 		"score_raw": score_raw,
 		"is_fallback": is_fallback,
 		"n_obs": np.asarray(scored["n_obs"], dtype=np.int64),
-		"window_months": int(window_months),
-		"n_windows": int(len(parts)),
+		"n_months": int(len(np.unique(scored[UNIT_MONTH_COLUMN]))) if len(score_raw) > 0 else 0,
+		"units_no_date_excluded": int((~dated).sum()),
 		"holdout": holdout,
 	}
 
@@ -1405,7 +1535,7 @@ def _holdout_decision_thresholds(
 ) -> tuple[float, float, dict[str, Any], dict[str, Any]]:
 	"""Thresholds de DECISAO calibrados fora da amostra: grupos do painel_test sob os KDEs auxiliares.
 
-	threshold = quantil (1 - contamination) do score_raw das unidades (grupo, janela) do painel_test com modelo
+	threshold = quantil (1 - contamination) do score_raw das unidades (grupo, mes) do painel_test com modelo
 	proprio no auxiliar (mesma regra de hoje); thresholds_by_size com os mesmos scores e cortes pelo n_obs do MODELO
 	FINAL de cada grupo (a escala usada no score); threshold_global = idem com as unidades em fallback. Com menos de
 	KDEADAPTIVE_SIZE_BUCKET_MIN_GROUPS unidades com modelo no painel_test, vale a calibracao leave-one-out do modelo
@@ -1422,9 +1552,10 @@ def _holdout_decision_thresholds(
 	info: dict[str, Any] = {
 		"threshold_source": "holdout_painel_test",
 		"threshold_global_source": "holdout_painel_test",
-		"calibration_unit": "(no_conta_5d, area_depto, janela do painel_test)",
-		"window_months": int(calibration.get("window_months", 0)),
-		"n_windows": int(calibration.get("n_windows", 0)),
+		"calibration_unit": CALIBRATION_UNIT,
+		"calibration_unit_keys": ["no_conta_5d", "area_depto", UNIT_MONTH_COLUMN],
+		"n_months": int(calibration.get("n_months", 0)),
+		"units_no_date_excluded": int(calibration.get("units_no_date_excluded", 0)),
 		"holdout_groups_with_model": int(with_model.sum()),
 		"holdout_groups_fallback": int(in_fallback.sum()),
 		"min_groups": min_groups,
@@ -1452,13 +1583,13 @@ def _holdout_decision_thresholds(
 
 
 def _warn_if_loo_fallback(info: dict[str, Any]) -> None:
-	"""Aviso quando o threshold de decisao nao pode ser calibrado no painel_test (poucos grupos com modelo)."""
+	"""Aviso quando o threshold de decisao nao pode ser calibrado no painel_test (poucas unidades com modelo)."""
 	if info.get("threshold_source") != "loo_in_sample":
 		return
 	_report_problem(
 		(
 			"AVISO KDEAdaptive: painel_test com "
-			f"{info.get('holdout_groups_with_model')} grupos com modelo proprio no auxiliar (< {info.get('min_groups')}); "
+			f"{info.get('holdout_groups_with_model')} unidades (grupo, mes) com modelo proprio no auxiliar (< {info.get('min_groups')}); "
 			"thresholds de decisao calibrados por leave-one-out no treino (threshold_source=loo_in_sample). "
 			"A taxa de atipicos fora da amostra tende a ficar ACIMA de contamination."
 		),
@@ -1820,12 +1951,13 @@ def _persist_model(
 		"threshold_calibration": {
 			**{key: value for key, value in calibration_info.items() if key not in ("threshold_source", "threshold_global_source")},
 			"rule": (
-				"holdout_painel_test: KDEs auxiliares ajustados so no painel_train; o painel_test e dividido em janelas com o "
-				"tamanho do periodo de score (window_months) e threshold = quantil 1-contamination do score_raw das unidades "
-				"(grupo, janela) com modelo proprio no auxiliar (fora da amostra), thresholds_by_size idem por faixa de n_obs "
-				"do modelo final e threshold_global com as unidades em fallback; "
-				"loo_in_sample (menos de min_groups grupos): quantil do score_raw dos grupos de train+test no modelo final "
-				"com densidade leave-one-out nas linhas que sao kernels (threshold_loo/threshold_global_loo)"
+				"holdout_painel_test: KDEs auxiliares ajustados so no painel_train; threshold = quantil 1-contamination do "
+				"score_raw das unidades (no_conta_5d, area_depto, mes-calendario) do painel_test com modelo proprio no "
+				"auxiliar (fora da amostra), thresholds_by_size idem por faixa de n_obs do modelo final e threshold_global "
+				"com as unidades em fallback; "
+				"loo_in_sample (menos de min_groups unidades): quantil do score_raw das unidades (grupo, mes) de train+test "
+				"no modelo final com densidade leave-one-out nas linhas que sao kernels (threshold_loo/threshold_global_loo); "
+				"unidades sem data fora dos quantis. O treino nao depende do periodo de score (START_SCORE/END_SCORE)"
 			),
 		},
 		"holdout_diagnostics": dict(holdout_diagnostics),
@@ -1850,8 +1982,19 @@ def _persist_model(
 			"start": training_meta.get("training_period_start"),
 			"end": training_meta.get("training_period_end"),
 		},
-		"scoring_granularity": "por_conta_depto_score_completo",
-		"score_definition": "mean(-log_density_adaptativa sobre linhas com features finitas) / threshold_por_faixa_n_obs",
+		"calibration_unit": CALIBRATION_UNIT,
+		"scoring_granularity": "por_conta_depto_mes",
+		"score_unit": (
+			"(no_conta_5d, area_depto, mes-calendario de data_lancto): cada linha recebe o atipico_degree da sua unidade; "
+			"pontuar N meses de uma vez = concatenar N scores mensais; score_groups* contam unidades"
+		),
+		"score_definition": "mean(-log_density_adaptativa sobre linhas com features finitas da unidade) / threshold_por_faixa_n_obs",
+		"no_date_policy": (
+			f"linhas sem data_lancto formam a unidade (grupo, {UNIT_NO_DATE}): no score sao pontuadas e decididas com os "
+			"mesmos thresholds (nao descartadas; score_units_no_date/score_rows_no_date e aviso); na calibracao "
+			"(painel_test e leave-one-out) ficam fora dos quantis (units_no_date_excluded); no ajuste dos KDEs entram "
+			"como kernels (estrato de mes unknown)"
+		),
 		"size_buckets_basis": (
 			"n_obs = linhas validas reais do grupo no treino (nao n_train, limitado pelo cap); cortes degenerados "
 			"desativam as faixas (thresholds_by_size.reason = degenerate_cuts)"
@@ -1859,13 +2002,13 @@ def _persist_model(
 		"group_flags": {
 			"is_new_account": "no_conta_5d ausente do treino (train+test)",
 			"is_small_group": f"grupo (no_conta_5d, area_depto) presente no treino com menos de {int(KDEADAPTIVE_MIN_LANCAMENTOS)} linhas validas (sem modelo proprio; KDE global)",
-			"is_fallback": "grupo pontuado pelo KDE global (sem modelo proprio) ou sem linha valida",
+			"is_fallback": "unidade pontuada pelo KDE global (grupo sem modelo proprio) ou sem linha valida",
 		},
 		"small_groups_policy": (
-			f"grupos do score com menos de {int(KDEADAPTIVE_MIN_LANCAMENTOS)} linhas validas sao pontuados pela mesma media "
+			f"unidades do score com menos de {int(KDEADAPTIVE_MIN_LANCAMENTOS)} linhas validas sao pontuadas pela mesma media "
 			"(sem guarda por tamanho); a contagem esta em score_groups_small"
 		),
-		"no_valid_rows_policy": "grupo sem linha com todas as features finitas: nao pontuado (score_raw=NaN, atipico=0, is_fallback=True)",
+		"no_valid_rows_policy": "unidade sem linha com todas as features finitas: nao pontuada (score_raw=NaN, atipico=0, is_fallback=True)",
 		"bandwidth_strategy": (
 			f"pilot_kde_scott(dimensoes_nao_constantes) + local_bandwidth_alpha_{float(KDEADAPTIVE_ALPHA)}"
 		),

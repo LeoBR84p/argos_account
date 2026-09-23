@@ -1389,37 +1389,15 @@ def _score_copod(payload: dict[str, Any]) -> np.ndarray:
 
 
 def _score_kdeadaptive(payload: dict[str, Any], score_df: pd.DataFrame) -> np.ndarray:
-	from models._kdeadaptive import _build_score_groups
+	"""atipico_degree por linha, como no modulo: cada lancamento herda o grau da unidade (conta, area, MES) do seu mes.
 
-	kde_models = payload["kde_models"]
-	global_kde = payload["global_kde"]
-	thresholds_by_size = payload.get("thresholds_by_size")
+	Delegado a models._kdeadaptive.score_rows_atipico_degree (thresholds reais do payload, limiar 1.0 para todas as
+	unidades, individuais e fallback); alinhado por linha do painel_score, inclusive com varios meses e linhas sem
+	data (unidade (grupo, sem_data)).
+	"""
+	from models._kdeadaptive import score_rows_atipico_degree
 
-	# Thresholds reais do payload: o score analisado e o atipico_degree do modulo
-	# (score_raw / threshold_usado), com limiar 1.0 para todos os grupos (individuais e fallback).
-	groups_df = _build_score_groups(
-		score_df,
-		kde_models=kde_models,
-		global_kde=global_kde,
-		threshold=float(payload["threshold"]),
-		threshold_global=float(payload["threshold_global"]),
-		thresholds_by_size=thresholds_by_size,
-	)
-	if len(groups_df) == 0:
-		return np.zeros((len(score_df),), dtype=np.float64)
-
-	value_col = "atipico_degree"
-	key_scores = groups_df[["no_conta_5d", "area_depto", value_col]].copy()
-	key_scores["no_conta_5d"] = key_scores["no_conta_5d"].astype(str)
-	key_scores["area_depto"] = key_scores["area_depto"].astype(str)
-
-	ref_idx = pd.MultiIndex.from_frame(score_df[["no_conta_5d", "area_depto"]].astype(str))
-	group_idx = pd.MultiIndex.from_frame(key_scores[["no_conta_5d", "area_depto"]])
-	aligned = pd.to_numeric(
-		key_scores.set_index(group_idx)[value_col].reindex(ref_idx),
-		errors="coerce",
-	).fillna(0.0)
-	return aligned.to_numpy(dtype=np.float64, copy=False)
+	return np.asarray(score_rows_atipico_degree(score_df, payload), dtype=np.float64)
 
 
 def _score_benfordregression(payload: dict[str, Any], score_df: pd.DataFrame) -> np.ndarray:
@@ -1527,7 +1505,7 @@ def _collect_scores(
 		result = {
 			"scores": arr,
 			"aligned": True,
-			"score_source": "_build_score_groups(painel_score completo) -> atipico_degree (thresholds do payload)",
+			"score_source": "score_rows_atipico_degree(painel_score completo; unidade conta, area, mes) -> atipico_degree (thresholds do payload)",
 			"score_signal": signal,
 		}
 	elif model_name == "benfordregression":

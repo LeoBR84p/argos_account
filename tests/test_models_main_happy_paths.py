@@ -310,6 +310,7 @@ class TestModelsMainHappyPaths(unittest.TestCase):
                 {
                     "no_conta_5d": "12345",
                     "area_depto": "ADM",
+                    "mes_lancto": "2026-01",
                     "atipico": 1,
                     "atipico_degree": 1.2,
                     "is_new_account": False,
