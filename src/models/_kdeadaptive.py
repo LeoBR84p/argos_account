@@ -40,7 +40,9 @@ from config import (
 	KDEADAPTIVE_SCALE_EPSILON,
 	KDEADAPTIVE_THRESHOLD_STABILITY_ALERT,
 	KDEADAPTIVE_TRAIN_CAP_PER_ACCOUNT,
+	END_SCORE,
 	N_JOBS,
+	START_SCORE,
 	TEST_HOLDOUT_MONTHS,
 )
 from helpers import get_drift_logger, get_general_logger, log_drift_event, log_execution_event
@@ -166,15 +168,15 @@ def train_pipeline() -> None:
 		pbar.update(1)
 
 		# Antes do ajuste final: os KDEs auxiliares sao descartados aqui (nunca ha dois conjuntos em memoria).
+		# Sempre ajustados: os scores do painel_test calibram os thresholds de decisao (nao so diagnostico).
 		step_start = datetime.now()
-		if HOLDOUT_DIAGNOSTICS:
-			holdout = _compute_holdout_diagnostics(train_df, test_df)
-			holdout_result = _format_holdout_log(holdout)
-		else:
-			holdout = _holdout_diagnostics_block(enabled=False)
-			holdout_result = "diagnosticos desativados (HOLDOUT_DIAGNOSTICS=False)"
+		calibration = _compute_holdout_calibration(train_df, test_df, diagnostics=bool(HOLDOUT_DIAGNOSTICS))
+		holdout = calibration["holdout"]
+		holdout_result = (
+			_format_holdout_log(holdout) if HOLDOUT_DIAGNOSTICS else "diagnosticos desativados (HOLDOUT_DIAGNOSTICS=False)"
+		) + f"; grupos_painel_test={len(calibration['keys'])}"
 		del train_df, test_df
-		_log_step(4, "diagnosticos fora da amostra (kdes auxiliares so no painel_train)", step_start, holdout_result)
+		_log_step(4, "calibracao fora da amostra (kdes auxiliares so no painel_train, scores do painel_test)", step_start, holdout_result)
 		pbar.update(1)
 
 		step_start = datetime.now()
@@ -192,17 +194,25 @@ def train_pipeline() -> None:
 		pbar.update(1)
 
 		step_start = datetime.now()
-		threshold, threshold_global, thresholds_by_size, train_groups_count = _compute_decision_thresholds(
+		threshold_loo, threshold_global_loo, thresholds_by_size_loo, train_groups_count = _compute_decision_thresholds(
 			train_full, kde_models=kde_models, global_kde=global_kde
 		)
+		threshold, threshold_global, thresholds_by_size, calibration_info = _holdout_decision_thresholds(
+			calibration, kde_models=kde_models, loo_thresholds=(threshold_loo, threshold_global_loo, thresholds_by_size_loo)
+		)
+		del calibration
+		_warn_if_loo_fallback(calibration_info)
 		_warn_if_size_buckets_disabled(thresholds_by_size)
 		_log_step(
 			6,
-			"calcular thresholds (leave-one-out nos pontos da amostra do kde)",
+			"calcular thresholds (painel_test sob o auxiliar; leave-one-out do modelo final como referencia/fallback)",
 			step_start,
 			(
 				f"threshold={threshold:.6f}; "
 				f"threshold_global={threshold_global:.6f}; "
+				f"threshold_source={calibration_info['threshold_source']}; "
+				f"threshold_global_source={calibration_info['threshold_global_source']}; "
+				f"threshold_loo={threshold_loo:.6f}; "
 				f"size_thresholds_enabled={bool(thresholds_by_size.get('enabled', False))}; "
 				f"size_thresholds_reason={thresholds_by_size.get('reason')}; "
 				f"train_groups={train_groups_count}"
@@ -253,6 +263,9 @@ def train_pipeline() -> None:
 			extra={
 				"threshold": threshold,
 				"threshold_global": threshold_global,
+				"threshold_source": calibration_info["threshold_source"],
+				"threshold_global_source": calibration_info["threshold_global_source"],
+				"threshold_loo": calibration_info["threshold_loo"],
 				"thresholds_by_size_enabled": bool(thresholds_by_size.get("enabled", False)),
 				"thresholds_by_size": thresholds_by_size.get("thresholds", {}),
 				"size_bucket_cuts": thresholds_by_size.get("cuts", {}),
@@ -276,6 +289,7 @@ def train_pipeline() -> None:
 			threshold=threshold,
 			threshold_global=threshold_global,
 			thresholds_by_size=thresholds_by_size,
+			calibration_info=calibration_info,
 			holdout_diagnostics=holdout,
 			kde_models_trained=int(train_stats["kde_models_trained"]),
 			train_groups_fallback=int(train_stats["train_groups_fallback"]),
@@ -1164,6 +1178,17 @@ def _build_score_groups(
 	n_jobs: int = N_JOBS,
 ) -> pd.DataFrame:
 	scored = _score_panel_groups(df, kde_models=kde_models, global_kde=global_kde, n_jobs=n_jobs)
+	return _apply_group_thresholds(scored, threshold=threshold, threshold_global=threshold_global, thresholds_by_size=thresholds_by_size)
+
+
+def _apply_group_thresholds(
+	scored: dict[str, np.ndarray],
+	*,
+	threshold: float,
+	threshold_global: float,
+	thresholds_by_size: dict[str, Any] | None,
+) -> pd.DataFrame:
+	"""Regra de decisao sobre os arrays de _score_panel_groups: threshold da faixa de n_obs ou global (fallback)."""
 	n_groups = int(scored["score_raw"].shape[0])
 	if n_groups == 0:
 		return pd.DataFrame(columns=SCORE_GROUP_COLUMNS)
@@ -1263,10 +1288,11 @@ def _holdout_diagnostics_block(
 		"threshold_stability_warning": threshold_stability_warning,
 		"n_test": None if n_test is None else int(n_test),
 		"granularity": (
-			"grupos (no_conta_5d, area_depto) do painel_test; thresholds na escala de score_raw "
-			"(threshold dos grupos com modelo proprio); anomaly_rate_test = fracao de grupos com atipico_degree > 1 "
-			"pelos thresholds do auxiliar (por faixa de n_obs e global); thresholds do auxiliar calculados com "
-			"densidade leave-one-out no painel_train"
+			"unidades (no_conta_5d, area_depto, janela do painel_test com o tamanho do periodo de score); thresholds "
+			"na escala de score_raw; threshold_train_only = threshold leave-one-out do auxiliar no painel_train; "
+			"threshold_test_calibrated = quantil das unidades com modelo proprio (o threshold de decisao quando "
+			"threshold_source = holdout_painel_test, antes da troca para o n_obs do modelo final nas faixas); "
+			"anomaly_rate_test = fracao de unidades acima dos thresholds leave-one-out do auxiliar"
 		),
 	}
 
@@ -1281,42 +1307,163 @@ def _format_holdout_log(holdout: dict[str, Any]) -> str:
 	return "; ".join(parts)
 
 
-def _compute_holdout_diagnostics(train_df: pd.DataFrame, test_df: pd.DataFrame) -> dict[str, Any]:
-	"""Ajusta KDEs auxiliares SO no painel_train (mesmos parametros e caps) e mede o painel_test fora da amostra.
+def _score_window_months() -> int:
+	"""Meses do periodo de score configurado (START_SCORE..END_SCORE), minimo 1: tamanho da janela de calibracao."""
+	start = pd.Timestamp(START_SCORE)
+	end = pd.Timestamp(END_SCORE)
+	return max(1, (end.year * 12 + end.month) - (start.year * 12 + start.month) + 1)
 
-	Os grupos do painel_test sao pontuados por _build_score_groups (mesma funcao do score) com os thresholds
-	do auxiliar. O auxiliar e descartado ao final; o modelo final e seus thresholds nao dependem dele.
+
+def _calibration_windows(data_lancto: pd.Series, window_months: int) -> np.ndarray:
+	"""Janela de cada linha do painel_test em blocos consecutivos de window_months meses (-1 = sem data)."""
+	dates = pd.to_datetime(data_lancto, errors="coerce")
+	month_index = (dates.dt.year * 12 + dates.dt.month).to_numpy(dtype=np.float64, na_value=np.nan)
+	windows = np.full(month_index.shape, -1, dtype=np.int64)
+	valid = np.isfinite(month_index)
+	if np.any(valid):
+		first = float(np.min(month_index[valid]))
+		windows[valid] = ((month_index[valid] - first) // max(int(window_months), 1)).astype(np.int64)
+	return windows
+
+
+def _compute_holdout_calibration(
+	train_df: pd.DataFrame,
+	test_df: pd.DataFrame,
+	*,
+	diagnostics: bool,
+	n_jobs: int = N_JOBS,
+	window_months: int | None = None,
+) -> dict[str, Any]:
+	"""KDEs auxiliares ajustados SO no painel_train (mesmos parametros e caps) e grupos do painel_test pontuados por eles.
+
+	Os scores do painel_test sao fora da amostra (incluem o erro de ajuste de cada KDE, que nenhuma estatistica do
+	treino observa) e calibram os thresholds de DECISAO (_holdout_decision_thresholds); por isso o auxiliar e sempre
+	ajustado, independentemente de HOLDOUT_DIAGNOSTICS. A unidade de calibracao e (grupo, janela): o painel_test e
+	dividido em janelas consecutivas com o tamanho do periodo de score (window_months, padrao _score_window_months()),
+	porque o score_raw e uma media sobre as linhas do grupo e sua dispersao depende de quantas linhas entram (um
+	grupo com 3 meses de linhas e menos disperso que o mesmo grupo com 1 mes). Linhas sem data ficam fora.
+	Com diagnostics=True, mede tambem a regra leave-one-out do auxiliar nessas unidades (threshold_train_only,
+	anomaly_rate_test). O auxiliar e descartado ao final; guardam-se so os arrays por unidade.
 	"""
+	window_months = _score_window_months() if window_months is None else max(int(window_months), 1)
 	aux_models, aux_global_kde, _ = _train_kde_models(train_df)
-	threshold_train_only, threshold_global_aux, thresholds_by_size_aux, _ = _compute_decision_thresholds(
-		train_df, kde_models=aux_models, global_kde=aux_global_kde
-	)
-	test_groups = _build_score_groups(
-		test_df,
-		kde_models=aux_models,
-		global_kde=aux_global_kde,
-		threshold=threshold_train_only,
-		threshold_global=threshold_global_aux,
-		thresholds_by_size=thresholds_by_size_aux,
-	)
-	del aux_models, aux_global_kde
-	score_raw = pd.to_numeric(test_groups["score_raw"], errors="coerce").to_numpy(dtype=np.float64)
+	work = test_df.reset_index(drop=True)
+	windows = _calibration_windows(work["data_lancto"], window_months)
+	parts: list[dict[str, np.ndarray]] = []
+	for window in np.unique(windows[windows >= 0]):
+		parts.append(_score_panel_groups(work.loc[windows == window], kde_models=aux_models, global_kde=aux_global_kde, n_jobs=n_jobs))
+	fields = ["no_conta_5d", "area_depto", "score_raw", "is_fallback", "n_obs", "n_train", "is_new_account", "is_small_group", "n_rows_group", "n_rows_valid"]
+	scored = {
+		field: (np.concatenate([part[field] for part in parts]) if parts else np.empty((0,), dtype=object if field in ("no_conta_5d", "area_depto") else np.float64))
+		for field in fields
+	}
+	score_raw = np.asarray(scored["score_raw"], dtype=np.float64)
+	is_fallback = np.asarray(scored["is_fallback"], dtype=bool)
 	finite = np.isfinite(score_raw)
-	n_test = int(finite.sum())
-	if n_test == 0:
-		return _holdout_diagnostics_block(enabled=True, threshold_train_only=threshold_train_only, n_test=0)
-	is_fallback = test_groups["is_fallback"].to_numpy(dtype=bool)
 	individual = score_raw[finite & ~is_fallback]
-	# Mesma convencao de threshold: grupos com modelo proprio; todos quando nao houver nenhum.
 	threshold_test_calibrated = _quantile_threshold(individual if individual.size > 0 else score_raw[finite], KDEADAPTIVE_CONTAMINATION)
-	atipico = pd.to_numeric(test_groups["atipico"], errors="coerce").fillna(0).to_numpy(dtype=np.int64)
-	anomaly_rate_test = float((atipico[finite] == 1).mean())
-	return _holdout_diagnostics_block(
-		enabled=True,
-		threshold_train_only=threshold_train_only,
-		threshold_test_calibrated=threshold_test_calibrated,
-		anomaly_rate_test=anomaly_rate_test,
-		n_test=n_test,
+	holdout = _holdout_diagnostics_block(enabled=False)
+	if diagnostics:
+		threshold_train_only, threshold_global_aux, thresholds_by_size_aux, _ = _compute_decision_thresholds(
+			train_df, kde_models=aux_models, global_kde=aux_global_kde, n_jobs=n_jobs
+		)
+		n_test = int(finite.sum())
+		if n_test == 0:
+			holdout = _holdout_diagnostics_block(enabled=True, threshold_train_only=threshold_train_only, n_test=0)
+		else:
+			test_groups = _apply_group_thresholds(
+				{**scored, "is_fallback": is_fallback, "score_raw": score_raw},
+				threshold=threshold_train_only,
+				threshold_global=threshold_global_aux,
+				thresholds_by_size=thresholds_by_size_aux,
+			)
+			atipico = pd.to_numeric(test_groups["atipico"], errors="coerce").fillna(0).to_numpy(dtype=np.int64)
+			holdout = _holdout_diagnostics_block(
+				enabled=True,
+				threshold_train_only=threshold_train_only,
+				threshold_test_calibrated=threshold_test_calibrated,
+				anomaly_rate_test=float((atipico[finite] == 1).mean()),
+				n_test=n_test,
+			)
+	del aux_models, aux_global_kde
+	return {
+		"keys": [f"{c}|{a}" for c, a in zip(scored["no_conta_5d"], scored["area_depto"])],
+		"score_raw": score_raw,
+		"is_fallback": is_fallback,
+		"n_obs": np.asarray(scored["n_obs"], dtype=np.int64),
+		"window_months": int(window_months),
+		"n_windows": int(len(parts)),
+		"holdout": holdout,
+	}
+
+
+def _holdout_decision_thresholds(
+	calibration: dict[str, Any],
+	*,
+	kde_models: dict[str, dict[str, Any]],
+	loo_thresholds: tuple[float, float, dict[str, Any]],
+) -> tuple[float, float, dict[str, Any], dict[str, Any]]:
+	"""Thresholds de DECISAO calibrados fora da amostra: grupos do painel_test sob os KDEs auxiliares.
+
+	threshold = quantil (1 - contamination) do score_raw das unidades (grupo, janela) do painel_test com modelo
+	proprio no auxiliar (mesma regra de hoje); thresholds_by_size com os mesmos scores e cortes pelo n_obs do MODELO
+	FINAL de cada grupo (a escala usada no score); threshold_global = idem com as unidades em fallback. Com menos de
+	KDEADAPTIVE_SIZE_BUCKET_MIN_GROUPS unidades com modelo no painel_test, vale a calibracao leave-one-out do modelo
+	final (threshold_source = "loo_in_sample", com aviso); o mesmo vale para threshold_global com poucos grupos
+	em fallback. Devolve (threshold, threshold_global, thresholds_by_size, info).
+	"""
+	threshold_loo, threshold_global_loo, thresholds_by_size_loo = loo_thresholds
+	score_raw = np.asarray(calibration["score_raw"], dtype=np.float64)
+	is_fallback = np.asarray(calibration["is_fallback"], dtype=bool)
+	finite = np.isfinite(score_raw)
+	with_model = finite & ~is_fallback
+	in_fallback = finite & is_fallback
+	min_groups = int(SIZE_BUCKET_MIN_GROUPS)
+	info: dict[str, Any] = {
+		"threshold_source": "holdout_painel_test",
+		"threshold_global_source": "holdout_painel_test",
+		"calibration_unit": "(no_conta_5d, area_depto, janela do painel_test)",
+		"window_months": int(calibration.get("window_months", 0)),
+		"n_windows": int(calibration.get("n_windows", 0)),
+		"holdout_groups_with_model": int(with_model.sum()),
+		"holdout_groups_fallback": int(in_fallback.sum()),
+		"min_groups": min_groups,
+		"threshold_loo": float(threshold_loo),
+		"threshold_global_loo": float(threshold_global_loo),
+	}
+	if int(with_model.sum()) < min_groups:
+		info["threshold_source"] = "loo_in_sample"
+		info["threshold_global_source"] = "loo_in_sample"
+		return float(threshold_loo), float(threshold_global_loo), thresholds_by_size_loo, info
+
+	threshold = _quantile_threshold(score_raw[with_model], KDEADAPTIVE_CONTAMINATION)
+	aux_n_obs = np.asarray(calibration["n_obs"], dtype=np.int64)
+	final_n_obs = np.array(
+		[int(kde_models[key].get("n_obs", n)) if key in kde_models else int(n) for key, n in zip(calibration["keys"], aux_n_obs)],
+		dtype=np.int64,
+	)
+	thresholds_by_size = _compute_thresholds_by_size_from_arrays(score_raw, is_fallback, final_n_obs, KDEADAPTIVE_CONTAMINATION)
+	if int(in_fallback.sum()) >= min_groups:
+		threshold_global = _quantile_threshold(score_raw[in_fallback], KDEADAPTIVE_CONTAMINATION)
+	else:
+		threshold_global = float(threshold_global_loo)
+		info["threshold_global_source"] = "loo_in_sample"
+	return float(threshold), float(threshold_global), thresholds_by_size, info
+
+
+def _warn_if_loo_fallback(info: dict[str, Any]) -> None:
+	"""Aviso quando o threshold de decisao nao pode ser calibrado no painel_test (poucos grupos com modelo)."""
+	if info.get("threshold_source") != "loo_in_sample":
+		return
+	_report_problem(
+		(
+			"AVISO KDEAdaptive: painel_test com "
+			f"{info.get('holdout_groups_with_model')} grupos com modelo proprio no auxiliar (< {info.get('min_groups')}); "
+			"thresholds de decisao calibrados por leave-one-out no treino (threshold_source=loo_in_sample). "
+			"A taxa de atipicos fora da amostra tende a ficar ACIMA de contamination."
+		),
+		process_step="aviso - calibracao de thresholds",
+		is_error=False,
 	)
 
 
@@ -1573,6 +1720,7 @@ def _persist_model(
 	threshold: float,
 	threshold_global: float,
 	thresholds_by_size: dict[str, Any],
+	calibration_info: dict[str, Any],
 	holdout_diagnostics: dict[str, Any],
 	kde_models_trained: int,
 	train_groups_fallback: int,
@@ -1667,11 +1815,19 @@ def _persist_model(
 		"threshold_global": float(threshold_global),
 		"thresholds_by_size": thresholds_by_size,
 		"threshold_degree": float(threshold),
-		"threshold_calibration": (
-			"quantil 1-contamination do score_raw dos grupos do painel de ajuste (train+test), com densidade "
-			"leave-one-out nas linhas que sao kernels da amostra do seu grupo (ou do KDE global, para grupos em "
-			"fallback): o proprio kernel sai da soma e a normalizacao usa n-1"
-		),
+		"threshold_source": str(calibration_info["threshold_source"]),
+		"threshold_global_source": str(calibration_info["threshold_global_source"]),
+		"threshold_calibration": {
+			**{key: value for key, value in calibration_info.items() if key not in ("threshold_source", "threshold_global_source")},
+			"rule": (
+				"holdout_painel_test: KDEs auxiliares ajustados so no painel_train; o painel_test e dividido em janelas com o "
+				"tamanho do periodo de score (window_months) e threshold = quantil 1-contamination do score_raw das unidades "
+				"(grupo, janela) com modelo proprio no auxiliar (fora da amostra), thresholds_by_size idem por faixa de n_obs "
+				"do modelo final e threshold_global com as unidades em fallback; "
+				"loo_in_sample (menos de min_groups grupos): quantil do score_raw dos grupos de train+test no modelo final "
+				"com densidade leave-one-out nas linhas que sao kernels (threshold_loo/threshold_global_loo)"
+			),
+		},
 		"holdout_diagnostics": dict(holdout_diagnostics),
 		# Chaves top-level mantidas por compatibilidade (mesmos valores de holdout_diagnostics; None se desativado).
 		"threshold_test_calibrated": holdout_diagnostics.get("threshold_test_calibrated"),

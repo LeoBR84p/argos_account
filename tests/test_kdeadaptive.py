@@ -29,6 +29,22 @@ def _training_meta() -> dict:
     }
 
 
+def _calibration_info() -> dict:
+    """Saida sintetica de kde._holdout_decision_thresholds (info)."""
+    return {
+        "threshold_source": "holdout_painel_test",
+        "threshold_global_source": "loo_in_sample",
+        "calibration_unit": "(no_conta_5d, area_depto, janela do painel_test)",
+        "window_months": 1,
+        "n_windows": 3,
+        "holdout_groups_with_model": 120,
+        "holdout_groups_fallback": 0,
+        "min_groups": 20,
+        "threshold_loo": 1.0,
+        "threshold_global_loo": 1.4,
+    }
+
+
 def _score_group_counts(**overrides) -> dict:
     counts = {
         "score_groups": 1,
@@ -56,6 +72,7 @@ def _persist_minimal_model(tmp: Path, threshold: float = 1.2) -> tuple[Path, Pat
             threshold=threshold,
             threshold_global=1.4,
             thresholds_by_size={"enabled": False, "thresholds": {}, "cuts": {}},
+            calibration_info=_calibration_info(),
             holdout_diagnostics=kde._holdout_diagnostics_block(enabled=True, threshold_train_only=1.3, threshold_test_calibrated=1.35, anomaly_rate_test=0.05, n_test=40),
             kde_models_trained=1,
             train_groups_fallback=0,
@@ -211,6 +228,7 @@ class TestKDEAdaptive(unittest.TestCase):
                         "bucket_counts": {"small": 20, "medium": 20, "large": 20},
                         "fallback_counts": {"small": 0, "medium": 0, "large": 0},
                     },
+                    calibration_info=_calibration_info(),
                     holdout_diagnostics=kde._holdout_diagnostics_block(enabled=True, threshold_train_only=1.2, threshold_test_calibrated=1.35, anomaly_rate_test=0.05, n_test=40),
                     kde_models_trained=7,
                     train_groups_fallback=2,
@@ -244,7 +262,10 @@ class TestKDEAdaptive(unittest.TestCase):
                 self.assertEqual(int(meta["score_groups_new_account"]), 2)
                 self.assertEqual(int(meta["score_groups_small_history"]), 1)
                 self.assertNotIn("atipico_groups", meta)
-                self.assertIn("leave-one-out", meta["threshold_calibration"])
+                self.assertIn("leave-one-out", meta["threshold_calibration"]["rule"])
+                self.assertEqual(meta["threshold_source"], "holdout_painel_test")
+                self.assertEqual(meta["threshold_global_source"], "loo_in_sample")
+                self.assertEqual(int(meta["threshold_calibration"]["window_months"]), 1)
                 self.assertIn("n_obs", meta["size_buckets_basis"])
                 self.assertIn("mont_mi_z", meta["amount_feature"])
                 self.assertTrue(bool(meta["thresholds_by_size"]["enabled"]))
@@ -473,6 +494,8 @@ class TestKdeadaptiveMainRaisesWhenMissing(unittest.TestCase):
             patch.object(kde, "_prepare_reference_keys", side_effect=lambda x: x.copy()),
             patch.object(kde, "_train_kde_models", return_value=({}, {"n_train": 1}, {"kde_models_trained": 0, "train_groups_fallback": 0, "n_train_distribution": {"p25": 1.0, "p50": 1.0, "p75": 1.0, "max": 1.0}})),
             patch.object(kde, "_compute_decision_thresholds", return_value=(1.0, 1.0, {"enabled": False, "thresholds": {}, "cuts": {}}, 1)),
+            patch.object(kde, "_compute_holdout_calibration", return_value={"keys": [], "score_raw": np.empty(0), "is_fallback": np.empty(0, dtype=bool), "n_obs": np.empty(0, dtype=np.int64), "holdout": kde._holdout_diagnostics_block(enabled=False)}),
+            patch.object(kde, "_report_problem"),
             patch.object(kde, "_build_score_groups", return_value=group_scores),
             patch.object(kde, "_load_iqr_dictionary", return_value=(pd.DataFrame([{"no_conta_5d": "10000", "area_depto": "ADM", "sign": "positive", "avg": 10.0, "median": 10.0}]), pd.DataFrame([{"no_conta_1d": "1", "sign": "positive", "avg": 10.0, "median": 10.0}]))),
             patch.object(kde, "_build_global_reference_stats", return_value=(10.0, 10.0)),
@@ -987,14 +1010,17 @@ class TestKdeadaptiveHoldoutDiagnostics(unittest.TestCase):
         self.assertEqual(fit_rows, [420, 570])  # auxiliar (so painel_train) e final (train+test)
         block = meta["holdout_diagnostics"]
         self.assertTrue(block["enabled"])
-        self.assertEqual(block["n_test"], 6)  # grupos (conta, depto) do painel_test
+        self.assertEqual(block["n_test"], 18)  # unidades (conta, depto, mes) do painel_test: 6 grupos x 3 meses
+        # 18 unidades < KDEADAPTIVE_SIZE_BUCKET_MIN_GROUPS: decisao cai no leave-one-out, registrado no meta
+        self.assertEqual(meta["threshold_source"], "loo_in_sample")
+        self.assertEqual(meta["threshold"], meta["threshold_calibration"]["threshold_loo"])
         for key in ["threshold_train_only", "threshold_test_calibrated", "anomaly_rate_test", "threshold_delta_abs", "threshold_delta_rel"]:
             self.assertIsNotNone(block[key])
         self.assertEqual(meta["threshold_test_calibrated"], block["threshold_test_calibrated"])
 
-    def test_disabled_skips_auxiliary_fit_and_records_disabled_block(self):
+    def test_disabled_still_fits_auxiliary_for_calibration_and_records_disabled_block(self):
         fit_rows, meta, _ = self._run(holdout_enabled=False)
-        self.assertEqual(fit_rows, [570])
+        self.assertEqual(fit_rows, [420, 570])  # o auxiliar calibra a decisao: ajustado mesmo com a flag False
         self.assertFalse(meta["holdout_diagnostics"]["enabled"])
         self.assertIsNone(meta["holdout_diagnostics"]["anomaly_rate_test"])
         self.assertIsNone(meta["threshold_test_calibrated"])
@@ -1199,6 +1225,77 @@ class TestKdeadaptiveRound4(unittest.TestCase):
             kde._save_csv_brl(df, path)
             row = path.read_text(encoding="utf-8").splitlines()[1].split(";")
         self.assertEqual(row, ["1", "03/04/2026", "-1.234.567,89", "0,50", "1", "1,00", "False", "True", "", "2,00"])
+
+
+def _dated_groups_panel(n_groups: int, rows: tuple[int, int], seed: int, start: str, days: int) -> pd.DataFrame:
+    """_groups_panel com datas restritas a [start, start + days): simula painel_train, painel_test (3 meses) e score (1 mes)."""
+    df = _groups_panel(n_groups, rows, seed)
+    rng = np.random.default_rng(seed + 1000)
+    df["data_lancto"] = pd.Timestamp(start) + pd.to_timedelta(rng.integers(0, days, len(df)), unit="D")
+    return df
+
+
+class TestKdeadaptiveHoldoutCalibration(unittest.TestCase):
+    """Threshold de decisao calibrado fora da amostra: unidades (grupo, janela) do painel_test sob o auxiliar."""
+
+    def test_decision_threshold_from_painel_test_tracks_contamination_out_of_sample(self):
+        """Experimento da auditoria na proporcao real (21 meses de treino, 3 de teste, score de 1 mes)."""
+        train = _dated_groups_panel(150, (84, 168), 1, "2024-01-01", 640)
+        test = _dated_groups_panel(150, (12, 24), 5, "2025-10-01", 92)
+        with patch.object(kde, "START_SCORE", "2026-04-01"), patch.object(kde, "END_SCORE", "2026-04-30"):
+            calibration = kde._compute_holdout_calibration(train, test, diagnostics=False, n_jobs=1)
+        self.assertEqual(calibration["window_months"], 1)
+        self.assertEqual(calibration["n_windows"], 3)
+        self.assertGreater(len(calibration["keys"]), 440)  # ~150 grupos x 3 meses
+        full = pd.concat([train, test], ignore_index=True)
+        models, global_kde, _ = kde._train_kde_models(full)
+        loo = kde._compute_decision_thresholds(full, kde_models=models, global_kde=global_kde, n_jobs=1)
+        threshold, threshold_global, by_size, info = kde._holdout_decision_thresholds(calibration, kde_models=models, loo_thresholds=loo[:3])
+        self.assertEqual(info["threshold_source"], "holdout_painel_test")
+        self.assertEqual(info["holdout_groups_with_model"], len(calibration["keys"]))
+        self.assertEqual(info["threshold_global_source"], "loo_in_sample")  # nenhuma unidade em fallback
+        self.assertEqual(threshold_global, loo[1])
+        self.assertAlmostEqual(threshold, kde._quantile_threshold(calibration["score_raw"], kde.KDEADAPTIVE_CONTAMINATION))
+        self.assertGreater(threshold, loo[0])
+        rates, rates_loo = [], []
+        for seed in (2, 3, 4):
+            fresh = _dated_groups_panel(150, (4, 8), seed, "2026-04-01", 30)
+            out = kde._build_score_groups(fresh, kde_models=models, global_kde=global_kde, threshold=threshold, threshold_global=threshold_global, thresholds_by_size=by_size, n_jobs=1)
+            out_loo = kde._build_score_groups(fresh, kde_models=models, global_kde=global_kde, threshold=loo[0], threshold_global=loo[1], thresholds_by_size=loo[2], n_jobs=1)
+            rates.append(float(out["atipico"].mean()))
+            rates_loo.append(float(out_loo["atipico"].mean()))
+        self.assertLess(abs(float(np.mean(rates)) - kde.KDEADAPTIVE_CONTAMINATION), 0.025, msg=str(rates))
+        self.assertGreater(float(np.mean(rates_loo)), 0.2)  # so leave-one-out: bem acima de contamination
+
+    def test_few_painel_test_units_fall_back_to_loo_with_warning(self):
+        calibration = {"keys": ["1|A"] * 5, "score_raw": np.linspace(1.0, 2.0, 5), "is_fallback": np.zeros(5, dtype=bool), "n_obs": np.full(5, 40), "window_months": 1, "n_windows": 1}
+        loo_by_size = {"enabled": False, "reason": "no_individual_groups", "thresholds": {}, "cuts": {}}
+        threshold, threshold_global, by_size, info = kde._holdout_decision_thresholds(calibration, kde_models={}, loo_thresholds=(3.0, 4.0, loo_by_size))
+        self.assertEqual((threshold, threshold_global, by_size), (3.0, 4.0, loo_by_size))
+        self.assertEqual(info["threshold_source"], "loo_in_sample")
+        with patch.object(kde, "log_execution_event") as log_mock, patch("builtins.print") as print_mock:
+            kde._warn_if_loo_fallback(info)
+            kde._warn_if_loo_fallback({"threshold_source": "holdout_painel_test"})
+        self.assertEqual(log_mock.call_count, 1)
+        self.assertEqual(print_mock.call_count, 1)
+        self.assertIn("loo_in_sample", log_mock.call_args.kwargs["result"])
+
+    def test_size_thresholds_use_final_model_n_obs(self):
+        rng = np.random.default_rng(0)
+        keys = [f"{i}|A" for i in range(90)]
+        calibration = {"keys": keys, "score_raw": rng.normal(5.0, 1.0, 90), "is_fallback": np.zeros(90, dtype=bool), "n_obs": np.full(90, 30), "window_months": 1, "n_windows": 1}
+        final_n_obs = np.repeat([100, 400, 900], 30)
+        kde_models = {key: {"n_obs": int(n)} for key, n in zip(keys, final_n_obs)}
+        _, _, by_size, _ = kde._holdout_decision_thresholds(calibration, kde_models=kde_models, loo_thresholds=(1.0, 1.0, {}))
+        self.assertTrue(by_size["enabled"])
+        self.assertEqual(by_size["counts"], {"small": 30, "medium": 30, "large": 30})
+
+    def test_calibration_windows_follow_score_period_length(self):
+        dates = pd.Series(pd.to_datetime(["2025-10-03", "2025-11-20", "2025-12-31", None, "2025-10-31"]))
+        np.testing.assert_array_equal(kde._calibration_windows(dates, 1), [0, 1, 2, -1, 0])
+        np.testing.assert_array_equal(kde._calibration_windows(dates, 3), [0, 0, 0, -1, 0])
+        with patch.object(kde, "START_SCORE", "2026-01-15"), patch.object(kde, "END_SCORE", "2026-03-10"):
+            self.assertEqual(kde._score_window_months(), 3)
 
 
 if __name__ == "__main__":
