@@ -97,8 +97,7 @@ class TestAnalyzeContamination(unittest.TestCase):
 				patch.object(ac, "OUTPUT_DIR", tmp),
 				patch.object(ac, "tqdm", _DummyTqdm),
 				patch.object(ac, "_validate_inputs") as validate_mock,
-				patch.object(ac, "_load_panel", return_value=score_df),
-				patch.object(ac, "_prepare_reference_keys", side_effect=lambda x: x),
+				patch.object(ac, "_load_fit_panel", return_value=(score_df, self._source_info(len(score_df)))),
 				patch.object(ac, "_load_embedding_dict", return_value={"embedding_dim": 2, "category_to_vector": {"OOV": [0, 0], "AUTO": [0, 0]}}) as load_dict_mock,
 				patch.object(ac, "_load_or_build_precomputed_matrices", return_value=({}, "cache mocked")),
 				patch.object(ac, "_collect_scores_by_group", return_value=(all_scores, {}, {"enabled": False})),
@@ -118,6 +117,19 @@ class TestAnalyzeContamination(unittest.TestCase):
 		self.assertEqual(loaded_paths, [ac.DICT_ACCOUNT_IK_PATH, ac.DICT_UNIT_IK_PATH])
 		steps = [c.kwargs["process_step"] for c in log_mock.call_args_list]
 		self.assertTrue(any(step.startswith("21/21") for step in steps))
+
+	@staticmethod
+	def _source_info(n_rows: int) -> dict[str, Any]:
+		return {
+			"source": ac.FIT_DATA_LABEL,
+			"source_panels": [
+				{"name": "painel_train", "path": "train.parquet", "rows": n_rows, "rows_analyzed": n_rows},
+				{"name": "painel_test", "path": "test.parquet", "rows": 0, "rows_analyzed": 0},
+			],
+			"rows_total": n_rows,
+			"rows_analyzed": n_rows,
+			"sampling": {"applied": False, "max_rows": 10, "seed": 1, "units_sampled": 1, "units_total": 1},
+		}
 
 	def _build_score_df(self) -> pd.DataFrame:
 		return pd.DataFrame(
@@ -380,11 +392,14 @@ class TestAnalyzeContamination(unittest.TestCase):
 			tmp = Path(tmpdir)
 			dummy_dict = tmp / "dummy_dict.json"
 			dummy_dict.write_text("{}", encoding="utf-8")
-			dummy_panel = tmp / "painel_score.parquet"
-			dummy_panel.write_bytes(b"0")
+			dummy_train = tmp / "painel_train.parquet"
+			dummy_test = tmp / "painel_test.parquet"
+			dummy_train.write_bytes(b"0")
+			dummy_test.write_bytes(b"1")
 			with (
 				patch("analyze_contamination.OUTPUT_DIR", tmp),
-				patch("analyze_contamination.PANEL_SCORE_PATH", dummy_panel),
+				patch("analyze_contamination.PANEL_TRAIN_PATH", dummy_train),
+				patch("analyze_contamination.PANEL_TEST_PATH", dummy_test),
 				patch("analyze_contamination.DICT_ACCOUNT_IK_PATH", dummy_dict),
 				patch("analyze_contamination.DICT_UNIT_IK_PATH", dummy_dict),
 			):
@@ -498,11 +513,14 @@ class TestAnalyzeContamination(unittest.TestCase):
 			tmp = Path(tmpdir)
 			dummy_dict = tmp / "dummy_dict.json"
 			dummy_dict.write_text("{}", encoding="utf-8")
-			dummy_panel = tmp / "painel_score.parquet"
-			dummy_panel.write_bytes(b"0")
+			dummy_train = tmp / "painel_train.parquet"
+			dummy_test = tmp / "painel_test.parquet"
+			dummy_train.write_bytes(b"0")
+			dummy_test.write_bytes(b"1")
 			with (
 				patch("analyze_contamination.OUTPUT_DIR", tmp),
-				patch("analyze_contamination.PANEL_SCORE_PATH", dummy_panel),
+				patch("analyze_contamination.PANEL_TRAIN_PATH", dummy_train),
+				patch("analyze_contamination.PANEL_TEST_PATH", dummy_test),
 				patch("analyze_contamination.DICT_ACCOUNT_IK_PATH", dummy_dict),
 				patch("analyze_contamination.DICT_UNIT_IK_PATH", dummy_dict),
 				patch.dict("os.environ", {"ANALYZE_CONTAMINATION_DISABLE_CACHE": "1"}, clear=False),
@@ -1059,13 +1077,16 @@ class TestAnalyzeContamination(unittest.TestCase):
 			tmp = Path(tmpdir)
 			acc = tmp / "dict_account_ik.json"
 			unit = tmp / "dict_unit_ik.json"
-			panel = tmp / "painel_score.parquet"
+			train = tmp / "painel_train.parquet"
+			test = tmp / "painel_test.parquet"
 			acc.write_text('{"a": 1}', encoding="utf-8")
 			unit.write_text('{"u": 1}', encoding="utf-8")
-			panel.write_bytes(b"0")
+			train.write_bytes(b"0")
+			test.write_bytes(b"1")
 			with (
 				patch.object(ac, "OUTPUT_DIR", tmp),
-				patch.object(ac, "PANEL_SCORE_PATH", panel),
+				patch.object(ac, "PANEL_TRAIN_PATH", train),
+				patch.object(ac, "PANEL_TEST_PATH", test),
 				patch.object(ac, "DICT_ACCOUNT_IK_PATH", acc),
 				patch.object(ac, "DICT_UNIT_IK_PATH", unit),
 			):
@@ -1079,8 +1100,10 @@ class TestAnalyzeContamination(unittest.TestCase):
 	def test_validate_inputs_requires_ik_dicts_not_autoencoder(self):
 		with tempfile.TemporaryDirectory() as tmpdir:
 			tmp = Path(tmpdir)
-			panel = tmp / "painel_score.parquet"
-			panel.write_bytes(b"0")
+			train = tmp / "painel_train.parquet"
+			test = tmp / "painel_test.parquet"
+			train.write_bytes(b"0")
+			test.write_bytes(b"1")
 			model_paths = {}
 			for name in ac.MODEL_PATHS:
 				path = tmp / f"{name}.joblib"
@@ -1089,7 +1112,8 @@ class TestAnalyzeContamination(unittest.TestCase):
 			acc = tmp / "dict_account_ik.json"
 			unit = tmp / "dict_unit_ik.json"
 			with (
-				patch.object(ac, "PANEL_SCORE_PATH", panel),
+				patch.object(ac, "PANEL_TRAIN_PATH", train),
+				patch.object(ac, "PANEL_TEST_PATH", test),
 				patch.dict(ac.MODEL_PATHS, model_paths),
 				patch.object(ac, "DICT_ACCOUNT_IK_PATH", acc),
 				patch.object(ac, "DICT_UNIT_IK_PATH", unit),
@@ -1099,7 +1123,13 @@ class TestAnalyzeContamination(unittest.TestCase):
 				self.assertIn("dict_account_ik.json", str(ctx.exception))
 				acc.write_text("{}", encoding="utf-8")
 				unit.write_text("{}", encoding="utf-8")
+				# Sem painel_score no diretorio: a analise nao depende dele.
+				self.assertFalse((tmp / "painel_score.parquet").exists())
 				ac._validate_inputs()
+				test.unlink()
+				with self.assertRaises(FileNotFoundError) as ctx:
+					ac._validate_inputs()
+				self.assertIn("painel_test.parquet", str(ctx.exception))
 
 	def test_score_group_b_applies_feature_scaler_only_to_scalar_columns(self):
 		from sklearn.preprocessing import StandardScaler
@@ -1240,6 +1270,230 @@ class TestAnalyzeContamination(unittest.TestCase):
 			self.assertEqual(ac._threads_per_worker(1), 8)
 			self.assertEqual(ac._threads_per_worker(3), 2)
 			self.assertEqual(ac._threads_per_worker(16), 1)
+
+	# ------------------------------------------------------------------
+	# Fonte = dados de ajuste (painel_train + painel_test), nunca o painel_score
+	# ------------------------------------------------------------------
+
+	@staticmethod
+	def _fit_panel(n: int, start: str, days: int, seed: int, prefix: str) -> pd.DataFrame:
+		rng = np.random.default_rng(seed)
+		return pd.DataFrame(
+			{
+				"id": [f"{prefix}-{i}" for i in range(n)],
+				"no_conta_5d": rng.choice(["10000", "20000", "30000", "40000"], n),
+				"area_depto": rng.choice(["ADM", "FIN", None], n),
+				"data_lancto": pd.Timestamp(start) + pd.to_timedelta(rng.integers(0, days, n), unit="D"),
+				"mont_mi": rng.normal(100.0, 10.0, n),
+				"mont_mi_z": rng.normal(0.0, 1.0, n),
+				"tipo_doc_hot": rng.integers(0, 2, n),
+				"sin_data": rng.uniform(-1, 1, n),
+				"cos_data": rng.uniform(-1, 1, n),
+				"dias_ultimo": rng.poisson(5, n).astype(float),
+				"e_primeiro": rng.integers(0, 2, n),
+				"log1p_var_median_3m": np.abs(rng.normal(0.0, 0.5, n)),
+			}
+		)
+
+	def _write_fit_panels(self, tmp: Path, n_train: int = 400, n_test: int = 120) -> tuple[Path, Path]:
+		train_path = tmp / "painel_train.parquet"
+		test_path = tmp / "painel_test.parquet"
+		self._fit_panel(n_train, "2025-01-01", 300, seed=0, prefix="tr").to_parquet(train_path, index=False)
+		self._fit_panel(n_test, "2025-11-01", 60, seed=1, prefix="te").to_parquet(test_path, index=False)
+		return train_path, test_path
+
+	@staticmethod
+	def _unit_keys(df: pd.DataFrame) -> pd.Series:
+		months = pd.to_datetime(df["data_lancto"], errors="coerce").dt.strftime("%Y-%m").fillna("sem_data")
+		area = ac._normalize_category_series(df["area_depto"], fill_auto=True)
+		return df["no_conta_5d"].astype(str) + "|" + area + "|" + months
+
+	def test_module_does_not_reference_score_panel(self):
+		"""analyze_contamination nao importa PANEL_SCORE_PATH: a contamination nunca e escolhida no painel_score."""
+		self.assertFalse(hasattr(ac, "PANEL_SCORE_PATH"))
+		self.assertEqual([name for name, _ in ac._source_panel_paths()], ["painel_train", "painel_test"])
+
+	def test_load_fit_panel_reads_train_and_test_only(self):
+		with tempfile.TemporaryDirectory() as tmpdir:
+			tmp = Path(tmpdir)
+			train_path, test_path = self._write_fit_panels(tmp)
+			self.assertFalse((tmp / "painel_score.parquet").exists())
+			with (
+				patch.object(ac, "PANEL_TRAIN_PATH", train_path),
+				patch.object(ac, "PANEL_TEST_PATH", test_path),
+				patch.object(ac, "_load_panel", wraps=ac._load_panel) as load_spy,
+			):
+				df, info = ac._load_fit_panel(max_rows=0, seed=7)
+		self.assertEqual([c.args[0] for c in load_spy.call_args_list], [train_path, test_path])
+		self.assertEqual(len(df), 520)
+		self.assertEqual(info["rows_total"], 520)
+		self.assertEqual(info["rows_analyzed"], 520)
+		self.assertFalse(info["sampling"]["applied"])
+		self.assertEqual([(p["name"], p["rows"], p["rows_analyzed"]) for p in info["source_panels"]], [("painel_train", 400, 400), ("painel_test", 120, 120)])
+		self.assertEqual(df["source_panel"].value_counts().to_dict(), {"painel_train": 400, "painel_test": 120})
+		# preparado como antes (chaves normalizadas, data como datetime) e com as features escalares
+		self.assertIn(ac.AUTO_TOKEN, set(df["area_depto"]))
+		self.assertEqual(ac._prepare_scalar_matrix(df).shape, (520, len(ac.SCALAR_FEATURES)))
+
+	def test_sample_fit_units_is_deterministic_and_keeps_units_whole(self):
+		df = self._fit_panel(3000, "2024-01-01", 720, seed=3, prefix="x")
+		pos_a, info_a = ac._sample_fit_units(df, max_rows=1000, seed=67)
+		pos_b, info_b = ac._sample_fit_units(df, max_rows=1000, seed=67)
+		np.testing.assert_array_equal(pos_a, pos_b)
+		self.assertEqual(info_a, info_b)
+		self.assertTrue(info_a["applied"])
+		self.assertLessEqual(pos_a.size, 1000)
+		self.assertGreater(pos_a.size, 900)  # unidades pequenas: o limite fica quase cheio
+		self.assertEqual(info_a["rows_sampled"], int(pos_a.size))
+		self.assertTrue(np.all(np.diff(pos_a) > 0))  # ordem original preservada
+		# unidades (conta, area, mes) inteiras: nenhuma unidade amostrada perde linhas
+		keys = self._unit_keys(df)
+		sampled_keys = set(keys.iloc[pos_a])
+		self.assertEqual(int(keys.isin(sampled_keys).sum()), int(pos_a.size))
+		self.assertEqual(info_a["units_sampled"], len(sampled_keys))
+		# outra seed -> outra amostra
+		pos_c, _ = ac._sample_fit_units(df, max_rows=1000, seed=68)
+		self.assertFalse(np.array_equal(pos_a, pos_c))
+		# independente da ordem das linhas (so do conteudo)
+		shuffled = df.sample(frac=1.0, random_state=5).reset_index(drop=True)
+		pos_s, _ = ac._sample_fit_units(shuffled, max_rows=1000, seed=67)
+		self.assertEqual(set(shuffled["id"].iloc[pos_s]), set(df["id"].iloc[pos_a]))
+
+	def test_sample_fit_units_no_sampling_within_limit_or_disabled(self):
+		df = self._fit_panel(200, "2024-01-01", 90, seed=4, prefix="x")
+		for max_rows in (0, -1, 200, 10_000):
+			pos, info = ac._sample_fit_units(df, max_rows=max_rows, seed=67)
+			np.testing.assert_array_equal(pos, np.arange(200))
+			self.assertFalse(info["applied"])
+			self.assertEqual(info["rows_sampled"], 200)
+
+	def test_load_fit_panel_sampling_is_reproducible(self):
+		with tempfile.TemporaryDirectory() as tmpdir:
+			tmp = Path(tmpdir)
+			train_path, test_path = self._write_fit_panels(tmp)
+			with patch.object(ac, "PANEL_TRAIN_PATH", train_path), patch.object(ac, "PANEL_TEST_PATH", test_path):
+				df_1, info_1 = ac._load_fit_panel(max_rows=200, seed=67)
+				df_2, info_2 = ac._load_fit_panel(max_rows=200, seed=67)
+		self.assertEqual(df_1["id"].tolist(), df_2["id"].tolist())
+		self.assertEqual(info_1, info_2)
+		self.assertTrue(info_1["sampling"]["applied"])
+		self.assertLessEqual(info_1["rows_analyzed"], 200)
+		self.assertEqual(sum(p["rows_analyzed"] for p in info_1["source_panels"]), info_1["rows_analyzed"])
+		self.assertEqual(df_1.index.tolist(), list(range(len(df_1))))
+
+	def test_main_runs_on_fit_panels_without_score_panel(self):
+		"""main le painel_train + painel_test (sem painel_score no disco) e registra a fonte no JSON e no HTML."""
+		with tempfile.TemporaryDirectory() as tmpdir:
+			tmp = Path(tmpdir)
+			train_path, test_path = self._write_fit_panels(tmp)
+			out_dir = tmp / "out"
+			out_dir.mkdir()
+
+			def fake_collect(score_df, **kwargs):
+				_ = kwargs
+				rng = np.random.default_rng(0)
+				scores = {"ecod": {"scores": rng.normal(size=len(score_df)), "aligned": True, "score_source": "mock", "threshold_current": 1.0}}
+				return scores, {}, {"enabled": False, "reason": "mock"}
+
+			with (
+				patch.object(ac, "OUTPUT_DIR", out_dir),
+				patch.object(ac, "PANEL_TRAIN_PATH", train_path),
+				patch.object(ac, "PANEL_TEST_PATH", test_path),
+				patch.object(ac, "CONTAMINATION_ANALYSIS_MAX_ROWS", 300),
+				patch.object(ac, "_validate_inputs"),
+				patch.object(ac, "_load_panel", wraps=ac._load_panel) as load_spy,
+				patch.object(ac, "_load_embedding_dict", return_value=self._embedding_dict()),
+				patch.object(ac, "_collect_scores_by_group", side_effect=fake_collect),
+				patch.object(ac, "_plot_model_panel", return_value="img"),
+				patch.object(ac, "log_execution_event"),
+				patch.dict("os.environ", {"ANALYZE_CONTAMINATION_DISABLE_CACHE": "1"}, clear=False),
+			):
+				ac.main(logger=object())
+			self.assertEqual([c.args[0] for c in load_spy.call_args_list], [train_path, test_path])
+			analysis_path = next(out_dir.glob("contamination_elbow_analysis_*.json"))
+			analysis = json.loads(analysis_path.read_text(encoding="utf-8"))
+			html = next(out_dir.glob("contamination_elbow_report_*.html")).read_text(encoding="utf-8")
+			scores_raw = pd.read_parquet(next(out_dir.glob("scores_raw_*.parquet")))
+		self.assertNotIn("painel_score_path", analysis)
+		self.assertEqual(analysis["source"], ac.FIT_DATA_LABEL)
+		self.assertEqual([p["name"] for p in analysis["source_panels"]], ["painel_train", "painel_test"])
+		self.assertEqual(analysis["source_rows_total"], 520)
+		self.assertTrue(analysis["sampling"]["applied"])
+		self.assertEqual(analysis["sampling"]["max_rows"], 300)
+		self.assertEqual(analysis["sampling"]["seed"], int(ac.RANDOM_SEED))
+		self.assertLessEqual(analysis["n_records_scored"], 300)
+		self.assertEqual(analysis["source_rows_analyzed"], analysis["n_records_scored"])
+		self.assertIn("painel_train", html)
+		self.assertIn("painel_test", html)
+		self.assertIn("Amostragem", html)
+		self.assertEqual(len(scores_raw), analysis["n_records_scored"])
+		self.assertIn("source_panel", scores_raw.columns)
+
+	def test_cache_key_depends_on_fit_panels_and_sampling(self):
+		with tempfile.TemporaryDirectory() as tmpdir:
+			tmp = Path(tmpdir)
+			acc = tmp / "dict_account_ik.json"
+			unit = tmp / "dict_unit_ik.json"
+			acc.write_text('{"a": 1}', encoding="utf-8")
+			unit.write_text('{"u": 1}', encoding="utf-8")
+			train = tmp / "painel_train.parquet"
+			test = tmp / "painel_test.parquet"
+			train.write_bytes(b"0")
+			test.write_bytes(b"1")
+			with (
+				patch.object(ac, "OUTPUT_DIR", tmp),
+				patch.object(ac, "PANEL_TRAIN_PATH", train),
+				patch.object(ac, "PANEL_TEST_PATH", test),
+				patch.object(ac, "DICT_ACCOUNT_IK_PATH", acc),
+				patch.object(ac, "DICT_UNIT_IK_PATH", unit),
+			):
+				key_base = ac._matrix_cache_path()
+				self.assertIn(f"matrix_cache_schema={ac.MATRIX_CACHE_SCHEMA}", ac._cache_key_inputs())
+				self.assertEqual(ac.MATRIX_CACHE_SCHEMA, "v3")
+				test.write_bytes(b"12")
+				key_test = ac._matrix_cache_path()
+				with patch.object(ac, "CONTAMINATION_ANALYSIS_MAX_ROWS", 123):
+					key_rows = ac._matrix_cache_path()
+				with patch.object(ac, "RANDOM_SEED", 1):
+					key_seed = ac._matrix_cache_path()
+		self.assertEqual(len({key_base, key_test, key_rows, key_seed}), 4)
+
+	def test_compute_elbow_analysis_records_source(self):
+		info = self._source_info(3)
+		info["sampling"] = {"applied": True, "max_rows": 2, "seed": 67, "rows_total": 5, "rows_sampled": 3, "units_total": 4, "units_sampled": 2, "method": "m"}
+		analysis = ac._compute_elbow_analysis(all_scores={}, errors={}, timestamp="t", n_records_scored=3, source_info=info)
+		self.assertEqual(analysis["source_panels"], info["source_panels"])
+		self.assertEqual(analysis["sampling"]["max_rows"], 2)
+		self.assertNotIn("painel_score_path", analysis)
+		html = ac._source_html(analysis)
+		self.assertIn("painel_train", html)
+		self.assertIn("3 de 5 linhas", html)
+		# sem source_info (uso direto): paineis esperados e limite do config
+		default = ac._compute_elbow_analysis(all_scores={}, errors={}, timestamp="t", n_records_scored=3)
+		self.assertEqual([p["name"] for p in default["source_panels"]], ["painel_train", "painel_test"])
+		self.assertEqual(default["sampling"]["max_rows"], int(ac.CONTAMINATION_ANALYSIS_MAX_ROWS))
+
+	def test_group_scored_models_on_sampled_fit_panel_match_full_panel(self):
+		"""kdeadaptive nos dados de ajuste: colunas presentes, mes da unidade e, com unidades inteiras na amostra,
+		o grau de cada linha amostrada e o mesmo do painel completo."""
+		from models import _kdeadaptive as kde
+
+		with tempfile.TemporaryDirectory() as tmpdir:
+			tmp = Path(tmpdir)
+			train_path, test_path = self._write_fit_panels(tmp, n_train=600, n_test=200)
+			with patch.object(ac, "PANEL_TRAIN_PATH", train_path), patch.object(ac, "PANEL_TEST_PATH", test_path):
+				full_df, _ = ac._load_fit_panel(max_rows=0)
+				sample_df, info = ac._load_fit_panel(max_rows=300)
+			train = kde._prepare_reference_keys(pd.concat([pd.read_parquet(train_path), pd.read_parquet(test_path)], ignore_index=True))
+		self.assertTrue(info["sampling"]["applied"])
+		models, global_kde, _ = kde._train_kde_models(train)
+		threshold, threshold_global, by_size, _ = kde._compute_decision_thresholds(train, kde_models=models, global_kde=global_kde, n_jobs=1)
+		payload = {"kde_models": models, "global_kde": global_kde, "threshold": threshold, "threshold_global": threshold_global, "thresholds_by_size": by_size}
+		with patch.object(kde, "N_JOBS", 1):
+			full_scores = pd.Series(ac._score_kdeadaptive(payload, full_df), index=full_df["id"].astype(str).to_numpy())
+			sample_scores = ac._score_kdeadaptive(payload, sample_df)
+		self.assertTrue(np.all(np.isfinite(sample_scores)))
+		np.testing.assert_allclose(sample_scores, full_scores.loc[sample_df["id"].astype(str)].to_numpy(), rtol=1e-12, atol=0.0)
 
 
 if __name__ == "__main__":

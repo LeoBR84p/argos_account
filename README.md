@@ -73,6 +73,11 @@ Set-ExecutionPolicy -ExecutionPolicy RemoteSigned -Scope CurrentUser
 
         - python src/analyze_contamination.py
 
+    > Os graus sao calculados nos DADOS DE AJUSTE dos modelos (painel_train + painel_test), nunca no
+      painel_score (que nem precisa existir): no pyod, contamination e a fracao de outliers do treino e o
+      threshold e o quantil 1-contamination dos graus de treino. Acima de CONTAMINATION_ANALYSIS_MAX_ROWS
+      (config.py, 1_000_000) amostram-se unidades (conta, area, mes) inteiras com RANDOM_SEED; o JSON e o
+      HTML registram source_panels, linhas e amostragem.
     > Usa os dicionarios IK (dict_account_ik.json/dict_unit_ik.json, os mesmos do treino de isoforest,
       eif, knn e lof) e os scalers persistidos nos artefatos; os dicionarios do autoencoder nao sao usados.
     > Verificar output/analyze/contamination_elbow_report_DATA_HORA.html

@@ -15,16 +15,17 @@ Executar a análise de contamination para apenas um detector, sem prefilter, par
 ## 3. Escopo e diferenças vs analyze_contamination.py
 
 1. Processa **um único modelo** por execução.
-2. Usa **painel_score completo** (prefilter desligado por desenho).
+2. Usa os **dados de ajuste** (painel_train + painel_test, amostrados por unidade acima de `CONTAMINATION_ANALYSIS_MAX_ROWS`, como no analyze_contamination.py; ver doc_analyze_contamination.md, secao 3.0), com prefilter desligado por desenho. O painel_score nao e lido.
 3. Gera artefatos isolados com prefixo `single_{modelo}_{timestamp}` para não sobrescrever a análise global.
 4. Mantém a mesma heurística de elbow do analyze_contamination.py (primeiro pico proeminente do log(delta) entre percentis; ver doc_analyze_contamination.md, seção 3.2).
-5. COPOD usa proxy com `decision_scores_` do TREINO (tamanho do painel de treino, não do painel_score): não há parquet por registro; o JSON marca `included_in_scores_parquet=false` e `n_scores_analyzed`.
+5. COPOD usa `decision_scores_` da sua amostra de ajuste (tamanho do cap de treino do COPOD, não das linhas analisadas): não há parquet por registro; o JSON marca `included_in_scores_parquet=false` e `n_scores_analyzed`.
+6. O JSON e o HTML registram a fonte (`source`, `source_panels`, `source_rows_total`, `source_rows_analyzed`, `sampling`).
 
 ## 4. Entradas
 
 | Fonte | Conteúdo |
 | --- | --- |
-| input/processed/painel_score.parquet | Base de score completa |
+| input/processed/painel_train.parquet + painel_test.parquet | Dados de ajuste do modelo final (fonte dos graus) |
 | model_artifacts/*.joblib ou .pt | Payload do modelo selecionado |
 | model_artifacts/dict_account_ik.json | Dicionário IK de contas (isoforest/eif/knn/lof) |
 | model_artifacts/dict_unit_ik.json | Dicionário IK de áreas (isoforest/eif/knn/lof) |
@@ -32,7 +33,7 @@ Executar a análise de contamination para apenas um detector, sem prefilter, par
 ## 5. Fluxo técnico
 
 1. Validar arquivos obrigatórios.
-2. Carregar e preparar painel_score.
+2. Carregar painel_train + painel_test, amostrar por unidade e preparar.
 3. Carregar dicionários de embedding IK.
 4. Carregar/construir matrizes precomputadas (cache).
 5. Coletar score somente do modelo selecionado no painel completo.
@@ -46,7 +47,7 @@ Todos em `output/analyze/`.
 
 | Arquivo | Formato | Conteúdo |
 | --- | --- | --- |
-| scores_raw_single_{modelo}_{timestamp}.parquet | Parquet snappy | id, no_conta_5d, area_depto, score_{modelo} (não gerado para COPOD) |
+| scores_raw_single_{modelo}_{timestamp}.parquet | Parquet snappy | id, no_conta_5d, area_depto, source_panel, score_{modelo} (não gerado para COPOD) |
 | contamination_elbow_analysis_single_{modelo}_{timestamp}.json | JSON | resumo da análise para o modelo selecionado |
 | contamination_decisions_template_single_{modelo}_{timestamp}.json | JSON | template para aplicação manual posterior |
 | contamination_elbow_report_single_{modelo}_{timestamp}.html | HTML | painel visual da curva de score/ratio e top percentis |

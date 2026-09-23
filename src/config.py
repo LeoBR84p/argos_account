@@ -115,6 +115,15 @@ IQR_MIN_GROUP_N = 5
 # seed canônica do projeto
 RANDOM_SEED = 67
 
+# analyze_contamination: o cotovelo e procurado nos graus dos DADOS DE AJUSTE dos modelos (painel_train +
+# painel_test), nunca no painel_score: no pyod, contamination e a fracao de outliers do treino e o threshold
+# e o quantil 1-contamination dos graus de treino. Acima deste numero de linhas, amostram-se unidades
+# (no_conta_5d, area_depto, mes) inteiras com RANDOM_SEED (kdeadaptive/benfordregression pontuam por unidade).
+# 1_000_000 = cap de treino de isoforest/eif/lof/ecod/hbos/copod (*_TRAINING_ROWS_CAP): a curva tem a mesma
+# resolucao da amostra em que esses modelos calcularam o threshold (100 linhas por passo de 0.01 p.p.) e a
+# matriz (1M x 27 float32 ~ 108 MB) cabe na memoria de trabalho usada no treino. <= 0 desativa a amostragem.
+CONTAMINATION_ANALYSIS_MAX_ROWS = 1_000_000
+
 # ensemble de modelos
 # numero minimo de modelos votantes (de 15 detectores, GMM incluido) exigido pelo outcome_reader;
 # revisar apos backtest

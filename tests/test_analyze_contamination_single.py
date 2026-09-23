@@ -16,6 +16,19 @@ import analyze_contamination as ac
 import analyze_contamination_single as acs
 
 
+def _source_info(n_rows: int) -> dict:
+	return {
+		"source": ac.FIT_DATA_LABEL,
+		"source_panels": [
+			{"name": "painel_train", "path": "train.parquet", "rows": n_rows, "rows_analyzed": n_rows},
+			{"name": "painel_test", "path": "test.parquet", "rows": 0, "rows_analyzed": 0},
+		],
+		"rows_total": n_rows,
+		"rows_analyzed": n_rows,
+		"sampling": {"applied": False, "max_rows": 1_000_000, "seed": 67, "units_sampled": 1, "units_total": 1},
+	}
+
+
 class TestAnalyzeContaminationSingle(unittest.TestCase):
 	def test_main_happy_path_with_mocked_pipeline(self):
 		class _DummyTqdm:
@@ -65,8 +78,7 @@ class TestAnalyzeContaminationSingle(unittest.TestCase):
 				patch.object(acs, "_available_models", return_value=["isoforest"]),
 				patch.object(acs, "_select_model", return_value="isoforest"),
 				patch.object(acs.ac, "_validate_inputs"),
-				patch.object(acs.ac, "_load_panel", return_value=score_df),
-				patch.object(acs.ac, "_prepare_reference_keys", side_effect=lambda x: x),
+				patch.object(acs.ac, "_load_fit_panel", return_value=(score_df, _source_info(len(score_df)))) as load_fit_mock,
 				patch.object(acs.ac, "_load_embedding_dict", return_value={"embedding_dim": 2, "category_to_vector": {"OOV": [0, 0], "AUTO": [0, 0]}}) as load_dict_mock,
 				patch.object(acs.ac, "_load_or_build_precomputed_matrices", return_value=({}, "cache mocked")),
 				patch.object(acs.ac, "_collect_scores", return_value=model_data),
@@ -79,12 +91,20 @@ class TestAnalyzeContaminationSingle(unittest.TestCase):
 				[ac.DICT_ACCOUNT_IK_PATH, ac.DICT_UNIT_IK_PATH],
 			)
 
+			load_fit_mock.assert_called_once_with()
 			self.assertTrue(any(p.name.endswith(".html") for p in tmp.iterdir()))
 			self.assertTrue(any(p.name.endswith(".json") for p in tmp.iterdir()))
 			self.assertTrue(any(p.name.endswith(".parquet") for p in tmp.iterdir()))
+			analysis_path = next(p for p in tmp.iterdir() if p.name.startswith("contamination_elbow_analysis_single_isoforest"))
+			analysis = json.loads(analysis_path.read_text(encoding="utf-8"))
+			html = next(p for p in tmp.iterdir() if p.name.endswith(".html")).read_text(encoding="utf-8")
+		self.assertNotIn("painel_score_path", analysis)
+		self.assertEqual([p["name"] for p in analysis["source_panels"]], ["painel_train", "painel_test"])
+		self.assertEqual(analysis["source_rows_analyzed"], 2)
+		self.assertIn("painel_train", html)
 
 	def test_main_copod_proxy_with_training_size_does_not_fail(self):
-		"""COPOD: proxy = decision_scores_ do treino (1000) != painel_score (3); antes -> ValueError no parquet."""
+		"""COPOD: proxy = decision_scores_ da amostra de ajuste (1000) != linhas analisadas (3); antes -> ValueError no parquet."""
 		score_df = ac.pd.DataFrame({"id": ["1", "2", "3"], "no_conta_5d": ["10000"] * 3, "area_depto": ["A", "B", "C"]})
 		rng = np.random.default_rng(0)
 		payload = {"model": type("M", (), {"decision_scores_": rng.normal(size=1000)})()}
@@ -93,7 +113,7 @@ class TestAnalyzeContaminationSingle(unittest.TestCase):
 			with (
 				patch.object(acs, "OUTPUT_DIR", tmp),
 				patch.object(acs.ac, "_validate_inputs"),
-				patch.object(acs.ac, "_load_panel", return_value=score_df),
+				patch.object(acs.ac, "_load_fit_panel", return_value=(score_df, _source_info(len(score_df)))),
 				patch.object(acs.ac, "_load_embedding_dict", return_value={"embedding_dim": 1, "category_to_vector": {"OOV": [0.0]}}),
 				patch.object(acs.ac, "_load_or_build_precomputed_matrices", return_value=({}, "x")),
 				patch.object(acs.ac, "_load_model_payload", return_value=payload),
@@ -121,6 +141,15 @@ class TestAnalyzeContaminationSingle(unittest.TestCase):
 		answers = iter(["abc", "2"])
 		selected = acs._select_model(models, raw_model=None, input_fn=lambda _msg: next(answers))
 		self.assertEqual(selected, "kdeadaptive")
+
+	def test_build_single_model_analysis_records_fit_source(self):
+		model_data = {"scores": np.array([0.2, 0.3, 1.2], dtype=np.float64), "aligned": True}
+		info = _source_info(3)
+		out = acs._build_single_model_analysis(model_name="knn", model_data=model_data, n_records_scored=3, timestamp="t", source_info=info)
+		self.assertEqual(out["source"], ac.FIT_DATA_LABEL)
+		self.assertEqual(out["source_panels"], info["source_panels"])
+		self.assertEqual(out["sampling"], info["sampling"])
+		self.assertNotIn("painel_score_path", out)
 
 	def test_build_single_model_analysis_prefilter_disabled(self):
 		scores = np.array([0.2, 0.3, 1.2, 5.0], dtype=np.float64)
@@ -282,7 +311,7 @@ class TestAnalyzeContaminationSingle(unittest.TestCase):
 		}
 		analysis = {
 			"generated_at": "2026-01-01T12:00:00",
-			"painel_score_path": "/fake/painel.parquet",
+			"source_panels": [{"name": "painel_train", "path": "/fake/painel_train.parquet", "rows": 3, "rows_analyzed": 3}],
 			"n_records_scored": 3,
 			"models": {
 				"knn": {
@@ -309,6 +338,7 @@ class TestAnalyzeContaminationSingle(unittest.TestCase):
 			html = out_path.read_text(encoding="utf-8")
 		self.assertIn("knn", html)
 		self.assertIn("dummybase64", html)
+		self.assertIn("/fake/painel_train.parquet", html)
 
 	def test_parse_args_defaults_model_is_none(self):
 		with patch("sys.argv", ["prog"]):
