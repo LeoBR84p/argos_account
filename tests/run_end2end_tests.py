@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import os
 import re
 import subprocess
@@ -302,7 +303,7 @@ def _run_real_pipeline(run_dir: Path) -> None:
                 "import sys\n"
                 "from pathlib import Path\n"
                 "from set_embedding import apply_embedding_set\n"
-                f"sys.exit(apply_embedding_set(Path(r'{analysis}'), Path(r'{decisions}'), no_confirm=True))\n"
+                f"sys.exit(apply_embedding_set(analysis_file=Path(r'{analysis}'), decisions_file=Path(r'{decisions}'), no_confirm=True))\n"
             ),
         )
         audit_files = sorted((run_dir / "audit").glob("audit_emb_*.json"))
@@ -333,7 +334,8 @@ def _run_real_pipeline(run_dir: Path) -> None:
 
     def stage_analyze_contamination() -> dict[str, object]:
         _run_python_script(run_dir, "src/analyze_contamination.py")
-        analysis = analyze_dir / "contamination_elbow_analysis.json"
+        # O analyze_contamination grava a analise datada (contamination_elbow_analysis_<timestamp>.json).
+        analysis = _latest_file(analyze_dir, "contamination_elbow_analysis_*.json")
         decisions = _latest_file(analyze_dir, "contamination_decisions_template_*.json")
         report = _latest_file(analyze_dir, "contamination_elbow_report_*.html")
         _assert_paths_exist([analysis, decisions, report], "stage_analyze_contamination")
@@ -342,15 +344,23 @@ def _run_real_pipeline(run_dir: Path) -> None:
     _stage("stage_analyze_contamination", stage_analyze_contamination)
 
     def stage_set_contamination() -> dict[str, object]:
-        analysis = analyze_dir / "contamination_elbow_analysis.json"
-        decisions = _latest_file(analyze_dir, "contamination_decisions_template_*.json")
+        analysis = _latest_file(analyze_dir, "contamination_elbow_analysis_*.json")
+        template = _latest_file(analyze_dir, "contamination_decisions_template_*.json")
+        # Decisao "humana" do e2e: aprova o template mantendo a contamination atual (contamination_new vazio).
+        doc = json.loads(template.read_text(encoding="utf-8-sig"))
+        doc["_metadata"].update({"analyst": "e2e", "justification": "teste end-to-end", "approved": True})
+        for decision in doc.get("decisions", {}).values():
+            decision["contamination_new"] = None
+            decision["justification"] = "teste end-to-end: mantem o valor atual"
+        decisions = analyze_dir / "contamination_decisions_e2e.json"
+        decisions.write_text(json.dumps(doc, indent=2), encoding="utf-8")
         _run_python_inline(
             run_dir,
             (
                 "import sys\n"
                 "from pathlib import Path\n"
                 "from set_contamination import apply_contamination\n"
-                f"sys.exit(apply_contamination(Path(r'{analysis}'), Path(r'{decisions}')))\n"
+                f"sys.exit(apply_contamination(analysis_file=Path(r'{analysis}'), decisions_file=Path(r'{decisions}')))\n"
             ),
         )
         audit_files = sorted((run_dir / "audit").glob("audit_*.json"))

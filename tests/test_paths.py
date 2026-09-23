@@ -16,7 +16,6 @@ class TestPaths(unittest.TestCase):
         self.assertIsInstance(paths.SRC_DIR, Path)
         self.assertIsInstance(paths.PROJ_DIR, Path)
         self.assertIsInstance(paths.ANALYZE_DIR, Path)
-        self.assertIsInstance(paths.AWS_KEY_PATH, Path)
         self.assertIsInstance(paths.PANEL_TRAIN_PATH, Path)
         self.assertIsInstance(paths.GENERAL_LOG_PATH, Path)
         self.assertIsInstance(paths.DRIFT_MONITOR_LOG_PATH, Path)
@@ -41,6 +40,22 @@ class TestPaths(unittest.TestCase):
         self.assertIsInstance(paths.MCD_OUTPUT_PARQUET_PATH, Path)
         self.assertIsInstance(paths.GMM_MODEL_PATH, Path)
         self.assertIsInstance(paths.GMM_OUTPUT_PARQUET_PATH, Path)
+
+    def test_dead_aliases_removed(self):
+        """HOME, AWS_KEY_PATH e os aliases DICT_ACCOUNT_PATH/DICT_UNIT_PATH nao tinham consumidores."""
+        for name in ("HOME", "AWS_KEY_PATH", "DICT_ACCOUNT_PATH", "DICT_UNIT_PATH"):
+            self.assertFalse(hasattr(paths, name), name)
+
+    def test_runtime_root_from_env(self):
+        """PROJ_DIR segue CONTABIL_RUNTIME_ROOT (o conftest aponta para um diretorio temporario)."""
+        import os
+
+        root = os.environ.get("CONTABIL_RUNTIME_ROOT", "").strip()
+        if not root:
+            self.skipTest("CONTABIL_RUNTIME_ROOT nao definido (execucao fora do pytest)")
+        self.assertEqual(paths.PROJ_DIR, Path(root).resolve())
+        self.assertEqual(paths.LOG_DIR, Path(root).resolve() / "log")
+        self.assertEqual(paths.SRC_DIR, SRC)
 
 
 if __name__ == "__main__":

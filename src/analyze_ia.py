@@ -100,7 +100,7 @@ def main() -> None:
             )
             _log_step(4, "persistir saida vazia", step_start, "sem_registros")
             pbar.update(4)
-            print(f"Nenhum registro encontrado para as chaves do CSV.")
+            print("Nenhum registro encontrado para as chaves do CSV.")
             print(f"HTML: {output_html}")
             print(f"CSV: {output_csv}")
             print(f"Parquet: {output_parquet}")
@@ -205,8 +205,10 @@ def main() -> None:
                 if llm.bruto.startswith("LLM_ERROR:"):
                     llm_error_count += 1
                     if not first_non_proxy_error_logged:
-                        logger.warning("Falha nao-proxy na LLM detectada; mantendo envio 1 a 1 por grupo.")
-                        logger.warning("Detalhe da falha LLM: %s", llm.bruto[:500])
+                        _log_note(
+                            logger,
+                            f"Falha nao-proxy na LLM detectada; mantendo envio 1 a 1 por grupo. Detalhe: {llm.bruto[:500]}",
+                        )
                         first_non_proxy_error_logged = True
                 else:
                     llm_ok_count += 1
@@ -885,12 +887,36 @@ def _safe_int(value: Any, *, default: int = 0) -> int:
     return int(num)
 
 
-def _normalize_score_r_pct(value: Any) -> float | None:
-    num = _parse_brl_number(value)
-    if num is None:
+def _parse_score_r_pct(value: Any) -> float | None:
+    """score_r_pct do CSV do outcome_reader: numero com PONTO decimal, em pontos percentuais (ex.: "18.75").
+
+    Nao e BRL: "0.25" e 0,25% (o parse BRL removia o ponto e lia 25). Texto com virgula (CSV antigo ou
+    editado em planilha, ex.: "18,75") e aceito como decimal BRL. Nao ha reescala de [0, 1] para %.
+    """
+    if value is None:
         return None
-    if 0.0 <= num <= 1.0:
-        num *= 100.0
+    if isinstance(value, (int, float)):
+        try:
+            if pd.isna(value):
+                return None
+        except Exception:
+            pass
+        return float(value)
+    text = str(value).strip()
+    if not text:
+        return None
+    if "," in text:
+        return _parse_brl_number(text)
+    try:
+        return float(text)
+    except ValueError:
+        return None
+
+
+def _normalize_score_r_pct(value: Any) -> float | None:
+    num = _parse_score_r_pct(value)
+    if num is None or math.isnan(num):
+        return None
     return max(0.0, min(100.0, float(num)))
 
 
@@ -1105,10 +1131,24 @@ def _build_bedrock_client(region: str) -> Any:
     return boto3.client("bedrock-runtime", region_name=region)
 
 
+def _log_note(logger: Any, message: str, *, level: str = "aviso") -> None:
+    """Mensagem ao usuario (stderr) e evento JSON no pipeline_log (nunca texto puro no JSONL)."""
+    print(f"{level.upper()}: {message}", file=sys.stderr)
+    now = datetime.now()
+    log_execution_event(
+        logger,
+        executed_file=__file__,
+        process_step="analyze_ia - proxy/llm",
+        start_time=now,
+        end_time=now,
+        result=f"{level}: {message}",
+    )
+
+
 def _ensure_proxy_configured_for_bedrock(*, non_interactive: bool = False, skip_proxy_setup: bool = False) -> None:
     logger = get_general_logger(__file__)
     if skip_proxy_setup or os.getenv("ANALYZE_IA_SKIP_PROXY_SETUP", "").strip().lower() in {"1", "true", "yes", "y"}:
-        logger.info("Proxy setup pulado por configuracao explicita.")
+        _log_note(logger, "Proxy setup pulado por configuracao explicita.", level="info")
         return
 
     proxy_keys = ["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy", "ALL_PROXY", "all_proxy"]
@@ -1124,15 +1164,16 @@ def _ensure_proxy_configured_for_bedrock(*, non_interactive: bool = False, skip_
         return
 
     if proxy_values:
-        logger.warning("Proxy atual aponta para loopback/localhost; solicitando configuracao valida para Bedrock.")
+        _log_note(logger, "Proxy atual aponta para loopback/localhost; solicitando configuracao valida para Bedrock.")
 
     env_user = os.getenv("PROXY_USER", "").strip()
     env_pass = os.getenv("PROXY_PASSWORD", "").strip()
     if env_user and env_pass:
         proxy_url = proxy_helper.configure_proxy(user_id=env_user, password=env_pass)
-        logger.info(
-            "Proxy configurado automaticamente via PROXY_USER/PROXY_PASSWORD: %s",
-            proxy_helper._mask_proxy_url(proxy_url),
+        _log_note(
+            logger,
+            f"Proxy configurado automaticamente via PROXY_USER/PROXY_PASSWORD: {proxy_helper._mask_proxy_url(proxy_url)}",
+            level="info",
         )
         return
 
@@ -1142,7 +1183,7 @@ def _ensure_proxy_configured_for_bedrock(*, non_interactive: bool = False, skip_
             "Defina HTTP_PROXY/HTTPS_PROXY ou PROXY_USER/PROXY_PASSWORD."
         )
 
-    logger.info("Proxy nao detectado. Iniciando configuracao interativa via proxy.py...")
+    _log_note(logger, "Proxy nao detectado. Iniciando configuracao interativa via proxy.py...", level="info")
     proxy_helper.configure_proxy_interactive()
 
 

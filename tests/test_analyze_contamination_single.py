@@ -39,7 +39,7 @@ class TestAnalyzeContaminationSingle(unittest.TestCase):
 					"no_conta_5d": ["10000", "20000"],
 					"area_depto": ["ADM", "FIN"],
 					"data_lancto": ac.pd.to_datetime(["2026-01-01", "2026-01-02"]),
-					"mont_mi_wz": [0.1, 0.2],
+					"mont_mi_z": [0.1, 0.2],
 					"tipo_doc_hot": [0, 1],
 					"sin_data": [0.1, 0.2],
 					"cos_data": [0.9, 0.8],
@@ -52,6 +52,7 @@ class TestAnalyzeContaminationSingle(unittest.TestCase):
 
 		model_data = {
 			"scores": np.array([0.1, 0.7], dtype=np.float64),
+			"aligned": True,
 			"score_source": "mock",
 			"score_signal": "mock",
 		}
@@ -66,16 +67,47 @@ class TestAnalyzeContaminationSingle(unittest.TestCase):
 				patch.object(acs.ac, "_validate_inputs"),
 				patch.object(acs.ac, "_load_panel", return_value=score_df),
 				patch.object(acs.ac, "_prepare_reference_keys", side_effect=lambda x: x),
-				patch.object(acs.ac, "_load_embedding_dict", return_value={"embedding_dim": 2, "category_to_vector": {"OOV": [0, 0], "AUTO": [0, 0]}}),
+				patch.object(acs.ac, "_load_embedding_dict", return_value={"embedding_dim": 2, "category_to_vector": {"OOV": [0, 0], "AUTO": [0, 0]}}) as load_dict_mock,
 				patch.object(acs.ac, "_load_or_build_precomputed_matrices", return_value=({}, "cache mocked")),
 				patch.object(acs.ac, "_collect_scores", return_value=model_data),
 				patch.object(acs, "log_execution_event"),
 			):
 				acs.main(logger=object(), model_name="isoforest")
+			# Mesmos dicionarios IK do treino (nao os do autoencoder).
+			self.assertEqual(
+				[c.args[0] for c in load_dict_mock.call_args_list],
+				[ac.DICT_ACCOUNT_IK_PATH, ac.DICT_UNIT_IK_PATH],
+			)
 
 			self.assertTrue(any(p.name.endswith(".html") for p in tmp.iterdir()))
 			self.assertTrue(any(p.name.endswith(".json") for p in tmp.iterdir()))
 			self.assertTrue(any(p.name.endswith(".parquet") for p in tmp.iterdir()))
+
+	def test_main_copod_proxy_with_training_size_does_not_fail(self):
+		"""COPOD: proxy = decision_scores_ do treino (1000) != painel_score (3); antes -> ValueError no parquet."""
+		score_df = ac.pd.DataFrame({"id": ["1", "2", "3"], "no_conta_5d": ["10000"] * 3, "area_depto": ["A", "B", "C"]})
+		rng = np.random.default_rng(0)
+		payload = {"model": type("M", (), {"decision_scores_": rng.normal(size=1000)})()}
+		with tempfile.TemporaryDirectory() as tmpdir:
+			tmp = Path(tmpdir)
+			with (
+				patch.object(acs, "OUTPUT_DIR", tmp),
+				patch.object(acs.ac, "_validate_inputs"),
+				patch.object(acs.ac, "_load_panel", return_value=score_df),
+				patch.object(acs.ac, "_load_embedding_dict", return_value={"embedding_dim": 1, "category_to_vector": {"OOV": [0.0]}}),
+				patch.object(acs.ac, "_load_or_build_precomputed_matrices", return_value=({}, "x")),
+				patch.object(acs.ac, "_load_model_payload", return_value=payload),
+				patch.object(acs.ac, "_load_model_meta", return_value=None),
+				patch.object(acs, "log_execution_event"),
+			):
+				acs.main(logger=object(), model_name="copod")
+			names = [p.name for p in tmp.iterdir()]
+			self.assertFalse(any(n.endswith(".parquet") for n in names))
+			analysis_path = next(p for p in tmp.iterdir() if p.name.startswith("contamination_elbow_analysis_single_copod"))
+			info = json.loads(analysis_path.read_text(encoding="utf-8"))["models"]["copod"]
+		self.assertFalse(info["included_in_scores_parquet"])
+		self.assertEqual(info["n_scores_analyzed"], 1000)
+		self.assertTrue(info["copod_proxy"])
 
 	def test_resolve_model_argument_accepts_name_and_index(self):
 		models = ["isoforest", "kdeadaptive", "knn"]

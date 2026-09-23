@@ -12,12 +12,19 @@ Uso (maquina alvo: 4 nucleos fisicos / 8 threads, 16 GB):
     python src/run_pipeline.py models --score-only          # so inferencia com artefatos existentes
     python src/run_pipeline.py models --models lof,knn,eif --workers 1 --threads-per-worker 4
     python src/run_pipeline.py full                         # ingestion -> ... -> outcome_reader
-    python src/run_pipeline.py full --from models --to contamination
+    python src/run_pipeline.py full --from models --to analyze_contamination
+    python src/run_pipeline.py full --from set_contamination --decisions-contamination Y.json
     python src/run_pipeline.py full --decisions-embedding X.json --decisions-contamination Y.json
+    python src/run_pipeline.py full --score-only            # inferencia; pula as etapas de contamination
     python src/run_pipeline.py plan                         # mostra o plano sem executar
 
 Etapas com decisao humana (set_embedding, set_contamination) so sao executadas quando o arquivo de
-decisoes e informado; caso contrario o modo `full` para antes delas com instrucoes.
+decisoes e informado; caso contrario o modo `full` para antes delas com instrucoes. Quando o proprio
+`full` gera a analise de contamination (etapa analyze_contamination), o `_metadata.analysis_file` da
+decisao precisa apontar para ESSA analise (senao a execucao falha antes de set_contamination: preencha o
+template gerado e retome com `--from set_contamination`). Com `--score-only`, analyze_contamination,
+set_contamination e models_rescore sao pulados com aviso: mudar contamination exige retreino.
+summary.json (log/run/<timestamp>/) e o evento no pipeline_log.jsonl sao gravados tambem em falha.
 """
 from __future__ import annotations
 
@@ -26,7 +33,7 @@ import json
 import os
 import subprocess
 import sys
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import CancelledError, ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -39,11 +46,13 @@ if str(SRC_DIR) not in sys.path:
 
 from helpers import get_general_logger, log_execution_event  # noqa: E402
 from paths import (  # noqa: E402
+    ANALYZE_DIR,
     DICT_ACCOUNT_IK_PATH,
     DICT_IQR_PATH,
     DICT_UNIT_IK_PATH,
     LOG_DIR,
     PANEL_SCORE_PATH,
+    PANEL_TEST_PATH,
     PANEL_TRAIN_PATH,
     PROJ_DIR,
     RAW_LEDGER_PATH,
@@ -95,6 +104,8 @@ STAGE_ORDER = [
     "outcome_reader",
 ]
 HUMAN_DECISION_STAGES = {"set_embedding", "set_contamination"}
+# Etapas que so fazem sentido com retreino: com --score-only o modo full as pula (com aviso).
+SCORE_ONLY_SKIPPED_STAGES = ("analyze_contamination", "set_contamination", "models_rescore")
 
 
 @dataclass
@@ -108,10 +119,11 @@ class RunResult:
     log_path: Path
     skipped: bool = False
     message: str = ""
+    cancelled: bool = False
 
     @property
     def ok(self) -> bool:
-        return self.skipped or self.returncode == 0
+        return not self.cancelled and (self.skipped or self.returncode == 0)
 
     @property
     def seconds(self) -> float:
@@ -129,6 +141,8 @@ class RunConfig:
     python: str = sys.executable
     project_dir: Path = PROJ_DIR
     extra_env: dict[str, str] = field(default_factory=dict)
+    # Artefatos gerados nesta execucao (ex.: "contamination_analysis" -> JSON do analyze_contamination).
+    generated: dict[str, Path | None] = field(default_factory=dict)
 
 
 # ---------------------------------------------------------------------------
@@ -228,11 +242,16 @@ def check_model_inputs(names: Sequence[str], score_only: bool) -> list[str]:
     return problems
 
 
-def run_models(names: Sequence[str], cfg: RunConfig) -> list[RunResult]:
-    """Executa os scripts de modelo em ate `cfg.workers` processos simultaneos (maiores primeiro)."""
+def run_models(names: Sequence[str], cfg: RunConfig, results: list[RunResult] | None = None) -> list[RunResult]:
+    """Executa os scripts de modelo em ate `cfg.workers` processos simultaneos (maiores primeiro).
+
+    Com falha e sem --continue-on-error, os modelos ainda nao iniciados sao cancelados e entram no
+    resultado com cancelled=True (antes, fut.result() de um futuro cancelado levantava CancelledError e
+    o resumo nao era gravado). `results` (opcional) recebe os resultados a medida que chegam.
+    """
     ordered = order_by_cost(names)
     args = ["--score-only"] if cfg.score_only else []
-    results: list[RunResult] = []
+    results = [] if results is None else results
     if not cfg.dry_run:
         problems = check_model_inputs(ordered, cfg.score_only)
         if problems:
@@ -244,7 +263,15 @@ def run_models(names: Sequence[str], cfg: RunConfig) -> list[RunResult]:
             for name in ordered
         }
         for fut in as_completed(futures):
-            res = fut.result()
+            name = futures[fut]
+            try:
+                res = fut.result()
+            except CancelledError:
+                now = datetime.now()
+                res = RunResult(
+                    name, MODEL_SCRIPTS[name][0], list(args), -1, now, now, cfg.run_dir / f"{name}.log",
+                    message="cancelado: outro modelo falhou (use --continue-on-error para seguir)", cancelled=True,
+                )
             results.append(res)
             _print_result(res)
             if not res.ok and not cfg.continue_on_error:
@@ -255,7 +282,12 @@ def run_models(names: Sequence[str], cfg: RunConfig) -> list[RunResult]:
 
 
 def _print_result(res: RunResult) -> None:
-    status = "dry-run" if res.skipped else ("OK" if res.ok else f"FALHA rc={res.returncode}")
+    if res.cancelled:
+        status = "CANCELADO"
+    elif res.skipped:
+        status = "dry-run" if res.message == "dry-run" else "PULADO"
+    else:
+        status = "OK" if res.ok else f"FALHA rc={res.returncode}"
     print(f"[run_pipeline] {res.name:<22} {status:<12} {res.seconds:8.1f}s  log={res.log_path}")
     if not res.ok and res.message:
         print("    ---- ultimas linhas do log ----")
@@ -286,6 +318,12 @@ def _single(name: str, script: str, args: Sequence[str] = ()) -> Callable[[RunCo
 
 
 def build_stages(cfg: RunConfig, *, models_spec: str | None, decisions_embedding: Path | None, decisions_contamination: Path | None) -> dict[str, Stage]:
+    def _analyze_contamination(c: RunConfig) -> list[RunResult]:
+        started = datetime.now().timestamp()
+        results = _single("analyze_contamination", "src/analyze_contamination.py")(c)
+        c.generated["contamination_analysis"] = None if c.dry_run else _latest_analysis_since(started)
+        return results
+
     def _models(rescore: bool) -> Callable[[RunConfig], list[RunResult]]:
         def _run(c: RunConfig) -> list[RunResult]:
             return run_models(resolve_models(models_spec, rescore=rescore), c)
@@ -299,6 +337,8 @@ def build_stages(cfg: RunConfig, *, models_spec: str | None, decisions_embedding
                     f"Etapa '{stage}' exige decisao humana: preencha o template em output/analyze/ e reexecute com "
                     f"--decisions-{stage.split('_')[1]} <arquivo.json> (ou rode `python src/{script}` manualmente)."
                 )
+            if stage == "set_contamination" and "contamination_analysis" in c.generated:
+                _check_decision_matches_generated_analysis(decisions, c.generated["contamination_analysis"])
             return _single(stage, f"src/{script}", ["--decisions-file", str(decisions), "--no-confirm"])(c)
 
         return _run
@@ -306,18 +346,60 @@ def build_stages(cfg: RunConfig, *, models_spec: str | None, decisions_embedding
     return {
         "ingestion": Stage("ingestion", _single("ingestion", "src/ingestion.py")),
         "features": Stage("features", _single("features", "src/features.py", ["--score-only"] if cfg.score_only else []), requires=[RAW_LEDGER_PATH]),
-        "analyze_embedding": Stage("analyze_embedding", _single("analyze_embedding", "src/analyze_embedding.py"), requires=[PANEL_TRAIN_PATH]),
+        "analyze_embedding": Stage("analyze_embedding", _single("analyze_embedding", "src/analyze_embedding.py"), requires=[PANEL_TRAIN_PATH, PANEL_TEST_PATH]),
         "set_embedding": Stage("set_embedding", _decision("set_embedding.py", decisions_embedding, "set_embedding"), human_decision=True),
-        "train_embedding_ik": Stage("train_embedding_ik", _single("train_embedding_ik", "src/train_embedding_ik.py"), requires=[PANEL_TRAIN_PATH]),
+        "train_embedding_ik": Stage("train_embedding_ik", _single("train_embedding_ik", "src/train_embedding_ik.py"), requires=[PANEL_TRAIN_PATH, PANEL_TEST_PATH]),
         "general_ledger": Stage("general_ledger", _single("general_ledger", "src/general_ledger.py")),
         "benford": Stage("benford", _single("benford", "src/models/_benford.py"), requires=[RAW_LEDGER_PATH]),
         "models": Stage("models", _models(rescore=False), requires=[PANEL_SCORE_PATH, DICT_IQR_PATH, RULER_PATH]),
-        "analyze_contamination": Stage("analyze_contamination", _single("analyze_contamination", "src/analyze_contamination.py"), requires=[PANEL_SCORE_PATH]),
+        "analyze_contamination": Stage("analyze_contamination", _analyze_contamination, requires=[PANEL_SCORE_PATH]),
         "set_contamination": Stage("set_contamination", _decision("set_contamination.py", decisions_contamination, "set_contamination"), human_decision=True),
         "models_rescore": Stage("models_rescore", _models(rescore=True), requires=[PANEL_SCORE_PATH, DICT_IQR_PATH]),
         "probability": Stage("probability", _single("probability", "src/probability.py")),
         "outcome_reader": Stage("outcome_reader", _single("outcome_reader", "src/outcome_reader.py")),
     }
+
+
+def _latest_analysis_since(started_ts: float) -> Path | None:
+    """JSON contamination_elbow_analysis_<ts>.json mais recente gravado a partir de `started_ts`."""
+    candidates = [
+        p for p in ANALYZE_DIR.glob("contamination_elbow_analysis_*.json")
+        if p.is_file() and p.stat().st_mtime >= started_ts - 1.0
+    ]
+    return max(candidates, key=lambda p: p.stat().st_mtime) if candidates else None
+
+
+def _resolve_metadata_path(text: str) -> Path:
+    p = Path(text)
+    if p.is_absolute():
+        return p
+    for base in (PROJ_DIR, SRC_DIR, Path.cwd()):
+        if (base / p).exists():
+            return base / p
+    return PROJ_DIR / p
+
+
+def _check_decision_matches_generated_analysis(decisions: Path, generated: Path | None) -> None:
+    """No `full`, a decisao de contamination precisa referir a analise gerada NESTA execucao."""
+    if generated is None:
+        raise RuntimeError(
+            f"analyze_contamination rodou nesta execucao, mas nenhum contamination_elbow_analysis_*.json novo foi "
+            f"encontrado em {ANALYZE_DIR}; nao e possivel validar {decisions}."
+        )
+    try:
+        with open(decisions, "r", encoding="utf-8-sig") as fp:
+            doc = json.load(fp)
+    except (OSError, ValueError) as exc:
+        raise RuntimeError(f"arquivo de decisao ilegivel {decisions}: {exc}") from exc
+    meta = doc.get("_metadata") if isinstance(doc, dict) else None
+    raw = str((meta or {}).get("analysis_file") or "").strip()
+    referenced = _resolve_metadata_path(raw) if raw else None
+    if referenced is None or referenced.resolve() != generated.resolve():
+        raise RuntimeError(
+            f"a decisao {decisions} refere _metadata.analysis_file={raw or '(vazio)'}, mas esta execucao gerou "
+            f"{generated}. Preencha o template gerado agora (contamination_decisions_template_*.json em {ANALYZE_DIR}) "
+            "e retome com `full --from set_contamination --decisions-contamination <arquivo.json>`."
+        )
 
 
 def select_stages(start: str | None, stop: str | None) -> list[str]:
@@ -328,10 +410,23 @@ def select_stages(start: str | None, stop: str | None) -> list[str]:
     return STAGE_ORDER[i0 : i1 + 1]
 
 
-def run_full(stage_names: Sequence[str], stages: dict[str, Stage], cfg: RunConfig) -> list[RunResult]:
-    all_results: list[RunResult] = []
+def run_full(
+    stage_names: Sequence[str],
+    stages: dict[str, Stage],
+    cfg: RunConfig,
+    results: list[RunResult] | None = None,
+) -> list[RunResult]:
+    """Executa as etapas em ordem. `results` (opcional) acumula os resultados, preservando-os se uma
+    etapa levantar excecao (o main grava summary.json mesmo assim)."""
+    all_results: list[RunResult] = [] if results is None else results
     for name in stage_names:
         stage = stages[name]
+        if cfg.score_only and name in SCORE_ONLY_SKIPPED_STAGES:
+            msg = "pulado: --score-only (mudar contamination exige retreino dos modelos)"
+            print(f"[run_pipeline] AVISO: etapa {name} {msg}")
+            now = datetime.now()
+            all_results.append(RunResult(name, "", [], 0, now, now, cfg.run_dir / f"{name}.log", skipped=True, message=msg))
+            continue
         if stage.human_decision and cfg.dry_run:
             print(f"[run_pipeline] etapa {name}: decisao humana (executada so com --decisions-*)")
             continue
@@ -351,9 +446,10 @@ def run_full(stage_names: Sequence[str], stages: dict[str, Stage], cfg: RunConfi
 # CLI
 # ---------------------------------------------------------------------------
 
-def write_summary(results: Sequence[RunResult], cfg: RunConfig, mode: str) -> Path:
+def write_summary(results: Sequence[RunResult], cfg: RunConfig, mode: str, error: str | None = None) -> Path:
     summary = {
         "mode": mode,
+        "error": error,
         "run_dir": str(cfg.run_dir),
         "workers": cfg.workers,
         "threads_per_worker": cfg.threads_per_worker,
@@ -366,6 +462,8 @@ def write_summary(results: Sequence[RunResult], cfg: RunConfig, mode: str) -> Pa
                 "returncode": r.returncode,
                 "ok": r.ok,
                 "skipped": r.skipped,
+                "cancelled": r.cancelled,
+                "message": r.message if (r.skipped or r.cancelled) else "",
                 "seconds": round(r.seconds, 3),
                 "started_at": r.started_at.isoformat(timespec="seconds"),
                 "finished_at": r.finished_at.isoformat(timespec="seconds"),
@@ -413,9 +511,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     logger = get_general_logger(__file__)
     started = datetime.now()
     mode = args.mode
+    results: list[RunResult] = []
+    error: str | None = None
     try:
         if mode == "models":
-            results = run_models(resolve_models(args.models), cfg)
+            run_models(resolve_models(args.models), cfg, results=results)
         else:
             stages = build_stages(cfg, models_spec=args.models, decisions_embedding=args.decisions_embedding, decisions_contamination=args.decisions_contamination)
             names = select_stages(args.stage_from, args.stage_to)
@@ -423,31 +523,45 @@ def main(argv: Sequence[str] | None = None) -> int:
                 print("[run_pipeline] plano:")
                 for n in names:
                     tag = " (decisao humana)" if stages[n].human_decision else ""
+                    if cfg.score_only and n in SCORE_ONLY_SKIPPED_STAGES:
+                        tag += " (pulada com --score-only)"
                     print(f"  - {n}{tag}")
                 if any(n in {"models", "models_rescore"} for n in names):
                     print(f"  modelos ({cfg.workers} x {cfg.threads_per_worker} threads), ordem: {order_by_cost(resolve_models(args.models))}")
                 return 0
-            results = run_full(names, stages, cfg)
-    except (FileNotFoundError, RuntimeError, ValueError) as exc:
-        print(f"[run_pipeline] ERRO: {exc}")
-        log_execution_event(logger, executed_file=__file__, process_step=f"run_pipeline {mode}", start_time=started, end_time=datetime.now(), result=f"erro: {exc}")
-        return 2
+            run_full(names, stages, cfg, results=results)
+    except Exception as exc:
+        error = f"{type(exc).__name__}: {exc}"
+        print(f"[run_pipeline] ERRO: {error}", file=sys.stderr)
+    except BaseException as exc:  # KeyboardInterrupt/SystemExit: grava o resumo e propaga
+        error = f"interrompido: {type(exc).__name__}"
+        _finish(logger, results, cfg, mode, started, error)
+        raise
 
-    summary_path = write_summary(results, cfg, mode)
+    failed = _finish(logger, results, cfg, mode, started, error)
+    if error is not None:
+        return 2
+    if failed:
+        print(f"[run_pipeline] FALHAS: {failed}")
+        return 1
+    return 0
+
+
+def _finish(logger, results: Sequence[RunResult], cfg: RunConfig, mode: str, started: datetime, error: str | None) -> list[str]:
+    """summary.json + evento JSON no pipeline_log, em sucesso ou falha. Retorna os nomes com falha."""
+    summary_path = write_summary(results, cfg, mode, error=error)
     failed = [r.name for r in results if not r.ok]
+    prefix = f"erro: {error}; " if error is not None else ""
     log_execution_event(
         logger,
         executed_file=__file__,
         process_step=f"run_pipeline {mode}",
         start_time=started,
         end_time=datetime.now(),
-        result=f"ok={len(results) - len(failed)}; falhas={failed}; workers={cfg.workers}x{cfg.threads_per_worker}; summary={summary_path}",
+        result=f"{prefix}ok={len(results) - len(failed)}; falhas={failed}; workers={cfg.workers}x{cfg.threads_per_worker}; summary={summary_path}",
     )
     print(f"[run_pipeline] resumo: {summary_path}")
-    if failed:
-        print(f"[run_pipeline] FALHAS: {failed}")
-        return 1
-    return 0
+    return failed
 
 
 if __name__ == "__main__":

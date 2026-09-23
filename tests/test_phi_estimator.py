@@ -91,5 +91,24 @@ class TestPhiEstimator(unittest.TestCase):
         self.assertIn("phi = 0.2500", " ".join(str(c.args[0]) for c in mocked.call_args_list))
 
 
+    def test_iso_and_ddmm_dates_parsed_by_format(self) -> None:
+        dates = pe._parse_review_dates(pd.Series(["2026-03-04", "04/03/2026", "2026-03-04 10:30:00", "", "lixo"]))
+        self.assertEqual(dates.iloc[0], pd.Timestamp("2026-03-04"))
+        self.assertEqual(dates.iloc[1], pd.Timestamp("2026-03-04"))
+        self.assertEqual(dates.iloc[2], pd.Timestamp("2026-03-04 10:30:00"))
+        self.assertTrue(pd.isna(dates.iloc[3]) and pd.isna(dates.iloc[4]))
+
+    def test_latest_review_with_mixed_iso_and_ddmm(self) -> None:
+        """ISO com dayfirst=True virava 2026-12-05 (ou NaT) e a revisao de 20/05 deixava de ser a ultima."""
+        lines = [
+            "100;sim;2026-05-12;ana;",   # 12 de maio (ISO)
+            "100;nao;20/05/2026;bia;",   # 20 de maio (dd/mm): a ultima
+            "200;nao;2026-05-12;ana;",
+            "200;sim;01/05/2026;bia;",   # 1 de maio: anterior ao ISO
+        ]
+        reviews, _pending = pe.load_reviews(_write(self.path, lines))
+        got = dict(zip(reviews["no_doc"], reviews["erro"]))
+        self.assertEqual(got, {"100": False, "200": False})
+
 if __name__ == "__main__":
     unittest.main()

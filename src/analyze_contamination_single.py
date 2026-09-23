@@ -74,7 +74,7 @@ def _build_single_model_analysis(
 	model_data["curve"] = elbow.get("curve")
 	threshold_current = model_data.get("threshold_current")
 
-	return {
+	analysis: dict[str, Any] = {
 		"generated_at": datetime.now().isoformat(timespec="seconds"),
 		"timestamp": timestamp,
 		"analysis_mode": "single_model",
@@ -110,6 +110,13 @@ def _build_single_model_analysis(
 			},
 		},
 	}
+	if not model_data.get("aligned", False):
+		model_block = analysis["models"][model_name]
+		model_block["included_in_scores_parquet"] = False
+		model_block["n_scores_analyzed"] = int(scores.shape[0])
+		if model_data.get("copod_proxy_note"):
+			model_block["copod_proxy_note"] = model_data["copod_proxy_note"]
+	return analysis
 
 
 def _build_single_decisions_template(analysis: dict[str, Any], model_name: str, analysis_file_name: str) -> dict[str, Any]:
@@ -135,7 +142,7 @@ def _build_single_decisions_template(analysis: dict[str, Any], model_name: str, 
 	}
 	if fallback_used:
 		decision["note"] = (
-			"Sem salto robusto no elbow (fallback_used=true); contamination_new deixado vazio. "
+			"Sem pico robusto no elbow (fallback_used=true); contamination_new deixado vazio. "
 			f"Valor de fallback (maior delta): {new_val}."
 		)
 
@@ -310,13 +317,14 @@ def main(logger: Any | None = None, model_name: str | None = None) -> None:
 		)
 
 		step_start = datetime.now()
-		account_dict = ac._load_embedding_dict(ac.DICT_ACCOUNT_AUTOENCODER_PATH)
-		unit_dict = ac._load_embedding_dict(ac.DICT_UNIT_AUTOENCODER_PATH)
+		# Mesmos dicionarios IK dos modelos com embeddings (isoforest/eif/knn/lof).
+		account_dict = ac._load_embedding_dict(ac.DICT_ACCOUNT_IK_PATH)
+		unit_dict = ac._load_embedding_dict(ac.DICT_UNIT_IK_PATH)
 		pbar.update(1)
 		log_execution_event(
 			active_logger,
 			executed_file=__file__,
-			process_step="3/8 - carregar dicionarios de embedding",
+			process_step="3/8 - carregar dicionarios de embedding IK",
 			start_time=step_start,
 			end_time=datetime.now(),
 			result=f"account_dim={account_dict['embedding_dim']}; unit_dim={unit_dict['embedding_dim']}",
@@ -354,7 +362,16 @@ def main(logger: Any | None = None, model_name: str | None = None) -> None:
 		)
 
 		step_start = datetime.now()
-		scores_path = _save_single_scores_parquet(score_df, selected_model, np.asarray(model_data["scores"], dtype=np.float64), timestamp)
+		scores_path: Path | None = None
+		if model_data.get("aligned", False):
+			scores_path = _save_single_scores_parquet(score_df, selected_model, np.asarray(model_data["scores"], dtype=np.float64), timestamp)
+			scores_result = f"path={scores_path.name}"
+		else:
+			# COPOD: proxy com decision_scores_ do TREINO (tamanho do painel de treino, nao do painel_score);
+			# nao ha coluna por registro alinhavel (mesmo criterio do analyze_contamination completo).
+			n_proxy = int(np.asarray(model_data.get("scores", [])).shape[0])
+			scores_result = f"sem parquet por registro: scores nao alinhados ao painel_score (proxy de treino, n={n_proxy})"
+			print(f"AVISO: {selected_model}: {scores_result}.")
 		pbar.update(1)
 		log_execution_event(
 			active_logger,
@@ -362,7 +379,7 @@ def main(logger: Any | None = None, model_name: str | None = None) -> None:
 			process_step="6/8 - persistir scores_raw",
 			start_time=step_start,
 			end_time=datetime.now(),
-			result=f"path={scores_path.name}",
+			result=scores_result,
 		)
 
 		step_start = datetime.now()
@@ -397,7 +414,8 @@ def main(logger: Any | None = None, model_name: str | None = None) -> None:
 		)
 
 	print("\nArtifacts generated:")
-	print(f"  - {scores_path}")
+	if scores_path is not None:
+		print(f"  - {scores_path}")
 	print(f"  - {analysis_path}")
 	print(f"  - {decisions_path}")
 	print(f"  - {html_path}")

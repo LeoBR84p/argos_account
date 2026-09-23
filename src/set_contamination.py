@@ -8,6 +8,7 @@ from typing import Any, TypeGuard
 import getpass
 import hashlib
 import json
+import math
 import os
 import re
 import shutil
@@ -65,7 +66,24 @@ def _load_json(path: Path) -> dict[str, Any]:
 
 
 def _is_number(value: Any) -> TypeGuard[int | float]:
-    return isinstance(value, (int, float)) and not isinstance(value, bool)
+    """Numero finito (bool, NaN e +-inf rejeitados: json.load aceita NaN/Infinity, e `nan` no config.py
+    resultante passa no ast.parse mas quebra o import)."""
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(float(value))
+
+
+def _emit(logger: Any, message: str, *, level: str = "erro", step: str = "set_contamination - validacao") -> None:
+    """Mensagem ao usuario (stderr para erro/aviso) e evento JSON no pipeline_log (nunca texto puro)."""
+    prefix = "ERRO" if level == "erro" else "AVISO"
+    print(f"{prefix}: {message}", file=sys.stderr)
+    now = datetime.now()
+    log_execution_event(
+        logger,
+        executed_file=__file__,
+        process_step=step,
+        start_time=now,
+        end_time=now,
+        result=f"{level}: {message}",
+    )
 
 
 def _sha256_bytes(data: bytes) -> str:
@@ -73,7 +91,8 @@ def _sha256_bytes(data: bytes) -> str:
 
 
 def _canonical_path(path: Path) -> str:
-    return str(path.resolve()).replace("\\", "/").lower()
+    # normcase so ignora maiusculas onde o sistema de arquivos ignora (Windows); no Linux, A.json != a.json.
+    return os.path.normcase(str(path.resolve()))
 
 
 def _resolve_analysis_path_from_metadata(path_text: str) -> Path:
@@ -110,6 +129,8 @@ def _parse_config_values(config_text: str) -> dict[str, float]:
 
 
 def update_config_value_in_string(content: str, key: str, new_value: float) -> str:
+    if not math.isfinite(float(new_value)):
+        raise ValueError(f"Valor nao finito para {key}: {new_value!r} (config.py resultante nao importaria).")
     pattern = rf"^({re.escape(key)}\s*=\s*)([0-9eE+\-.]+)(\s*(?:#.*)?)$"
     replacement = rf"\g<1>{float(new_value)!r}\g<3>"
     new_content, n_subs = re.subn(pattern, replacement, content, flags=re.MULTILINE)
@@ -200,7 +221,7 @@ def _validate_all(
 
         curr_raw = decision.get("contamination_current")
         if not _is_number(curr_raw):
-            errors.append(f"decisions.{model_name}.contamination_current must be numeric")
+            errors.append(f"decisions.{model_name}.contamination_current must be a finite number")
             continue
 
         curr = float(curr_raw)
@@ -214,7 +235,7 @@ def _validate_all(
         if "contamination_new" in decision and decision.get("contamination_new") is not None:
             new_raw = decision.get("contamination_new")
             if not _is_number(new_raw):
-                errors.append(f"decisions.{model_name}.contamination_new must be numeric when provided")
+                errors.append(f"decisions.{model_name}.contamination_new must be a finite number when provided (NaN/inf rejeitados)")
             else:
                 new_val = float(new_raw)
                 if new_val < 0.0001 or new_val > 0.10:
@@ -453,10 +474,10 @@ def apply_contamination(
     """
     logger = get_general_logger(__file__)
     if not decisions_file.exists():
-        logger.error("Decisions file not found: %s", decisions_file)
+        _emit(logger, f"Decisions file not found: {decisions_file}")
         return 1
     if not CONFIG_PATH.exists():
-        logger.error("Config file not found: %s", CONFIG_PATH)
+        _emit(logger, f"Config file not found: {CONFIG_PATH}")
         return 1
 
     decisions_doc = _load_json(decisions_file)
@@ -470,11 +491,11 @@ def apply_contamination(
 
     if analysis_file is not None:
         if not analysis_file.exists():
-            logger.error("Analysis file not found: %s", analysis_file)
+            _emit(logger, f"Analysis file not found: {analysis_file}")
             return 1
         analysis = _load_json(analysis_file)
     else:
-        logger.warning("Analysis file ausente; seguindo em detached_mode com validacao focada em decisions/config.")
+        _emit(logger, "Analysis file ausente; seguindo em detached_mode com validacao focada em decisions/config.", level="aviso")
         analysis = {"models": {name: {} for name in MODEL_TO_CONFIG_KEY}}
 
     config_before = _read_config_text()
@@ -488,7 +509,7 @@ def apply_contamination(
     )
     if errors:
         for err in errors:
-            logger.error("%s", err)
+            _emit(logger, err)
         return 1
 
     resolved = _resolve_model_decisions(decisions_doc=decisions_doc, config_values=config_values)
@@ -550,8 +571,7 @@ def apply_contamination(
     try:
         ast.parse(config_after, filename=str(CONFIG_PATH))
     except SyntaxError as exc:
-        logger.error("config.py resultante invalido (nao gravado): %s", exc)
-        print(f"ERRO: config.py resultante invalido; nada foi gravado. Detalhe: {exc}")
+        _emit(logger, f"config.py resultante invalido; nada foi gravado. Detalhe: {exc}")
         return 1
 
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
@@ -582,7 +602,7 @@ def apply_contamination(
         config_json_path = convert_config2json.write_config_json(CONFIG_PATH)
     except Exception as exc:
         config_json_error = f"{type(exc).__name__}: {exc}"
-        logger.error("Falha ao regenerar config.json: %s", config_json_error)
+        _emit(logger, f"Falha ao regenerar config.json: {config_json_error}", step="set_contamination - config.json")
 
     audit_payload = _build_audit_record(
         timestamp=timestamp,
@@ -613,7 +633,10 @@ def apply_contamination(
         config_json_path=config_json_path,
     )
     if config_json_error is not None:
-        print(f"ERRO: config.py gravado, mas config.json nao foi regenerado ({config_json_error}). Rode src/convert_config2json.py.")
+        print(
+            f"ERRO: config.py gravado, mas config.json nao foi regenerado ({config_json_error}). Rode src/convert_config2json.py.",
+            file=sys.stderr,
+        )
         return 1
     return 0
 
@@ -654,10 +677,11 @@ def _run_interactive() -> int:
         # Backward compatibility for older generated artifacts.
         analysis_candidates = sorted(ANALYSIS_DIR.glob("elbow_analysis_*.json"), reverse=True)
 
-    # Restrito a ANALYZE_DIR: o glob recursivo em PROJ_DIR varria .venv/output inteiros.
-    decision_candidates = sorted(ANALYSIS_DIR.glob("*decisions*.json"), reverse=True)
+    # Restrito a ANALYZE_DIR e a decisoes de contamination (templates contamination_decisions_template_*.json
+    # e as copias preenchidas); decisoes de embedding (set_embedding) nao entram na lista.
+    decision_candidates = sorted(ANALYSIS_DIR.glob("contamination_decisions*.json"), reverse=True)
     if not decision_candidates:
-        logger.error("No decisions JSON files found in %s.", ANALYSIS_DIR)
+        _emit(logger, f"No contamination decisions JSON files found in {ANALYSIS_DIR}.")
         return 1
 
     print("Apply contamination calibration")
@@ -665,7 +689,7 @@ def _run_interactive() -> int:
     if analysis_candidates:
         analysis_file = _choose_file("Selecione o arquivo de analise:", analysis_candidates)
     else:
-        logger.warning("No analysis files found in %s. O script vai usar detached_mode.", ANALYSIS_DIR)
+        _emit(logger, f"No analysis files found in {ANALYSIS_DIR}. O script vai usar detached_mode.", level="aviso")
     decisions_file = _choose_file("Selecione o arquivo de decisao:", decision_candidates)
     dry_run = _prompt_yes_no("Executar em dry-run (validar e mostrar diff sem gravar)?", default=False)
 
@@ -698,7 +722,7 @@ def _run_cli() -> int:
         return _run_interactive()
 
     if not args.decisions_file:
-        print("ERRO: --decisions-file e obrigatorio no modo CLI")
+        print("ERRO: --decisions-file e obrigatorio no modo CLI", file=sys.stderr)
         return 1
 
     if (not args.dry_run) and (not args.no_confirm) and (not _prompt_yes_no("Confirmar execucao?", default=False)):

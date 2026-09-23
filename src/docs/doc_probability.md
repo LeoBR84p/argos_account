@@ -1,12 +1,12 @@
 ﻿# doc_probability.md
 
-Última versão em: 22/09/2026
+Última versão em: 23/09/2026
 
 ## 1. Identificação
 
 - **Arquivo:** src/probability.py
 - **Tipo:** Utilitario de análise de confiabilidade do ensemble
-- **Execução típica:** leitura dos outputs dos 15 modelos + `config.json` + `painel_score.parquet`; exibição de painel textual e escrita de `output/probabilidades.csv`
+- **Execução típica:** leitura dos outputs dos 15 modelos + `config.py` (import; `config.json` so verificado por sha256) + `painel_score.parquet`; exibição de painel textual e escrita de `output/probabilidades.csv` e `output/probabilidades_notas.txt`
 
 ---
 
@@ -17,11 +17,11 @@ Calcular, para cada um dos 15 modelos votantes do ensemble, quatro métricas de 
 | Métrica | Pergunta respondida |
 | --- | --- |
 | **Unicidade** | Que fração dos alertas desse modelo nao foi confirmada por nenhum outro? |
-| **P(FP\|Alerta)** | Se a taxa real de anomalias for `C_real`, qual a probabilidade de um alerta desse modelo ser falso positivo? |
-| **Wi_Score** | Qual o score de confiança desse modelo relativo ao consenso do ensemble? |
+| **1-Cmed/taxa** (`excesso_c_medio_pct`; antes rotulada `P(FP\|Alerta)`) | Quanto o modelo alerta acima da contamination media? E uma razao de contaminations, NAO uma probabilidade de falso positivo (nao usa rotulos). |
+| **Wi_Score** | Que fracao dos documentos totalmente atipicos do modelo foi confirmada por pelo menos um outro modelo? |
 | **Peso em K** | Qual a contribuição de erro individual desse modelo em uma coalizao de alertas? |
 
-Ao fim, o script imprime e salva o número mínimo de modelos (`k`) que precisam concordar para que a chance de falso positivo seja menor que 1% (confiança 99%) e menor que 0,01% (confiança 99,99%).
+Ao fim, o script imprime e salva o número mínimo de modelos (`k`) que precisam concordar para que a chance de falso positivo seja menor que 1% (confiança 99%) e menor que 0,01% (confiança 99,99%). Quando nem todos os modelos com Wi definido atingem a meta, o k e reportado como `inatingivel` (antes devolvia o numero de modelos, um k que nao atinge a confianca pedida).
 
 ---
 
@@ -30,13 +30,14 @@ Ao fim, o script imprime e salva o número mínimo de modelos (`k`) que precisam
 | Fonte | Conteúdo |
 | --- | --- |
 | `input/processed/painel_score.parquet` | Baseline total de registros e distribuição por `no_doc` |
-| `output/{modelo}.parquet` ou `output/{modelo}.csv` | Saída de cada modelo com coluna `atipico` (usa o arquivo mais recente; se ausente, modelo permanece na tabela com zeros) |
-| `src/config.json` | Campo `models.<chave>.contamination` para cada modelo que tenha esse parametro |
+| `output/{modelo}.parquet` ou `output/{modelo}.csv` | Saída de cada modelo com colunas `emp`, `no_doc`, `atipico` (o parquet tem precedência; se ausente, modelo permanece na tabela com zeros e aviso) |
+| `src/config.py` | Constantes `<MODELO>_CONTAMINATION` (import) |
+| `src/config.json` | So verificado: `_meta.config_sha256` precisa bater com o sha256 do config.py (senao `RuntimeError` pedindo `python src/convert_config2json.py`); ausente -> aviso |
 | `model_artifacts/{modelo}_meta.json` | Opcional; `ensemble_eligible: false` exclui o modelo da votacao e das estatisticas (ver 3.1) |
 
-**Mapeamento nome ensemble -> chave config.json:**
+**Mapeamento nome ensemble -> constante de config.py (`_CONFIG_MODEL_KEY`):**
 
-| Modelo ensemble | Chave config.json | Tem contamination? |
+| Modelo ensemble | Prefixo da constante | Tem contamination? |
 | --- | --- | --- |
 | `iqr` | — | Nao (usa `IQR_MULTIPLIER`) |
 | `isoforest` | `isofor` | Sim |
@@ -58,7 +59,7 @@ Modelos sem `contamination` no config usam o proprio `% atipicos` como fallback 
 
 ### 3.1 Elegibilidade para a votacao
 
-Antes de ler os outputs, o script aplica `outcome_reader._filter_ensemble_eligible`: modelos cujo meta tem `ensemble_eligible: false` (hoje apenas o GMM quando o BIC escolhe k = 1) saem da tabela, de `C_real`, `pct_k2`, unicidade, `Wi_Score`, `Peso em K`, `k_X` e `k cego`, com aviso impresso (e `logger.warning`). Meta ausente, ilegivel ou sem a chave mantem o modelo.
+Antes de ler os outputs, o script aplica `outcome_reader._filter_ensemble_eligible`: modelos cujo meta tem `ensemble_eligible: false` (hoje apenas o GMM quando o BIC escolhe k = 1) saem da tabela, de `C_real`, `pct_k2`, unicidade, `Wi_Score`, `Peso em K`, `k_X` e `k cego`, com aviso impresso (e evento JSON no pipeline_log). Meta ausente, ilegivel ou sem a chave mantem o modelo.
 
 Com menos modelos elegiveis que o k pedido, o script usa `min(k, n_elegiveis)` (minimo 1) e imprime aviso explicito, sem falhar:
 
@@ -108,27 +109,24 @@ $$U_i = \frac{|\{\text{no\_doc} : \text{fully\_atypical}_i = \text{True} \;\wedg
 
 > **Interpretação:** $U_i = 80\%$ significa que 80% dos documentos cujos registros foram inteiramente marcados pelo modelo `i` nao foram confirmados por nenhum outro modelo — indicio de alto potencial de falso positivo.
 
-### 4.4 P(FP|Alerta) — Probabilidade de Falso Positivo
+### 4.4 1-Cmed/taxa — razao de contaminations (antes "P(FP|Alerta)")
 
-Dado que um modelo alerta para um registro, e dado que a taxa real de anomalias e $C_{\text{real}}$, a probabilidade de que o alerta seja falso positivo e:
+$$\text{excesso}_i = \max\!\left(0,\; 1 - \frac{C_{\text{real}}}{\% \text{Atipicos}_i}\right)$$
 
-$$P(\text{FP} \mid \text{Alerta}_i) = \max\!\left(0,\; 1 - \frac{C_{\text{real}}}{\% \text{Atipicos}_i}\right)$$
+onde $\% \text{Atipicos}_i = \text{atypical\_rows}_i / \text{total\_score\_rows}$. So seria $P(\text{FP} \mid \text{Alerta})$ se $C_{\text{real}}$ fosse a taxa verdadeira de anomalias e todas as anomalias verdadeiras estivessem entre os alertas do modelo; como nenhuma das duas hipoteses e verificada (nao ha rotulos), a quantidade e apenas a fracao dos alertas do modelo acima da contamination media. Coluna `1-Cmed/taxa` na tabela e `excesso_c_medio_pct` no CSV.
 
-onde $\% \text{Atipicos}_i = \text{atypical\_rows}_i / \text{total\_score\_rows}$.
+> **Exemplo:** $C_{\text{real}} = 1\%$, $\% \text{Atipicos}_{iqr} = 16.61\%$: excesso $= 1 - 0.01/0.1661 \approx 94\%$.
 
-> **Exemplo:** $C_{\text{real}} = 1\%$, $\% \text{Atipicos}_{iqr} = 16.61\%$:
-> $$P(\text{FP} \mid \text{Alerta}_{iqr}) = 1 - \frac{0.01}{0.1661} \approx 94\%$$
-
-Se $\% \text{Atipicos}_i < C_{\text{real}}$ (modelo mais restritivo que a contaminação esperada), $P(\text{FP}) = 0$.
+Se $\% \text{Atipicos}_i < C_{\text{real}}$, o excesso e 0.
 
 ### 4.5 Wi_Score — Score de Confiança por Consenso
 
-Razao entre a taxa de consenso ($k \ge 2$) e a taxa de alerta do modelo `i`:
+Fracao dos documentos totalmente atipicos do modelo `i` confirmados por pelo menos um outro modelo (intersecao com o consenso; funcao compartilhada `outcome_reader._compute_model_wi_scores`):
 
-$$w_i = \min\!\left(1.0,\; \frac{\text{pct\_k2}}{\text{unique\_no\_doc\_pct}_i}\right)$$
+$$w_i = \frac{|\{\text{doc} : \text{fully\_atypical}_i \wedge \text{coverage} \ge 2\}|}{|\{\text{doc} : \text{fully\_atypical}_i\}|}$$
 
-- Se a taxa do modelo for menor ou igual ao consenso: $w_i = 1.0$ (toda cobertura do modelo esta dentro do consenso).
-- Se o modelo alerta muito alem do consenso: $w_i < 1$ (parte dos alertas nao e confirmada).
+- Modelo sem nenhum documento totalmente atipico: peso indefinido (`n/a` na tabela, vazio no CSV), fora de $\bar{P}_{err}$ e de $k_X$.
+- $w_i$ mede concordancia com o consenso, nao precisao confirmada por revisao.
 
 > **Interpretação:** $w_i = 0.45$ para o IQR significa que apenas 45% dos seus alertas-no_doc coincidem com o consenso de pelo menos 2 modelos.
 
@@ -160,7 +158,7 @@ Para determinar o número mínimo de modelos necessarios para atingir um limiar 
 
 $$k_{X} = \min\!\left\{k : \prod_{j=1}^{k} (1 - w_{(j)}) < 1 - X\right\}$$
 
-onde $w_{(1)} \ge w_{(2)} \ge \cdots \ge w_{(15)}$ e a ordenação decrescente.
+onde $w_{(1)} \ge w_{(2)} \ge \cdots \ge w_{(15)}$ e a ordenação decrescente. Sem k que satisfaca a desigualdade (todos os modelos juntos nao chegam a meta), o resultado e `inatingivel` (`None`).
 
 > **Exemplo:** $k_{99\%} = 2$ significa que se os 2 modelos mais confiaveis concordarem, a chance de FP conjunto cai abaixo de 1%.
 
@@ -170,7 +168,7 @@ Para o cenario operacional em que a auditoria histórica indica precisão de rev
 
 $$\phi = P(E\mid A)$$
 
-No arranque do projeto, adota-se $\phi = 0.25$.
+Padrão: $\phi$ estimado do registro de revisoes do piloto (secao "Estimativa de phi"); sem revisoes, 0.25. `--phi` sobrescreve.
 
 Com isso, para uma meta de erro de mesa ($E_{alvo}$), o k cego dinamico e:
 
@@ -178,19 +176,19 @@ $$k_{atualizado} = \frac{\log(E_{alvo} / \phi)}{\log(\bar{P}_{err})}$$
 
 onde:
 
-- $\bar{P}_{err}$ e a media de `Peso em K` dos modelos com `Peso em K > 0`.
+- $\bar{P}_{err}$ e a media de `Peso em K` de todos os modelos com Peso definido (inclusive Peso 0); modelos sem nenhum documento totalmente atipico (Peso indefinido, `n/a`) ficam de fora.
 - O valor final aplicado pelo script respeita piso de votantes:
 
 $$k_{cego} = \max(k_{atualizado}, \text{min\_voters})$$
 
 Parametros operacionais no script:
 
-- `--phi` (padrão `0.25`)
+- `--phi` (padrão: estimado do registro de revisoes; 0.25 sem revisoes)
 - `--min-voters` (padrão `5`)
 
 Regra de segurança:
 
-- Se nao houver nenhum modelo com `Peso em K > 0`, o k cego e marcado como nao aplicavel e o script informa isso no print/CSV.
+- Se nao houver nenhum modelo com Peso em K definido, o k cego e marcado como nao aplicavel e o script informa isso no print e nas notas.
 
 ---
 
@@ -198,11 +196,11 @@ Regra de segurança:
 
 ```text
 1. Carregar painel_score.parquet -> total_score_rows, no_doc_total_counts
-2. Ler config.json -> contamination por modelo
+2. Importar config.py -> contamination por modelo; verificar sha256 do config.json
 2b. Excluir modelos com ensemble_eligible=false no meta (aviso) e ajustar min_voters / ENSEMBLER_MIN_MODELS
     para min(k, n_elegiveis) quando necessario (aviso)
 3. Para cada modelo elegivel (ordenado por arquivo-fonte):
-   a. Localizar output mais recente (.parquet ou .csv)
+   a. Localizar output (.parquet; .csv so sem parquet)
    b. Se output ausente: usar zeros e registrar aviso
    c. Filtrar atipico == 1 -> atypical_rows, model_no_doc_counts
    d. Calcular fully_atypical (eq entre contagens)
@@ -212,13 +210,13 @@ Regra de segurança:
 4. Calcular pct_k2 e C_real
 5. Para cada modelo:
    a. Unicidade = exclusive / total_alerts
-   b. P(FP|Alerta) = max(0, 1 - C_real / atyp_pct)
-   c. Wi_Score = min(1, pct_k2 / unique_no_doc_pct)
+   b. excesso_c_medio = max(0, 1 - C_real / atyp_pct)   (razao de contaminations)
+   c. Wi_Score = |FA_i e cobertura >= 2| / |FA_i|        (None sem FA_i)
    d. Peso_K = 1 - Wi_Score
 
-6. Calcular k_99 e k_9999 (sort DESC por wi, produto acumulado)
+6. Calcular k_99 e k_9999 (sort DESC por wi, produto acumulado; None = inatingivel)
 7. Imprimir tabela ASCII
-8. Salvar output/probabilidades.csv (com notas de rodape)
+8. Salvar output/probabilidades.csv e output/probabilidades_notas.txt
 ```
 
 ---
@@ -238,29 +236,25 @@ Tabela com uma linha por modelo e as seguintes colunas:
 | `% no_docs` | `unique_no_doc / total_unique_no_doc * 100` |
 | `contamination` | Contaminação configurada (ou `%*` se fallback) |
 | `unicidade` | $U_i$ em percentual |
-| `P(FP\|Alerta)` | Probabilidade de falso positivo dado alerta |
-| `Wi_Score` | Chance estimada de o modelo estar correto (em %) |
-| `Peso em K` | Chance estimada de o modelo estar errado (em %) |
+| `1-Cmed/taxa` | Razao de contaminations `max(0, 1 - C_real / % atipicos)` (nao e P(FP\|Alerta)) |
+| `Wi_Score` | Fracao dos documentos totalmente atipicos confirmados por outro modelo (em %; `n/a` = indefinido) |
+| `Peso em K` | `1 - Wi` (em %; `n/a` = indefinido) |
 
 Apos a tabela:
 
 ```text
 k cego (phi=..., min_voters=...) para 99%    = Xc modelo(s)
 k cego (phi=..., min_voters=...) para 99.99% = Yc modelo(s)
-```
-
-Nota de rodape exibida:
-
-```text
-Wi_Score e a chance estimada do modelo estar correto; Peso em K e a chance estimada de estar errado
+k_X (melhores Wi primeiro) para 99%    = N modelo(s) | inatingivel
+k_X (melhores Wi primeiro) para 99.99% = N modelo(s) | inatingivel
 ```
 
 ### 6.2 output/probabilidades.csv
 
-- Separador `;`, encoding UTF-8.
-- Uma linha por modelo com as métricas numericas.
-- Colunas `wi_score_pct` e `peso_em_k_pct` sao gravadas em percentual.
-- Notas de rodape com `C_real`, `pct_k2`, os valores de `k`, `phi`, `min_voters`, `P_err_medio` e a interpretação de `Wi_Score`/`Peso em K`.
+- Separador `;`, encoding UTF-8, sem linhas de rodape (parseavel).
+- Uma linha por modelo: `modelo;reg_atipicos;pct_atipicos;no_docs_atipicos;pct_no_docs;contamination;contamination_from_config;unicidade;excesso_c_medio_pct;wi_score_pct;peso_em_k_pct`.
+- `wi_score_pct`/`peso_em_k_pct` em percentual (vazios quando indefinidos); `contamination` vazio (NaN) quando nao configurado.
+- `output/probabilidades_notas.txt`: `C_real`, `pct_k2`, os `k` (ou `inatingivel`), `phi`, `min_voters`, `P_err_medio`, modelos excluidos e a interpretação das colunas.
 
 ---
 
@@ -289,8 +283,8 @@ python src/probability.py --only-prints
 | --- | --- |
 | `src/outcome_reader.py` | Reutiliza `_load_score_baseline`, `_find_latest_model_output`, `_load_output_rows_and_no_doc_counts`, `_filter_ensemble_eligible`, `_resolve_min_models` e `ENSEMBLE_MODELS` |
 | `model_artifacts/<m>_meta.json` | Chave `ensemble_eligible` (hoje gravada por `src/models/_gmm.py`) |
-| `src/config.json` | Fonte dos valores de `contamination` por modelo |
-| `src/analyze_contamination.py` | Gera os valores de `contamination` que acabam persistidos em `config.json` |
+| `src/config.py` / `src/config.json` | config.py e a fonte dos valores de `contamination`; config.json so e conferido (sha256) |
+| `src/analyze_contamination.py` / `src/set_contamination.py` | Geram/aplicam os valores de `contamination` em config.py (set_contamination regenera config.json) |
 
 ---
 
@@ -306,5 +300,6 @@ python src/probability.py --only-prints
 - Definicao: phi = P(erro | documento sinalizado), a fracao dos `no_doc` enviados a revisao que se confirmam como erro real.
 - Fonte: `input/revisoes/revisoes_piloto.csv` (`no_doc;erro;data_revisao;analista;observacao`), lido por `src/phi_estimator.py`.
 - Formula: phi = (erros + a) / (revisados + a + b), com prior Beta(a, b) = Beta(`PHI_PRIOR_ERRORS`, `PHI_PRIOR_NON_ERRORS`) = Beta(1, 3), media 0,25 e peso de 4 revisoes. Intervalo de credibilidade de `PHI_CREDIBLE_LEVEL` (90%) pelos quantis da posterior.
-- Sem registro ou sem revisoes decididas, phi = 0,25. `--phi` sobrescreve a estimativa.
+- Sem registro ou sem revisoes decididas, phi = 0,25. `--phi` sobrescreve a estimativa (padrao do `--phi` = a estimativa).
+- `data_revisao` aceita AAAA-MM-DD (ISO) e dd/mm/aaaa, detectados por linha (dayfirst so para dd/mm).
 - O valor e impresso em cada execucao de `probability.py` e `outcome_reader.py`, com a fonte, o numero de revisoes e o intervalo.

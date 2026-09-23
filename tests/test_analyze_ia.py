@@ -533,7 +533,40 @@ class TestAnalyzeIA(unittest.TestCase):
 
 	def test_prepare_token_uses_env_var_bedroc(self):
 		with patch.dict(os.environ, {"AWS_BEARER_TOKEN_BEDROC": "mytoken"}, clear=False):
-			analyze_ia._prepare_token()  # should not raise
+			os.environ.pop("AWS_BEARER_TOKEN_BEDROCK", None)
+			analyze_ia._prepare_token()
+			self.assertEqual(os.environ.get("AWS_BEARER_TOKEN_BEDROCK"), "mytoken")
+
+	def test_score_r_pct_roundtrip_outcome_reader_to_analyze_ia(self):
+		"""outcome_reader grava 18.75 / 0.25 (ponto decimal, em %); antes o parse BRL lia 1875->100 e 25."""
+		import outcome_reader
+
+		score_df = pd.DataFrame(
+			{
+				"id": ["1", "2", "3", "4"],
+				"emp": ["E1"] * 4,
+				"no_doc": ["D1", "D2", "D3", "D4"],
+				"data_lancto": pd.to_datetime(["2026-04-01", "2026-04-02", "2026-04-03", "2026-04-04"]),
+			}
+		)
+		idx = pd.MultiIndex.from_tuples([("E1", d) for d in ["D1", "D2", "D3", "D4"]], names=["emp", "no_doc"])
+		coverage = pd.Series(15, index=idx, dtype="int16")
+		score_r = {("E1", "D1"): 0.1875, ("E1", "D2"): 0.0025, ("E1", "D3"): 0.24999, ("E1", "D4"): 0.05}
+		with tempfile.TemporaryDirectory() as tmpdir:
+			with patch.object(outcome_reader, "OUTPUT_DIR", Path(tmpdir)):
+				path, _n = outcome_reader._export_analyze_ia_csv(score_df, coverage, score_r, min_models=14)
+			loaded = analyze_ia._load_input_csv(path)
+		got = dict(zip(loaded["no_doc"], loaded["score_r_pct"]))
+		self.assertEqual(got, {"D1": 18.75, "D2": 0.25, "D3": 25.0, "D4": 5.0})
+
+	def test_parse_score_r_pct_formats(self):
+		self.assertEqual(analyze_ia._parse_score_r_pct("0.25"), 0.25)
+		self.assertEqual(analyze_ia._parse_score_r_pct("18,75"), 18.75)
+		self.assertEqual(analyze_ia._parse_score_r_pct(" 5 "), 5.0)
+		self.assertIsNone(analyze_ia._parse_score_r_pct(""))
+		self.assertIsNone(analyze_ia._parse_score_r_pct("abc"))
+		self.assertEqual(analyze_ia._normalize_score_r_pct("0.5"), 0.5)
+		self.assertEqual(analyze_ia._normalize_score_r_pct("150"), 100.0)
 
 	def test_prepare_token_loads_from_env_local(self):
 		import tempfile as _tempfile

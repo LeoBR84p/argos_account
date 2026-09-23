@@ -42,7 +42,7 @@ MODEL_INSTANCES: dict[str, str] = {
 
 
 def _load_config_module(config_path: Path) -> ModuleType:
-    spec = spec_from_file_location("config_module_for_yaml", str(config_path))
+    spec = spec_from_file_location("config_module_for_json", str(config_path))
     if spec is None or spec.loader is None:
         raise RuntimeError(f"Falha ao carregar módulo de configuração: {config_path}")
     module = module_from_spec(spec)
@@ -112,7 +112,7 @@ def _partition_constants(module: ModuleType) -> tuple[dict[str, Any], dict[str, 
         else:
             globals_block[name.lower()] = _to_plain_value(value)
 
-    # Remove grupos vazios para deixar o YAML mais limpo.
+    # Remove grupos vazios para deixar o JSON mais limpo.
     models_block = {k: v for k, v in models_block.items() if v}
     return globals_block, models_block
 
@@ -156,9 +156,7 @@ def write_config_json(config_path: Path = CONFIG_PATH, output_path: Path | None 
 
 
 def main() -> None:
-    if not CONFIG_PATH.exists():
-        raise FileNotFoundError(f"Arquivo não encontrado: {CONFIG_PATH}")
-
+    """Regenera src/config.json. Rode sempre que editar src/config.py a mao (set_contamination.py ja o faz)."""
     target = write_config_json(CONFIG_PATH, OUTPUT_PATH)
     print(f"Configuração JSON gerada em: {target}")
 

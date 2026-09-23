@@ -17,6 +17,8 @@ Registro (CSV separado por ';', UTF-8), uma linha por revisao:
 - `erro`: 1/0, sim/nao, s/n, true/false, erro/legitimo (maiusculas e acentos ignorados).
   Vazio = revisao pendente (ignorada na estimativa).
 - `no_doc` repetido: vale a ultima linha com `erro` preenchido (por `data_revisao`, depois ordem no arquivo).
+- `data_revisao`: AAAA-MM-DD (ISO, com ou sem hora) ou dd/mm/aaaa; o formato e detectado por linha
+  (dayfirst so para dd/mm, entao 2026-03-04 e 4 de marco, e 04/03/2026 tambem).
 
 Uso:
     python src/phi_estimator.py            # imprime a estimativa atual
@@ -102,6 +104,27 @@ def _canonical_doc_series(series: pd.Series) -> pd.Series:
     return text.mask(numeric_like, stripped).astype(str)
 
 
+_ISO_DATE_RE = r"^\d{4}-\d{1,2}-\d{1,2}"
+_BR_DATE_RE = r"^\d{1,2}/\d{1,2}/\d{4}"
+
+
+def _parse_review_dates(series: pd.Series) -> pd.Series:
+    """Datas de revisao em ISO (AAAA-MM-DD[ HH:MM:SS]) ou dd/mm/aaaa, detectadas por linha.
+
+    Antes: dayfirst=True em tudo; uma coluna com ISO e dd/mm misturados perdia datas (NaT) ou trocava
+    dia e mes, alterando qual revisao de um no_doc repetido era a ultima.
+    """
+    text = series.astype("string").str.strip()
+    out = pd.Series(pd.NaT, index=series.index, dtype="datetime64[ns]")
+    iso = text.str.match(_ISO_DATE_RE, na=False)
+    br = text.str.match(_BR_DATE_RE, na=False)
+    if bool(iso.any()):
+        out[iso] = pd.to_datetime(text[iso], errors="coerce", format="ISO8601")
+    if bool(br.any()):
+        out[br] = pd.to_datetime(text[br], errors="coerce", dayfirst=True, format="mixed")
+    return out
+
+
 def load_reviews(path: Path = REVIEWS_PATH) -> tuple[pd.DataFrame, int]:
     """Le o registro e devolve (uma linha por no_doc com erro definido, n_pendentes).
 
@@ -132,7 +155,7 @@ def load_reviews(path: Path = REVIEWS_PATH) -> tuple[pd.DataFrame, int]:
 
     df = pd.DataFrame({"no_doc": _canonical_doc_series(raw["no_doc"]), "erro": parsed})
     df["_ordem"] = range(len(df))
-    df["_data"] = pd.to_datetime(raw["data_revisao"], errors="coerce", dayfirst=True) if "data_revisao" in raw.columns else pd.NaT
+    df["_data"] = _parse_review_dates(raw["data_revisao"]) if "data_revisao" in raw.columns else pd.NaT
     df = df[df["no_doc"] != ""]
     decided = df[df["erro"].notna()]
     pending_docs = set(df.loc[df["erro"].isna(), "no_doc"]) - set(decided["no_doc"])

@@ -9,7 +9,7 @@ import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import mock_open, patch
+from unittest.mock import patch
 
 import pandas as pd
 
@@ -42,32 +42,24 @@ class TestComputeKForConfidence(unittest.TestCase):
         k = probability._compute_k_for_confidence([1.0], 0.01)
         self.assertEqual(k, 1)
 
-    def test_all_zero_wi_scores_returns_all_models(self):
-        # wi=0.0 → product nunca cai abaixo de threshold
-        scores = [0.0] * 5
-        k = probability._compute_k_for_confidence(scores, 0.01)
-        self.assertEqual(k, 5)
+    def test_all_zero_wi_scores_is_unreachable(self):
+        # wi=0.0 → product nunca cai abaixo do threshold: nenhum k atinge a meta.
+        self.assertIsNone(probability._compute_k_for_confidence([0.0] * 5, 0.01))
 
     def test_sorted_descending_uses_best_models_first(self):
-        # wi=[0.9, 0.1] ordenado desc = [0.9, 0.1]
-        # k=1: product=(1-0.9)=0.1 ≥ 0.01  → continua
-        # k=2: product=0.1*(1-0.1)=0.09 < 0.1 → mas 0.09 ≥ 0.01 → continua
-        # Aqui threshold=0.05: k=1: 0.1 ≥ 0.05 → k=2: 0.09 ≥ 0.05 → k=2? no, 0.09 ≥ 0.05 still
-        # Let's use a high wi
-        scores = [0.99, 0.5]
-        k = probability._compute_k_for_confidence(scores, 0.01)
-        self.assertGreaterEqual(k, 1)
-        self.assertLessEqual(k, len(scores))
+        # desc = [0.99, 0.5]: k=1 -> 0.01 (nao < 0.01); k=2 -> 0.005 < 0.01.
+        self.assertEqual(probability._compute_k_for_confidence([0.5, 0.99], 0.01), 2)
+        # meta mais frouxa: o melhor modelo sozinho basta.
+        self.assertEqual(probability._compute_k_for_confidence([0.5, 0.99], 0.02), 1)
 
-    def test_empty_scores_returns_zero(self):
-        k = probability._compute_k_for_confidence([], 0.01)
-        self.assertEqual(k, 0)
+    def test_empty_scores_is_unreachable(self):
+        self.assertIsNone(probability._compute_k_for_confidence([], 0.01))
 
-    def test_threshold_99_percent(self):
-        # product of (1-wi) para wi=[0.5, 0.5, 0.5] é 0.125 > 0.01 → k=3
-        scores = [0.5, 0.5, 0.5]
-        k = probability._compute_k_for_confidence(scores, 0.01)
-        self.assertEqual(k, 3)  # 0.5*0.5*0.5 = 0.125 ≥ 0.01 → nunca cai → retorna len
+    def test_threshold_99_percent_unreachable_returns_none(self):
+        # 0.5^3 = 0.125 >= 0.01: antes devolvia 3 (um k que NAO atinge 99%).
+        self.assertIsNone(probability._compute_k_for_confidence([0.5, 0.5, 0.5], 0.01))
+        self.assertEqual(probability._fmt_k(None), "inatingivel")
+        self.assertEqual(probability._fmt_k(3), "3 modelo(s)")
 
     def test_result_deterministic(self):
         scores = [0.8, 0.7, 0.6]
@@ -126,21 +118,23 @@ class TestComputeDynamicBlindK(unittest.TestCase):
 
 
 class TestPrintTable(unittest.TestCase):
-    def test_print_runs_without_error(self):
-        """Verifica que _print_table nao levanta excecao com entradas validas."""
+    def test_print_table_layout(self):
         rows = [{"modelo": "iqr", "score": "90.00%"}]
         cols = {"modelo": 10, "score": 8}
-        # Nao deve levantar
-        probability._print_table(rows, cols)
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            probability._print_table(rows, cols)
+        lines = buf.getvalue().splitlines()
+        self.assertEqual(lines[0], "+------------+----------+")
+        self.assertIn("|   modelo   |  score   |", lines[1])
+        self.assertEqual(lines[3], "| iqr        |   90.00% |")
+        self.assertEqual(lines[-1], lines[0])
 
-    def test_empty_rows_runs_without_error(self):
-        cols = {"modelo": 10}
-        probability._print_table([], cols)
-
-
-if __name__ == "__main__":
-    from helpers import run_logged_unittest_main
-    run_logged_unittest_main()
+    def test_empty_rows_prints_only_header(self):
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            probability._print_table([], {"modelo": 10})
+        self.assertEqual(len(buf.getvalue().splitlines()), 4)
 
 
 class TestLoadConfigContamination(unittest.TestCase):
@@ -194,32 +188,38 @@ class TestCheckConfigJsonSync(unittest.TestCase):
             tmp = Path(tmpdir)
             cfg, js = self._write(tmp, None)
             js.write_text(json.dumps({"_meta": {"config_sha256": config_sha256(cfg)}, "models": {}}), encoding="utf-8")
-            probability._check_config_json_sync(SimpleNamespace(warning=lambda *a, **k: None), cfg, js)
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                result = probability._check_config_json_sync(SimpleNamespace(info=lambda *a, **k: None), cfg, js)
+        self.assertIsNone(result)
+        self.assertEqual(buf.getvalue(), "")
 
     def test_mismatching_or_missing_sha_raises(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             tmp = Path(tmpdir)
             cfg, js = self._write(tmp, "0" * 64)
             with self.assertRaises(RuntimeError):
-                probability._check_config_json_sync(SimpleNamespace(warning=lambda *a, **k: None), cfg, js)
+                probability._check_config_json_sync(SimpleNamespace(info=lambda *a, **k: None), cfg, js)
             cfg, js = self._write(tmp, None)
             with self.assertRaises(RuntimeError):
-                probability._check_config_json_sync(SimpleNamespace(warning=lambda *a, **k: None), cfg, js)
+                probability._check_config_json_sync(SimpleNamespace(info=lambda *a, **k: None), cfg, js)
 
-    def test_missing_json_only_warns(self):
-        warnings: list[str] = []
+    def test_missing_json_only_warns_with_json_event(self):
+        events: list[str] = []
         with tempfile.TemporaryDirectory() as tmpdir:
             tmp = Path(tmpdir)
             cfg = tmp / "config.py"
             cfg.write_text("X = 1\n", encoding="utf-8")
-            probability._check_config_json_sync(
-                SimpleNamespace(warning=lambda msg, *a, **k: warnings.append(msg)), cfg, tmp / "config.json"
-            )
-        self.assertEqual(len(warnings), 1)
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                probability._check_config_json_sync(SimpleNamespace(info=lambda msg, *a, **k: events.append(msg)), cfg, tmp / "config.json")
+        self.assertEqual(len(events), 1)
+        self.assertIn("config.json ausente", json.loads(events[0])["resultado"])
+        self.assertIn("AVISO: config.json ausente", buf.getvalue())
 
     def test_repo_config_json_is_in_sync(self):
         # src/config.json e regenerado por set_contamination/convert_config2json; deve refletir config.py.
-        probability._check_config_json_sync(SimpleNamespace(warning=lambda *a, **k: None))
+        self.assertIsNone(probability._check_config_json_sync(SimpleNamespace(info=lambda *a, **k: None)))
 
 
 class TestProbabilityMain(unittest.TestCase):
@@ -321,6 +321,9 @@ class TestProbabilityMain(unittest.TestCase):
             self.assertIn("P_err_medio", notes)
             self.assertIn("k cego para confianca 99%", notes)
             self.assertIn("independencia", notes)
+            self.assertIn("excesso_c_medio_pct", df.columns)
+            self.assertNotIn("p_fp_alerta", df.columns)
+            self.assertIn("inatingivel", notes)
 
     def test_main_marks_undefined_weight_when_model_has_no_alerts(self):
         total_rows, no_doc_total_counts, score_df = self._base_inputs()
@@ -441,3 +444,8 @@ class TestProbabilityEnsembleEligibility(unittest.TestCase):
         self.assertEqual(len(df), 3)
         self.assertNotIn("excluido da votacao", out)
         self.assertNotIn("usando k efetivo", out)
+
+
+if __name__ == "__main__":
+    from helpers import run_logged_unittest_main
+    run_logged_unittest_main()
