@@ -1,6 +1,6 @@
 ﻿# doc_features.md
 
-Última versão em: 22/09/2026
+Última versão em: 23/09/2026
 
 ## 1. Identificação
 
@@ -16,61 +16,69 @@ Gerar os paineis de treino/teste/score com transformacoes numericas e categorica
 
 ingestion.py -> features.py -> models/_*.py -> outcome_reader.py/probability.py/analyze_ia.py
 
-Dependencias anteriores: input/lanc_contabeis_sap.parquet disponivel.
+Dependencias anteriores: input/lanc_contabeis_sap.parquet disponivel, extraido pela ingestao desde START_TRAIN - FEATURE_HISTORY_LOOKBACK_DAYS (historico dos lookups).
 
 ## 4. Dados de entrada
 
 | Arquivo | Motivo |
 | --- | --- |
-| input/lanc_contabeis_sap.parquet | Base consolidada para construir paineis e dicionarios de referência |
+| input/lanc_contabeis_sap.parquet | Base consolidada para construir paineis e dicionarios de referência; as linhas anteriores a START_TRAIN (historico de FEATURE_HISTORY_LOOKBACK_DAYS dias) so alimentam os lookups e nao entram em nenhum painel |
 
 ## 5. Saídas produzidas
 
 | Arquivo | Conteúdo |
 | --- | --- |
-| input/processed/painel_train.parquet | Painel de treino (data_lancto <= END_TRAIN - TEST_HOLDOUT_MONTHS meses) com mont_mi_w/mont_mi_wz e features finais |
-| input/processed/painel_test.parquet | Particao temporal de teste: ultimos TEST_HOLDOUT_MONTHS meses do periodo de treino (data_lancto > cutoff). Entra no ajuste final dos modelos junto com o treino; os diagnosticos fora da amostra usam modelos auxiliares ajustados so no painel_train |
-| input/processed/painel_score.parquet | Painel de score com mont_mi_z e mesmas features de inferencia |
-| model_artifacts/dict_iqr.json | Limites IQR por (no_conta_5d, area_depto, sign) + fallback por no_conta_1d; cada linha traz n, q1, q3, iqr, lower_bound, upper_bound, avg, median |
-| model_artifacts/ruler.json | Regua de padronizacao (mean/std de mont_mi_w so no painel_train) |
+| input/processed/painel_train.parquet | Painel de treino (START_TRAIN <= data_lancto <= END_TRAIN - TEST_HOLDOUT_MONTHS meses) com as colunas TRAIN_COLS: mont_mi e mont_mi_z (usados pelos modelos) e mont_mi_w/mont_mi_wz (so referencia) |
+| input/processed/painel_test.parquet | Particao temporal de teste: ultimos TEST_HOLDOUT_MONTHS meses do periodo de treino (data_lancto > cutoff), mesmas colunas do painel_train. Entra no ajuste final dos modelos junto com o treino; os diagnosticos fora da amostra usam modelos auxiliares ajustados so no painel_train |
+| input/processed/painel_score.parquet | Painel de score (SCORE_COLS): mont_mi e mont_mi_z com a mesma regua do treino e as mesmas features de inferencia |
+| model_artifacts/dict_iqr.json | `feature = "mont_mi"`: limites IQR do montante BRUTO por (no_conta_5d, area_depto, sign) + fallback por (no_conta_1d, sign); cada linha traz n, q1, q3, iqr, lower_bound, upper_bound, avg, median |
+| model_artifacts/ruler.json | Regua de padronizacao: mean/std de mont_mi_w so no painel_train (`feature`, `mean`, `std`, `applied_to`, `fit_panel`) e, informativo, os cortes de winsorizacao por no_conta_1d (`winsorization`) |
 
 ## 6. Funcionamento
 
-1. Carrega base parquet de entrada lendo apenas as colunas usadas (LOAD_COLUMNS) e normaliza area_depto uma unica vez (nulo/vazio -> AUTO, mantendo o dtype category em memoria; nos paineis gravados area_depto continua string).
-2. Construi lookup de dias_ultimo/e_primeiro por (area_depto, no_conta_5d).
-3. Construi lookup log1p_var_median_3m por janela movel de 92 dias no mesmo agrupamento (groupby.rolling("92D") na ordem data_lancto, no_doc; datas duplicadas incluem apenas as linhas anteriores na ordem).
+1. Carrega base parquet de entrada lendo apenas as colunas usadas (LOAD_COLUMNS) e valida data_lancto: aceita "YYYY-MM-DD" e "YYYY-MM-DD HH:MM:SS" (horario descartado); qualquer data invalida (NaT) interrompe a execucao aqui, antes dos lookups, com `ValueError` listando ate 5 exemplos (id e valor original). Normaliza area_depto uma unica vez (strip; nulo/vazio -> AUTO, mantendo o dtype category em memoria; nos paineis gravados area_depto continua string). Conta as linhas anteriores a START_TRAIN (historico) e avisa se nao houver nenhuma (base extraida sem o historico: lookups censurados a esquerda).
+2. Constroi lookup de dias_ultimo/e_primeiro por (area_depto, no_conta_5d) na ordem (data_lancto, no_doc, id) - o desempate final por id torna o resultado independente da ordem de leitura do parquet.
+3. Constroi lookup log1p_var_median_3m: variacao relativa de mont_mi a mediana dos 92 dias ANTERIORES do mesmo grupo (so o passado; ver secao 8).
 4. Build train/test:
-   - filtra START_TRAIN..END_TRAIN e anexa os lookups por alinhamento de indice (equivalente ao merge por id, que e unico)
-   - aplica winsorizacao por primeiro digito de conta
-   - salva dict_iqr.json sobre o periodo de treino inteiro (painel_train + painel_test, coerente com o ajuste final dos modelos em train+test; no_conta_1d derivado de no_conta_5d, a mesma regra do score em _iqr.py; chave ausente vira null)
+   - filtra START_TRAIN..END_TRAIN (historico fora) e anexa os lookups por alinhamento de indice (equivalente ao merge por id, que e unico)
+   - descarta linhas com mont_mi nulo e loga a contagem (mesma politica do score; ver 6.3)
+   - salva dict_iqr.json sobre mont_mi BRUTO do periodo de treino inteiro (painel_train + painel_test, coerente com o ajuste final dos modelos em train+test; no_conta_1d derivado de no_conta_5d, a mesma regra do score em _iqr.py; chave ausente vira null)
    - faz split temporal (ver 6.2): cutoff = END_TRAIN - TEST_HOLDOUT_MONTHS meses; painel_train = data_lancto <= cutoff; painel_test = data_lancto > cutoff; loga o cutoff e as contagens treino/teste por no_conta_1d; painel vazio gera ValueError
-   - gera mont_mi_wz e salva ruler.json (mean/std so do painel_train)
+   - calcula os cortes de winsorizacao (p1/p99 por primeiro digito de no_conta_5d) SO no painel_train e os aplica ao painel_train e ao painel_test (mont_mi_w); digito ausente do painel_train usa o corte global do painel_train (contagem logada)
+   - salva ruler.json (mean/std de mont_mi_w so do painel_train) e gera, nos dois paineis, mont_mi_z (bruto) e mont_mi_wz (referencia) com essa regua
 5. Build score:
-   - filtra START_SCORE..END_SCORE e anexa os lookups
-   - usa mont_mi bruto e padroniza com ruler do treino para gerar mont_mi_z
+   - filtra START_SCORE..END_SCORE, anexa os lookups e descarta mont_mi nulo (contagem logada)
+   - padroniza mont_mi bruto com o ruler.json do treino para gerar mont_mi_z (mesma coluna dos paineis de treino/teste)
 6. Aplica features finais (sin_data, cos_data, tipo_doc_hot) e grava paineis parquet.
-7. Loga cada etapa no pipeline_log.jsonl (contagens via metadata do parquet).
+7. Loga cada etapa, aviso e erro de validacao como evento JSON no pipeline_log.jsonl (nunca texto puro); avisos tambem vao para o stdout e erros para o stderr.
 
 ## 6.1 Modo score-only
 
-`python src/features.py --score-only` (ou `main(score_only=True)`) executa apenas as etapas 1, 2, 3 e 5: gera `painel_score.parquet` com o `ruler.json` existente em `model_artifacts/`, sem recalcular `ruler.json` nem `dict_iqr.json` e sem reescrever `painel_train`/`painel_test`. Se `ruler.json` nao existir, falha com `FileNotFoundError` antes de ler a base. Os lookups continuam calculados na base completa porque `dias_ultimo` e `log1p_var_median_3m` dependem do historico anterior ao periodo de score. E o modo a usar para pontuar um periodo novo com modelos ja treinados (`src/models/_<m>.py --score-only`).
+`python src/features.py --score-only` (ou `main(score_only=True)`) executa apenas as etapas 1, 2, 3 e 5: gera `painel_score.parquet` com o `ruler.json` existente em `model_artifacts/`, sem recalcular `ruler.json` nem `dict_iqr.json` e sem reescrever `painel_train`/`painel_test`. Se `ruler.json` nao existir, falha com `FileNotFoundError` antes de ler a base. Paineis e artefatos gerados antes de 23/09/2026 (sem mont_mi/mont_mi_z no painel de treino, dict_iqr sobre mont_mi_w) exigem o pipeline completo e o retreino dos modelos. Os lookups continuam calculados na base completa porque `dias_ultimo` e `log1p_var_median_3m` dependem do historico anterior ao periodo de score. E o modo a usar para pontuar um periodo novo com modelos ja treinados (`src/models/_<m>.py --score-only`).
 
 ## 6.2 Split temporal train/test
 
 ```text
-cutoff      = END_TRAIN - TEST_HOLDOUT_MONTHS meses   (pd.DateOffset)
+cutoff      = END_TRAIN - TEST_HOLDOUT_MONTHS meses   (pd.DateOffset; fim de mes se END_TRAIN for fim de mes)
 painel_train = linhas com START_TRAIN <= data_lancto <= cutoff
 painel_test  = linhas com cutoff < data_lancto <= END_TRAIN
 ```
 
-Exemplo: END_TRAIN = 2025-12-31 e TEST_HOLDOUT_MONTHS = 3 -> cutoff = 2025-09-30; um lancamento de 30/09/2025 vai para o painel_train e um de 01/10/2025 vai para o painel_test.
+Exemplo: END_TRAIN = 2025-12-31 e TEST_HOLDOUT_MONTHS = 3 -> cutoff = 2025-09-30; um lancamento de 30/09/2025 vai para o painel_train e um de 01/10/2025 vai para o painel_test. Com END_TRAIN = 2025-06-30 e 1 mes, o cutoff e 2025-05-31 (e nao 2025-05-30): o painel_test contem meses inteiros.
 
 Motivos da troca do split aleatorio estratificado (TEST_TO_TRAIN_RATIO, removido) pelo split temporal:
 
 - medir deriva: o painel_test reproduz a situacao real de uso (modelo ajustado no passado, pontuando meses seguintes), permitindo comparar a taxa de alertas e o threshold fora da amostra com os do treino;
 - janelas temporais: o split aleatorio espalhava linhas vizinhas de uma mesma serie entre treino e teste, quebrando as janelas deslizantes do TCN autoencoder; com o corte por data cada painel contem series continuas.
 
-Regras: painel_train ou painel_test vazio gera `ValueError` explicativo (revisar START_TRAIN/END_TRAIN/TEST_HOLDOUT_MONTHS); data_lancto nula tambem gera `ValueError`. A regua (`ruler.json`) e calculada so no painel_train (meses mais antigos); `dict_iqr.json` continua no periodo de treino inteiro. A estratificacao por no_conta_1d deixou de existir; as contagens por no_conta_1d sao apenas logadas.
+Regras: painel_train ou painel_test vazio gera `ValueError` explicativo (revisar START_TRAIN/END_TRAIN/TEST_HOLDOUT_MONTHS); data_lancto nula tambem gera `ValueError`. Os cortes de winsorizacao e a regua (`ruler.json`) sao calculados so no painel_train (meses mais antigos) e aplicados ao painel_test: nada do painel_test influencia o painel_train. `dict_iqr.json` continua no periodo de treino inteiro. A estratificacao por no_conta_1d deixou de existir; as contagens por no_conta_1d sao apenas logadas.
+
+## 6.3 Politicas de dados ausentes
+
+- mont_mi nulo: a linha e descartada no treino (antes do dict_iqr e do split) e no score, com a contagem logada nos dois (evento JSON; aviso no stdout quando > 0). Sem montante nao ha mont_mi_z nem sinal, e a mesma regra nos dois lados evita pontuar linhas de um tipo que o treino nunca viu.
+- tipo_doc nulo continua nulo nos paineis (nao vira "NAN"/"NONE") e recebe tipo_doc_hot = 0.
+- no_conta_5d nulo forma grupo proprio na winsorizacao (chave null), nunca o digito "n" de "nan".
+- data_lancto invalida: erro na etapa 1 (ver secao 6).
 
 ## 7. Parâmetros relevantes
 
@@ -78,6 +86,8 @@ Regras: painel_train ou painel_test vazio gera `ValueError` explicativo (revisar
 - IQR_MULTIPLIER.
 - DOC_AUTO.
 - TEST_HOLDOUT_MONTHS (default 3): tamanho, em meses, do painel_test ao final do periodo de treino.
+- FEATURE_HISTORY_LOOKBACK_DAYS (default 365): historico anterior a START_TRAIN extraido pela ingestao para os lookups (features.py apenas avisa se a base nao o tiver).
+- Constantes do modulo: VAR_MEDIAN_WINDOW_DAYS = 92, WINSOR_LOWER_QUANTILE = 0.01, WINSOR_UPPER_QUANTILE = 0.99.
 
 ## 7.1 Padrão de serializacao e compressão
 
@@ -89,13 +99,15 @@ Regras: painel_train ou painel_test vazio gera `ValueError` explicativo (revisar
 
 ### mont_mi_w
 
-**O que representa:** versão winsorizada de mont_mi para reduzir impacto de extremos no treino.
+**O que representa:** versão winsorizada de mont_mi, mantida nos paineis de treino/teste como referencia e como base da regua. Os modelos NAO a usam como feature (usam mont_mi_z).
 
 **Formula:**
 
 ```text
 mont_mi_w = clip(mont_mi, q01_grupo, q99_grupo)
-grupo = primeiro digito de no_conta_5d
+grupo = primeiro digito de no_conta_5d (conta nula = grupo proprio)
+q01_grupo, q99_grupo calculados SO no painel_train; aplicados ao painel_train e ao painel_test
+digito ausente do painel_train -> q01/q99 globais do painel_train
 ```
 
 **Exemplo simbolico:**
@@ -105,12 +117,12 @@ se mont_mi = V, q01_grupo = L e q99_grupo = U,
 mont_mi_w = min(max(V, L), U)
 ```
 
-**Casos extremos:** NaN permanece NaN e e removido antes do split de treino.
-**Consumida por:** varios modelos no treino (direta ou indiretamente via mont_mi_wz e referências).
+**Casos extremos:** mont_mi nulo e descartado antes (ver 6.3).
+**Consumida por:** regua (ruler.json) e mont_mi_wz; nenhum modelo.
 
 ### mont_mi_wz
 
-**O que representa:** padronizacao z-score de mont_mi_w com regua do treino.
+**O que representa:** padronizacao z-score de mont_mi_w com regua do treino (referencia; so nos paineis de treino/teste).
 
 **Formula:**
 
@@ -126,11 +138,11 @@ mont_mi_wz = (W - mu) / sigma
 ```
 
 **Casos extremos:** se std_train invalido ou zero, código fixa std_train = 1.0.
-**Consumida por:** treino de modelos quando mont_mi_z nao existe no painel de treino.
+**Consumida por:** nenhum modelo (referencia).
 
 ### mont_mi_z
 
-**O que representa:** padronizacao de mont_mi bruto no score usando regua aprendida no treino.
+**O que representa:** padronizacao de mont_mi BRUTO com a regua aprendida no painel_train (media e desvio de mont_mi_w). E a MESMA coluna nos tres paineis (treino, teste e score) e a coluna de montante de todos os modelos: o modelo ve as caudas naturais do montante ja no treino, e a `contamination` fica calibrada na mesma escala em que o score e calculado (antes o treino via o valor winsorizado e o score o bruto, e as caudas do score caiam fora do suporte visto no treino).
 
 **Formula:**
 
@@ -145,8 +157,8 @@ se mont_mi = V, mean_train = mu e std_train = sigma,
 mont_mi_z = (V - mu) / sigma
 ```
 
-**Casos extremos:** std_train invalido gera ValueError.
-**Consumida por:** modelos de score (ex.: isoforest, iqr usa mont_mi bruto + limites).
+**Casos extremos:** no score, std_train invalido na regua gera ValueError; no treino a regua ja sai com std_train = 1.0 nesse caso.
+**Consumida por:** todos os modelos que usam o montante como feature, no treino e no score (o IQR usa mont_mi bruto + limites do dict_iqr).
 
 ### sin_data e cos_data
 
@@ -155,7 +167,8 @@ mont_mi_z = (V - mu) / sigma
 **Formula:**
 
 ```text
-angle = 2*pi*day_of_year/365
+dias_no_ano = 366 se ano bissexto, senao 365
+angle = 2*pi*(day_of_year - 1)/dias_no_ano
 sin_data = sin(angle)
 cos_data = cos(angle)
 ```
@@ -163,10 +176,13 @@ cos_data = cos(angle)
 **Exemplo simbolico:**
 
 ```text
-para day_of_year = d:
-sin_data = sin(2*pi*d/365)
-cos_data = cos(2*pi*d/365)
+para day_of_year = d num ano de N dias:
+sin_data = sin(2*pi*(d-1)/N)
+cos_data = cos(2*pi*(d-1)/N)
+01/jan -> angle = 0; 31/dez -> angle = 2*pi*(N-1)/N (um passo diario antes de 01/jan)
 ```
+
+A versao anterior (2*pi*day_of_year/365) dava a 31/12 de ano bissexto (dia 366) o mesmo ponto de 01/01.
 
 **Justificativa técnica (período 365 vs período 3):**
 sin_data e cos_data calculados sobre o dia do ano (período 365) sao superiores a codificacao por mes no trimestre (período 3) por tres razoes objetivas:
@@ -175,7 +191,7 @@ sin_data e cos_data calculados sobre o dia do ano (período 365) sao superiores 
 2. Mantem a sazonalidade anual completa: janeiro e abril tem coordenadas distintas no dia do ano, mas coordenadas identicas na codificacao trimestral, o que faz o modelo perder a capacidade de distinguir 1T de 2T de 3T de 4T, informação relevante para dados contabeis do BNDES com padroes orcamentarios e de repasse anuais.
 3. A codificacao trimestral tem um defeito estrutural com período 3: sin(2*pi*1/3) = sin(2*pi*2/3) ~ 0.866, fazendo com que mes 1 e mes 2 do trimestre tenham seno identico e difiram apenas no cosseno, reduzindo a efetividade da codificacao circular para um período tao curto.
 
-**Casos extremos:** datas invalidas viram NaT antes de cálculo; valores ficam em [-1, 1].
+**Casos extremos:** datas invalidas interrompem a execucao na etapa 1; valores ficam em [-1, 1].
 **Consumidas por:** modelos baseados em padrão temporal.
 
 ### tipo_doc_hot
@@ -195,7 +211,7 @@ tipo_doc = t
 tipo_doc_hot = I(t em DOC_AUTO)
 ```
 
-**Casos extremos:** strings vazias/nao mapeadas viram 0.
+**Casos extremos:** strings vazias/nao mapeadas viram 0; tipo_doc nulo continua nulo e recebe 0.
 **Consumida por:** varios modelos (incluindo isoforest).
 
 ### dias_ultimo
@@ -215,7 +231,7 @@ se data_atual = D_t e anterior = D_{t-1},
 dias_ultimo = (D_t - D_{t-1}).days
 ```
 
-**Casos extremos:** primeiro registro do grupo fica NaN.
+**Casos extremos:** primeiro registro do grupo fica NaN. Linhas da mesma data seguem a ordem (no_doc, id): a primeira recebe o intervalo ate a data anterior e as seguintes 0. O historico de FEATURE_HISTORY_LOOKBACK_DAYS dias antes de START_TRAIN evita que o 1o lancamento de cada conta no inicio do treino seja tratado como primeiro.
 **Consumida por:** modelos com sensibilidade a ritmo/frequência.
 
 ### e_primeiro
@@ -239,24 +255,27 @@ e_primeiro = I(prev_date is NaN)
 
 ### log1p_var_median_3m
 
-**O que representa:** variação assinada entre valor atual e mediana movel de 92 dias no grupo.
+**O que representa:** variação relativa assinada do valor atual em relacao a mediana do HISTORICO de 92 dias do grupo (area_depto, no_conta_5d).
 
 **Formula:**
 
 ```text
-ratio = mont_mi / rolling_median_92d
-log1p_var_median_3m = sign(ratio) * log1p(abs(ratio))
+M = mediana(mont_mi das linhas do grupo com data em (data_lancto - 92 dias, data_lancto))
+r = (mont_mi - M) / |M|
+log1p_var_median_3m = sign(r) * log1p(|r|)
 ```
+
+A janela exclui a propria linha e as demais da mesma data (groupby.rolling("92D", closed="neither")): so o passado entra, e o resultado nao depende da ordem de leitura.
 
 **Exemplo simbolico:**
 
 ```text
-se mont_mi = V e mediana_92d = M,
-ratio = V/M
-feature = sign(ratio)*log1p(abs(ratio))
+se mont_mi = V e mediana historica = M,
+r = (V - M)/|M|
+V = M -> 0; V = 2M -> log1p(1) = 0.693; V = 0 -> -log1p(1); V = -M -> -log1p(2)
 ```
 
-**Casos extremos:** mediana 0 gera NaN no denominador para evitar divisao invalida.
+**Casos extremos:** sem historico na janela (primeira linha do grupo, ou nenhuma linha nos 92 dias anteriores) ou M = 0 -> NaN. Os modelos preenchem NaN com 0.0, que nesta formula significa "sem variacao" (valor igual a mediana), um valor neutro. A versao anterior incluia a propria linha na mediana (1a linha do grupo sempre com ratio 1) e usava V/M, em que 0 correspondia a montante zero.
 **Consumida por:** detectores com foco em variação relativa (ex.: isoforest).
 
 ### 8.1 Exemplos numericos reais (snapshot operacional)
@@ -305,20 +324,20 @@ Aplicacao na amostra:
 
 #### 8.1.3 Cálculo real de sin_data e cos_data
 
-Para `01/10/2025`, temos `day_of_year = 274`.
+Para `01/10/2025`, temos `day_of_year = 274` (2025 nao e bissexto: 365 dias).
 
-`angle = 2*pi*274/365 = 4.71669253196495`
+`angle = 2*pi*(274 - 1)/365 = 4.69947832564391`
 
 Valores:
 
-- `sin_data = sin(angle) = -0.99999073973619`
-- `cos_data = cos(angle) =  0.00430353829624`
+- `sin_data = sin(angle) = -0.99991665865474`
+- `cos_data = cos(angle) = -0.01291029607501`
 
 Esses valores valem para R1, R2 e R3 (mesma `data_lancto`).
 
 #### 8.1.4 Cálculo real de dias_ultimo e e_primeiro
 
-Regra por grupo `(area_depto, no_conta_5d)` ordenado por `(data_lancto, no_doc)`:
+Regra por grupo `(area_depto, no_conta_5d)` ordenado por `(data_lancto, no_doc, id)`:
 
 - `dias_ultimo = data_atual - data_anterior_do_grupo`
 - `e_primeiro = 1` quando nao existe anterior no grupo.
@@ -337,4 +356,4 @@ Conclusão pratica:
 
 | Arquivo de teste | Cobertura principal |
 | --- | --- |
-| tests/test_features.py (33 testes) | Normalização, codificacao ciclica, winsorizacao, lookups, serializacao de artefatos, modo score-only, split temporal (cutoff, fronteira inclusiva no treino/exclusiva no teste, painel vazio -> ValueError, regua so no painel_train e dict_iqr no periodo inteiro) e testes de equivalencia contra as implementacoes anteriores (rolling por grupo, alinhamento vs merge e dict_iqr com valores identicos) |
+| tests/test_features.py (48 testes) | Normalização (strip de area_depto, tipo_doc nulo), codificacao ciclica (31/12/2024 != 01/01/2025, ano bissexto), winsorizacao so no painel_train (valores do teste x50 nao mudam o painel_train nem a regua; conta nula como grupo proprio), contrato de montante (mont_mi/mont_mi_z com a mesma regua nos tres paineis), lookups (so o passado, mesma data fora da mediana, independencia da ordem de leitura, referencia por forca bruta), historico antes de START_TRAIN fora dos paineis, mont_mi nulo descartado e logado no treino e no score, validacao de datas (formatos aceitos, erro com exemplos antes dos lookups), eventos so em JSON, dict_iqr sobre mont_mi bruto, serializacao de artefatos, modo score-only e split temporal (cutoff alinhado a fim de mes, fronteira, painel vazio -> ValueError) |

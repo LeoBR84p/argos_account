@@ -48,14 +48,27 @@ class TestFeatures(unittest.TestCase):
         d = math.sqrt(((sin0 - sin1) ** 2) + ((cos0 - cos1) ** 2))
         self.assertLess(d, 0.03)
 
+    def test_add_cyclical_date_distinct_year_boundary_and_leap_year(self):
+        """31/12/2024 (dia 366 de ano bissexto) difere de 01/01/2025; 01/jan tem angulo 0."""
+        df = pd.DataFrame({"data_lancto": pd.to_datetime(["2024-12-31", "2025-01-01", "2024-01-01", "2025-12-31"])})
+        out = features._add_cyclical_date(df.copy())
+        pts = out[["sin_data", "cos_data"]].to_numpy(dtype=np.float64)
+        self.assertFalse(np.allclose(pts[0], pts[1]))
+        np.testing.assert_allclose(pts[1], [0.0, 1.0], atol=1e-12)
+        np.testing.assert_allclose(pts[2], [0.0, 1.0], atol=1e-12)
+        # ultimo dia do ano fica a um passo diario (2*pi/dias_no_ano) antes de 01/jan
+        np.testing.assert_allclose(pts[0], [math.sin(2 * math.pi * 365 / 366), math.cos(2 * math.pi * 365 / 366)])
+        np.testing.assert_allclose(pts[3], [math.sin(2 * math.pi * 364 / 365), math.cos(2 * math.pi * 364 / 365)])
+
     def test_fill_area_depto(self):
-        """Verifica que area_depto ausente vira AUTO e valores validos sao preservados."""
-        df = pd.DataFrame({"area_depto": [None, "", "  ", "FIN/CONT"]})
+        """Verifica que area_depto ausente vira AUTO, valores validos sao preservados e aparados (strip)."""
+        df = pd.DataFrame({"area_depto": [None, "", "  ", "FIN/CONT", " FIN/CONT "]})
         out = features._fill_area_depto(df.copy())
         self.assertEqual(out.loc[0, "area_depto"], "AUTO")
         self.assertEqual(out.loc[1, "area_depto"], "AUTO")
         self.assertEqual(out.loc[2, "area_depto"], "AUTO")
         self.assertEqual(out.loc[3, "area_depto"], "FIN/CONT")
+        self.assertEqual(out.loc[4, "area_depto"], "FIN/CONT")
 
     def test_add_tipo_doc_hot(self):
         """Verifica que tipos em DOC_AUTO recebem hot=1 e demais recebem hot=0."""
@@ -65,7 +78,18 @@ class TestFeatures(unittest.TestCase):
         self.assertEqual(_as_int(out.loc[0, "tipo_doc_hot"]), 1)
         self.assertEqual(_as_int(out.loc[1, "tipo_doc_hot"]), 0)
 
-    def test_add_winsorized_column(self):
+    def test_add_tipo_doc_hot_null_stays_null(self):
+        """tipo_doc nulo continua nulo (nao vira "NAN"/"NONE") e recebe hot=0; strip/upper nos demais."""
+        first_auto = next(iter(features.DOC_AUTO))
+        df = pd.DataFrame({"tipo_doc": pd.Categorical([None, f" {first_auto.lower()} ", np.nan])})
+        out = features._add_tipo_doc_hot(df.copy())
+        self.assertTrue(pd.isna(out.loc[0, "tipo_doc"]))
+        self.assertTrue(pd.isna(out.loc[2, "tipo_doc"]))
+        self.assertEqual(out.loc[1, "tipo_doc"], first_auto.upper())
+        self.assertEqual(out["tipo_doc_hot"].tolist(), [0, 1, 0])
+        self.assertNotIn("NAN", out["tipo_doc"].dropna().tolist())
+
+    def test_winsor_cuts_by_digit_and_apply(self):
         """Verifica que extremos sao clipados por grupo do primeiro digito da conta."""
         df = pd.DataFrame(
             {
@@ -73,10 +97,24 @@ class TestFeatures(unittest.TestCase):
                 "mont_mi": [1.0, 2.0, 3.0, 1000.0, 10.0, 11.0, 12.0, 13.0],
             }
         )
-        out = features._add_winsorized_column(df, lower_quantile=0.25, upper_quantile=0.75)
-        self.assertIn("mont_mi_w", out.columns)
-        self.assertLess(_as_float(out.loc[3, "mont_mi_w"]), _as_float(out.loc[3, "mont_mi"]))
-        self.assertAlmostEqual(_as_float(out.loc[4, "mont_mi_w"]), 10.75, places=4)
+        cuts = features._winsor_cuts_by_digit(df, lower_quantile=0.25, upper_quantile=0.75)
+        out, n_fallback = features._apply_winsor_cuts(df, cuts)
+        self.assertEqual(n_fallback, 0)
+        self.assertLess(_as_float(out.loc[3]), _as_float(df.loc[3, "mont_mi"]))
+        self.assertAlmostEqual(_as_float(out.loc[4]), 10.75, places=4)
+        self.assertEqual(sorted(cuts["by_digit"]), ["1", "2"])
+
+    def test_winsor_null_account_is_own_group_not_n(self):
+        """Conta nula forma grupo proprio (chave None), nunca o digito 'n' de "nan"; digito novo usa o corte global."""
+        train = pd.DataFrame({"no_conta_5d": pd.Categorical(["11111"] * 4 + [None] * 4), "mont_mi": [1.0, 2.0, 3.0, 4.0, 10.0, 20.0, 30.0, 40.0]})
+        cuts = features._winsor_cuts_by_digit(train, lower_quantile=0.0, upper_quantile=1.0)
+        self.assertEqual(set(cuts["by_digit"]), {"1", None})
+        self.assertNotIn("n", cuts["by_digit"])
+        self.assertEqual(cuts["by_digit"][None][:2], (10.0, 40.0))
+        test = pd.DataFrame({"no_conta_5d": pd.Categorical([None, "99999", "11111"]), "mont_mi": [100.0, 100.0, 100.0]})
+        out, n_fallback = features._apply_winsor_cuts(test, cuts)
+        self.assertEqual(out.tolist(), [40.0, 40.0, 4.0])  # None -> grupo proprio; '9' -> global [1, 40]
+        self.assertEqual(n_fallback, 1)
 
     def test_build_days_since_last_lookup(self):
         """Verifica calculo de dias_ultimo e marcador e_primeiro por grupo de conta e area."""
@@ -97,7 +135,7 @@ class TestFeatures(unittest.TestCase):
         self.assertEqual(_as_int(out.loc[2, "dias_ultimo"]), 1)
 
     def test_build_log1p_var_median_3m_lookup(self):
-        """Verifica transformacao sign(ratio)*log1p(abs(ratio)) para serie conhecida."""
+        """Variacao relativa a mediana SO do passado: 1a linha sem historico -> NaN; 20 vs mediana 10 -> log1p(1)."""
         df = pd.DataFrame(
             {
                 "id": ["1", "2"],
@@ -109,10 +147,27 @@ class TestFeatures(unittest.TestCase):
             }
         )
         out = features._build_log1p_var_median_3m_lookup(df).sort_values("id").reset_index(drop=True)
-        expected_first = math.log1p(1.0)
-        expected_second = math.log1p(20.0 / 15.0)
-        self.assertAlmostEqual(_as_float(out.loc[0, "log1p_var_median_3m"]), expected_first, places=4)
-        self.assertAlmostEqual(_as_float(out.loc[1, "log1p_var_median_3m"]), expected_second, places=4)
+        self.assertTrue(np.isnan(_as_float(out.loc[0, "log1p_var_median_3m"])))
+        self.assertAlmostEqual(_as_float(out.loc[1, "log1p_var_median_3m"]), math.log1p(1.0), places=12)
+
+    def test_log1p_var_median_3m_excludes_own_row_and_same_day(self):
+        """A propria linha e as da mesma data nao entram na mediana; valor igual a mediana -> 0; janela de 92 dias."""
+        df = pd.DataFrame(
+            {
+                "id": [1, 2, 3, 4, 5],
+                "area_depto": "A",
+                "no_conta_5d": "11111",
+                "data_lancto": pd.to_datetime(["2024-01-01", "2024-02-01", "2024-02-01", "2024-02-02", "2024-06-01"]),
+                "no_doc": [1, 2, 3, 4, 5],
+                "mont_mi": [100.0, 5.0, 1000.0, 100.0, 100.0],
+            }
+        )
+        out = features._build_log1p_var_median_3m_lookup(df).set_index("id")["log1p_var_median_3m"]
+        self.assertTrue(np.isnan(out[1]))  # sem historico
+        self.assertAlmostEqual(out[2], -math.log1p(0.95), places=12)  # (5-100)/100
+        self.assertAlmostEqual(out[3], math.log1p(9.0), places=12)  # (1000-100)/100: nao ve a linha 2 (mesma data)
+        self.assertAlmostEqual(out[4], math.log1p((100.0 - 100.0) / 100.0), places=12)  # mediana(100, 5, 1000) = 100 -> 0
+        self.assertTrue(np.isnan(out[5]))  # 01/06 fora da janela de 92 dias de todas as anteriores
 
     def test_evaluate_mad(self):
         """Verifica classificacao de MAD em OK, Aceitavel, Atencao e Atipico."""
@@ -146,12 +201,13 @@ class TestFeatures(unittest.TestCase):
                 "no_conta": ["12345", "12346", "22345", "22346"],
                 "no_conta_5d": ["12345", "12346", "22345", "22346"],
                 "area_depto": ["A", "A", "B", "B"],
-                "mont_mi_w": [10.0, 20.0, -10.0, -20.0],
+                "mont_mi": [10.0, 20.0, -10.0, -20.0],
             }
         )
         with patch("features.open", mock_open()), patch("features.json.dump") as dump_mock:
             features._save_iqr_dictionary(Path("dummy.json"), df, 3.0)
         payload = dump_mock.call_args[0][0]
+        self.assertEqual(payload["feature"], "mont_mi")
         self.assertIn("rows", payload)
         self.assertIn("rows_no_conta_1d", payload)
         self.assertGreaterEqual(len(payload["rows"]), 2)
@@ -245,49 +301,59 @@ class TestFeatures(unittest.TestCase):
         return df
 
     @staticmethod
-    def _old_build_log1p_var_median_3m_lookup(df: pd.DataFrame) -> pd.DataFrame:
-        """Implementacao anterior (groupby.apply por grupo) copiada como referencia."""
-        ref = df[["id", "area_depto", "no_conta_5d", "data_lancto", "no_doc", "mont_mi"]].copy()
-        ref["data_lancto"] = pd.to_datetime(ref["data_lancto"])
+    def _reference_log1p_var_median_3m(df: pd.DataFrame) -> pd.Series:
+        """Referencia por forca bruta: mediana das linhas do grupo com data em (t - 92 dias, t)."""
+        dates = pd.to_datetime(df["data_lancto"])
+        mont = pd.to_numeric(df["mont_mi"], errors="coerce").astype("float64")
+        keys = df["area_depto"].astype(str) + "|" + df["no_conta_5d"].astype(str)
+        out = {}
+        for pos in range(len(df)):
+            same = (keys == keys.iloc[pos]).to_numpy()
+            delta = (dates.iloc[pos] - dates).dt.days.to_numpy()
+            past = same & (delta > 0) & (delta < 92)
+            hist = mont[past].dropna()
+            med = float(hist.median()) if len(hist) else float("nan")
+            value = float(mont.iloc[pos])
+            if not np.isfinite(med) or med == 0.0:
+                out[df["id"].iloc[pos]] = float("nan")
+                continue
+            r = (value - med) / abs(med)
+            out[df["id"].iloc[pos]] = float(np.sign(r) * np.log1p(abs(r)))
+        return pd.Series(out)
 
-        def _calc_group_variation(grp: pd.DataFrame) -> pd.DataFrame:
-            g = grp.sort_values(["data_lancto", "no_doc"]).copy()
-            g["mont_mi"] = pd.to_numeric(g["mont_mi"], errors="coerce")
-            rolling_median = (
-                g.set_index("data_lancto")["mont_mi"]
-                .rolling(window="92D", min_periods=1)
-                .median()
-            )
-            rolling_values = rolling_median.to_numpy(dtype=np.float64, copy=False)
-            mont_values = g["mont_mi"].to_numpy(dtype=np.float64, copy=False)
-            denom = np.where(rolling_values == 0.0, np.nan, rolling_values)
-            ratio = mont_values / denom
-            g["log1p_var_median_3m"] = np.sign(ratio) * np.log1p(np.abs(ratio))
-            return g[["id", "log1p_var_median_3m"]]
-
-        grouped = ref.groupby(["area_depto", "no_conta_5d"], dropna=False, sort=False, observed=False)[
-            ["id", "data_lancto", "no_doc", "mont_mi"]
-        ]
-        var_lookup = grouped.apply(_calc_group_variation)
-        if isinstance(var_lookup, pd.DataFrame):
-            var_lookup = var_lookup.reset_index(drop=True)
-        else:
-            var_lookup = pd.DataFrame(columns=["id", "log1p_var_median_3m"])
-        return var_lookup
-
-    def test_log1p_var_median_3m_lookup_matches_old_apply_implementation(self):
-        """Verifica que groupby.rolling reproduz a versao apply em dados com datas duplicadas."""
+    def test_log1p_var_median_3m_lookup_matches_bruteforce_reference(self):
+        """groupby.rolling(closed="neither") reproduz a referencia por forca bruta (datas duplicadas, NaN e zeros)."""
         df = self._make_synthetic_ledger()
-        new = features._build_log1p_var_median_3m_lookup(df).sort_values("id").reset_index(drop=True)
-        old = self._old_build_log1p_var_median_3m_lookup(df).sort_values("id").reset_index(drop=True)
-        self.assertEqual(len(new), len(df))
-        self.assertEqual(new["id"].tolist(), old["id"].tolist())
-        np.testing.assert_array_equal(
-            new["log1p_var_median_3m"].to_numpy(dtype=np.float64),
-            old["log1p_var_median_3m"].to_numpy(dtype=np.float64),
-        )
+        new = features._build_log1p_var_median_3m_lookup(df).set_index("id")["log1p_var_median_3m"].sort_index()
+        ref = self._reference_log1p_var_median_3m(df).sort_index()
+        self.assertEqual(new.index.tolist(), ref.index.tolist())
+        np.testing.assert_allclose(new.to_numpy(), ref.to_numpy(), rtol=0, atol=1e-12, equal_nan=True)
         # NaN de mont_mi permanece NaN na feature
-        self.assertTrue(np.isnan(new.loc[new["id"].isin([1010, 1011]), "log1p_var_median_3m"]).all())
+        self.assertTrue(np.isnan(new.loc[[1010, 1011]]).all())
+
+    def test_lookups_independent_of_read_order(self):
+        """Mesmo documento com 3 linhas na mesma conta/data: resultados identicos para qualquer ordem de leitura."""
+        base = pd.DataFrame(
+            {
+                "id": [1, 2, 3, 4],
+                "area_depto": "A",
+                "no_conta_5d": "11111",
+                "data_lancto": pd.to_datetime(["2024-01-01", "2024-02-01", "2024-02-01", "2024-02-01"]),
+                "no_doc": [10, 20, 20, 20],
+                "mont_mi": [100.0, 5.0, 1000.0, 50.0],
+            }
+        )
+        results = []
+        for order in ([0, 1, 2, 3], [0, 3, 2, 1], [3, 2, 1, 0]):
+            df = base.iloc[order].reset_index(drop=True)
+            d = features._build_days_since_last_lookup(df)
+            v = features._build_log1p_var_median_3m_lookup(df)
+            r = df[["id"]].join(d[["dias_ultimo", "e_primeiro"]]).join(v[["log1p_var_median_3m"]]).sort_values("id")
+            results.append(r.reset_index(drop=True))
+        for other in results[1:]:
+            pd.testing.assert_frame_equal(results[0], other)
+        # desempate por id: id 2 recebe o intervalo; ids 3 e 4 (mesma data) recebem 0
+        self.assertEqual(results[0]["dias_ultimo"].tolist(), [pd.NA, 31, 0, 0])
 
     def test_lookup_alignment_matches_merge_by_id(self):
         """Verifica que anexar lookups por indice equivale ao merge left por id."""
@@ -315,9 +381,11 @@ class TestFeatures(unittest.TestCase):
         )
 
     def test_temporal_holdout_cutoff(self):
-        """Verifica cutoff = END_TRAIN - N meses e erro para N < 1."""
+        """Verifica cutoff = END_TRAIN - N meses (alinhado a fim de mes quando END_TRAIN e fim de mes) e erro para N < 1."""
         self.assertEqual(features._temporal_holdout_cutoff("2025-12-31", 3), pd.Timestamp("2025-09-30"))
-        self.assertEqual(features._temporal_holdout_cutoff("2025-06-30", 1), pd.Timestamp("2025-05-30"))
+        self.assertEqual(features._temporal_holdout_cutoff("2025-06-30", 1), pd.Timestamp("2025-05-31"))
+        self.assertEqual(features._temporal_holdout_cutoff("2024-03-31", 1), pd.Timestamp("2024-02-29"))
+        self.assertEqual(features._temporal_holdout_cutoff("2025-06-15", 1), pd.Timestamp("2025-05-15"))
         with self.assertRaises(ValueError):
             features._temporal_holdout_cutoff("2025-12-31", 0)
 
@@ -381,12 +449,18 @@ class TestFeatures(unittest.TestCase):
         self.assertEqual(len(test_out), 3)  # 2021-06, 2021-07, 2021-08
         # dict_iqr no periodo de treino inteiro (train + test).
         self.assertEqual(len(iqr_mock.call_args[0][1]), len(df))
-        # regua so no painel_train.
-        _path, mean, std = ruler_mock.call_args[0]
-        expected = features._add_winsorized_column(df.copy(), column="mont_mi")
-        expected = expected.loc[pd.to_datetime(expected["data_lancto"]) <= cutoff, "mont_mi_w"]
+        # cortes de winsorizacao e regua so no painel_train.
+        _path, mean, std, _cuts = ruler_mock.call_args[0]
+        train_rows = df.loc[pd.to_datetime(df["data_lancto"]) <= cutoff]
+        cuts = features._winsor_cuts_by_digit(train_rows)
+        expected, _ = features._apply_winsor_cuts(train_rows, cuts)
         self.assertAlmostEqual(mean, float(expected.mean()), places=10)
         self.assertAlmostEqual(std, float(expected.std(ddof=0)), places=10)
+        # contrato de montante: mesma coluna mont_mi_z (bruta, regua do painel_train) no treino e no teste
+        for panel in (train_out, test_out):
+            self.assertEqual(list(panel.columns), features.TRAIN_COLS)
+            np.testing.assert_allclose(panel["mont_mi_z"], (panel["mont_mi"] - mean) / std)
+            np.testing.assert_allclose(panel["mont_mi_wz"], (panel["mont_mi_w"] - mean) / std)
 
     def test_build_train_empty_test_panel_raises(self):
         """Verifica erro claro quando o periodo de teste nao tem linhas."""
@@ -408,7 +482,7 @@ class TestFeatures(unittest.TestCase):
 
     @staticmethod
     def _old_iqr_rows(df: pd.DataFrame, multiplier: float) -> tuple[list[dict], list[dict]]:
-        """Implementacao anterior de _save_iqr_dictionary (lambda quantile + iterrows) copiada."""
+        """Implementacao anterior de _save_iqr_dictionary (lambda quantile + iterrows) copiada; coluna mont_mi_w."""
         ref = df[["no_conta", "no_conta_5d", "area_depto", "mont_mi_w"]].copy()
         ref["no_conta_5d"] = ref["no_conta_5d"].astype(str)
         ref["no_conta_1d"] = ref["no_conta"].astype(str).str[0]
@@ -467,12 +541,11 @@ class TestFeatures(unittest.TestCase):
         return rows, rows_1d
 
     def test_save_iqr_dictionary_matches_old_implementation(self):
-        """Verifica linhas e valores identicos ao dict_iqr anterior; novas chaves n, q1, q3."""
+        """Verifica linhas e valores identicos ao dict_iqr anterior (aplicado ao mont_mi bruto); chaves n, q1, q3."""
         df = self._make_synthetic_ledger()
-        df = features._add_winsorized_column(df, column="mont_mi")
-        df = df.dropna(subset=["mont_mi_w"]).reset_index(drop=True)
+        df = df.dropna(subset=["mont_mi"]).reset_index(drop=True)
         df["no_conta"] = df["no_conta_5d"].astype(str) + "00001"
-        old_rows, old_rows_1d = self._old_iqr_rows(df, 3.0)
+        old_rows, old_rows_1d = self._old_iqr_rows(df.assign(mont_mi_w=df["mont_mi"]), 3.0)
 
         with patch("features.open", mock_open()), patch("features.json.dump") as dump_mock:
             features._save_iqr_dictionary(Path("dummy.json"), df, 3.0)
@@ -507,7 +580,7 @@ class TestFeatures(unittest.TestCase):
             {
                 "no_conta_5d": pd.array(["12345", "12345", None, None], dtype="string"),
                 "area_depto": ["A", "A", "B", "B"],
-                "mont_mi_w": [10.0, 20.0, -10.0, -20.0],
+                "mont_mi": [10.0, 20.0, -10.0, -20.0],
             }
         )
         with patch("features.open", mock_open()), patch("features.json.dump") as dump_mock:
@@ -555,6 +628,7 @@ class TestFeatures(unittest.TestCase):
             patch("features.get_general_logger", return_value=MM()),
             patch("features.load_data") as load_mock,
             patch("features.RULER_PATH") as ruler_path,
+            patch("features.log_execution_event"),
         ):
             ruler_path.exists.return_value = False
             with self.assertRaises(FileNotFoundError):
@@ -640,6 +714,205 @@ class TestFeatures(unittest.TestCase):
             patch("features._count_parquet_rows", return_value=1),
         ):
             features.main()
+
+
+    # ------------------------------------------------------------------
+    # Rodada 4: contrato de montante, vazamento, censura, datas e NaN.
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _make_ledger_with_history(n: int = 3000, seed: int = 1) -> pd.DataFrame:
+        """Base de 2023-01-01 a 2026-04-30 (historico antes de START_TRAIN=2024-01-01 e periodo de score)."""
+        rng = np.random.default_rng(seed)
+        dates = pd.to_datetime("2023-01-01") + pd.to_timedelta(rng.integers(0, 1216, n), unit="D")
+        df = pd.DataFrame(
+            {
+                "id": np.arange(n),
+                "emp": "E",
+                "data_lancto": dates,
+                "no_doc": rng.integers(0, n // 3, n),
+                "no_conta_5d": pd.Categorical(rng.choice(["11111", "12222", "21111", "31111"], n)),
+                "mont_mi": np.exp(rng.normal(6, 1.5, n)) * rng.choice([-1.0, 1.0], n, p=[0.2, 0.8]),
+                "tipo_doc": rng.choice(["AB", "RP"], n),
+                "conta_contr_5d": None,
+                "area_depto": pd.Categorical(rng.choice(["A", "B"], n)),
+            }
+        )
+        return df
+
+    def _run_build(self, df: pd.DataFrame, ruler_path: Path, score: bool = True) -> tuple[dict, MagicMock, MagicMock]:
+        """Roda build_train (+ build_score) com IO capturado; devolve paineis, mock do dict_iqr e mock do log."""
+        written: dict[str, pd.DataFrame] = {}
+        dias = features._build_days_since_last_lookup(df)
+        var = features._build_log1p_var_median_3m_lookup(df)
+        with (
+            patch("features.START_TRAIN", "2024-01-01"),
+            patch("features.END_TRAIN", "2025-12-31"),
+            patch("features.START_SCORE", "2026-04-01"),
+            patch("features.END_SCORE", "2026-04-30"),
+            patch("features.TEST_HOLDOUT_MONTHS", 3),
+            patch("features.RULER_PATH", ruler_path),
+            patch("features.PROCESSED_DIR"),
+            patch("features._save_iqr_dictionary") as iqr_mock,
+            patch("features.log_execution_event") as log_mock,
+            patch("features._write_panel", side_effect=lambda sub, _p, label: written.__setitem__(label, sub.copy())),
+        ):
+            features.build_train(df, dias, var)
+            if score:
+                features.build_score(df, dias, var)
+        return written, iqr_mock, log_mock
+
+    def test_winsorization_fit_only_on_painel_train(self):
+        """Multiplicar os valores do periodo de teste por 50 nao altera mont_mi_w do painel_train nem a regua."""
+        import tempfile
+
+        outs = {}
+        for scale in (1.0, 50.0):
+            df = self._make_ledger_with_history()
+            test_period = df["data_lancto"] > pd.Timestamp("2025-09-30")
+            df.loc[test_period, "mont_mi"] *= scale
+            with tempfile.TemporaryDirectory() as tmp:
+                ruler = Path(tmp) / "ruler.json"
+                written, _, _ = self._run_build(df, ruler, score=False)
+                outs[scale] = (written["painel_train.parquet"], json.loads(ruler.read_text(encoding="utf-8")))
+        (tr1, r1), (tr50, r50) = outs[1.0], outs[50.0]
+        pd.testing.assert_series_equal(tr1["mont_mi_w"], tr50["mont_mi_w"])
+        self.assertEqual((r1["mean"], r1["std"]), (r50["mean"], r50["std"]))
+        self.assertEqual(r1["winsorization"], r50["winsorization"])
+        self.assertEqual(r1["fit_panel"], "painel_train")
+
+    def test_amount_contract_same_column_train_test_score(self):
+        """mont_mi e mont_mi_z (bruto, mesma regua do painel_train) existem nos tres paineis com a mesma formula."""
+        import tempfile
+
+        df = self._make_ledger_with_history()
+        with tempfile.TemporaryDirectory() as tmp:
+            ruler_path = Path(tmp) / "ruler.json"
+            written, _, _ = self._run_build(df, ruler_path)
+            ruler = json.loads(ruler_path.read_text(encoding="utf-8"))
+        train, test, score = written["painel_train.parquet"], written["painel_test.parquet"], written["painel_score.parquet"]
+        self.assertEqual(list(train.columns), features.TRAIN_COLS)
+        self.assertEqual(list(test.columns), features.TRAIN_COLS)
+        self.assertEqual(list(score.columns), features.SCORE_COLS)
+        self.assertEqual(set(score.columns) - set(train.columns), set())
+        mean, std = ruler["mean"], ruler["std"]
+        self.assertAlmostEqual(mean, float(train["mont_mi_w"].mean()), places=8)
+        for panel in (train, test, score):
+            np.testing.assert_allclose(panel["mont_mi_z"], (panel["mont_mi"] - mean) / std)
+        # o treino ve as caudas naturais: mont_mi_z do treino passa do maximo winsorizado
+        self.assertGreater(train["mont_mi_z"].max(), train["mont_mi_wz"].max())
+
+    def test_history_before_start_train_feeds_lookups_but_not_panels(self):
+        """Linhas anteriores a START_TRAIN ficam fora dos paineis, mas evitam e_primeiro=1 censurado em jan/2024."""
+        import tempfile
+
+        df = self._make_ledger_with_history()
+        with tempfile.TemporaryDirectory() as tmp:
+            written, iqr_mock, _ = self._run_build(df, Path(tmp) / "ruler.json")
+        train = written["painel_train.parquet"]
+        self.assertGreaterEqual(pd.to_datetime(train["data_lancto"]).min(), pd.Timestamp("2024-01-01"))
+        self.assertGreaterEqual(pd.to_datetime(iqr_mock.call_args[0][1]["data_lancto"]).min(), pd.Timestamp("2024-01-01"))
+        jan = train[pd.to_datetime(train["data_lancto"]) < pd.Timestamp("2024-02-01")]
+        # com historico, ha no maximo 1 "primeiro" por grupo (area_depto, no_conta_5d) em toda a base
+        self.assertEqual(int(jan["e_primeiro"].sum()), 0)
+        without_history = df[df["data_lancto"] >= pd.Timestamp("2024-01-01")].reset_index(drop=True)
+        with tempfile.TemporaryDirectory() as tmp:
+            censored, _, _ = self._run_build(without_history, Path(tmp) / "ruler.json", score=False)
+        cjan = censored["painel_train.parquet"]
+        cjan = cjan[pd.to_datetime(cjan["data_lancto"]) < pd.Timestamp("2024-02-01")]
+        self.assertGreater(int(cjan["e_primeiro"].sum()), 0)
+
+    def test_check_history_coverage_warns_without_history(self):
+        """Base sem linhas anteriores a START_TRAIN gera aviso (print + evento JSON)."""
+        df = pd.DataFrame({"data_lancto": pd.to_datetime(["2024-01-05", "2024-02-01"])})
+        with patch("features.START_TRAIN", "2024-01-01"), patch("features.log_execution_event") as log_mock:
+            n = features._check_history_coverage(df)
+        self.assertEqual(n, 0)
+        self.assertIn("aviso", log_mock.call_args.kwargs["result"])
+        df2 = pd.DataFrame({"data_lancto": pd.to_datetime(["2023-06-05", "2024-02-01"])})
+        with patch("features.START_TRAIN", "2024-01-01"), patch("features.log_execution_event") as log_mock:
+            self.assertEqual(features._check_history_coverage(df2), 1)
+        log_mock.assert_not_called()
+
+    def test_missing_amount_dropped_and_logged_in_train_and_score(self):
+        """mont_mi nulo: mesma politica no treino e no score (linha descartada e contagem logada nos dois)."""
+        import tempfile
+
+        df = self._make_ledger_with_history()
+        train_nan = df.index[(df["data_lancto"] >= pd.Timestamp("2024-02-01")) & (df["data_lancto"] < pd.Timestamp("2024-03-01"))][:7]
+        score_nan = df.index[df["data_lancto"] >= pd.Timestamp("2026-04-01")][:3]
+        df.loc[train_nan.union(score_nan), "mont_mi"] = np.nan
+        with tempfile.TemporaryDirectory() as tmp:
+            written, _, log_mock = self._run_build(df, Path(tmp) / "ruler.json")
+        for label in ("painel_train.parquet", "painel_test.parquet", "painel_score.parquet"):
+            self.assertFalse(written[label]["mont_mi"].isna().any(), label)
+            self.assertFalse(written[label]["mont_mi_z"].isna().any(), label)
+        self.assertFalse(written["painel_score.parquet"]["id"].isin(df.loc[score_nan, "id"]).any())
+        warnings = [c.kwargs for c in log_mock.call_args_list if "mont_mi nulo" in c.kwargs["process_step"]]
+        self.assertEqual(len(warnings), 2)
+        self.assertIn("7 linha(s)", warnings[0]["result"]["aviso"])
+        self.assertIn("3 linha(s)", warnings[1]["result"]["aviso"])
+
+    def test_validate_dates_accepts_date_and_datetime_text(self):
+        """data_lancto em "YYYY-MM-DD" e "YYYY-MM-DD HH:MM:SS" (misturados) vira data normalizada."""
+        df = pd.DataFrame({"id": [1, 2, 3], "data_lancto": ["2024-01-01", "2024-01-02 13:45:00", "2024-01-03 00:00:00"]})
+        out = features._validate_dates(df)
+        self.assertEqual(out["data_lancto"].tolist(), list(pd.to_datetime(["2024-01-01", "2024-01-02", "2024-01-03"])))
+
+    def test_validate_dates_raises_with_examples(self):
+        """NaT remanescente gera ValueError citando ids/valores (stderr + evento JSON)."""
+        df = pd.DataFrame({"id": [10, 11, 12], "data_lancto": ["2024-01-01", "31/12/2024", None]})
+        with patch("features.log_execution_event") as log_mock, patch("sys.stderr"):
+            with self.assertRaisesRegex(ValueError, r"2 linha\(s\).*id=11: '31/12/2024'.*id=12"):
+                features._validate_dates(df)
+        self.assertIn("erro", log_mock.call_args.kwargs["result"])
+
+    def test_main_fails_on_invalid_date_before_lookups(self):
+        """main() para na etapa 1 com data invalida, antes dos lookups (etapas 2 e 3)."""
+        fake_df = self._make_train_df()
+        fake_df["data_lancto"] = fake_df["data_lancto"].astype(object)
+        fake_df.loc[3, "data_lancto"] = pd.NaT
+        with (
+            patch("features.get_general_logger", return_value=MagicMock()),
+            patch("features.log_execution_event"),
+            patch("features.load_data", return_value=fake_df),
+            patch("features._build_days_since_last_lookup") as dias_mock,
+            patch("features._build_log1p_var_median_3m_lookup") as var_mock,
+            patch("sys.stderr"),
+        ):
+            with self.assertRaisesRegex(ValueError, "id=3"):
+                features.main()
+        dias_mock.assert_not_called()
+        var_mock.assert_not_called()
+
+    def test_build_train_logs_only_json_events(self):
+        """build_train/build_score nao escrevem texto puro no logger (so via log_execution_event)."""
+        import tempfile
+
+        logger = MagicMock()
+        df = self._make_ledger_with_history(n=600)
+        with tempfile.TemporaryDirectory() as tmp, patch("features.get_general_logger", return_value=logger):
+            _, _, log_mock = self._run_build(df, Path(tmp) / "ruler.json")
+        logger.info.assert_not_called()
+        self.assertTrue(log_mock.called)
+        for call in log_mock.call_args_list:
+            json.dumps(call.kwargs["result"], default=str)
+
+    def test_save_iqr_dictionary_uses_raw_amount(self):
+        """dict_iqr usa mont_mi bruto: sinal e quartis do valor real, sem winsorizacao."""
+        df = pd.DataFrame(
+            {
+                "no_conta_5d": ["11111"] * 5,
+                "area_depto": ["A"] * 5,
+                "mont_mi": [1.0, 2.0, 3.0, 4.0, 1_000_000.0],
+                "mont_mi_w": [1.0, 2.0, 3.0, 4.0, 5.0],
+            }
+        )
+        with patch("features.open", mock_open()), patch("features.json.dump") as dump_mock:
+            features._save_iqr_dictionary(Path("dummy.json"), df, 3.0)
+        row = dump_mock.call_args[0][0]["rows"][0]
+        self.assertEqual((row["n"], row["q1"], row["q3"]), (5, 2.0, 4.0))
+        self.assertEqual(row["avg"], float(np.mean(df["mont_mi"])))
 
 
 if __name__ == "__main__":

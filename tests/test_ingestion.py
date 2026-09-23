@@ -3,7 +3,11 @@ import unittest
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
+import sqlite3
+import tempfile
+
 import pandas as pd
+import pyarrow as pa
 
 ROOT = Path(__file__).resolve().parents[1]
 SRC = ROOT / "src"
@@ -154,26 +158,8 @@ class TestIngestion(unittest.TestCase):
         self.assertIn("AS area_depto", clause)
         self.assertTrue(clause.startswith(", "))
 
-    def test_upgrade_dict_indices(self):
-        """Verifica que dicionarios int8/int16 sobem para int32 e demais tipos ficam iguais."""
-        import pyarrow as pa
-
-        schema = pa.schema(
-            [
-                pa.field("c8", pa.dictionary(pa.int8(), pa.string())),
-                pa.field("c16", pa.dictionary(pa.int16(), pa.string())),
-                pa.field("c32", pa.dictionary(pa.int32(), pa.string())),
-                pa.field("x", pa.float64()),
-            ]
-        )
-        out = ingestion._upgrade_dict_indices(schema)
-        self.assertEqual(out.field("c8").type.index_type, pa.int32())
-        self.assertEqual(out.field("c16").type.index_type, pa.int32())
-        self.assertEqual(out.field("c32").type.index_type, pa.int32())
-        self.assertEqual(out.field("x").type, pa.float64())
-
     def test_prepare_chunk_types(self):
-        """Verifica tipagem do chunk: datetime, Int64 nullable, float64 e category."""
+        """Verifica tipagem do chunk: datetime, Int64 nullable, float64, category e string."""
         chunk = pd.DataFrame(
             {
                 "id": ["1", "2"],
@@ -184,20 +170,123 @@ class TestIngestion(unittest.TestCase):
                 "tipo_doc": ["X", None],
                 "no_conta_5d": ["10001", "10002"],
                 "area_depto": ["A", None],
-                "data_lancto": ["2024-01-01", "invalida"],
+                "data_lancto": ["2024-01-01", "2024-01-02 10:30:00"],
                 "mont_mi": ["1.5", "x"],
+                "outra": [None, 7],
             }
         )
         table = ingestion._prepare_chunk(chunk)
         df = table.to_pandas()
         self.assertEqual(str(df["data_lancto"].dtype), "datetime64[ns]")
-        self.assertTrue(pd.isna(df.loc[1, "data_lancto"]))
+        self.assertEqual(df["data_lancto"].tolist(), list(pd.to_datetime(["2024-01-01", "2024-01-02"])))
         self.assertEqual(str(df["id"].dtype), "Int64")
         self.assertTrue(pd.isna(df.loc[1, "no_doc"]))
         self.assertEqual(str(df["mont_mi"].dtype), "float64")
         self.assertTrue(pd.isna(df.loc[1, "mont_mi"]))
         for col in ("emp", "tipo_doc", "no_conta_5d", "area_depto"):
             self.assertEqual(str(df[col].dtype), "category")
+        self.assertEqual(table.schema.field("outra").type, pa.string())
+        self.assertEqual(table.schema.field("tipo_doc").type, pa.dictionary(pa.int32(), pa.string()))
+
+    def test_prepare_chunk_all_null_untyped_column_is_string(self):
+        """Coluna nao tipada toda nula no chunk vira string (nunca o tipo null)."""
+        chunk = pd.DataFrame({"id": [1, 2], "data_lancto": ["2024-01-01", "2024-01-02"], "extra": [None, None]})
+        table = ingestion._prepare_chunk(chunk)
+        self.assertEqual(table.schema.field("extra").type, pa.string())
+
+    def test_prepare_chunk_invalid_date_raises_with_examples(self):
+        """data_lancto nao reconhecida gera ValueError com exemplos (stderr + evento JSON)."""
+        chunk = pd.DataFrame({"id": [1, 2, 3], "data_lancto": ["2024-01-01", "31/12/2024", "invalida"]})
+        with patch("ingestion.log_execution_event") as log_mock, patch("sys.stderr"):
+            with self.assertRaisesRegex(ValueError, r"2 linha\(s\).*id=2: '31/12/2024'.*id=3: 'invalida'"):
+                ingestion._prepare_chunk(chunk)
+        self.assertIn("erro", log_mock.call_args.kwargs["result"])
+
+
+    # ------------------------------------------------------------------
+    # SQLite real (arquivo temporario): schema entre chunks, datas, historico.
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _make_sqlite(dir_path: Path, rows: list[tuple]) -> None:
+        conn = sqlite3.connect(dir_path / "x.sqlite")
+        conn.execute(
+            "create table lanctos_with_area_and_nature(id integer, emp text, data_lancto text, no_doc integer, "
+            "no_conta integer, conta_contr integer, mont_mi real, tipo_doc text, cl text, estorno text, "
+            "nome_lotacao text, extra text)"
+        )
+        conn.executemany("insert into lanctos_with_area_and_nature values (?,?,?,?,?,?,?,?,?,?,?,?)", rows)
+        conn.commit()
+        conn.close()
+
+    @staticmethod
+    def _row(i: int, date: str, extra: str | None = "abc", conta_contr: int | None = 20001) -> tuple:
+        return (i, "BNDE", date, i, 10001 + i, conta_contr, float(i), "AB", "40", None, "A/B/C", extra)
+
+    def test_read_sqlite_null_text_column_in_first_chunk(self):
+        """Coluna de texto nula no 1o chunk e preenchida nos seguintes nao quebra o parquet (antes: cast string->null)."""
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            rows = [self._row(i, f"2024-01-0{i + 1}", None if i < 3 else "abc", None if i < 3 else 20001) for i in range(6)]
+            self._make_sqlite(d, rows)
+            with patch("ingestion.INPUT_DIR", d):
+                out_path, n = ingestion.read_sqlite("x.sqlite", "01/01/2024", "31/12/2024", chunk_size=3)
+            df = pd.read_parquet(out_path)
+        self.assertEqual(n, 6)
+        self.assertEqual(df["extra"].isna().tolist(), [True, True, True, False, False, False])
+        self.assertEqual(df["conta_contr"].isna().sum(), 3)
+
+    def test_read_sqlite_accepts_datetime_text(self):
+        """data_lancto com horario (que o filtro SQL aceita) vira data valida, sem NaT."""
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            self._make_sqlite(d, [self._row(0, "2024-01-01"), self._row(1, "2024-01-02 00:00:00"), self._row(2, "2024-01-03 17:05:09")])
+            with patch("ingestion.INPUT_DIR", d):
+                out_path, _ = ingestion.read_sqlite("x.sqlite", "01/01/2024", "31/12/2024")
+            df = pd.read_parquet(out_path)
+        self.assertEqual(df.sort_values("id")["data_lancto"].tolist(), list(pd.to_datetime(["2024-01-01", "2024-01-02", "2024-01-03"])))
+
+    def test_read_sqlite_invalid_date_removes_partial_parquet(self):
+        """Falha de validacao no meio da extracao nao deixa parquet parcial."""
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            rows = [self._row(0, "2024-01-01"), self._row(1, "2024-01-02"), self._row(2, "2460313.5")]
+            self._make_sqlite(d, rows)
+            with patch("ingestion.INPUT_DIR", d), patch("ingestion.log_execution_event"), patch("sys.stderr"):
+                with self.assertRaisesRegex(ValueError, "id=2"):
+                    ingestion.read_sqlite("x.sqlite", "01/01/2024", "31/12/2024", chunk_size=2)
+            self.assertFalse((d / "x.parquet").exists())
+
+    def test_read_sqlite_empty_period_overwrites_previous_parquet(self):
+        """Periodo sem registros grava parquet vazio no mesmo schema (o parquet anterior nao sobrevive)."""
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            self._make_sqlite(d, [self._row(i, f"2024-01-0{i + 1}") for i in range(3)])
+            with patch("ingestion.INPUT_DIR", d):
+                ingestion.read_sqlite("x.sqlite", "01/01/2024", "31/12/2024")
+                out_path, n = ingestion.read_sqlite("x.sqlite", "01/01/2030", "31/12/2030")
+            df = pd.read_parquet(out_path)
+        self.assertEqual((n, len(df)), (0, 0))
+        self.assertIn("no_conta_5d", df.columns)
+
+    def test_extraction_starts_before_start_train(self):
+        """Ingestao extrai desde START_TRAIN - FEATURE_HISTORY_LOOKBACK_DAYS (historico dos lookups)."""
+        with patch("ingestion.START_TRAIN", "2024-01-01"), patch("ingestion.FEATURE_HISTORY_LOOKBACK_DAYS", 365):
+            self.assertEqual(ingestion.extraction_start(), pd.Timestamp("2023-01-01"))
+            with (
+                patch("ingestion.get_general_logger", return_value=MagicMock()),
+                patch("ingestion.ensure_project_dirs"),
+                patch("ingestion.read_sqlite", return_value=(Path("x.parquet"), 1)) as read_mock,
+                patch("ingestion.log_execution_event"),
+            ):
+                ingestion.main()
+        self.assertEqual(read_mock.call_args.kwargs["date_from"], "01/01/2023")
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            self._make_sqlite(d, [self._row(0, "2022-12-31"), self._row(1, "2023-01-01"), self._row(2, "2024-01-01")])
+            with patch("ingestion.INPUT_DIR", d), patch("ingestion.START_TRAIN", "2024-01-01"), patch("ingestion.END_SCORE", "2024-12-31"):
+                out_path, n = ingestion.read_sqlite("x.sqlite")
+        self.assertEqual(n, 2)
 
 
 if __name__ == "__main__":

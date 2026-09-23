@@ -24,12 +24,8 @@ class TestGeneralLedger(unittest.TestCase):
         """Verifica extracao chunked do SQLite com unicidade por emp/ano/conta_do_razao."""
         fake_conn = MagicMock()
 
-        # 1a chamada execute: valida objeto sqlite_master
-        # 2a chamada execute: count_query
-        fake_conn.execute.side_effect = [
-            MagicMock(fetchone=MagicMock(return_value=(1,))),
-            MagicMock(fetchone=MagicMock(return_value=(2,))),
-        ]
+        # unica chamada execute: valida objeto sqlite_master (sem COUNT(*) previo)
+        fake_conn.execute.side_effect = [MagicMock(fetchone=MagicMock(return_value=(1,)))]
 
         chunk = pd.DataFrame(
             {
@@ -69,10 +65,7 @@ class TestGeneralLedger(unittest.TestCase):
         """Verifica tipagem final esperada para colunas do general ledger."""
         # Esse teste usa uma chamada curta e intercepta a tabela escrita.
         fake_conn = MagicMock()
-        fake_conn.execute.side_effect = [
-            MagicMock(fetchone=MagicMock(return_value=(1,))),
-            MagicMock(fetchone=MagicMock(return_value=(1,))),
-        ]
+        fake_conn.execute.side_effect = [MagicMock(fetchone=MagicMock(return_value=(1,)))]
 
         chunk = pd.DataFrame(
             {
@@ -123,11 +116,13 @@ class TestGeneralLedger(unittest.TestCase):
         self.assertEqual(str(df_out["no_conta_5d"].dtype), "category")
 
     def test_build_raises_when_db_not_found(self):
+        """Verifica FileNotFoundError quando o SQLite nao existe."""
         with patch("general_ledger.Path.exists", return_value=False):
             with self.assertRaises(FileNotFoundError):
                 general_ledger.build_general_ledger_from_sqlite("missing.sqlite")
 
     def test_build_raises_when_view_not_found(self):
+        """Verifica RuntimeError quando a view nao existe no SQLite."""
         fake_conn = MagicMock()
         fake_conn.execute.return_value.fetchone.return_value = None
         with (
@@ -138,12 +133,9 @@ class TestGeneralLedger(unittest.TestCase):
                 general_ledger.build_general_ledger_from_sqlite("x.sqlite")
 
     def test_build_with_default_dates(self):
-        """Tests that default date_from/date_to are used when not provided."""
+        """Verifica que as datas padrao (START_TRAIN..END_SCORE) sao usadas quando nao informadas."""
         fake_conn = MagicMock()
-        fake_conn.execute.side_effect = [
-            MagicMock(fetchone=MagicMock(return_value=(1,))),
-            MagicMock(fetchone=MagicMock(return_value=(0,))),
-        ]
+        fake_conn.execute.side_effect = [MagicMock(fetchone=MagicMock(return_value=(1,)))]
 
         def _fake_read_sql_query(query, conn, params=None, chunksize=None):
             if chunksize is not None:
@@ -216,7 +208,19 @@ class TestGeneralLedger(unittest.TestCase):
         self.assertEqual(len(out), 0)
         self.assertEqual(list(out.columns), ["emp", "ano", "conta_do_razao", "no_conta_5d", "descricao"])
 
+    def test_finalize_ledger_null_descricao_is_string(self):
+        """descricao toda nula (ou resultado vazio) e gravada como string, nunca como tipo Arrow null."""
+        import pyarrow as pa
+
+        c1 = general_ledger._prepare_chunk(
+            pd.DataFrame({"emp": ["BNDE"], "ano": ["2025"], "conta_do_razao": ["100"], "descricao": [None]})
+        )
+        for frames in ([c1], []):
+            table = pa.Table.from_pandas(general_ledger._finalize_ledger(frames), preserve_index=False)
+            self.assertEqual(table.schema.field("descricao").type, pa.string())
+
     def test_main_function(self):
+        """Verifica execucao do main() com dependencias mockadas."""
         logger_mock = MagicMock()
         with (
             patch("general_ledger.get_general_logger", return_value=logger_mock),

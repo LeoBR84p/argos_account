@@ -1,5 +1,6 @@
 #%%
 import sqlite3
+import sys
 from datetime import datetime
 from pathlib import Path
 
@@ -8,7 +9,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 from tqdm import tqdm
 
-from config import END_SCORE, START_TRAIN
+from config import END_SCORE, FEATURE_HISTORY_LOOKBACK_DAYS, START_TRAIN
 from helpers import get_general_logger, log_execution_event
 from paths import INPUT_DIR, MODELS_DIR, OUTPUT_DIR, PROCESSED_DIR
 
@@ -24,14 +25,32 @@ CATEGORY_COLS = {
     "emp", "tipo_doc",
     "no_conta_5d", "conta_contr_5d", "area_depto",
 }
+INT_COLS = ("id", "no_doc", "no_conta", "conta_contr")
+FLOAT_COLS = ("mont_mi",)
+DATE_COL = "data_lancto"
+
+# Numero maximo de exemplos citados nas mensagens de validacao.
+MAX_ERROR_EXAMPLES = 5
+
+# data_lancto em texto: "YYYY-MM-DD" ou "YYYY-MM-DD HH:MM[:SS[.fff]]" (grupo 1 = data).
+DATE_TEXT_PATTERN = r"^(\d{4}-\d{2}-\d{2})(?:[ T]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?)?$"
+
+
+def extraction_start() -> pd.Timestamp:
+    """Inicio da extracao: START_TRAIN - FEATURE_HISTORY_LOOKBACK_DAYS.
+
+    O historico anterior a START_TRAIN alimenta so os lookups de features.py (dias_ultimo, e_primeiro,
+    log1p_var_median_3m), evitando a censura a esquerda; essas linhas nao entram em nenhum painel.
+    """
+    return pd.Timestamp(START_TRAIN) - pd.Timedelta(days=int(FEATURE_HISTORY_LOOKBACK_DAYS))
 
 
 def main():
     """Lê o banco SQLite, filtra os registros e salva em parquet.
 
     Grava o parquet com colunas base e derivadas (no_conta_5d, conta_contr_5d
-    e area_depto) calculadas diretamente no SQL. A winsorização é aplicada
-    posteriormente por features.build_train, restrita ao período de treino.
+    e area_depto) calculadas diretamente no SQL, de START_TRAIN - FEATURE_HISTORY_LOOKBACK_DAYS
+    ate END_SCORE (historico extra so para os lookups de features.py).
     """
     logger = get_general_logger(__file__)
     total_steps = 2
@@ -49,11 +68,11 @@ def main():
     )
 
     db_name = "lanc_contabeis_sap.sqlite"
-    start_train = pd.Timestamp(START_TRAIN).strftime("%d/%m/%Y")
+    date_from = extraction_start().strftime("%d/%m/%Y")
     end_score = pd.Timestamp(END_SCORE).strftime("%d/%m/%Y")
 
     step_start = datetime.now()
-    out_path, rows_written = read_sqlite(db_name, date_from=start_train, date_to=end_score)
+    out_path, rows_written = read_sqlite(db_name, date_from=date_from, date_to=end_score)
     step_end = datetime.now()
     log_execution_event(
         logger,
@@ -61,8 +80,29 @@ def main():
         process_step=f"2/{total_steps} - extrair sqlite e gravar parquet",
         start_time=step_start,
         end_time=step_end,
-        result=f"parquet={out_path.name}; registros_gravados={rows_written}",
+        result={
+            "parquet": out_path.name,
+            "registros_gravados": rows_written,
+            "data_inicial": date_from,
+            "data_final": end_score,
+            "historico_dias": int(FEATURE_HISTORY_LOOKBACK_DAYS),
+        },
     )
+
+
+def _fail(process_step: str, message: str) -> None:
+    """Erro de validacao: print no stderr, evento JSON no pipeline_log.jsonl e ValueError."""
+    print(f"ERRO: {message}", file=sys.stderr)
+    now = datetime.now()
+    log_execution_event(
+        get_general_logger(__file__),
+        executed_file=__file__,
+        process_step=process_step,
+        start_time=now,
+        end_time=now,
+        result={"erro": message},
+    )
+    raise ValueError(message)
 
 
 def ensure_project_dirs() -> None:
@@ -77,34 +117,85 @@ def _to_iso(ddmmyyyy: str) -> str:
     return f"{y}-{m}-{d}"
 
 
-def _upgrade_dict_indices(schema: pa.Schema) -> pa.Schema:
-    """Amplia índices de dicionário int8/int16 para int32 para evitar overflow."""
-    new_fields = []
-    for field in schema:
-        t = field.type
-        if pa.types.is_dictionary(t) and t.index_type in (pa.int8(), pa.int16()):
-            new_fields.append(field.with_type(pa.dictionary(pa.int32(), t.value_type, t.ordered)))
+def _arrow_schema(columns: list[str]) -> pa.Schema:
+    """Schema Arrow explicito do parquet (independe do conteudo do 1o chunk).
+
+    Colunas tipadas: data_lancto timestamp, INT_COLS int64 (nullable), mont_mi float64 e
+    CATEGORY_COLS dicionario int32 de string; qualquer outra coluna vira string. Assim uma coluna
+    que chega toda nula no 1o chunk nao fixa o tipo `null` (o que quebraria os chunks seguintes).
+    """
+    fields = []
+    for col in columns:
+        if col == DATE_COL:
+            typ = pa.timestamp("ns")
+        elif col in INT_COLS:
+            typ = pa.int64()
+        elif col in FLOAT_COLS:
+            typ = pa.float64()
+        elif col in CATEGORY_COLS:
+            typ = pa.dictionary(pa.int32(), pa.string())
         else:
-            new_fields.append(field)
-    return pa.schema(new_fields)
+            typ = pa.string()
+        fields.append(pa.field(col, typ))
+    return pa.schema(fields)
+
+
+def _parse_dates(values: pd.Series) -> pd.Series:
+    """Converte data_lancto aceitando "YYYY-MM-DD" e "YYYY-MM-DD HH:MM:SS" (misturados).
+
+    Separador espaco ou T, segundos e fracao opcionais; o horario e descartado, como no filtro
+    date(...) do SQL. Outros formatos que o SQLite aceita (fuso horario, dia juliano) viram NaT.
+    """
+    date_part = values.astype("string").str.strip().str.extract(DATE_TEXT_PATTERN, expand=False)
+    return pd.to_datetime(date_part, format="%Y-%m-%d", errors="coerce")
 
 
 def _prepare_chunk(chunk: pd.DataFrame) -> pa.Table:
-    """Converte tipos de um chunk lido do SQLite e devolve uma tabela Arrow."""
-    # data em datetime64
-    chunk["data_lancto"] = pd.to_datetime(chunk["data_lancto"], format="%Y-%m-%d", errors="coerce")
+    """Converte tipos de um chunk lido do SQLite e devolve uma tabela Arrow no schema explicito.
+
+    data_lancto que nao converte (NaT) gera ValueError com exemplos: o filtro SQL date(...) ja
+    garantiu uma data valida para o SQLite, logo NaT aqui e formato inesperado.
+    """
+    if DATE_COL in chunk.columns:
+        raw = chunk[DATE_COL]
+        parsed = _parse_dates(raw)
+        invalid = (parsed.isna() & raw.notna()).to_numpy()
+        if invalid.any():
+            idx = invalid.nonzero()[0][:MAX_ERROR_EXAMPLES]
+            ids = chunk["id"].iloc[idx].tolist() if "id" in chunk.columns else [None] * len(idx)
+            examples = "; ".join(f"id={i}: {v!r}" for i, v in zip(ids, raw.iloc[idx].tolist()))
+            _fail(
+                "validacao - data_lancto",
+                f"data_lancto em formato nao reconhecido em {int(invalid.sum())} linha(s) do chunk; "
+                f"exemplos: {examples}. Formatos aceitos: YYYY-MM-DD e YYYY-MM-DD HH:MM:SS.",
+            )
+        chunk[DATE_COL] = parsed
     # inteiros nullable (Int64) para suportar NaN
-    for col in ("id", "no_doc", "no_conta", "conta_contr"):
+    for col in INT_COLS:
         if col in chunk.columns:
             chunk[col] = pd.to_numeric(chunk[col], errors="coerce").astype("Int64")
-    # valor monetário em float64
-    if "mont_mi" in chunk.columns:
-        chunk["mont_mi"] = pd.to_numeric(chunk["mont_mi"], errors="coerce").astype("float64")
-    # category — converte para string antes para garantir tipo de dicionário consistente
-    for col in CATEGORY_COLS:
+    for col in FLOAT_COLS:
         if col in chunk.columns:
+            chunk[col] = pd.to_numeric(chunk[col], errors="coerce").astype("float64")
+    for col in chunk.columns:
+        if col in CATEGORY_COLS:
+            # category de string: dicionario consistente entre chunks
             chunk[col] = chunk[col].astype("string").astype("category")
-    return pa.Table.from_pandas(chunk, preserve_index=False)
+        elif col != DATE_COL and col not in INT_COLS and col not in FLOAT_COLS:
+            chunk[col] = chunk[col].astype("string")
+    return pa.Table.from_pandas(chunk, schema=_arrow_schema(list(chunk.columns)), preserve_index=False)
+
+
+def _derived_names(all_cols: list[str]) -> list[str]:
+    """Nomes das colunas derivadas geradas por _build_derived_clause (mesma ordem)."""
+    names = []
+    if "no_conta" in all_cols:
+        names.append("no_conta_5d")
+    if "conta_contr" in all_cols:
+        names.append("conta_contr_5d")
+    if "nome_lotacao" in all_cols:
+        names.append("area_depto")
+    return names
 
 
 def _build_derived_clause(all_cols: list[str]) -> str:
@@ -145,7 +236,8 @@ def read_sqlite(
 
     Args:
         db_name:    Nome do arquivo SQLite em INPUT_DIR.
-        date_from:  Data inicial inclusiva, formato DD/MM/YYYY.
+        date_from:  Data inicial inclusiva, formato DD/MM/YYYY (default: START_TRAIN -
+                    FEATURE_HISTORY_LOOKBACK_DAYS).
         date_to:    Data final inclusiva, formato DD/MM/YYYY.
         chunk_size: Número de linhas por chunk lido do SQLite.
 
@@ -154,7 +246,7 @@ def read_sqlite(
     """
 
     if date_from is None:
-        date_from = pd.Timestamp(START_TRAIN).strftime("%d/%m/%Y")
+        date_from = extraction_start().strftime("%d/%m/%Y")
     if date_to is None:
         date_to = pd.Timestamp(END_SCORE).strftime("%d/%m/%Y")
 
@@ -185,7 +277,7 @@ def read_sqlite(
     select_clause = ", ".join(select_cols)
     derived_clause = _build_derived_clause(all_cols)
 
-    # data_lancto já está em YYYY-MM-DD na view — converte apenas os parâmetros de entrada (DD/MM/YYYY)
+    # O filtro usa date(data_lancto) (aceita data com ou sem horario); os parametros chegam em DD/MM/YYYY.
     params = {"date_from": _to_iso(date_from), "date_to": _to_iso(date_to)}
 
     # Seleção, filtros e derivação de colunas delegadas ao SQLite (sem ORDER BY)
@@ -203,8 +295,11 @@ def read_sqlite(
 
     out_path = Path(INPUT_DIR) / Path(db_name).with_suffix(".parquet").name
 
-    # Leitura em chunks + escrita incremental no parquet
+    # Leitura em chunks + escrita incremental no parquet, com schema explicito (ver _arrow_schema).
+    # O tipo de cada coluna depende so do nome, logo o schema e o mesmo em todos os chunks.
+    out_columns = list(dict.fromkeys(select_cols + _derived_names(all_cols)))
     writer = None
+    rows_written = 0
     try:
         chunks = pd.read_sql_query(
             query, conn,
@@ -212,23 +307,29 @@ def read_sqlite(
             chunksize=chunk_size,
         )
 
-        fixed_schema = None
-        rows_written = 0
-
         with tqdm(unit="reg", unit_scale=True, desc="Processando") as pbar:
             for chunk in chunks:
                 table = _prepare_chunk(chunk)
                 if writer is None:
-                    fixed_schema = _upgrade_dict_indices(table.schema)
-                    writer = pq.ParquetWriter(out_path, fixed_schema,
-                                              compression="snappy")
-                # Garante schema idêntico ao do arquivo (cast tipos compatíveis)
-                table = table.cast(fixed_schema)
+                    writer = pq.ParquetWriter(out_path, table.schema, compression="snappy")
                 writer.write_table(table)
                 rows_written += len(table)
                 pbar.update(len(table))
 
+        if writer is None:
+            # Periodo sem registros: grava parquet vazio no mesmo schema (nao deixa o arquivo anterior).
+            empty = _prepare_chunk(pd.DataFrame({c: pd.Series(dtype=object) for c in out_columns}))
+            writer = pq.ParquetWriter(out_path, empty.schema, compression="snappy")
+            writer.write_table(empty)
+
         print(f"Concluído: {rows_written:,} registros gravados em {out_path}")
+    except BaseException:
+        # Falha no meio da extracao: nao deixa parquet parcial para as etapas seguintes.
+        if writer:
+            writer.close()
+            writer = None
+            out_path.unlink(missing_ok=True)
+        raise
     finally:
         if writer:
             writer.close()
