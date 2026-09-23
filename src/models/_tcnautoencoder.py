@@ -62,8 +62,9 @@ SCORE_ONLY_SCHEMA_VERSION = 4
 # fingerprint ou com fingerprint diferente sao ignorados (treino do zero).
 CHECKPOINT_SCHEMA_VERSION = 2
 # Versao do cache de pre-processamento (2 = sem scalar_source_columns, com contagens de grupos curtos por painel;
-# 3 = matrizes .npy com mont_mi_z em signed_log1p e fora da padronizacao).
-PREPROC_CACHE_VERSION = 3
+# 3 = matrizes .npy com mont_mi_z em signed_log1p e fora da padronizacao;
+# 4 = so train/test: fingerprint, matrizes, janelas e contagens nao dependem do painel_score).
+PREPROC_CACHE_VERSION = 4
 # Fracao de janelas de treino cujos indices de conta e de area (independentemente) sao trocados pelo indice OOV
 # a cada lote, para o embedding OOV aprender "conta/area desconhecida" (no score, contas novas caem em OOV).
 # A troca vale para a janela inteira, pois conta e area sao constantes dentro de um grupo. Gerador com semente
@@ -99,6 +100,7 @@ CHECKPOINT_PATH = MODEL_PATH.with_name(f"{MODEL_PATH.stem}_checkpoint.pt")
 PREPROC_CACHE_PATH = MODEL_PATH.with_name(f"{MODEL_PATH.stem}_preproc_cache.json")
 TRAIN_WINDOWS_NPZ_PATH = MODEL_ARTIFACTS_DIR / "tcnautoencoder_train_windows.npz"
 TEST_WINDOWS_NPZ_PATH = MODEL_ARTIFACTS_DIR / "tcnautoencoder_test_windows.npz"
+# Janelas de score do cache ate a versao 3 (hoje so removidas por _save_preproc_cache; o score usa diretorio temporario).
 SCORE_WINDOWS_NPZ_PATH = MODEL_ARTIFACTS_DIR / "tcnautoencoder_score_windows.npz"
 
 # Canonical base names for all .npy artifact files written/read by this module.
@@ -505,9 +507,9 @@ class SlidingWindowDataset(Dataset):
 
 
 def _compute_data_fingerprint(cfg: Any) -> str:
-	"""Calcula um hash SHA-1 sobre estatísticas dos arquivos de painel e parâmetros que alteram as matrizes/janelas (versao do cache, sequence_length, FEATURE_ABS_CLIP, SCALAR_FEATURES, standardize_features, AMOUNT_TRANSFORM). Usado para validar o cache de pré-processamento."""
+	"""Calcula um hash SHA-1 sobre estatísticas dos arquivos de painel de treino (painel_train/painel_test; o painel_score nao entra) e parâmetros que alteram as matrizes/janelas (versao do cache, sequence_length, FEATURE_ABS_CLIP, SCALAR_FEATURES, standardize_features, AMOUNT_TRANSFORM). Usado para validar o cache de pré-processamento."""
 	parts: list[str] = [f"preproc_cache_version:{PREPROC_CACHE_VERSION}"]
-	for path in (TRAIN_PATH, TEST_PATH, SCORE_PATH):
+	for path in (TRAIN_PATH, TEST_PATH):
 		stat = path.stat()
 		parts.append(f"{path.name}:{stat.st_mtime_ns}:{stat.st_size}")
 	parts.append(f"sequence_length:{cfg.sequence_length}")
@@ -602,16 +604,14 @@ def _save_preproc_cache(
 	unit_vocab: dict[str, int],
 	scalar_feature_names: list[str],
 	short_group_stats: dict[str, dict[str, int]],
-	score_len: int,
 	global_avg: float,
 	global_median: float,
 	train_windows: SlidingWindowSpec,
 	test_windows: SlidingWindowSpec,
-	score_windows: SlidingWindowSpec,
 	feature_mean: np.ndarray | None = None,
 	feature_std: np.ndarray | None = None,
 ) -> None:
-	"""Persiste vocabulários, metadados de pré-processamento (padronizacao por feature ja aplicada aos .npy e contagens de grupos curtos de ``painel_test``/``painel_score``) e janelas NPZ em disco para reutilização na próxima execução."""
+	"""Persiste vocabulários, metadados de pré-processamento (padronizacao por feature ja aplicada aos .npy e contagens de grupos curtos de ``painel_test``) e janelas NPZ de train/test em disco para reutilização na próxima execução (nada do painel_score)."""
 	MODEL_ARTIFACTS_DIR.mkdir(parents=True, exist_ok=True)
 	n_features = len(scalar_feature_names)
 	mean_arr = np.zeros(n_features, dtype=np.float32) if feature_mean is None else np.asarray(feature_mean, dtype=np.float32)
@@ -623,7 +623,6 @@ def _save_preproc_cache(
 		"unit_vocab": unit_vocab,
 		"scalar_feature_names": scalar_feature_names,
 		"short_group_stats": {label: {k: int(v) for k, v in stats.items()} for label, stats in short_group_stats.items()},
-		"score_len": int(score_len),
 		"global_avg": float(global_avg),
 		"global_median": float(global_median),
 		"feature_mean": [float(v) for v in mean_arr.tolist()],
@@ -633,30 +632,34 @@ def _save_preproc_cache(
 		json.dump(payload, fp, ensure_ascii=False)
 	_save_windows_npz(TRAIN_WINDOWS_NPZ_PATH, train_windows)
 	_save_windows_npz(TEST_WINDOWS_NPZ_PATH, test_windows)
-	_save_windows_npz(SCORE_WINDOWS_NPZ_PATH, score_windows)
+	# Arquivos de score do cache ate a versao 3: o treino nao os gera mais (o score usa diretorio temporario).
+	for stale in (
+		SCORE_WINDOWS_NPZ_PATH,
+		MODEL_ARTIFACTS_DIR / f"{_SCORE_SCALAR_NAME}_dense.npy",
+		MODEL_ARTIFACTS_DIR / f"{_SCORE_ACCOUNT_NAME}.npy",
+		MODEL_ARTIFACTS_DIR / f"{_SCORE_UNIT_NAME}.npy",
+	):
+		stale.unlink(missing_ok=True)
 
 
 def _load_preproc_cache(fingerprint: str) -> dict[str, Any] | None:
 	"""Retorna os dados de pré-processamento em cache se a impressão digital corresponder e todos os artefatos .npy/.npz existirem."""
 	if not PREPROC_CACHE_PATH.exists():
 		return None
-	for npz_path in (TRAIN_WINDOWS_NPZ_PATH, TEST_WINDOWS_NPZ_PATH, SCORE_WINDOWS_NPZ_PATH):
+	for npz_path in (TRAIN_WINDOWS_NPZ_PATH, TEST_WINDOWS_NPZ_PATH):
 		if not npz_path.exists():
 			return None
 	for npy_name in (
 		f"{_TRAIN_SCALAR_NAME}_dense",
 		f"{_TEST_SCALAR_NAME}_dense",
-		f"{_SCORE_SCALAR_NAME}_dense",
 	):
 		if not (MODEL_ARTIFACTS_DIR / f"{npy_name}.npy").exists():
 			return None
 	for npy_name in (
 		_TRAIN_ACCOUNT_NAME,
 		_TEST_ACCOUNT_NAME,
-		_SCORE_ACCOUNT_NAME,
 		_TRAIN_UNIT_NAME,
 		_TEST_UNIT_NAME,
-		_SCORE_UNIT_NAME,
 	):
 		if not (MODEL_ARTIFACTS_DIR / f"{npy_name}.npy").exists():
 			return None
@@ -770,23 +773,30 @@ def _prompt_checkpoint_resume() -> bool:
 	return answer not in ("n", "nao", "no")
 
 
-def main(score_only: bool = False) -> None:
-	"""Ponto de entrada do modulo: treino + score (padrao) ou apenas score do painel_score com o artefato existente."""
+def main(score_only: bool = False, train_only: bool = False) -> None:
+	"""Ponto de entrada do modulo: treino e depois score (padrao), apenas treino (--train-only) ou apenas score (--score-only).
+
+	O treino nunca le o painel_score; o padrao equivale a --train-only seguido de --score-only.
+	"""
+	if score_only and train_only:
+		raise ValueError("score_only e train_only sao mutuamente exclusivos")
 	if score_only:
 		score_pipeline()
-	else:
-		train_pipeline()
+		return
+	train_pipeline()
+	if train_only:
+		return
+	score_pipeline()
 
 
 def train_pipeline() -> None:
-	"""Executa o pipeline completo do TCN Autoencoder: carrega dados, processa painéis, treina o modelo, calibra o threshold, gera scores, calcula SHAP e persiste artefatos."""
+	"""Pipeline de treino do TCN Autoencoder: carrega painel_train/painel_test, processa, treina, calibra o threshold, monta o background SHAP e persiste artefatos (nao le o painel_score; score em score_pipeline)."""
 	cfg = TCN_AUTOENCODER_CONFIG
 	thread_info = _configure_torch_threads(cfg)
 	_seed_everything(cfg.random_state)
 	device = torch.device(cfg.device)
 	logger = get_general_logger(__file__)
-	drift_logger = get_drift_logger()
-	total_steps = 13
+	total_steps = 11
 
 	resume_from_checkpoint = _prompt_checkpoint_resume()
 
@@ -802,12 +812,12 @@ def train_pipeline() -> None:
 
 	with tqdm(total=total_steps, desc="Pipeline TCN Autoencoder", unit="etapa") as pbar:
 		step_start = datetime.now()
-		train_df, test_df, score_df = _load_panels()
+		train_df, test_df = _load_panels()
 		_log_step(
 			1,
 			"carregar paineis",
 			step_start,
-			f"train={len(train_df)}; test={len(test_df)}; score={len(score_df)}; resume_from_checkpoint={resume_from_checkpoint}",
+			f"train={len(train_df)}; test={len(test_df)}; resume_from_checkpoint={resume_from_checkpoint}",
 		)
 		pbar.update(1)
 
@@ -835,7 +845,6 @@ def train_pipeline() -> None:
 			unit_vocab: dict[str, int] = preproc_cache["unit_vocab"]
 			scalar_feature_names: list[str] = preproc_cache["scalar_feature_names"]
 			short_group_stats: dict[str, dict[str, int]] = preproc_cache["short_group_stats"]
-			score_len: int = preproc_cache["score_len"]
 			global_avg: float = preproc_cache["global_avg"]
 			global_median: float = preproc_cache["global_median"]
 			feature_mean = np.asarray(preproc_cache["feature_mean"], dtype=np.float32)
@@ -843,32 +852,26 @@ def train_pipeline() -> None:
 
 			train_scalar_ref = _reconstruct_dense_ref(_TRAIN_SCALAR_NAME)
 			test_scalar_ref = _reconstruct_dense_ref(_TEST_SCALAR_NAME)
-			score_scalar_ref = _reconstruct_dense_ref(_SCORE_SCALAR_NAME)
 			train_account_ref = _reconstruct_index_ref(_TRAIN_ACCOUNT_NAME)
 			test_account_ref = _reconstruct_index_ref(_TEST_ACCOUNT_NAME)
-			score_account_ref = _reconstruct_index_ref(_SCORE_ACCOUNT_NAME)
 			train_unit_ref = _reconstruct_index_ref(_TRAIN_UNIT_NAME)
 			test_unit_ref = _reconstruct_index_ref(_TEST_UNIT_NAME)
-			score_unit_ref = _reconstruct_index_ref(_SCORE_UNIT_NAME)
 
 			train_windows = _load_windows_npz(TRAIN_WINDOWS_NPZ_PATH, cfg.sequence_length)
 			test_windows = _load_windows_npz(TEST_WINDOWS_NPZ_PATH, cfg.sequence_length)
-			score_windows = _load_windows_npz(SCORE_WINDOWS_NPZ_PATH, cfg.sequence_length)
 
-			del train_df, test_df, score_df
+			del train_df, test_df
 
 		else:
 			step_start = datetime.now()
 			_validate_required_columns(train_df, "painel_train")
 			_validate_required_columns(test_df, "painel_test")
-			_validate_required_columns(score_df, "painel_score")
 			_log_step(2, "validar colunas obrigatorias", step_start, "validacao_ok")
 			pbar.update(1)
 
 			step_start = datetime.now()
 			train_df = _prepare_reference_keys(train_df)
 			test_df = _prepare_reference_keys(test_df)
-			score_df = _prepare_reference_keys(score_df)
 			_log_step(3, "preparar chaves de referencia", step_start, "chaves_ok")
 			pbar.update(1)
 
@@ -883,7 +886,7 @@ def train_pipeline() -> None:
 			# pico de memória em ~2/3 comparado ao processamento paralelo.
 			x_train_scalar, scalar_feature_names = _prepare_scalar_matrix(train_df)
 			# Padronizacao por feature (media/desvio do treino apos fill/clip), persistida no artefato
-			# e aplicada igualmente a train/test/score (e ao score-only).
+			# e aplicada igualmente a train/test (e ao score, em score_pipeline).
 			feature_mean, feature_std = _fit_feature_standardization(x_train_scalar, bool(cfg.standardize_features))
 			x_train_scalar = _standardize_matrix(x_train_scalar, feature_mean, feature_std)
 			train_account_idx = _map_category_to_index(train_df["no_conta_5d"], account_vocab, fill_auto=False)
@@ -901,15 +904,6 @@ def train_pipeline() -> None:
 			test_account_ref = _save_index_vector_to_npy(_TEST_ACCOUNT_NAME, test_account_idx)
 			test_unit_ref = _save_index_vector_to_npy(_TEST_UNIT_NAME, test_unit_idx)
 			del x_test_scalar, test_account_idx, test_unit_idx
-
-			x_score_scalar, _ = _prepare_scalar_matrix(score_df)
-			x_score_scalar = _standardize_matrix(x_score_scalar, feature_mean, feature_std)
-			score_account_idx = _map_category_to_index(score_df["no_conta_5d"], account_vocab, fill_auto=False)
-			score_unit_idx = _map_category_to_index(score_df["area_depto"], unit_vocab, fill_auto=True)
-			score_scalar_ref = _save_dense_matrix_to_npy(_SCORE_SCALAR_NAME, x_score_scalar)
-			score_account_ref = _save_index_vector_to_npy(_SCORE_ACCOUNT_NAME, score_account_idx)
-			score_unit_ref = _save_index_vector_to_npy(_SCORE_UNIT_NAME, score_unit_idx)
-			del x_score_scalar, score_account_idx, score_unit_idx
 
 			_log_step(
 				5,
@@ -929,19 +923,13 @@ def train_pipeline() -> None:
 			test_windows = _build_sliding_windows(test_df, cfg.sequence_length)
 			del test_df
 
-			short_group_stats["score"] = _short_group_stats(score_df, cfg.sequence_length)
-			score_len = len(score_df)
-			score_windows = _build_sliding_windows(score_df, cfg.sequence_length)
-			del score_df
-
 			_log_step(
 				6,
 				"construir janelas temporais",
 				step_start,
 				(
-					f"train_windows={train_windows.count}; test_windows={test_windows.count}; score_windows={score_windows.count}; "
-					f"{_format_short_group_stats(short_group_stats['test'], 'painel_test', cfg.sequence_length)}; "
-					f"{_format_short_group_stats(short_group_stats['score'], 'painel_score', cfg.sequence_length)}"
+					f"train_windows={train_windows.count}; test_windows={test_windows.count}; "
+					f"{_format_short_group_stats(short_group_stats['test'], 'painel_test', cfg.sequence_length)}"
 				),
 			)
 			pbar.update(1)
@@ -949,19 +937,17 @@ def train_pipeline() -> None:
 			_save_preproc_cache(
 				fingerprint,
 				account_vocab, unit_vocab, scalar_feature_names,
-				short_group_stats, score_len,
+				short_group_stats,
 				global_avg, global_median,
-				train_windows, test_windows, score_windows,
+				train_windows, test_windows,
 				feature_mean=feature_mean,
 				feature_std=feature_std,
 			)
 
-		for label in ("test", "score"):
-			print(f"TCN: {_format_short_group_stats(short_group_stats[label], f'painel_{label}', cfg.sequence_length)}.")
+		print(f"TCN: {_format_short_group_stats(short_group_stats['test'], 'painel_test', cfg.sequence_length)}.")
 
 		train_dataset = SlidingWindowDataset(train_scalar_ref, train_account_ref, train_unit_ref, train_windows)
 		test_dataset = SlidingWindowDataset(test_scalar_ref, test_account_ref, test_unit_ref, test_windows)
-		score_dataset = SlidingWindowDataset(score_scalar_ref, score_account_ref, score_unit_ref, score_windows)
 
 		if train_windows.count == 0 or test_windows.count == 0:
 			raise RuntimeError("Janelas insuficientes para treino/validacao. Verifique sequence_length e cardinalidade dos grupos.")
@@ -1021,59 +1007,19 @@ def train_pipeline() -> None:
 		pbar.update(1)
 
 		step_start = datetime.now()
-		row_error = _compute_row_errors(model, score_dataset, cfg.score_batch_size, cfg.train_num_workers, device, "Erro score")
-		scored_mask = np.isfinite(row_error)
-		row_anomaly_mask = scored_mask & (row_error > threshold)
-		anomaly_count = int(row_anomaly_mask.sum())
-		all_stats = _compute_degree_stats(row_error[scored_mask])
-		anomaly_stats = _compute_degree_stats(row_error[row_anomaly_mask])
-		log_drift_event(
-			drift_logger,
-			executed_file=__file__,
-			model_name="tcnautoencoder",
-			stage="score",
-			stats_all=all_stats,
-			stats_anomalies=anomaly_stats,
-			extra=_score_drift_extra(threshold, score_len, int(scored_mask.sum()), anomaly_count, score_windows.count, short_group_stats["score"]),
-		)
+		shap_feature_names = list(scalar_feature_names)
+		# O background SHAP e amostrado do treino sempre que houver janelas, persistido no artefato
+		# e reutilizado pelo score (score_pipeline).
+		bg_x_full = _build_shap_background(model, train_dataset, train_windows.count, cfg.shap_sample, device)
 		_log_step(
 			10,
-			"aplicar score no painel",
+			"montar background shap",
 			step_start,
-			(
-				f"atipicos={anomaly_count}; linhas_pontuadas={int(scored_mask.sum())}; "
-				f"threshold_degree={threshold:.6f}; "
-				f"p50={all_stats['p50']:.6f}; p90={all_stats['p90']:.6f}; "
-				f"p95={all_stats['p95']:.6f}; p99={all_stats['p99']:.6f}; max={all_stats['max']:.6f}"
-			),
+			f"features_shap={len(shap_feature_names)}; background={'indisponivel' if bg_x_full is None else len(bg_x_full)}",
 		)
 		pbar.update(1)
 
 		step_start = datetime.now()
-		score_df = _prepare_reference_keys(_read_panel(SCORE_PATH))
-		result_df = score_df.loc[row_anomaly_mask].copy()
-		result_df["atipico"] = 1
-		result_df["atipico_degree"] = row_error[row_anomaly_mask]
-		dict_pair_df, dict_1d_df = _load_iqr_dictionary(DICT_IQR_PATH)
-		result_df = _enrich_with_reference_stats(result_df, dict_pair_df, dict_1d_df, global_avg, global_median)
-		_log_step(11, "enriquecer referencias iqr", step_start, f"registros_saida={len(result_df)}")
-		pbar.update(1)
-
-		step_start = datetime.now()
-		shap_feature_names = list(scalar_feature_names)
-		# O background SHAP e amostrado do treino sempre que houver janelas (mesmo sem atipicos)
-		# para ser persistido no artefato e reutilizado pelo modo score-only.
-		bg_x_full = _build_shap_background(model, train_dataset, train_windows.count, cfg.shap_sample, device)
-		if anomaly_count > 0 and bg_x_full is not None:
-			_attach_row_shap(result_df, model, score_dataset, score_windows, row_anomaly_mask, bg_x_full, shap_feature_names, cfg.score_batch_size, device)
-		else:
-			_attach_empty_shap_columns(result_df, shap_feature_names)
-		_log_step(12, "gerar explicabilidade shap", step_start, f"features_shap={len(shap_feature_names)}; atipicos={anomaly_count}")
-		pbar.update(1)
-
-		step_start = datetime.now()
-		ordered_columns = OUTPUT_BASE_COLUMNS + ["shap_peak_timestep", "shap_peak_contribution"] + [f"shap_{name}" for name in shap_feature_names]
-		result_df = result_df.loc[:, [col for col in ordered_columns if col in result_df.columns]].copy()
 		_save_embedding_dict(
 			DICT_ACCOUNT_TCN_AUTOENCODER_PATH,
 			"no_conta_5d",
@@ -1113,16 +1059,12 @@ def train_pipeline() -> None:
 			},
 			shap_background=bg_x_full,
 		)
-		_save_outputs(result_df)
-		_log_step(13, "persistir artefatos e saidas", step_start, f"parquet_registros={len(result_df)}")
+		_log_step(11, "persistir artefatos", step_start, f"modelo={MODEL_PATH}")
 		pbar.update(1)
 
 	# Mensagens finais em stdout: o pipeline_log.jsonl recebe apenas eventos JSON (log_execution_event).
-	print(f"CSV salvo: {OUTPUT_CSV_PATH}")
-	print(f"Parquet salvo: {OUTPUT_PARQUET_PATH}")
 	print(f"Modelo salvo: {MODEL_PATH}")
 	print(f"Metadados salvos: {MODEL_META_PATH}")
-	print(f"Total de registros atipicos: {len(result_df)}")
 
 
 def score_pipeline() -> None:
@@ -1602,12 +1544,12 @@ def _build_training_period(train_df: pd.DataFrame) -> dict[str, str | None]:
 	return {"start": dates.min().isoformat(), "end": dates.max().isoformat()}
 
 
-def _load_panels() -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
-	"""Verifica a existência dos arquivos de painel e dicionário IQR e retorna os DataFrames de treino, teste e score."""
-	for path in [TRAIN_PATH, TEST_PATH, SCORE_PATH, DICT_IQR_PATH]:
+def _load_panels() -> tuple[pd.DataFrame, pd.DataFrame]:
+	"""Verifica a existência dos paineis de treino e retorna os DataFrames de treino e teste (o painel_score e lido so no score_pipeline)."""
+	for path in [TRAIN_PATH, TEST_PATH]:
 		if not path.exists():
 			raise FileNotFoundError(f"Arquivo nao encontrado: {path}")
-	return _read_panel(TRAIN_PATH), _read_panel(TEST_PATH), _read_panel(SCORE_PATH)
+	return _read_panel(TRAIN_PATH), _read_panel(TEST_PATH)
 
 
 def _read_panel(path: Path) -> pd.DataFrame:
@@ -2629,8 +2571,6 @@ def _persist_model(
 		"input_files": {
 			"train": str(TRAIN_PATH),
 			"test": str(TEST_PATH),
-			"score": str(SCORE_PATH),
-			"dict_iqr": str(DICT_IQR_PATH),
 			"dict_account": str(DICT_ACCOUNT_TCN_AUTOENCODER_PATH),
 			"dict_unit": str(DICT_UNIT_TCN_AUTOENCODER_PATH),
 		},
@@ -2731,11 +2671,17 @@ _RNG: np.random.Generator = np.random.default_rng()
 if __name__ == "__main__":
 	import argparse
 
-	parser = argparse.ArgumentParser(description="Pipeline TCN Autoencoder: treino + score (padrao) ou apenas score com artefato existente.")
-	parser.add_argument(
+	parser = argparse.ArgumentParser(description="Pipeline TCN Autoencoder: treino e score (padrao), apenas treino com --train-only ou apenas score com --score-only.")
+	mode = parser.add_mutually_exclusive_group()
+	mode.add_argument(
 		"--score-only",
 		action="store_true",
 		help="Pontua apenas painel_score usando o artefato treinado em model_artifacts/, sem treinar.",
 	)
+	mode.add_argument(
+		"--train-only",
+		action="store_true",
+		help="Treina e persiste o artefato em model_artifacts/, sem ler o painel_score nem gravar saidas.",
+	)
 	args = parser.parse_args()
-	main(score_only=args.score_only)
+	main(score_only=args.score_only, train_only=args.train_only)

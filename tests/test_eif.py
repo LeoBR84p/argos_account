@@ -200,10 +200,6 @@ class TestEIF(unittest.TestCase):
                     threshold_decision=-0.45,
                     anomaly_rate_train=0.0025,
                     holdout_diagnostics=eif._holdout_diagnostics_block(enabled=True, threshold_train_only=0.40, threshold_test_calibrated=0.50, anomaly_rate_test=0.0030, n_test=400),
-                    score_rows=500,
-                    anomaly_rows=12,
-                    drift_stats_all={"count": 500.0, "p95": 0.9},
-                    drift_stats_anomalies={"count": 12.0, "p95": 1.2},
                 )
             with open(meta_path, "r", encoding="utf-8-sig") as fp:
                 meta = json.load(fp)
@@ -387,7 +383,7 @@ class TestEifMainRaisesWhenMissing(unittest.TestCase):
 
         with (
             patch.object(eif, "tqdm", _DummyTqdm),
-            patch.object(eif, "_load_panels", return_value=(base_df.copy(), base_df.copy(), base_df.copy())),
+            patch.object(eif, "_load_panels", return_value=(base_df.copy(), base_df.copy())),
             patch.object(eif, "_validate_required_columns"),
             patch.object(eif, "_load_embedding_dictionary", side_effect=[{"embedding_dim": 1, "total_categories": 2, "category_to_vector": {"OOV": [0.0], "AUTO": [0.0], "10000": [0.1]}, "sha256": "a" * 64}, {"embedding_dim": 1, "total_categories": 2, "category_to_vector": {"OOV": [0.0], "AUTO": [0.0], "ADM": [0.1]}, "sha256": "b" * 64}]),
             patch.object(eif, "_prepare_reference_keys", side_effect=lambda x: x.copy()),
@@ -405,7 +401,7 @@ class TestEifMainRaisesWhenMissing(unittest.TestCase):
             patch.object(eif, "log_drift_event"),
             patch.object(eif, "log_execution_event"),
         ):
-            eif.main()
+            eif.main(train_only=True)
 
 
 class TestEifScoreOnly(unittest.TestCase):
@@ -429,10 +425,6 @@ class TestEifScoreOnly(unittest.TestCase):
             threshold_decision=-0.45,
             anomaly_rate_train=0.0025,
             holdout_diagnostics=eif._holdout_diagnostics_block(enabled=True, threshold_train_only=0.48, threshold_test_calibrated=0.50, anomaly_rate_test=0.0030, n_test=400),
-            score_rows=500,
-            anomaly_rows=12,
-            drift_stats_all={"count": 500.0, "p95": 0.9},
-            drift_stats_anomalies={"count": 12.0, "p95": 1.2},
         )
 
     def test_persist_model_writes_score_only_keys(self):
@@ -506,16 +498,23 @@ class TestEifScoreOnly(unittest.TestCase):
             with self.assertRaises(FileNotFoundError):
                 eif.score_pipeline()
 
-    def test_main_dispatches_by_score_only_flag(self):
-        """Verifica que main() chama train_pipeline e main(score_only=True) chama score_pipeline."""
-        with patch.object(eif, "train_pipeline") as train_mock, patch.object(eif, "score_pipeline") as score_mock:
+    def test_main_dispatches_by_mode_flags(self):
+        """Padrao: train_pipeline e depois score_pipeline; score_only so pontua; train_only so treina."""
+        calls: list[str] = []
+        with (
+            patch.object(eif, "train_pipeline", side_effect=lambda: calls.append("train")),
+            patch.object(eif, "score_pipeline", side_effect=lambda: calls.append("score")),
+        ):
             eif.main()
-            train_mock.assert_called_once_with()
-            score_mock.assert_not_called()
-        with patch.object(eif, "train_pipeline") as train_mock, patch.object(eif, "score_pipeline") as score_mock:
+            self.assertEqual(calls, ["train", "score"])
+            calls.clear()
             eif.main(score_only=True)
-            score_mock.assert_called_once_with()
-            train_mock.assert_not_called()
+            self.assertEqual(calls, ["score"])
+            calls.clear()
+            eif.main(train_only=True)
+            self.assertEqual(calls, ["train"])
+            with self.assertRaises(ValueError):
+                eif.main(score_only=True, train_only=True)
 
     def test_load_model_payload_registers_legacy_main_symbols(self):
         """Verifica o workaround para payloads serializados com classes em __main__."""
@@ -905,6 +904,7 @@ class TestEifHoldoutDiagnostics(unittest.TestCase):
         self.assertAlmostEqual(rate, float((scores < -0.5).mean()), places=12)
 
     def _run(self, holdout_enabled: bool, n_train: int = 80) -> tuple[list[int], dict, pd.DataFrame]:
+        """Treino (sem painel_score) + score pelo main() padrao."""
         train = _pipeline_panel(n_train, "2025-01-01", "2025-09-30", seed=1)
         test = _pipeline_panel(30, "2025-10-01", "2025-12-31", seed=2)
         score = _pipeline_panel(40, "2026-01-01", "2026-03-31", seed=3)
@@ -930,8 +930,11 @@ class TestEifHoldoutDiagnostics(unittest.TestCase):
                 ),
                 encoding="utf-8",
             )
-            with (
-                patch.object(eif, "_load_panels", return_value=(train.copy(), test.copy(), score.copy())),
+            score_path = tmp / "painel_score.parquet"
+            score.to_parquet(score_path, index=False)
+            patches = [
+                patch.object(eif, "_load_panels", return_value=(train.copy(), test.copy())),
+                patch.object(eif, "SCORE_PATH", score_path),
                 patch.object(eif, "_fit_eif", side_effect=_spy_fit),
                 patch.object(eif, "HOLDOUT_DIAGNOSTICS", holdout_enabled),
                 patch.object(eif, "EIF_TRAINING_ROWS_CAP", 0),
@@ -951,8 +954,11 @@ class TestEifHoldoutDiagnostics(unittest.TestCase):
                 patch.object(eif, "get_drift_logger"),
                 patch.object(eif, "log_execution_event"),
                 patch.object(eif, "log_drift_event"),
-            ):
-                eif.train_pipeline()
+            ]
+            with ExitStack() as stack:
+                for p in patches:
+                    stack.enter_context(p)
+                eif.main()
             meta = json.loads((tmp / "eif_meta.json").read_text(encoding="utf-8"))
             output = pd.read_parquet(tmp / "eif.parquet")
         return fit_rows, meta, output
@@ -1083,6 +1089,39 @@ class TestEifRuntimeScoreOnly(unittest.TestCase):
         pd.read_parquet(score_path).iloc[0:0].to_parquet(score_path, index=False)
         self._score_only(root)
         self.assertEqual(len(pd.read_parquet(root / "output" / "eif.parquet")), 0)
+
+    def _main(self, root: Path, **kwargs: Any) -> None:
+        with ExitStack() as stack:
+            for p in _runtime_patches(root, MagicMock()):
+                stack.enter_context(p)
+            eif.main(**kwargs)
+
+    def test_train_only_without_score_panel(self):
+        """--train-only treina e persiste o artefato sem painel_score e sem gravar saidas nem contagens do score."""
+        root = self._copy_root("train_only")
+        (root / "input" / "processed" / "painel_score.parquet").unlink()
+        for name in ("eif.joblib", "eif_meta.json"):
+            (root / "model_artifacts" / name).unlink()
+        self._main(root, train_only=True)
+        self.assertTrue((root / "model_artifacts" / "eif.joblib").exists())
+        self.assertFalse((root / "output" / "eif.parquet").exists())
+        meta = json.loads((root / "model_artifacts" / "eif_meta.json").read_text(encoding="utf-8"))
+        for key in ("score_rows", "anomaly_rows", "drift_stats_all", "drift_stats_anomalies"):
+            self.assertNotIn(key, meta)
+        self.assertNotIn("painel_score", json.dumps(meta))
+
+    def test_train_only_then_score_only_matches_default(self):
+        default_root = self._copy_root("default_run")
+        split_root = self._copy_root("split_run")
+        self._main(default_root)
+        self._main(split_root, train_only=True)
+        self.assertFalse((split_root / "output" / "eif.parquet").exists())
+        self._main(split_root, score_only=True)
+        expected = pd.read_parquet(default_root / "output" / "eif.parquet")
+        actual = pd.read_parquet(split_root / "output" / "eif.parquet")
+        self.assertGreater(len(expected), 0)
+        pd.testing.assert_frame_equal(actual, expected)
+        self.assertEqual((split_root / "output" / "eif.csv").read_bytes(), (default_root / "output" / "eif.csv").read_bytes())
 
 
 def _passthrough_embedding_dicts() -> tuple[dict, dict]:

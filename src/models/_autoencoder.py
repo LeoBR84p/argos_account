@@ -198,21 +198,31 @@ class ReconstructionErrorDenseModel(nn.Module):
         return ((recon - scalar_target) ** 2).mean(dim=1, keepdim=True)
 
 
-def main(score_only: bool = False) -> None:
+def main(score_only: bool = False, train_only: bool = False) -> None:
+    """Padrao: treino (painel_train + painel_test) e depois score do painel_score.
+
+    `score_only` pontua com o artefato existente; `train_only` so treina e persiste o artefato (nao le
+    painel_score). `train_only` seguido de `score_only` equivale a execucao padrao.
+    """
+    if score_only and train_only:
+        raise ValueError("score_only e train_only sao mutuamente exclusivos")
     if score_only:
         score_pipeline()
         return
     train_pipeline()
+    if train_only:
+        return
+    score_pipeline()
 
 
 def train_pipeline() -> None:
+    """Treina em painel_train + painel_test e persiste o artefato; nao le painel_score (score em score_pipeline)."""
     cfg = AUTOENCODER_CONFIG
     _seed_everything(cfg.random_state)
     thread_info = _configure_torch_threads(cfg)
     device = torch.device(cfg.device)
     logger = get_general_logger(__file__)
-    drift_logger = get_drift_logger()
-    total_steps = 13
+    total_steps = 11
 
     def _log_step(step_idx: int, step_name: str, step_start: datetime, result: str) -> None:
         log_execution_event(
@@ -226,23 +236,21 @@ def train_pipeline() -> None:
 
     with tqdm(total=total_steps, desc="Pipeline Autoencoder", unit="etapa") as pbar:
         step_start = datetime.now()
-        train_df, test_df, score_df = _load_panels()
-        _log_step(1, "carregar paineis", step_start, f"train={len(train_df)}; test={len(test_df)}; score={len(score_df)}")
-        pbar.set_postfix_str(f"train={len(train_df):,} test={len(test_df):,} score={len(score_df):,}")
+        train_df, test_df = _load_panels()
+        _log_step(1, "carregar paineis", step_start, f"train={len(train_df)}; test={len(test_df)}")
+        pbar.set_postfix_str(f"train={len(train_df):,} test={len(test_df):,}")
         pbar.update(1)
 
         step_start = datetime.now()
         _validate_required_columns(train_df, "painel_train")
         _validate_required_columns(test_df, "painel_test")
-        _validate_required_columns(score_df, "painel_score")
         _log_step(2, "validar colunas obrigatorias", step_start, "validacao_ok")
         pbar.update(1)
 
         step_start = datetime.now()
         train_df = _prepare_reference_keys(train_df)
         test_df = _prepare_reference_keys(test_df)
-        score_df = _prepare_reference_keys(score_df)
-        _log_step(3, "preparar chaves de referencia", step_start, f"train={len(train_df)}; test={len(test_df)}; score={len(score_df)}")
+        _log_step(3, "preparar chaves de referencia", step_start, f"train={len(train_df)}; test={len(test_df)}")
         pbar.update(1)
 
         step_start = datetime.now()
@@ -254,13 +262,11 @@ def train_pipeline() -> None:
         step_start = datetime.now()
         x_train_scalar, scalar_feature_names = _prepare_scalar_matrix(train_df)
         x_test_scalar, _ = _prepare_scalar_matrix(test_df)
-        x_score_scalar, _ = _prepare_scalar_matrix(score_df)
-        # Padronizacao por feature (media/desvio do treino, apos fill/clip), aplicada a train/test/score
-        # e persistida no .pt para o modo score-only.
+        # Padronizacao por feature (media/desvio do treino, apos fill/clip), aplicada a train/test
+        # e persistida no .pt para o score (score_pipeline).
         feature_mean, feature_std = _fit_feature_scaler(x_train_scalar, cfg.standardize_features)
         x_train_scalar = _apply_feature_scaler(x_train_scalar, feature_mean, feature_std)
         x_test_scalar = _apply_feature_scaler(x_test_scalar, feature_mean, feature_std)
-        x_score_scalar = _apply_feature_scaler(x_score_scalar, feature_mean, feature_std)
         _log_step(
             5,
             "montar matriz de features",
@@ -273,11 +279,9 @@ def train_pipeline() -> None:
         step_start = datetime.now()
         train_account_idx = _map_category_to_index(train_df["no_conta_5d"], account_vocab, fill_auto=False)
         test_account_idx = _map_category_to_index(test_df["no_conta_5d"], account_vocab, fill_auto=False)
-        score_account_idx = _map_category_to_index(score_df["no_conta_5d"], account_vocab, fill_auto=False)
 
         train_unit_idx = _map_category_to_index(train_df["area_depto"], unit_vocab, fill_auto=True)
         test_unit_idx = _map_category_to_index(test_df["area_depto"], unit_vocab, fill_auto=True)
-        score_unit_idx = _map_category_to_index(score_df["area_depto"], unit_vocab, fill_auto=True)
         # Estatisticas de referencia calculadas aqui para liberar os paineis de treino/teste antes do treino.
         global_avg, global_median = _build_global_reference_stats(train_df)
         training_period = _build_training_period(train_df)
@@ -349,62 +353,11 @@ def train_pipeline() -> None:
         pbar.set_postfix_str(f"threshold={threshold:.6f}")
         pbar.update(1)
 
-        step_start = datetime.now()
-        score_errors = _compute_reconstruction_errors(
-            model,
-            x_score_scalar,
-            score_account_idx,
-            score_unit_idx,
-            cfg.score_batch_size,
-            device,
-            "Erro score",
-        )
-        anomaly_mask = score_errors > threshold
-        anomaly_count = int(anomaly_mask.sum())
-        all_stats = _compute_degree_stats(score_errors)
-        anomaly_stats = _compute_degree_stats(score_errors[anomaly_mask])
-        log_drift_event(
-            drift_logger,
-            executed_file=__file__,
-            model_name="autoencoder",
-            stage="score",
-            stats_all=all_stats,
-            stats_anomalies=anomaly_stats,
-            extra={
-                "threshold_degree": float(threshold),
-                "score_rows": int(score_errors.shape[0]),
-                "anomaly_rows": int(anomaly_count),
-            },
-        )
-        _log_step(
-            10,
-            "aplicar score no painel",
-            step_start,
-            (
-                f"atipicos={anomaly_count}; "
-                f"threshold_degree={threshold:.6f}; "
-                f"p50={all_stats['p50']:.6f}; p90={all_stats['p90']:.6f}; "
-                f"p95={all_stats['p95']:.6f}; p99={all_stats['p99']:.6f}; max={all_stats['max']:.6f}"
-            ),
-        )
-        pbar.set_postfix_str(f"atipicos={anomaly_count:,}")
-        pbar.update(1)
-
-        step_start = datetime.now()
-        result_df = score_df.loc[anomaly_mask].copy()
-        result_df["atipico"] = 1
-        result_df["atipico_degree"] = score_errors[anomaly_mask]
-
-        dict_pair_df, dict_1d_df = _load_iqr_dictionary(DICT_IQR_PATH)
-        result_df = _enrich_with_reference_stats(result_df, dict_pair_df, dict_1d_df, global_avg, global_median)
-        _log_step(11, "enriquecer referencias iqr", step_start, f"registros_saida={len(result_df)}")
-        pbar.update(1)
-
         shap_feature_names = list(scalar_feature_names)
 
         step_start = datetime.now()
-        # Background SHAP sempre calculado (mesmo sem atipicos) para ser persistido no artefato
-        # e reutilizado no modo score-only sem reler painel_train.
+        # Background SHAP calculado no treino e persistido no artefato; o score (score_pipeline) o reutiliza
+        # sem reler painel_train.
         bg_idx = np.random.default_rng(cfg.random_state).choice(
             len(x_train_scalar),
             size=min(cfg.shap_sample, len(x_train_scalar)),
@@ -418,27 +371,8 @@ def train_pipeline() -> None:
             cfg.score_batch_size,
             device,
         )
-        if anomaly_count > 0:
-            target_np = _compose_dense_numpy(
-                model,
-                x_score_scalar[anomaly_mask],
-                score_account_idx[anomaly_mask],
-                score_unit_idx[anomaly_mask],
-                cfg.score_batch_size,
-                device,
-            )
-            shap_values = _compute_shap_values_dense(model, background_np, target_np, cfg.score_batch_size, device)
-            shap_values = shap_values[:, : len(shap_feature_names)]
-            for idx, feature_name in enumerate(shap_feature_names):
-                result_df[f"shap_{feature_name}"] = shap_values[:, idx]
-        else:
-            for feature_name in shap_feature_names:
-                result_df[f"shap_{feature_name}"] = pd.Series(dtype="float32")
-        _log_step(12, "gerar explicabilidade shap", step_start, f"features_shap={len(shap_feature_names)}; atipicos={anomaly_count}")
+        _log_step(10, "montar background shap", step_start, f"features_shap={len(shap_feature_names)}; background={len(background_np)}")
         pbar.update(1)
-
-        ordered_columns = OUTPUT_BASE_COLUMNS + [f"shap_{name}" for name in shap_feature_names]
-        result_df = result_df.loc[:, [col for col in ordered_columns if col in result_df.columns]].copy()
 
         step_start = datetime.now()
         _save_embedding_dict(DICT_ACCOUNT_AUTOENCODER_PATH, "no_conta_5d", account_vocab, model.account_embedding.weight.detach().cpu().numpy())
@@ -455,17 +389,13 @@ def train_pipeline() -> None:
             "runtime": {"torch_threads": thread_info, "train_rows": int(train_rows), "test_rows": int(test_rows)},
         }
         _persist_model(model, shap_feature_names, threshold, cfg, train_history, warm_start_info, training_meta=training_meta)
-        _save_outputs(result_df)
-        _log_step(13, "persistir artefatos e saidas", step_start, f"parquet_registros={len(result_df)}")
+        _log_step(11, "persistir artefatos", step_start, f"modelo={MODEL_PATH}")
         pbar.update(1)
 
-    print(f"CSV salvo: {OUTPUT_CSV_PATH}")
-    print(f"Parquet salvo: {OUTPUT_PARQUET_PATH}")
     print(f"Modelo salvo: {MODEL_PATH}")
     print(f"Metadados salvos: {MODEL_META_PATH}")
     print(f"Dict account salvo: {DICT_ACCOUNT_AUTOENCODER_PATH}")
     print(f"Dict unit salvo: {DICT_UNIT_AUTOENCODER_PATH}")
-    print(f"Total de registros atipicos: {len(result_df):,}")
 
 
 def score_pipeline() -> None:
@@ -747,15 +677,15 @@ def _resolve_shap_background(payload: dict[str, Any], model: Autoencoder) -> tup
     return None, "ausente"
 
 
-def _load_panels() -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
-    for path in [TRAIN_PATH, TEST_PATH, SCORE_PATH, DICT_IQR_PATH]:
+def _load_panels() -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Paineis de treino (train, test); o painel_score e lido so no score_pipeline."""
+    for path in [TRAIN_PATH, TEST_PATH]:
         if not path.exists():
             raise FileNotFoundError(f"Arquivo nao encontrado: {path}")
 
     train_df = _read_panel(TRAIN_PATH)
     test_df = _read_panel(TEST_PATH)
-    score_df = _read_panel(SCORE_PATH)
-    return train_df, test_df, score_df
+    return train_df, test_df
 
 
 def _read_panel(path: Path) -> pd.DataFrame:
@@ -1686,8 +1616,6 @@ def _persist_model(
         "input_files": {
             "train": str(TRAIN_PATH),
             "test": str(TEST_PATH),
-            "score": str(SCORE_PATH),
-            "dict_iqr": str(DICT_IQR_PATH),
         },
         "output_files": {
             "model": str(MODEL_PATH),
@@ -1792,11 +1720,17 @@ def _seed_everything(seed: int) -> None:
 if __name__ == "__main__":
     import argparse
 
-    parser = argparse.ArgumentParser(description="Autoencoder para deteccao de lancamentos atipicos (treino + score ou score-only).")
-    parser.add_argument(
+    parser = argparse.ArgumentParser(description="Autoencoder para deteccao de lancamentos atipicos (treino e score, --train-only ou --score-only).")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument(
         "--score-only",
         action="store_true",
         help="Pontua apenas painel_score usando o artefato treinado em model_artifacts/, sem treinar.",
     )
+    mode.add_argument(
+        "--train-only",
+        action="store_true",
+        help="Treina e persiste o artefato em model_artifacts/, sem ler o painel_score nem gravar saidas.",
+    )
     args = parser.parse_args()
-    main(score_only=args.score_only)
+    main(score_only=args.score_only, train_only=args.train_only)

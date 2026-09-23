@@ -7,7 +7,7 @@
 - **Arquivo:** src/models/_eif.py (pipeline) + src/models/_eif_core.py (classes EIFTree/ExtendedIsolationForest, picklaveis fora de __main__)
 - **Tipo:** Detector de anomalia por isolamento com hiperplanos aleatorios (EIF)
 - **Posicao no ensemble:** votante 3 de 15 elegiveis (catálogo com 16 modelos; Benford padrão e check estrutural)
-- **Execução típica:** 35 min - calculado pelo log/pipeline_log.jsonl da ultima execução completa (inicio da etapa 1/8 ate fim da etapa 8/8) - AMD Ryzen 3 5400U (4 nucleos e 8 threads), 16 GB de memoria RAM, sem CUDA, rodando sistema operacional de 64 bits
+- **Execução típica:** 35 min - calculado pelo log/pipeline_log.jsonl da ultima execução completa (inicio da etapa 1/8 ate fim da etapa 8/8, antes da separacao treino/score; hoje o treino tem 7 etapas e o score 6) - AMD Ryzen 3 5400U (4 nucleos e 8 threads), 16 GB de memoria RAM, sem CUDA, rodando sistema operacional de 64 bits
 
 ## 2. Objetivo
 
@@ -104,7 +104,7 @@ As secoes 8.1+ deste arquivo registram os deltas as-is do modelo sobre esse cont
 | output/eif.parquet | Parquet snappy | Registros atipicos com degree e referências |
 | output/eif.csv | CSV BRL | Versão operacional para análise humana |
 | model_artifacts/eif.joblib | joblib lz4 | Modelo + feature_scaler (StandardScaler das 7 escalares; identidade em mont_mi_z) + scaled_feature_names + contamination + sha256 dos dicionarios IK + metadados de features/embeddings + threshold_degree, global_avg/global_median, score_only_schema_version |
-| model_artifacts/eif_meta.json | JSON | Parametros, feature_scaling, thresholds, holdout_diagnostics, drift e notas técnicas |
+| model_artifacts/eif_meta.json | JSON | Parametros, feature_scaling, thresholds, holdout_diagnostics e notas técnicas (nada derivado do painel_score: sem score_rows/anomaly_rows/drift_stats_*) |
 
 **Padroes de serializacao aplicados:**
 
@@ -140,14 +140,17 @@ As secoes 8.1+ deste arquivo registram os deltas as-is do modelo sobre esse cont
 
 ### 9.1 Pipeline de execução
 
-1. Carrega paineis train/test/score.
+Treino (`train_pipeline`, 7 etapas; nao le o painel_score nem grava saidas):
+
+1. Carrega paineis train/test (painel_score e dict_iqr nao sao exigidos).
 2. Valida colunas obrigatorias (mont_mi_z e mont_mi; erro em stderr + evento JSON no log).
 3. Carrega dicionarios IK (sha256 do arquivo lido).
 4. Prepara treino com downsample estratificado (período|no_conta_1d) quando necessario, sem copiar o painel (mesma amostra da versão anterior).
 5. Diagnostico fora da amostra: com HOLDOUT_DIAGNOSTICS, ajusta o EIF auxiliar so no painel_train, calcula seu threshold (mesmo quantil), pontua o painel_test em lotes e mede threshold_test_calibrated, anomaly_rate_test e delta relativo; o auxiliar e descartado antes do ajuste final. Com False, loga "diagnosticos desativados" e nao ajusta nada extra. painel_train vazio: pulado com aviso.
 6. Ajusta o StandardScaler das 7 escalares nas linhas de ajuste (mont_mi_z forcado a identidade), monta a matriz padronizada e treina o EIF final em train+test (fit sob threadpool_limits(1)) e calcula threshold por quantil de contamination nos scores de treino, obtidos em lotes de EIF_SCORE_BATCH_SIZE.
-7. Monta a matriz do score uma vez, pontua em lotes (soma de caminhos paralela por arvore, n_jobs threads) e gera atipico_degree; a comparação com threshold_degree e feita em float64 antes do cast para float32.
-8. Filtro de atipicos, enriquecimento (dict_iqr + global_avg/global_median) e persistência de artefatos.
+7. Persistência de artefatos.
+
+Score (`score_pipeline`, 6 etapas, secao 12): monta a matriz do score uma vez, pontua em lotes (soma de caminhos paralela por arvore, n_jobs threads) e gera atipico_degree; a comparação com o threshold_degree do artefato e feita em float64 antes do cast para float32; filtro de atipicos, enriquecimento (dict_iqr + global_avg/global_median) e gravacao das saidas.
 
 ### 9.1.1 Fluxo de calibração de contamination na rodada
 
@@ -214,15 +217,15 @@ Notas operacionais:
 
 ## 10. Logging e drift
 
-1. execution log em 8 etapas no treino (6 etapas prefixadas por "score-only" no modo score-only), incluindo thresholds e taxas de anomalia.
-2. drift log com stats_all/stats_anomalies e campos extra de threshold, contamination e diagnostico (holdout_diagnostics_enabled, holdout_skipped_reason, threshold_train_only, threshold_test_calibrated, anomaly_rate_test, threshold_delta_rel, threshold_stability_warning, n_test; None quando desativado ou pulado); no score-only, `contamination` do artefato e `config_contamination`. Avisos (`AVISO: ...`) e erros de validacao (`ERRO: ...`) tambem como eventos JSON no pipeline_log.
+1. execution log em 7 etapas no treino (6 etapas prefixadas por "score-only" no score), incluindo thresholds e taxas de anomalia.
+2. drift log emitido so pelo score (`stage = "score_only"`, inclusive na execucao padrao) com stats_all/stats_anomalies e campos extra threshold_degree, threshold_decision, `contamination` do artefato, `config_contamination`, score_rows, anomaly_rows, model_created_at, anomaly_rate_train e o bloco holdout_diagnostics do meta (None quando desativado ou pulado). Avisos (`AVISO: ...`) e erros de validacao (`ERRO: ...`) tambem como eventos JSON no pipeline_log.
 3. Meta: bloco `holdout_diagnostics = {enabled, method, holdout_months, skipped_reason, threshold_train_only, threshold_test_calibrated, anomaly_rate_test, contamination, threshold_delta_abs, threshold_delta_rel, threshold_stability_warning, n_test}`; as chaves top-level antigas (`threshold_test_calibrated_degree/_decision`, `threshold_delta_abs/_rel`, `threshold_stability_warning`, `anomaly_rate_test`, `n_test_calibrated`) repetem os valores do bloco (None quando desativado).
 
 ## 11. Testes disponiveis
 
 | Arquivo de teste | Número de testes | O que cobre |
 | --- | --- | --- |
-| tests/test_eif.py | 44 | mont_mi_z passthrough (identidade no scaler, roundtrip joblib, analyze_contamination aplica o mesmo transform), c_factor (incl. c(2)=1), arvores EIF, regra de score/threshold, meta obrigatória (feature_scaling; sem contamination no ExtendedIsolationForest), StandardScaler das escalares (constante -> escala 1, embeddings intactos, painel vazio), sign nulo para mont_mi NaN e conta nula, contrato mont_mi_z sem fallback, painel_train vazio pulado com aviso, treino real + score-only em runtime sintetico (aviso e drift log de contamination, troca de dict IK -> RuntimeError, score vazio), diagnostico fora da amostra (auxiliar ajustado so com as linhas do painel_train e final com train+test; flag False sem ajuste extra e `holdout_diagnostics.enabled = false`; score identico com a flag True/False; anomaly_rate_test contra o threshold do auxiliar), persistência/score-only (schema, dispatch, artefatos legados em __main__, rejeição de NaN) e equivalência bit-idêntica das otimizações com a implementação anterior (floresta paralela vs sequencial, lotes, downsample, embeddings, CSV BRL) |
+| tests/test_eif.py | 46 | modos de execucao (padrao = treino e depois score; `train_only` treina sem painel_score e sem gravar saida nem contagens do score no meta; `train_only` + `score_only` identico ao padrao em runtime sintetico), mont_mi_z passthrough (identidade no scaler, roundtrip joblib, analyze_contamination aplica o mesmo transform), c_factor (incl. c(2)=1), arvores EIF, regra de score/threshold, meta obrigatória (feature_scaling; sem contamination no ExtendedIsolationForest), StandardScaler das escalares (constante -> escala 1, embeddings intactos, painel vazio), sign nulo para mont_mi NaN e conta nula, contrato mont_mi_z sem fallback, painel_train vazio pulado com aviso, treino real + score-only em runtime sintetico (aviso e drift log de contamination, troca de dict IK -> RuntimeError, score vazio), diagnostico fora da amostra (auxiliar ajustado so com as linhas do painel_train e final com train+test; flag False sem ajuste extra e `holdout_diagnostics.enabled = false`; score identico com a flag True/False; anomaly_rate_test contra o threshold do auxiliar), persistência/score-only (schema, dispatch, artefatos legados em __main__, rejeição de NaN) e equivalência bit-idêntica das otimizações com a implementação anterior (floresta paralela vs sequencial, lotes, downsample, embeddings, CSV BRL) |
 
 ### 11.1 Como monitorar o desempenho do modelo
 
@@ -231,7 +234,15 @@ Notas operacionais:
 3. Monitorar variação de volume de atipicos e drift_stats (quando disponivel) por período.
 4. Revisar casos top degree com apoio de avg/median e campos de explicabilidade (quando houver SHAP).
 
-## 12. Modo score-only
+## 12. Modos de execucao (treino apartado do score)
+
+- `python src/models/_eif.py` (padrao): `train_pipeline()` e depois `score_pipeline()`; so o score exige o painel_score.
+- `python src/models/_eif.py --train-only`: so treina e persiste o artefato; nao le o painel_score (pode nao existir) nem grava `output/eif.*`.
+- `python src/models/_eif.py --score-only`: so pontua com o artefato existente (abaixo). `--train-only` e `--score-only` sao mutuamente exclusivos; `--train-only` seguido de `--score-only` gera a mesma saida da execucao padrao.
+
+O treino nunca le o painel_score nem grava no payload/meta nada derivado dele; informacoes do score vao para o pipeline_log/drift log do score.
+
+### 12.1 Score (`--score-only`)
 
 `python src/models/_eif.py --score-only` pontua apenas `painel_score.parquet` com o artefato ja treinado, sem treinar e sem ler `painel_train`/`painel_test`:
 
@@ -240,7 +251,7 @@ Notas operacionais:
 3. Confere o sha256 atual de dict_account_ik.json e dict_unit_ik.json com o gravado no treino (diferente -> `RuntimeError` pedindo retreino) e valida scaler, `feature_names`, `embedding_sizes` e `scalar_features` do payload contra os dicionarios atuais (divergencia -> `ValueError`). Erros de validacao vao para stderr e para o pipeline_log como evento JSON.
 4. EIF_CONTAMINATION do config diferente da contamination do artefato: aviso explicito (console + evento JSON); o threshold do artefato continua valendo (mudar contamination exige retreino). O drift log registra `contamination` do artefato e `config_contamination`.
 5. Pontua com `threshold_degree` e `feature_scaler` do artefato (nunca recalculados), enriquece com `dict_iqr` + `global_avg/global_median` do meta, filtra `atipico == 1` e grava apenas `output/eif.csv|.parquet` e os logs (`pipeline_log.jsonl` com `process_step = "score-only k/6 - ..."`, `drift_monitor.jsonl` com `stage = "score_only"`). painel_score vazio grava saida vazia (o scaler nao e chamado). Nenhum arquivo de `model_artifacts/` e alterado.
-6. Prints finais iguais ao treino mais a linha `Modo: score-only (artefato: ...; treinado em <created_at>)`.
+6. Prints finais (CSV/Parquet salvos, total de atipicos) mais a linha `Modo: score-only (artefato: ...; treinado em <created_at>)`, tambem na execucao padrao.
 
-O treino (`main()` sem flag) persiste tudo que o score-only precisa: `score_only_schema_version`, `threshold_degree` (quantil de treino, tambem no payload), `global_avg`, `global_median` (coluna `mont_mi` bruta de train+test, a mesma usada para `sign`), `reference_base_column = "mont_mi"`, `feature_scaler`, `contamination`, `embedding_dict_sha256`, `training_period` e `training_rows_fit` (tamanho medido apos o downsample). Valores nao finitos abortam a persistencia (`ValueError`; o JSON e gravado com `allow_nan=False`).
+O treino (`train_pipeline`, na execucao padrao ou com `--train-only`) persiste tudo que o score-only precisa: `score_only_schema_version`, `threshold_degree` (quantil de treino, tambem no payload), `global_avg`, `global_median` (coluna `mont_mi` bruta de train+test, a mesma usada para `sign`), `reference_base_column = "mont_mi"`, `feature_scaler`, `contamination`, `embedding_dict_sha256`, `training_period` e `training_rows_fit` (tamanho medido apos o downsample). Valores nao finitos abortam a persistencia (`ValueError`; o JSON e gravado com `allow_nan=False`).
 

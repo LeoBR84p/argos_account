@@ -118,11 +118,21 @@ HOLDOUT_METHOD = "modelo auxiliar ajustado so no painel_train; painel_test = ult
 HOLDOUT_MIN_TRAIN_ROWS = int(KNN_N_NEIGHBORS) + 1
 
 
-def main(score_only: bool = False) -> None:
+def main(score_only: bool = False, train_only: bool = False) -> None:
+	"""Padrao: treino (painel_train + painel_test) e depois score do painel_score.
+
+	`score_only` pontua com o artefato existente; `train_only` so treina e persiste o artefato (nao le
+	painel_score). `train_only` seguido de `score_only` equivale a execucao padrao.
+	"""
+	if score_only and train_only:
+		raise ValueError("score_only e train_only sao mutuamente exclusivos")
 	if score_only:
 		score_pipeline()
-	else:
-		train_pipeline()
+		return
+	train_pipeline()
+	if train_only:
+		return
+	score_pipeline()
 
 
 def _warn(logger: Any, process_step: str, message: str) -> None:
@@ -138,9 +148,9 @@ def _report_error(logger: Any, process_step: str, exc: BaseException) -> None:
 
 
 def train_pipeline() -> None:
+	"""Treina em painel_train + painel_test e persiste o artefato; nao le painel_score (score em score_pipeline)."""
 	logger = get_general_logger(__file__)
-	drift_logger = get_drift_logger()
-	total_steps = 8
+	total_steps = 7
 
 	def _log_step(step_idx: int, step_name: str, step_start: datetime, result: str) -> None:
 		log_execution_event(
@@ -154,15 +164,14 @@ def train_pipeline() -> None:
 
 	with tqdm(total=total_steps, desc="Pipeline kNN", unit="etapa") as pbar:
 		step_start = datetime.now()
-		train_df, test_df, score_df = _load_panels()
-		_log_step(1, "carregar paineis", step_start, f"train={len(train_df)}; test={len(test_df)}; score={len(score_df)}")
+		train_df, test_df = _load_panels()
+		_log_step(1, "carregar paineis", step_start, f"train={len(train_df)}; test={len(test_df)}")
 		pbar.update(1)
 
 		step_start = datetime.now()
 		try:
 			_validate_required_columns(train_df, "painel_train")
 			_validate_required_columns(test_df, "painel_test")
-			_validate_required_columns(score_df, "painel_score")
 		except KeyError as exc:
 			_report_error(logger, f"2/{total_steps} - validar colunas obrigatorias", exc)
 			raise
@@ -190,7 +199,6 @@ def train_pipeline() -> None:
 		step_start = datetime.now()
 		train_full = pd.concat([train_df, test_df], axis=0, ignore_index=True)
 		train_full = _prepare_reference_keys(train_full)
-		score_df = _prepare_reference_keys(score_df)
 		training_meta = _collect_training_metadata(train_full)
 		train_fit_df = _downsample_training_frame(train_full)
 		training_meta["training_rows_fit"] = int(len(train_fit_df))
@@ -245,65 +253,6 @@ def train_pipeline() -> None:
 		pbar.update(1)
 
 		step_start = datetime.now()
-		result_df = _predict_knn(
-			model=model,
-			score_df=score_df,
-			account_dict=account_dict,
-			unit_dict=unit_dict,
-			feature_scaler=feature_scaler,
-			threshold_train_model=threshold_train_model,
-		)
-		all_stats = _compute_degree_stats(result_df["atipico_degree"].to_numpy(dtype=np.float32, copy=False))
-		anomaly_stats = _compute_degree_stats(
-			result_df.loc[result_df["atipico"] == 1, "atipico_degree"].to_numpy(dtype=np.float32, copy=False)
-		)
-		log_drift_event(
-			drift_logger,
-			executed_file=__file__,
-			model_name="knn",
-			stage="score",
-			stats_all=all_stats,
-			stats_anomalies=anomaly_stats,
-			extra={
-				"threshold_train_model": threshold_train_model,
-				"contamination": float(KNN_CONTAMINATION),
-				"anomaly_rate_train": anomaly_rate_train,
-				"holdout_diagnostics_enabled": bool(holdout["enabled"]),
-				"holdout_skipped_reason": holdout.get("skipped_reason"),
-				"threshold_train_only": holdout["threshold_train_only"],
-				"threshold_test_calibrated": holdout["threshold_test_calibrated"],
-				"anomaly_rate_test": holdout["anomaly_rate_test"],
-				"threshold_delta_rel": holdout["threshold_delta_rel"],
-				"threshold_stability_warning": holdout["threshold_stability_warning"],
-				"n_test": holdout["n_test"],
-				"score_rows": int(len(result_df)),
-				"anomaly_rows": int((result_df["atipico"] == 1).sum()),
-			},
-		)
-		_log_step(
-			7,
-			"pontuar score",
-			step_start,
-			(
-				f"atipicos={int(result_df['atipico'].sum())}; "
-				f"threshold_train_model={threshold_train_model:.6f}; "
-				f"p95={all_stats['p95']:.6f}; max={all_stats['max']:.6f}"
-			),
-		)
-		pbar.update(1)
-
-		step_start = datetime.now()
-		dict_pair_df, dict_1d_df = _load_iqr_dictionary(DICT_IQR_PATH)
-		anomaly_rows = int((result_df["atipico"] == 1).sum())
-		result_df = result_df.loc[result_df["atipico"] == 1].copy()
-		result_df = _enrich_with_reference_stats(
-			result_df,
-			dict_pair_df,
-			dict_1d_df,
-			training_meta["global_avg"],
-			training_meta["global_median"],
-		)
-		result_df = result_df.loc[:, OUTPUT_COLUMNS].copy()
 		_persist_model(
 			model=model,
 			feature_scaler=feature_scaler,
@@ -315,20 +264,12 @@ def train_pipeline() -> None:
 			threshold_train_model=threshold_train_model,
 			anomaly_rate_train=anomaly_rate_train,
 			holdout_diagnostics=holdout,
-			score_rows=int(len(score_df)),
-			anomaly_rows=anomaly_rows,
-			drift_stats_all=all_stats,
-			drift_stats_anomalies=anomaly_stats,
 		)
-		_save_outputs(result_df)
-		_log_step(8, "persistir modelo e saidas", step_start, f"parquet_registros={len(result_df)}")
+		_log_step(7, "persistir modelo", step_start, f"threshold_train_model={threshold_train_model:.6f}")
 		pbar.update(1)
 
-	print(f"CSV salvo: {OUTPUT_CSV_PATH}")
-	print(f"Parquet salvo: {OUTPUT_PARQUET_PATH}")
 	print(f"Modelo salvo: {MODEL_PATH}")
 	print(f"Metadados salvos: {MODEL_META_PATH}")
-	print(f"Total de registros atipicos: {len(result_df):,}")
 
 
 def score_pipeline() -> None:
@@ -420,6 +361,8 @@ def score_pipeline() -> None:
 				"score_rows": int(len(result_df)),
 				"anomaly_rows": int((result_df["atipico"] == 1).sum()),
 				"model_created_at": meta.get("created_at"),
+				"anomaly_rate_train": meta.get("anomaly_rate_train"),
+				"holdout_diagnostics": meta.get("holdout_diagnostics"),
 			},
 		)
 		_log_step(
@@ -459,11 +402,12 @@ def score_pipeline() -> None:
 	print(f"Modo: score-only (artefato: {MODEL_PATH}; treinado em {meta.get('created_at')})")
 
 
-def _load_panels() -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
-	for path in [TRAIN_PATH, TEST_PATH, SCORE_PATH, DICT_IQR_PATH, DICT_ACCOUNT_IK_PATH, DICT_UNIT_IK_PATH]:
+def _load_panels() -> tuple[pd.DataFrame, pd.DataFrame]:
+	"""Paineis de treino (train, test); o painel_score e lido so no score_pipeline."""
+	for path in [TRAIN_PATH, TEST_PATH, DICT_ACCOUNT_IK_PATH, DICT_UNIT_IK_PATH]:
 		if not path.exists():
 			raise FileNotFoundError(f"Arquivo nao encontrado: {path}")
-	return _read_panel(TRAIN_PATH), _read_panel(TEST_PATH), _read_panel(SCORE_PATH)
+	return _read_panel(TRAIN_PATH), _read_panel(TEST_PATH)
 
 
 def _check_score_only_inputs() -> None:
@@ -1122,10 +1066,6 @@ def _persist_model(
 	threshold_train_model: float,
 	anomaly_rate_train: float,
 	holdout_diagnostics: dict[str, Any],
-	score_rows: int,
-	anomaly_rows: int,
-	drift_stats_all: dict[str, float],
-	drift_stats_anomalies: dict[str, float],
 ) -> None:
 	MODEL_ARTIFACTS_DIR.mkdir(parents=True, exist_ok=True)
 	threshold_degree = float(model.threshold_)
@@ -1190,8 +1130,6 @@ def _persist_model(
 		"input_files": {
 			"train": str(TRAIN_PATH),
 			"test": str(TEST_PATH),
-			"score": str(SCORE_PATH),
-			"dict_iqr": str(DICT_IQR_PATH),
 			"dict_account": str(DICT_ACCOUNT_IK_PATH),
 			"dict_unit": str(DICT_UNIT_IK_PATH),
 		},
@@ -1234,10 +1172,6 @@ def _persist_model(
 			"start": training_meta.get("training_period_start"),
 			"end": training_meta.get("training_period_end"),
 		},
-		"score_rows": int(score_rows),
-		"anomaly_rows": int(anomaly_rows),
-		"drift_stats_all": drift_stats_all,
-		"drift_stats_anomalies": drift_stats_anomalies,
 		"score_definition": "atipico_degree = decision_function(x) (distancia ao k-esimo vizinho); maior = mais anomalo",
 		"embedding_dicts_required": ["dict_account_ik.json", "dict_unit_ik.json"],
 	}
@@ -1279,11 +1213,17 @@ def _format_brl_series(series: pd.Series) -> pd.Series:
 if __name__ == "__main__":
 	import argparse
 
-	parser = argparse.ArgumentParser(description="Pipeline kNN: treino + score (padrao) ou apenas score com artefato existente.")
-	parser.add_argument(
+	parser = argparse.ArgumentParser(description="Pipeline kNN: treino e score (padrao), apenas treino com --train-only ou apenas score com --score-only.")
+	mode = parser.add_mutually_exclusive_group()
+	mode.add_argument(
 		"--score-only",
 		action="store_true",
 		help="Pontua apenas painel_score usando o artefato treinado em model_artifacts/, sem treinar.",
 	)
+	mode.add_argument(
+		"--train-only",
+		action="store_true",
+		help="Treina e persiste o artefato em model_artifacts/, sem ler o painel_score nem gravar saidas.",
+	)
 	args = parser.parse_args()
-	main(score_only=args.score_only)
+	main(score_only=args.score_only, train_only=args.train_only)

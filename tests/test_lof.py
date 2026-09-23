@@ -614,16 +614,22 @@ class TestLofScoreOnly(unittest.TestCase):
                 lof.score_pipeline()
 
     def test_main_dispatches_by_mode(self):
-        """Verifica que main() delega a train_pipeline e main(score_only=True) a score_pipeline."""
-        with patch("models._lof.train_pipeline") as train_mock, patch("models._lof.score_pipeline") as score_mock:
+        """Padrao: train_pipeline e depois score_pipeline; score_only so pontua; train_only so treina."""
+        calls: list[str] = []
+        with (
+            patch("models._lof.train_pipeline", side_effect=lambda: calls.append("train")),
+            patch("models._lof.score_pipeline", side_effect=lambda: calls.append("score")),
+        ):
             lof.main()
-            train_mock.assert_called_once_with()
-            score_mock.assert_not_called()
-
-        with patch("models._lof.train_pipeline") as train_mock, patch("models._lof.score_pipeline") as score_mock:
+            self.assertEqual(calls, ["train", "score"])
+            calls.clear()
             lof.main(score_only=True)
-            score_mock.assert_called_once_with()
-            train_mock.assert_not_called()
+            self.assertEqual(calls, ["score"])
+            calls.clear()
+            lof.main(train_only=True)
+            self.assertEqual(calls, ["train"])
+            with self.assertRaises(ValueError):
+                lof.main(score_only=True, train_only=True)
 
 
 class _FakeLofModel:
@@ -667,6 +673,7 @@ class TestLofHoldoutDiagnostics(unittest.TestCase):
     """Diagnostico fora da amostra: auxiliar so no painel_train, final em train+test, score independente da flag."""
 
     def _run(self, holdout_enabled: bool, n_train: int = 60) -> tuple[list[int], dict, pd.DataFrame]:
+        """Treino (sem painel_score) + score pelo main() padrao."""
         train = _pipeline_panel(n_train, "2025-01-01", "2025-09-30", seed=1)
         test = _pipeline_panel(25, "2025-10-01", "2025-12-31", seed=2)
         score = _pipeline_panel(30, "2026-01-01", "2026-03-31", seed=3)
@@ -691,8 +698,11 @@ class TestLofHoldoutDiagnostics(unittest.TestCase):
                 ),
                 encoding="utf-8",
             )
+            score_path = tmp / "painel_score.parquet"
+            score.to_parquet(score_path, index=False)
             with (
-                patch("models._lof._load_panels", return_value=(train.copy(), test.copy(), score.copy())),
+                patch("models._lof._load_panels", return_value=(train.copy(), test.copy())),
+                patch("models._lof.SCORE_PATH", score_path),
                 patch("models._lof._fit_lof", side_effect=_spy_fit),
                 patch("models._lof.HOLDOUT_DIAGNOSTICS", holdout_enabled),
                 patch("models._lof.LOF_TRAINING_ROWS_CAP", 0),
@@ -710,7 +720,7 @@ class TestLofHoldoutDiagnostics(unittest.TestCase):
                 patch("models._lof.log_execution_event"),
                 patch("models._lof.log_drift_event"),
             ):
-                lof.train_pipeline()
+                lof.main()
             meta = json.loads((tmp / "lof_meta.json").read_text(encoding="utf-8"))
             output = pd.read_parquet(tmp / "lof.parquet")
         return fit_rows, meta, output
@@ -784,7 +794,7 @@ class TestLofRuntimeScoreOnly(unittest.TestCase):
         with ExitStack() as stack:
             for p in _runtime_patches(cls.base_root, MagicMock()):
                 stack.enter_context(p)
-            lof.train_pipeline()
+            lof.main()
 
     @classmethod
     def tearDownClass(cls):
@@ -845,6 +855,40 @@ class TestLofRuntimeScoreOnly(unittest.TestCase):
         self._score_only(root)
         self.assertEqual(len(pd.read_parquet(out_parquet)), 0)
         self.assertEqual(len(pd.read_csv(out_csv, sep=";")), 0)
+
+    def _main(self, root: Path, **kwargs: Any) -> None:
+        with ExitStack() as stack:
+            for p in _runtime_patches(root, MagicMock()):
+                stack.enter_context(p)
+            lof.main(**kwargs)
+
+    def test_train_only_without_score_panel(self):
+        """--train-only treina e persiste o artefato sem painel_score e sem gravar saidas nem contagens do score."""
+        root = self._copy_root("train_only")
+        (root / "input" / "processed" / "painel_score.parquet").unlink()
+        for path in (root / "model_artifacts" / "lof.joblib", root / "model_artifacts" / "lof_meta.json", root / "output" / "lof.parquet", root / "output" / "lof.csv"):
+            path.unlink()
+        self._main(root, train_only=True)
+        self.assertTrue((root / "model_artifacts" / "lof.joblib").exists())
+        self.assertFalse((root / "output" / "lof.parquet").exists())
+        meta = json.loads((root / "model_artifacts" / "lof_meta.json").read_text(encoding="utf-8"))
+        for key in ("score_rows", "anomaly_rows", "drift_stats_all", "drift_stats_anomalies"):
+            self.assertNotIn(key, meta)
+        self.assertNotIn("painel_score", json.dumps(meta))
+
+    def test_train_only_then_score_only_matches_default(self):
+        default_root = self._copy_root("default_run")
+        split_root = self._copy_root("split_run")
+        (split_root / "output" / "lof.parquet").unlink()
+        self._main(default_root)
+        self._main(split_root, train_only=True)
+        self.assertFalse((split_root / "output" / "lof.parquet").exists())
+        self._main(split_root, score_only=True)
+        expected = pd.read_parquet(default_root / "output" / "lof.parquet")
+        actual = pd.read_parquet(split_root / "output" / "lof.parquet")
+        self.assertGreater(len(expected), 0)
+        pd.testing.assert_frame_equal(actual, expected)
+        self.assertEqual((split_root / "output" / "lof.csv").read_bytes(), (default_root / "output" / "lof.csv").read_bytes())
 
 
 def _heavy_tail_panel(n: int, seed: int, n_plant: int = 0) -> tuple[pd.DataFrame, np.ndarray]:

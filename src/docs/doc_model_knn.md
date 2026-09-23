@@ -7,7 +7,7 @@
 - **Arquivo:** src/models/_knn.py
 - **Tipo:** Detector de anomalia por distância local (kNN - PyOD)
 - **Posicao no ensemble:** votante 5 de 15 elegiveis (catálogo com 16 modelos; Benford padrão e check estrutural)
-- **Execução típica:** 30 min - calculado pelo log/pipeline_log.jsonl da ultima execução completa (inicio da etapa 1/8 ate fim da etapa 8/8), medido ainda com algorithm=ball_tree (antes da migracao para brute e do lookup vetorizado de embeddings; nao remedido) - AMD Ryzen 5 5400U (4 nucleos e 8 threads), 16 GB de memoria RAM DDR4 de 3200 MHz, placa de video integrada AMD Radeon Graphics e SSD de 238 GB, rodando sistema operacional de 64 bits
+- **Execução típica:** 30 min - calculado pelo log/pipeline_log.jsonl da ultima execução completa (inicio da etapa 1/8 ate fim da etapa 8/8, antes da separacao treino/score; hoje o treino tem 7 etapas e o score 6), medido ainda com algorithm=ball_tree (antes da migracao para brute e do lookup vetorizado de embeddings; nao remedido) - AMD Ryzen 5 5400U (4 nucleos e 8 threads), 16 GB de memoria RAM DDR4 de 3200 MHz, placa de video integrada AMD Radeon Graphics e SSD de 238 GB, rodando sistema operacional de 64 bits
 
 ## 2. Objetivo
 
@@ -151,18 +151,23 @@ As secoes 8.1+ deste arquivo registram os deltas as-is do modelo sobre esse cont
 
 ### 9.1 Pipeline de execução
 
-1. Carrega train/test/score e valida colunas (mont_mi_z e mont_mi obrigatorios; erro em stderr + evento JSON no log).
+Treino (`train_pipeline`, 7 etapas; nao le o painel_score nem grava saidas):
+
+1. Carrega train/test e valida colunas (mont_mi_z e mont_mi obrigatorios; erro em stderr + evento JSON no log); painel_score e dict_iqr nao sao exigidos.
 2. Carrega dicionarios IK (sha256 do arquivo lido) e valida tokens/dimensoes.
 3. Prepara base de treino, aplica cap e downsample.
 4. Diagnostico fora da amostra: com HOLDOUT_DIAGNOSTICS, ajusta scaler e kNN auxiliares so no painel_train (mesmo downsample/matriz/`_fit_knn`), pontua o painel_test por `_predict_knn` e calcula threshold_train_only, threshold_test_calibrated, anomaly_rate_test e o alerta de estabilidade; o auxiliar e descartado antes do ajuste final (nunca ha dois modelos em memoria). Com False, loga "diagnosticos desativados" e nao ajusta nada extra. painel_train com menos de n_neighbors + 1 linhas: pulado com aviso.
 5. Ajusta o StandardScaler nas linhas de ajuste (mont_mi_z forcado a identidade) e monta a matriz: 7 escalares (6 padronizadas + mont_mi_z passthrough) + embedding conta + embedding area.
 6. Treina o KNN final em train+test e calcula threshold_train_model.
-7. Pontua painel_score em lotes (decision_function).
-8. Filtra atipicos, enriquece com dict_iqr e persiste artefatos.
+7. Persiste artefatos (nada derivado do painel_score: sem `score_rows`, `anomaly_rows` nem `drift_stats_*` no meta e sem o painel_score em `input_files`).
 
-### 9.1.1 Modo score-only
+Score (`score_pipeline`, 6 etapas, 9.1.1): pontua painel_score em lotes (decision_function) com o artefato, filtra atipicos, enriquece com dict_iqr e grava as saidas.
 
-- Execução: `python src/models/_knn.py --score-only` (sem a flag, `main()` executa treino + score como antes).
+### 9.1.1 Modos de execucao e score-only
+
+- `python src/models/_knn.py` (padrao): `train_pipeline()` e depois `score_pipeline()`; so o score exige o painel_score.
+- `python src/models/_knn.py --train-only`: so treina e persiste o artefato; nao le o painel_score (pode nao existir) nem grava output/knn.*. Mutuamente exclusivo com `--score-only`; `--train-only` seguido de `--score-only` gera a mesma saida da execucao padrao.
+- Execução do score: `python src/models/_knn.py --score-only`.
 - Le SOMENTE painel_score, model_artifacts/knn.joblib, knn_meta.json, dict_iqr.json e os dicionarios IK; nao le painel_train/painel_test, nao recalcula threshold nem scaler (usa `threshold_degree = model.threshold_` e `feature_scaler` do artefato) e nao recalibra no painel_test.
 - Exige artefato treinado com `score_only_schema_version >= 2` (payload com `feature_scaler`, `scaled_feature_names`, `embedding_dict_sha256`, `contamination`, `threshold_degree`; meta com `global_avg`, `global_median`); artefato anterior gera `RuntimeError` pedindo retreino. sha256 atual de dict_account_ik.json ou dict_unit_ik.json diferente do gravado no treino gera `RuntimeError` pedindo retreino. Divergencia de `feature_names`, `embedding_sizes`, `scalar_features` ou do scaler gera `ValueError`. Erros de validacao vao para stderr e para o pipeline_log como evento JSON.
 - KNN_CONTAMINATION do config diferente da contamination do artefato: aviso explicito (console + evento JSON); o threshold do artefato continua valendo (mudar contamination exige retreino). O drift log registra `contamination` do artefato e `config_contamination`.
@@ -203,8 +208,8 @@ O preenchimento e aplicado antes da padronizacao; os valores ficam em `scalar_fi
 
 ## 10. Logging e drift
 
-1. execution log em 8 etapas com thresholds, anomaly_rate_train, diagnostico fora da amostra e p95/max; avisos (`AVISO: ...`) e erros de validacao (`ERRO: ...`) tambem como eventos JSON.
-2. drift log com threshold_train_model, contamination, anomaly_rate_train, holdout_diagnostics_enabled, holdout_skipped_reason, threshold_train_only, threshold_test_calibrated, anomaly_rate_test, threshold_delta_rel, threshold_stability_warning, n_test, score_rows e anomaly_rows (campos de diagnostico None quando desativados ou pulados); no score-only, `contamination` do artefato e `config_contamination`.
+1. execution log em 7 etapas no treino (thresholds, anomaly_rate_train, diagnostico fora da amostra) e 6 no score (`score-only k/6`, com p95/max); avisos (`AVISO: ...`) e erros de validacao (`ERRO: ...`) tambem como eventos JSON.
+2. drift log emitido so pelo score (`stage = "score_only"`, inclusive na execucao padrao) com threshold_train_model, `contamination` do artefato, `config_contamination`, score_rows, anomaly_rows, model_created_at, anomaly_rate_train e o bloco holdout_diagnostics do meta (campos de diagnostico None quando desativados ou pulados).
 3. Meta: bloco `holdout_diagnostics = {enabled, method, holdout_months, skipped_reason, threshold_train_only, threshold_test_calibrated, anomaly_rate_test, contamination, threshold_delta_abs, threshold_delta_rel, threshold_stability_warning, n_test}`. As chaves top-level antigas (`threshold_test_calibrated`, `n_test_calibrated`, `threshold_delta_abs`, `threshold_delta_rel`, `threshold_stability_warning`) e `anomaly_rate_test` repetem os valores do bloco (None quando desativado). anomaly_rate_test volta ao meta: na fase 2 foi removida por ser tautologica (quantil dos mesmos scores dentro da amostra); agora e medida fora da amostra e compara-se com contamination.
 4. O meta nao contem afirmacoes empiricas nao calculadas nem falsas (a antiga `complementarity_note` com correlacao Spearman e a `signal_note`, que dizia que o sinal do kNN era oposto ao do IF/EIF, foram removidas: em todos, atipico_degree maior = mais anomalo).
 
@@ -212,7 +217,7 @@ O preenchimento e aplicado antes da padronizacao; os valores ficam em `scalar_fi
 
 | Arquivo de teste | Número de testes | O que cobre |
 | --- | --- | --- |
-| tests/test_knn.py | 50 | mont_mi_z passthrough (identidade no scaler, roundtrip joblib, analyze_contamination aplica o mesmo transform; desvios moderados plantados entram no top-K so com passthrough), kNN real (threshold_ = quantil 1-contamination de decision_scores_, taxa de ajuste ~ contamination, decision_function = k-esima distancia; com brute sem tree_ e sem FutureWarning), StandardScaler (constante -> escala 1, embeddings intactos) e experimento "dias_ultimo nao domina", sign nulo para mont_mi NaN e conta nula, contrato mont_mi_z sem fallback, estratos com data invalida/conta nula, painel_train pequeno pulado sem ajustar o auxiliar, treino real + score-only em runtime sintetico (aviso e drift log de contamination, troca de dict IK -> RuntimeError, score vazio, painel_train com 10 linhas), regra de score/sinal, diagnostico fora da amostra (auxiliar ajustado so com as linhas do painel_train e final com train+test; flag False sem ajuste extra e `holdout_diagnostics.enabled = false`; score identico com a flag True/False; bloco com delta relativo por abs()), avaliacao do painel_test em lotes com validacao de tamanho, CSV BRL com serie vazia/so NaN, batch scoring, normalização e embeddings vetorizados (equivalencia com a implementacao anterior), downsample (identico a implementacao anterior), CSV BRL, metadados (chaves score-only, rejeicao de valores nao finitos), score_pipeline e despacho de main |
+| tests/test_knn.py | 52 | modos de execucao (padrao = treino e depois score; `train_only` treina sem painel_score e sem gravar saida nem contagens do score no meta; `train_only` + `score_only` identico ao padrao em runtime sintetico), mont_mi_z passthrough (identidade no scaler, roundtrip joblib, analyze_contamination aplica o mesmo transform; desvios moderados plantados entram no top-K so com passthrough), kNN real (threshold_ = quantil 1-contamination de decision_scores_, taxa de ajuste ~ contamination, decision_function = k-esima distancia; com brute sem tree_ e sem FutureWarning), StandardScaler (constante -> escala 1, embeddings intactos) e experimento "dias_ultimo nao domina", sign nulo para mont_mi NaN e conta nula, contrato mont_mi_z sem fallback, estratos com data invalida/conta nula, painel_train pequeno pulado sem ajustar o auxiliar, treino real + score-only em runtime sintetico (aviso e drift log de contamination, troca de dict IK -> RuntimeError, score vazio, painel_train com 10 linhas), regra de score/sinal, diagnostico fora da amostra (auxiliar ajustado so com as linhas do painel_train e final com train+test; flag False sem ajuste extra e `holdout_diagnostics.enabled = false`; score identico com a flag True/False; bloco com delta relativo por abs()), avaliacao do painel_test em lotes com validacao de tamanho, CSV BRL com serie vazia/so NaN, batch scoring, normalização e embeddings vetorizados (equivalencia com a implementacao anterior), downsample (identico a implementacao anterior), CSV BRL, metadados (chaves score-only, rejeicao de valores nao finitos), score_pipeline e despacho de main |
 
 ### 11.1 Como monitorar o desempenho do modelo
 

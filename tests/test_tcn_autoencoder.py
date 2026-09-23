@@ -293,6 +293,14 @@ class TestTcnAutoencoder(unittest.TestCase):
                     fp5 = tcn._compute_data_fingerprint(cfg)
                 self.assertNotEqual(fp1, fp5, "fingerprint deve mudar com FEATURE_ABS_CLIP diferente")
 
+                # O cache de treino/teste nao depende do painel_score: novo score (ou score ausente) nao o invalida.
+                f3.write_bytes(b"novo painel_score com outro tamanho")
+                self.assertEqual(tcn._compute_data_fingerprint(cfg), fp1)
+                f3.unlink()
+                self.assertEqual(tcn._compute_data_fingerprint(cfg), fp1)
+                f1.write_bytes(b"novo painel_train")
+                self.assertNotEqual(tcn._compute_data_fingerprint(cfg), fp1, "fingerprint deve mudar com painel_train diferente")
+
     def test_save_and_load_preproc_cache_roundtrip(self):
         """Verifica round-trip completo do cache de preprocessamento."""
         spec = self._make_spec()
@@ -307,7 +315,7 @@ class TestTcnAutoencoder(unittest.TestCase):
             test_npz = tmppath / "test.npz"
             score_npz = tmppath / "score.npz"
 
-            # Write 9 dummy .npy files so _load_preproc_cache finds them
+            # 6 .npy de train/test (o cache nao tem mais arquivos do painel_score) + legados de score da versao 3
             for name in (
                 "tcnautoencoder_train_scalar_dense",
                 "tcnautoencoder_test_scalar_dense",
@@ -323,6 +331,7 @@ class TestTcnAutoencoder(unittest.TestCase):
                 "tcnautoencoder_score_unit_idx",
             ):
                 np.save(tmppath / f"{name}.npy", np.zeros((2,), dtype=np.int64))
+            score_npz.write_bytes(b"legado")
 
             with (
                 patch.object(tcn, "MODEL_ARTIFACTS_DIR", tmppath),
@@ -331,21 +340,24 @@ class TestTcnAutoencoder(unittest.TestCase):
                 patch.object(tcn, "TEST_WINDOWS_NPZ_PATH", test_npz),
                 patch.object(tcn, "SCORE_WINDOWS_NPZ_PATH", score_npz),
             ):
-                short_stats = {"test": {"groups_total": 3, "groups_excluded": 1, "rows_total": 50, "rows_excluded": 2}, "score": {"groups_total": 10, "groups_excluded": 2, "rows_total": 100, "rows_excluded": 7}}
+                short_stats = {"test": {"groups_total": 3, "groups_excluded": 1, "rows_total": 50, "rows_excluded": 2}}
                 tcn._save_preproc_cache(
                     "fp_abc", account_vocab, unit_vocab, names,
-                    short_stats, 100, 5.0, 3.5,
-                    spec, spec, spec,
+                    short_stats, 5.0, 3.5,
+                    spec, spec,
                 )
                 result = tcn._load_preproc_cache("fp_abc")
+            leftovers = sorted(p.name for p in tmppath.iterdir() if "score" in p.name)
 
         self.assertIsNotNone(result)
         assert result is not None
         self.assertEqual(result["account_vocab"], account_vocab)
         self.assertEqual(result["unit_vocab"], unit_vocab)
         self.assertEqual(result["scalar_feature_names"], names)
-        self.assertEqual(result["score_len"], 100)
-        self.assertEqual(result["short_group_stats"]["score"]["rows_excluded"], 7)
+        self.assertNotIn("score_len", result)
+        self.assertEqual(set(result["short_group_stats"]), {"test"})
+        self.assertEqual(result["short_group_stats"]["test"]["rows_excluded"], 2)
+        self.assertEqual(leftovers, [], "arquivos de score do cache legado devem ser removidos")
         self.assertEqual(result["cache_version"], tcn.PREPROC_CACHE_VERSION)
         self.assertAlmostEqual(result["global_avg"], 5.0)
         self.assertAlmostEqual(result["global_median"], 3.5)
@@ -383,8 +395,8 @@ class TestTcnAutoencoder(unittest.TestCase):
             ):
                 tcn._save_preproc_cache(
                     "fp_original", {}, {}, [],
-                    {}, 0, 0.0, 0.0,
-                    spec, spec, spec,
+                    {}, 0.0, 0.0,
+                    spec, spec,
                 )
                 result = tcn._load_preproc_cache("fp_diferente")
                 self.assertIsNone(result)
@@ -993,22 +1005,22 @@ class TestTcnAutoencoder(unittest.TestCase):
         self.assertIn(str(missing_model), str(ctx.exception))
 
     def test_main_dispatches_to_pipelines(self):
-        """Verifica que main(score_only=True) chama score_pipeline e main() chama train_pipeline."""
+        """Padrao: train_pipeline e depois score_pipeline; score_only so pontua; train_only so treina."""
+        calls: list[str] = []
         with (
-            patch("models._tcnautoencoder.score_pipeline") as score_mock,
-            patch("models._tcnautoencoder.train_pipeline") as train_mock,
-        ):
-            tcn.main(score_only=True)
-            score_mock.assert_called_once_with()
-            train_mock.assert_not_called()
-
-        with (
-            patch("models._tcnautoencoder.score_pipeline") as score_mock,
-            patch("models._tcnautoencoder.train_pipeline") as train_mock,
+            patch("models._tcnautoencoder.train_pipeline", side_effect=lambda: calls.append("train")),
+            patch("models._tcnautoencoder.score_pipeline", side_effect=lambda: calls.append("score")),
         ):
             tcn.main()
-            train_mock.assert_called_once_with()
-            score_mock.assert_not_called()
+            self.assertEqual(calls, ["train", "score"])
+            calls.clear()
+            tcn.main(score_only=True)
+            self.assertEqual(calls, ["score"])
+            calls.clear()
+            tcn.main(train_only=True)
+            self.assertEqual(calls, ["train"])
+            with self.assertRaises(ValueError):
+                tcn.main(score_only=True, train_only=True)
 
 
     # ------------------------------------------------------------------
@@ -1463,7 +1475,7 @@ class TestTcnAmountTransform(unittest.TestCase):
 
     def test_fingerprints_and_cache_version_include_amount_transform(self):
         cfg = TestTcnAutoencoder._tiny_cfg()
-        self.assertGreaterEqual(tcn.PREPROC_CACHE_VERSION, 3)
+        self.assertGreaterEqual(tcn.PREPROC_CACHE_VERSION, 4)
         self.assertGreaterEqual(tcn.SCORE_ONLY_SCHEMA_VERSION, 4)
         with tempfile.TemporaryDirectory() as tmpdir:
             tmp = Path(tmpdir)
@@ -1526,6 +1538,136 @@ class TestTcnAmountTransform(unittest.TestCase):
                             tcn._load_score_artifact()
                         self.assertIn("amount_transform", str(ctx.exception))
                         self.assertIn("Reexecute o treino", str(ctx.exception))
+
+
+def _fake_shap_temporal(model, background_np, target_np, batch_size, device, positions=None):
+    """SHAP deterministico (o modulo shap e um MagicMock neste arquivo): media no tempo do desvio ao background."""
+    _ = model, batch_size, device, positions
+    target = np.asarray(target_np, dtype=np.float32)
+    values = (target - np.asarray(background_np, dtype=np.float32).mean(axis=0)).mean(axis=1)
+    n = target.shape[0]
+    return values.astype(np.float32), np.zeros(n, dtype=np.int32), np.abs(values).max(axis=1).astype(np.float32)
+
+
+def _tcn_runtime_patches(root: Path) -> list[Any]:
+    art = root / "model_artifacts"
+    proc = root / "input" / "processed"
+    out = root / "output"
+    targets = {
+        "TRAIN_PATH": proc / "painel_train.parquet",
+        "TEST_PATH": proc / "painel_test.parquet",
+        "SCORE_PATH": proc / "painel_score.parquet",
+        "DICT_IQR_PATH": art / "dict_iqr.json",
+        "MODEL_ARTIFACTS_DIR": art,
+        "MODEL_PATH": art / "tcnautoencoder.pt",
+        "MODEL_META_PATH": art / "tcnautoencoder_meta.json",
+        "CHECKPOINT_PATH": art / "tcnautoencoder_checkpoint.pt",
+        "PREPROC_CACHE_PATH": art / "tcnautoencoder_preproc_cache.json",
+        "TRAIN_WINDOWS_NPZ_PATH": art / "tcnautoencoder_train_windows.npz",
+        "TEST_WINDOWS_NPZ_PATH": art / "tcnautoencoder_test_windows.npz",
+        "SCORE_WINDOWS_NPZ_PATH": art / "tcnautoencoder_score_windows.npz",
+        "DICT_ACCOUNT_TCN_AUTOENCODER_PATH": art / "dict_account_tcnautoencoder.json",
+        "DICT_UNIT_TCN_AUTOENCODER_PATH": art / "dict_unit_tcnautoencoder.json",
+        "OUTPUT_DIR": out,
+        "OUTPUT_CSV_PATH": out / "tcnautoencoder.csv",
+        "OUTPUT_PARQUET_PATH": out / "tcnautoencoder.parquet",
+    }
+    cfg = replace(
+        tcn.TCN_AUTOENCODER_CONFIG,
+        sequence_length=6,
+        bottleneck_time=2,
+        epochs=1,
+        batch_size=256,
+        shap_sample=20,
+        val_subset_windows=0,
+        batch_progress=False,
+        log_epoch_metrics=False,
+        anomaly_significance_level=0.05,
+    )
+    patches = [patch(f"models._tcnautoencoder.{name}", value) for name, value in targets.items()]
+    patches += [
+        patch("models._tcnautoencoder.TCN_AUTOENCODER_CONFIG", cfg),
+        patch("models._tcnautoencoder.get_general_logger", return_value=MagicMock()),
+        patch("models._tcnautoencoder.get_drift_logger", return_value=MagicMock()),
+        patch("models._tcnautoencoder._compute_shap_values_temporal", side_effect=_fake_shap_temporal),
+    ]
+    return patches
+
+
+class TestTcnTrainOnly(unittest.TestCase):
+    """--train-only sem painel_score, cache de treino independente do score e igualdade com a execucao padrao."""
+
+    @classmethod
+    def setUpClass(cls):
+        import shutil
+
+        tests_dir = str(Path(__file__).resolve().parent)
+        if tests_dir not in sys.path:
+            sys.path.insert(0, tests_dir)
+        from _score_only_fixture import build_runtime_root
+
+        cls._rmtree = staticmethod(shutil.rmtree)
+        cls._tmp = Path(tempfile.mkdtemp(prefix="tcn_rt_"))
+        cls._build = staticmethod(lambda name: build_runtime_root(cls._tmp / name, n_train=900, n_test=300, n_score=200))
+
+    @classmethod
+    def tearDownClass(cls):
+        cls._rmtree(cls._tmp, ignore_errors=True)
+
+    def _run(self, root: Path, fn: Any) -> Any:
+        from contextlib import ExitStack
+
+        with ExitStack() as stack:
+            for p in _tcn_runtime_patches(root):
+                stack.enter_context(p)
+            return fn()
+
+    def test_train_only_without_score_panel_and_cache_independent_of_score(self):
+        root = self._build("train_only")
+        score_path = root / "input" / "processed" / "painel_score.parquet"
+        score_bytes = score_path.read_bytes()
+        score_path.unlink()
+        self._run(root, lambda: tcn.main(train_only=True))
+        art = root / "model_artifacts"
+        for name in ("tcnautoencoder.pt", "tcnautoencoder_meta.json", "dict_account_tcnautoencoder.json", "dict_unit_tcnautoencoder.json", "tcnautoencoder_preproc_cache.json"):
+            self.assertTrue((art / name).exists(), name)
+        self.assertFalse((root / "output" / "tcnautoencoder.parquet").exists())
+        self.assertEqual(sorted(p.name for p in art.iterdir() if "score" in p.name), [])
+        meta = json.loads((art / "tcnautoencoder_meta.json").read_text(encoding="utf-8"))
+        self.assertEqual(set(meta["short_group_stats"]), {"test"})
+        self.assertNotIn("painel_score", json.dumps(meta))
+        cache = json.loads((art / "tcnautoencoder_preproc_cache.json").read_text(encoding="utf-8"))
+        self.assertEqual(cache["cache_version"], tcn.PREPROC_CACHE_VERSION)
+        self.assertNotIn("score_len", cache)
+
+        def _fingerprint_and_cache() -> tuple[str, Any]:
+            fp = tcn._compute_data_fingerprint(tcn.TCN_AUTOENCODER_CONFIG)
+            return fp, tcn._load_preproc_cache(fp)
+
+        fp_without_score, cached = self._run(root, _fingerprint_and_cache)
+        self.assertEqual(cache["fingerprint"], fp_without_score)
+        self.assertIsNotNone(cached)
+        # Um novo painel_score nao invalida o cache de treino/teste.
+        score_path.write_bytes(score_bytes)
+        fp_with_score, cached = self._run(root, _fingerprint_and_cache)
+        self.assertEqual(fp_with_score, fp_without_score)
+        self.assertIsNotNone(cached)
+
+    def test_train_only_then_score_only_matches_default(self):
+        default_root = self._build("default_run")
+        split_root = self._build("split_run")
+        self._run(default_root, tcn.main)
+        self._run(split_root, lambda: tcn.main(train_only=True))
+        self.assertFalse((split_root / "output" / "tcnautoencoder.parquet").exists())
+        self._run(split_root, lambda: tcn.main(score_only=True))
+        expected = pd.read_parquet(default_root / "output" / "tcnautoencoder.parquet")
+        actual = pd.read_parquet(split_root / "output" / "tcnautoencoder.parquet")
+        self.assertGreater(len(expected), 0)
+        pd.testing.assert_frame_equal(actual, expected)
+        self.assertEqual(
+            (split_root / "output" / "tcnautoencoder.csv").read_bytes(),
+            (default_root / "output" / "tcnautoencoder.csv").read_bytes(),
+        )
 
 
 if __name__ == "__main__":

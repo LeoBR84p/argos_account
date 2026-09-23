@@ -327,10 +327,6 @@ class TestKNN(unittest.TestCase):
                         threshold_train_model=float("nan"),
                         anomaly_rate_train=0.0,
                         holdout_diagnostics=knn._holdout_diagnostics_block(enabled=False),
-                        score_rows=1,
-                        anomaly_rows=0,
-                        drift_stats_all={},
-                        drift_stats_anomalies={},
                     )
 
 
@@ -350,10 +346,6 @@ def _persist_dummy(tmp: Path) -> tuple[Path, Path]:
             threshold_train_model=0.5,
             anomaly_rate_train=0.003,
             holdout_diagnostics=knn._holdout_diagnostics_block(enabled=True, threshold_train_only=0.5, threshold_test_calibrated=0.6, anomaly_rate_test=0.004, n_test=400),
-            score_rows=2000,
-            anomaly_rows=40,
-            drift_stats_all={"count": 2000.0, "p95": 1.2},
-            drift_stats_anomalies={"count": 40.0, "p95": 2.5},
         )
     return model_path, meta_path
 
@@ -575,16 +567,22 @@ class TestKnnScoreOnly(unittest.TestCase):
                 knn.score_pipeline()
 
     def test_main_dispatches_by_mode(self):
-        """Verifica que main() delega a train_pipeline e main(score_only=True) a score_pipeline."""
-        with patch("models._knn.train_pipeline") as train_mock, patch("models._knn.score_pipeline") as score_mock:
+        """Padrao: train_pipeline e depois score_pipeline; score_only so pontua; train_only so treina."""
+        calls: list[str] = []
+        with (
+            patch("models._knn.train_pipeline", side_effect=lambda: calls.append("train")),
+            patch("models._knn.score_pipeline", side_effect=lambda: calls.append("score")),
+        ):
             knn.main()
-            train_mock.assert_called_once_with()
-            score_mock.assert_not_called()
-
-        with patch("models._knn.train_pipeline") as train_mock, patch("models._knn.score_pipeline") as score_mock:
+            self.assertEqual(calls, ["train", "score"])
+            calls.clear()
             knn.main(score_only=True)
-            score_mock.assert_called_once_with()
-            train_mock.assert_not_called()
+            self.assertEqual(calls, ["score"])
+            calls.clear()
+            knn.main(train_only=True)
+            self.assertEqual(calls, ["train"])
+            with self.assertRaises(ValueError):
+                knn.main(score_only=True, train_only=True)
 
 
 class TestKnnMainRaisesWhenMissing(unittest.TestCase):
@@ -715,35 +713,33 @@ class TestKnnAdditionalBranches(unittest.TestCase):
         self.assertIn("algorithm", model_any.kwargs)
 
     def test_load_panels_success(self):
+        """_load_panels le so train/test: painel_score e dict_iqr ausentes nao sao exigidos no treino."""
         with tempfile.TemporaryDirectory() as tmpdir:
             tmp = Path(tmpdir)
             train = tmp / "train.parquet"
             test = tmp / "test.parquet"
-            score = tmp / "score.parquet"
-            dict_iqr = tmp / "dict_iqr.json"
             dict_acc = tmp / "dict_account.json"
             dict_unit = tmp / "dict_unit.json"
-            for p in [train, test, score, dict_iqr, dict_acc, dict_unit]:
+            for p in [train, test, dict_acc, dict_unit]:
                 p.write_text("ok", encoding="utf-8")
 
             marker_train = pd.DataFrame({"id": ["1"]})
             marker_test = pd.DataFrame({"id": ["2"]})
-            marker_score = pd.DataFrame({"id": ["3"]})
 
             with (
                 patch("models._knn.TRAIN_PATH", train),
                 patch("models._knn.TEST_PATH", test),
-                patch("models._knn.SCORE_PATH", score),
-                patch("models._knn.DICT_IQR_PATH", dict_iqr),
+                patch("models._knn.SCORE_PATH", tmp / "ausente_score.parquet"),
+                patch("models._knn.DICT_IQR_PATH", tmp / "ausente_dict_iqr.json"),
                 patch("models._knn.DICT_ACCOUNT_IK_PATH", dict_acc),
                 patch("models._knn.DICT_UNIT_IK_PATH", dict_unit),
-                patch("models._knn._read_panel", side_effect=[marker_train, marker_test, marker_score]),
+                patch("models._knn._read_panel", side_effect=[marker_train, marker_test]) as read_mock,
             ):
-                train_df, test_df, score_df = knn._load_panels()
+                train_df, test_df = knn._load_panels()
 
             self.assertEqual(train_df.iloc[0]["id"], "1")
             self.assertEqual(test_df.iloc[0]["id"], "2")
-            self.assertEqual(score_df.iloc[0]["id"], "3")
+            self.assertEqual(read_mock.call_count, 2)
 
     def test_enrich_with_reference_stats_uses_fallback(self):
         result_df = pd.DataFrame(
@@ -839,6 +835,7 @@ class TestKnnHoldoutDiagnostics(unittest.TestCase):
     """Diagnostico fora da amostra: auxiliar so no painel_train, final em train+test, score independente da flag."""
 
     def _run(self, holdout_enabled: bool) -> tuple[list[int], dict, pd.DataFrame]:
+        """Treino (sem painel_score) + score pelo main() padrao."""
         train = _pipeline_panel(60, "2025-01-01", "2025-09-30", seed=1)
         test = _pipeline_panel(25, "2025-10-01", "2025-12-31", seed=2)
         score = _pipeline_panel(30, "2026-01-01", "2026-03-31", seed=3)
@@ -863,8 +860,11 @@ class TestKnnHoldoutDiagnostics(unittest.TestCase):
                 ),
                 encoding="utf-8",
             )
+            score_path = tmp / "painel_score.parquet"
+            score.to_parquet(score_path, index=False)
             with (
-                patch("models._knn._load_panels", return_value=(train.copy(), test.copy(), score.copy())),
+                patch("models._knn._load_panels", return_value=(train.copy(), test.copy())),
+                patch("models._knn.SCORE_PATH", score_path),
                 patch("models._knn._fit_knn", side_effect=_spy_fit),
                 patch("models._knn.HOLDOUT_DIAGNOSTICS", holdout_enabled),
                 patch("models._knn.KNN_TRAINING_ROWS_CAP", 0),
@@ -882,7 +882,7 @@ class TestKnnHoldoutDiagnostics(unittest.TestCase):
                 patch("models._knn.log_execution_event"),
                 patch("models._knn.log_drift_event"),
             ):
-                knn.train_pipeline()
+                knn.main()
             meta = json.loads((tmp / "knn_meta.json").read_text(encoding="utf-8"))
             output = pd.read_parquet(tmp / "knn.parquet")
         return fit_rows, meta, output
@@ -952,7 +952,7 @@ class TestKnnRuntimeScoreOnly(unittest.TestCase):
         with ExitStack() as stack:
             for p in _runtime_patches(cls.base_root, MagicMock()):
                 stack.enter_context(p)
-            knn.train_pipeline()
+            knn.main()
 
     @classmethod
     def tearDownClass(cls):
@@ -1024,6 +1024,40 @@ class TestKnnRuntimeScoreOnly(unittest.TestCase):
         meta = json.loads((root / "model_artifacts" / "knn_meta.json").read_text(encoding="utf-8"))
         self.assertIn("n_neighbors + 1", meta["holdout_diagnostics"]["skipped_reason"])
         self.assertIsNone(meta["holdout_diagnostics"]["threshold_train_only"])
+
+    def _main(self, root: Path, **kwargs: Any) -> None:
+        with ExitStack() as stack:
+            for p in _runtime_patches(root, MagicMock()):
+                stack.enter_context(p)
+            knn.main(**kwargs)
+
+    def test_train_only_without_score_panel(self):
+        """--train-only treina e persiste o artefato sem painel_score e sem gravar saidas nem contagens do score."""
+        root = self._copy_root("train_only")
+        (root / "input" / "processed" / "painel_score.parquet").unlink()
+        for name in ("knn.joblib", "knn_meta.json", "../output/knn.parquet", "../output/knn.csv"):
+            (root / "model_artifacts" / name).unlink()
+        self._main(root, train_only=True)
+        self.assertTrue((root / "model_artifacts" / "knn.joblib").exists())
+        self.assertFalse((root / "output" / "knn.parquet").exists())
+        meta = json.loads((root / "model_artifacts" / "knn_meta.json").read_text(encoding="utf-8"))
+        for key in ("score_rows", "anomaly_rows", "drift_stats_all", "drift_stats_anomalies"):
+            self.assertNotIn(key, meta)
+        self.assertNotIn("painel_score", json.dumps(meta))
+
+    def test_train_only_then_score_only_matches_default(self):
+        default_root = self._copy_root("default_run")
+        split_root = self._copy_root("split_run")
+        (split_root / "output" / "knn.parquet").unlink()
+        self._main(default_root)
+        self._main(split_root, train_only=True)
+        self.assertFalse((split_root / "output" / "knn.parquet").exists())
+        self._main(split_root, score_only=True)
+        expected = pd.read_parquet(default_root / "output" / "knn.parquet")
+        actual = pd.read_parquet(split_root / "output" / "knn.parquet")
+        self.assertGreater(len(expected), 0)
+        pd.testing.assert_frame_equal(actual, expected)
+        self.assertEqual((split_root / "output" / "knn.csv").read_bytes(), (default_root / "output" / "knn.csv").read_bytes())
 
 
 def _heavy_tail_panel(n: int, seed: int, n_plant: int = 0) -> tuple[pd.DataFrame, np.ndarray]:

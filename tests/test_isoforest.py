@@ -283,16 +283,23 @@ class TestIsoforestScoreOnly(unittest.TestCase):
             with self.assertRaises(FileNotFoundError):
                 isoforest.score_pipeline()
 
-    def test_main_dispatches_by_score_only_flag(self):
-        """Verifica que main() chama train_pipeline e main(score_only=True) chama score_pipeline."""
-        with patch.object(isoforest, "train_pipeline") as train_mock, patch.object(isoforest, "score_pipeline") as score_mock:
+    def test_main_dispatches_by_mode_flags(self):
+        """Padrao: train_pipeline e depois score_pipeline; score_only so pontua; train_only so treina."""
+        calls: list[str] = []
+        with (
+            patch.object(isoforest, "train_pipeline", side_effect=lambda: calls.append("train")),
+            patch.object(isoforest, "score_pipeline", side_effect=lambda: calls.append("score")),
+        ):
             isoforest.main()
-            train_mock.assert_called_once_with()
-            score_mock.assert_not_called()
-        with patch.object(isoforest, "train_pipeline") as train_mock, patch.object(isoforest, "score_pipeline") as score_mock:
+            self.assertEqual(calls, ["train", "score"])
+            calls.clear()
             isoforest.main(score_only=True)
-            score_mock.assert_called_once_with()
-            train_mock.assert_not_called()
+            self.assertEqual(calls, ["score"])
+            calls.clear()
+            isoforest.main(train_only=True)
+            self.assertEqual(calls, ["train"])
+            with self.assertRaises(ValueError):
+                isoforest.main(score_only=True, train_only=True)
 
 
 def _legacy_downsample_stratified(train_full: pd.DataFrame, cap: int, seed: int) -> pd.DataFrame:
@@ -551,6 +558,7 @@ class TestIsoforestHoldoutDiagnostics(unittest.TestCase):
     """Diagnostico fora da amostra: floresta auxiliar so no painel_train, final em train+test, score independente da flag."""
 
     def _run(self, holdout_enabled: bool, n_train: int = 60) -> tuple[list[int], dict, pd.DataFrame]:
+        """Treino (sem painel_score) + score pelo main() padrao."""
         train = _pipeline_panel(n_train, "2025-01-01", "2025-09-30", seed=1)
         test = _pipeline_panel(25, "2025-10-01", "2025-12-31", seed=2)
         score = _pipeline_panel(30, "2026-01-01", "2026-03-31", seed=3)
@@ -568,8 +576,11 @@ class TestIsoforestHoldoutDiagnostics(unittest.TestCase):
             dict_path.write_text(json.dumps({"category_to_vector": emb}), encoding="utf-8")
             iqr_path = tmp / "dict_iqr.json"
             iqr_path.write_text(json.dumps({"rows": [{"no_conta_5d": "10000", "area_depto": "ADM", "sign": "positive", "avg": 100.0, "median": 99.0}], "rows_no_conta_1d": [{"no_conta_1d": "1", "sign": "positive", "avg": 90.0, "median": 91.0}]}), encoding="utf-8")
+            score_path = tmp / "painel_score.parquet"
+            score.to_parquet(score_path, index=False)
             with (
-                patch("models._isoforest._load_panels", return_value=(train.copy(), test.copy(), score.copy())),
+                patch("models._isoforest._load_panels", return_value=(train.copy(), test.copy())),
+                patch("models._isoforest.SCORE_PATH", score_path),
                 patch("models._isoforest._fit_isolation_forest", side_effect=_spy_fit),
                 patch("models._isoforest.HOLDOUT_DIAGNOSTICS", holdout_enabled),
                 patch("models._isoforest.ISOFOR_TRAINING_ROWS_CAP", 0),
@@ -587,7 +598,7 @@ class TestIsoforestHoldoutDiagnostics(unittest.TestCase):
                 patch("models._isoforest.log_execution_event"),
                 patch("models._isoforest.log_drift_event"),
             ):
-                isoforest.train_pipeline()
+                isoforest.main()
             meta = json.loads((tmp / "isoforest_meta.json").read_text(encoding="utf-8"))
             output = pd.read_parquet(tmp / "isoforest.parquet")
         return fit_rows, meta, output
@@ -716,6 +727,41 @@ class TestIsoforestRuntimeScoreOnly(unittest.TestCase):
         out_parquet = root / "output" / "isoforest.parquet"
         self._score_only(root)
         self.assertEqual(len(pd.read_parquet(out_parquet)), 0)
+
+    def _main(self, root: Path, **kwargs: Any) -> None:
+        with ExitStack() as stack:
+            for p in _runtime_patches(root, MagicMock()):
+                stack.enter_context(p)
+            isoforest.main(**kwargs)
+
+    def test_train_only_without_score_panel(self):
+        """--train-only treina e persiste o artefato sem painel_score e sem gravar saidas nem referencias ao score."""
+        root = self._copy_root("train_only")
+        (root / "input" / "processed" / "painel_score.parquet").unlink()
+        for name in ("isoforest.joblib", "isoforest_meta.json"):
+            (root / "model_artifacts" / name).unlink()
+        self._main(root, train_only=True)
+        self.assertTrue((root / "model_artifacts" / "isoforest.joblib").exists())
+        self.assertFalse((root / "output" / "isoforest.parquet").exists())
+        meta_text = (root / "model_artifacts" / "isoforest_meta.json").read_text(encoding="utf-8")
+        self.assertNotIn("painel_score", meta_text)
+        self.assertNotIn("score_rows", meta_text)
+
+    def test_train_only_then_score_only_matches_default(self):
+        default_root = self._copy_root("default_run")
+        split_root = self._copy_root("split_run")
+        self._main(default_root)
+        self._main(split_root, train_only=True)
+        self.assertFalse((split_root / "output" / "isoforest.parquet").exists())
+        self._main(split_root, score_only=True)
+        expected = pd.read_parquet(default_root / "output" / "isoforest.parquet")
+        actual = pd.read_parquet(split_root / "output" / "isoforest.parquet")
+        self.assertGreater(len(expected), 0)
+        pd.testing.assert_frame_equal(actual, expected)
+        self.assertEqual(
+            (split_root / "output" / "isoforest.csv").read_bytes(),
+            (default_root / "output" / "isoforest.csv").read_bytes(),
+        )
 
 
 if __name__ == "__main__":

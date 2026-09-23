@@ -723,16 +723,22 @@ class TestAutoencoderScoreOnly(unittest.TestCase):
         self.assertIn("/nonexistent/autoencoder.pt", str(ctx.exception))
 
     def test_main_dispatches_to_pipelines(self):
-        """(c) main(score_only=True) chama score_pipeline e main() chama train_pipeline."""
-        with patch("models._autoencoder.score_pipeline") as score_mock, patch("models._autoencoder.train_pipeline") as train_mock:
-            autoencoder.main(score_only=True)
-            score_mock.assert_called_once_with()
-            train_mock.assert_not_called()
-
-        with patch("models._autoencoder.score_pipeline") as score_mock, patch("models._autoencoder.train_pipeline") as train_mock:
+        """(c) Padrao: train_pipeline e depois score_pipeline; score_only so pontua; train_only so treina."""
+        calls: list[str] = []
+        with (
+            patch("models._autoencoder.train_pipeline", side_effect=lambda: calls.append("train")),
+            patch("models._autoencoder.score_pipeline", side_effect=lambda: calls.append("score")),
+        ):
             autoencoder.main()
-            train_mock.assert_called_once_with()
-            score_mock.assert_not_called()
+            self.assertEqual(calls, ["train", "score"])
+            calls.clear()
+            autoencoder.main(score_only=True)
+            self.assertEqual(calls, ["score"])
+            calls.clear()
+            autoencoder.main(train_only=True)
+            self.assertEqual(calls, ["train"])
+            with self.assertRaises(ValueError):
+                autoencoder.main(score_only=True, train_only=True)
 
     def test_score_pipeline_rebuilds_model_and_skips_shap_without_background(self):
         """score_pipeline reconstroi o modelo de um .pt sintetico e pula SHAP (com aviso) sem background persistido."""
@@ -1366,6 +1372,99 @@ class TestAutoencoderAmountTransform(unittest.TestCase):
                 self.assertIn("Reexecute o treino", str(err.exception))
                 if case != "std":
                     self.assertIsInstance(err.exception, RuntimeError)
+
+
+def _fake_shap_values(model, background_np, target_np, batch_size, device):
+    """SHAP deterministico (o modulo shap e um MagicMock neste arquivo): desvio do alvo em relacao a media do background."""
+    _ = model, batch_size, device
+    return (np.asarray(target_np, dtype=np.float32) - np.asarray(background_np, dtype=np.float32).mean(axis=0)).astype(np.float32)
+
+
+def _ae_runtime_patches(root: Path) -> list[Any]:
+    art = root / "model_artifacts"
+    proc = root / "input" / "processed"
+    out = root / "output"
+    targets = {
+        "TRAIN_PATH": proc / "painel_train.parquet",
+        "TEST_PATH": proc / "painel_test.parquet",
+        "SCORE_PATH": proc / "painel_score.parquet",
+        "DICT_IQR_PATH": art / "dict_iqr.json",
+        "MODEL_ARTIFACTS_DIR": art,
+        "MODEL_PATH": art / "autoencoder.pt",
+        "MODEL_META_PATH": art / "autoencoder_meta.json",
+        "CHECKPOINT_PATH": art / "autoencoder_checkpoint.pt",
+        "DICT_ACCOUNT_AUTOENCODER_PATH": art / "dict_account_autoencoder.json",
+        "DICT_UNIT_AUTOENCODER_PATH": art / "dict_unit_autoencoder.json",
+        "OUTPUT_DIR": out,
+        "OUTPUT_CSV_PATH": out / "autoencoder.csv",
+        "OUTPUT_PARQUET_PATH": out / "autoencoder.parquet",
+    }
+    cfg = replace(autoencoder.AUTOENCODER_CONFIG, epochs=2, batch_size=512, shap_sample=50, anomaly_significance_level=0.05, log_epoch_metrics=False)
+    patches = [patch(f"models._autoencoder.{name}", value) for name, value in targets.items()]
+    patches += [
+        patch("models._autoencoder.AUTOENCODER_CONFIG", cfg),
+        patch("models._autoencoder.get_general_logger", return_value=MagicMock()),
+        patch("models._autoencoder.get_drift_logger", return_value=MagicMock()),
+        patch("models._autoencoder._compute_shap_values_dense", side_effect=_fake_shap_values),
+    ]
+    return patches
+
+
+class TestAutoencoderTrainOnly(unittest.TestCase):
+    """--train-only sem painel_score e igualdade train-only + score-only vs execucao padrao (runtime sintetico)."""
+
+    @classmethod
+    def setUpClass(cls):
+        import shutil
+
+        tests_dir = str(Path(__file__).resolve().parent)
+        if tests_dir not in sys.path:
+            sys.path.insert(0, tests_dir)
+        from _score_only_fixture import build_runtime_root
+
+        cls._rmtree = staticmethod(shutil.rmtree)
+        cls._tmp = Path(tempfile.mkdtemp(prefix="autoencoder_rt_"))
+        cls._build = staticmethod(lambda name: build_runtime_root(cls._tmp / name, n_train=900, n_test=300, n_score=200))
+
+    @classmethod
+    def tearDownClass(cls):
+        cls._rmtree(cls._tmp, ignore_errors=True)
+
+    def _main(self, root: Path, **kwargs: Any) -> None:
+        from contextlib import ExitStack
+
+        with ExitStack() as stack:
+            for p in _ae_runtime_patches(root):
+                stack.enter_context(p)
+            autoencoder.main(**kwargs)
+
+    def test_train_only_without_score_panel(self):
+        root = self._build("train_only")
+        (root / "input" / "processed" / "painel_score.parquet").unlink()
+        self._main(root, train_only=True)
+        art = root / "model_artifacts"
+        for name in ("autoencoder.pt", "autoencoder_meta.json", "dict_account_autoencoder.json", "dict_unit_autoencoder.json"):
+            self.assertTrue((art / name).exists(), name)
+        self.assertFalse((root / "output" / "autoencoder.parquet").exists())
+        meta_text = (art / "autoencoder_meta.json").read_text(encoding="utf-8")
+        self.assertNotIn("painel_score", meta_text)
+        self.assertNotIn("score_rows", meta_text)
+
+    def test_train_only_then_score_only_matches_default(self):
+        default_root = self._build("default_run")
+        split_root = self._build("split_run")
+        self._main(default_root)
+        self._main(split_root, train_only=True)
+        self.assertFalse((split_root / "output" / "autoencoder.parquet").exists())
+        self._main(split_root, score_only=True)
+        expected = pd.read_parquet(default_root / "output" / "autoencoder.parquet")
+        actual = pd.read_parquet(split_root / "output" / "autoencoder.parquet")
+        self.assertGreater(len(expected), 0)
+        pd.testing.assert_frame_equal(actual, expected)
+        self.assertEqual(
+            (split_root / "output" / "autoencoder.csv").read_bytes(),
+            (default_root / "output" / "autoencoder.csv").read_bytes(),
+        )
 
 
 if __name__ == "__main__":

@@ -7,7 +7,7 @@
 - **Arquivo:** src/models/_tcnautoencoder.py
 - **Tipo:** Detector de anomalia por erro de reconstrução temporal (TCN Autoencoder)
 - **Posicao no ensemble:** votante 5 de 15 elegiveis (catálogo com 16 modelos; Benford padrão e check estrutural)
-- **Execução típica:** 25 h 25 min - medido no log/pipeline_log.jsonl da última execução completa, em 12-13/09/2026 (início da etapa 1/13 até fim da etapa 13/13), com 8 threads intra-op do torch e workers de DataLoader; 97% do tempo em 17 épocas de ~87 min cada (validação completa a cada época) e 37 min de SHAP. Máquina: AMD Ryzen 3 5400U (4 núcleos / 8 threads), 16 GB de RAM, sem CUDA. As alterações de 22/09 (threads = N_JOBS e inter-op 1, `train_num_workers = 0`, `patience = 3`, validação por época em subconjunto de 500 mil janelas) ainda não foram medidas em execução completa.
+- **Execução típica:** 25 h 25 min - medido no log/pipeline_log.jsonl da última execução completa, em 12-13/09/2026 (início da etapa 1/13 até fim da etapa 13/13, antes da separação treino/score; hoje o treino tem 11 etapas e o score 8), com 8 threads intra-op do torch e workers de DataLoader; 97% do tempo em 17 épocas de ~87 min cada (validação completa a cada época) e 37 min de SHAP. Máquina: AMD Ryzen 3 5400U (4 núcleos / 8 threads), 16 GB de RAM, sem CUDA. As alterações de 22/09 (threads = N_JOBS e inter-op 1, `train_num_workers = 0`, `patience = 3`, validação por época em subconjunto de 500 mil janelas) ainda não foram medidas em execução completa.
 
 ## 2. Objetivo
 
@@ -131,12 +131,12 @@ As secoes 8.1+ deste arquivo registram os deltas as-is do modelo sobre esse cont
 | output/tcnautoencoder.parquet | Parquet snappy | lancamentos atipicos com SHAP temporal |
 | output/tcnautoencoder.csv | CSV BRL (`;`, data dd/mm/aaaa; mont_mi, atipico_degree, avg, median como 1.234,56; shap_* com virgula decimal e precisao completa) | saída operacional, mesmo formato dos demais modelos |
 | model_artifacts/tcnautoencoder.pt | torch.save | `state_dict`, `feature_names`, `threshold`, `config`, dimensoes (`scalar_dim`, `embedding_dim`, `input_dim`, `output_dim`, `sequence_length`, `bottleneck_channels`, `bottleneck_time`), `score_only_schema_version` (4), `global_avg`, `global_median`, `reference_base_column` (`mont_mi`), `amount_feature_column` (`mont_mi_z`), `amount_transform` (`signed_log1p`), `standardize_exempt_features` (`["mont_mi_z"]`), `training_period`, `feature_mean`, `feature_std`, `standardize_features`, `shap_background` (float32, (200, T, input_dim)) |
-| model_artifacts/tcnautoencoder_meta.json | JSON (sem NaN/Infinity) | threshold e `threshold_source`, `row_error_definition`, `short_group_stats` (linhas/grupos nao pontuados em painel_test e painel_score), `oov_train_rate`, `bottleneck_time_warning`, historico de treino (`train`, incluindo `val_subset_windows`, batches nao finitos e `checkpoint_fingerprint`), config, `runtime` (threads, workers, `encoder_time_steps`, `val_rows_scored`), estatisticas globais, periodo de treino, padronizacao, `amount_transform`, `standardize_exempt_features`, `shap_background_rows`, `shap_note` |
+| model_artifacts/tcnautoencoder_meta.json | JSON (sem NaN/Infinity) | threshold e `threshold_source`, `row_error_definition`, `short_group_stats` (linhas/grupos nao pontuados no painel_test; os do painel_score vao para o drift log do score), `oov_train_rate`, `bottleneck_time_warning`, historico de treino (`train`, incluindo `val_subset_windows`, batches nao finitos e `checkpoint_fingerprint`), config, `runtime` (threads, workers, `encoder_time_steps`, `val_rows_scored`), estatisticas globais, periodo de treino, padronizacao, `amount_transform`, `standardize_exempt_features`, `shap_background_rows`, `shap_note` |
 | model_artifacts/dict_account_tcnautoencoder.json | JSON | vocabulario (`category_to_index`) e embeddings de conta do TCN |
 | model_artifacts/dict_unit_tcnautoencoder.json | JSON | vocabulario (`category_to_index`) e embeddings de area do TCN |
-| model_artifacts/tcnautoencoder_preproc_cache.json | JSON | cache de pre-processamento (`cache_version` 3, matrizes com `mont_mi_z` em signed_log1p; fingerprint dos paineis + versao do cache/sequence_length/FEATURE_ABS_CLIP/SCALAR_FEATURES/standardize_features/AMOUNT_TRANSFORM, vocabularios, `feature_mean`/`feature_std`, `short_group_stats`, `score_len`) reutilizado ao retomar um checkpoint; cache de versao anterior e descartado |
-| model_artifacts/tcnautoencoder_{train,test,score}_windows.npz | NPZ | especificacao das janelas deslizantes (cache) |
-| model_artifacts/tcnautoencoder_{train,test,score}_scalar_dense.npy, *_account_idx.npy, *_unit_idx.npy | NPY | matrizes escalares de entrada (`mont_mi_z` em signed_log1p; demais padronizadas) e indices de embedding, mapeados em memoria durante treino/score (cache) |
+| model_artifacts/tcnautoencoder_preproc_cache.json | JSON | cache de pre-processamento so de treino/teste (`cache_version` 4, matrizes com `mont_mi_z` em signed_log1p; fingerprint de painel_train/painel_test (mtime/tamanho; o painel_score nao entra, entao um novo painel_score nao invalida o cache) + versao do cache/sequence_length/FEATURE_ABS_CLIP/SCALAR_FEATURES/standardize_features/AMOUNT_TRANSFORM, vocabularios, `feature_mean`/`feature_std`, `short_group_stats` do painel_test) reutilizado ao retomar um checkpoint; cache de versao anterior e descartado e, ao regravar o cache, os arquivos de score legados (versao <= 3) sao removidos |
+| model_artifacts/tcnautoencoder_{train,test}_windows.npz | NPZ | especificacao das janelas deslizantes (cache de treino) |
+| model_artifacts/tcnautoencoder_{train,test}_scalar_dense.npy, *_account_idx.npy, *_unit_idx.npy | NPY | matrizes escalares de entrada (`mont_mi_z` em signed_log1p; demais padronizadas) e indices de embedding, mapeados em memoria durante o treino (cache); o score grava as suas em diretorio temporario |
 | model_artifacts/tcnautoencoder_checkpoint.pt | torch.save | checkpoint por epoca (`checkpoint_version` 2, `fingerprint`, modelo, otimizador, scheduler, RNG incluindo o gerador OOV); removido ao concluir o treino |
 
 ### 8.2 Campos de output
@@ -175,23 +175,25 @@ As secoes 8.1+ deste arquivo registram os deltas as-is do modelo sobre esse cont
 
 ### 9.1 Pipeline
 
-Treino + score (`python src/models/_tcnautoencoder.py`), 13 etapas registradas no pipeline_log.jsonl:
+Execucao padrao (`python src/models/_tcnautoencoder.py`): `train_pipeline()` e depois `score_pipeline()` (9.5). `--train-only` so treina (nao le o painel_score, que pode nao existir, nem grava `output/tcnautoencoder.*`); `--score-only` so pontua; as duas flags sao mutuamente exclusivas e `--train-only` seguido de `--score-only` gera a mesma saida da execucao padrao.
 
-1. Carrega os 3 paineis e o dict_iqr; decide a retomada de checkpoint (ver 9.4).
+Treino (`train_pipeline`), 11 etapas registradas no pipeline_log.jsonl; nada derivado do painel_score entra no payload, no meta (que nao lista o painel_score em `input_files`) ou no cache:
+
+1. Carrega painel_train e painel_test; decide a retomada de checkpoint (ver 9.4).
 2. Valida colunas obrigatorias (identidade, chaves de grupo, 6 features escalares, `mont_mi` bruto e `mont_mi_z`).
 3. Prepara chaves de referencia (conta normalizada com OOV, no_conta_1d, area_depto normalizada, mont_mi, sign do mont_mi bruto).
 4. Constroi vocabularios de conta e area a partir do treino (OOV = 0; AUTO para area vazia).
 5. Monta matrizes escalares (`mont_mi_z` em signed_log1p; demais padronizadas com media/desvio do treino) e indices em .npy.
-6. Constroi janelas deslizantes por grupo (emp, no_conta_5d, area_depto) e conta linhas e grupos nao pontuados (grupos curtos) em painel_test e painel_score.
+6. Constroi janelas deslizantes por grupo (emp, no_conta_5d, area_depto) e conta linhas e grupos nao pontuados (grupos curtos) no painel_test.
 7. Inicializa o modelo (verificacao de formas no `__init__`; aviso se `bottleneck_time` > passos codificados).
 8. Treina com early stopping (`patience`), scheduler, troca OOV de ~1% das janelas por lote e checkpoint por epoca (com fingerprint); validacao por epoca em subconjunto fixo.
 9. Calibra o threshold no erro por linha da validacao completa.
-10. Pontua o painel_score por linha (erro do passo de cada linha).
-11. Enriquece com dict_iqr (avg/median; fallback global do treino em mont_mi bruto).
-12. Gera SHAP temporal da janela de pontuacao de cada linha atipica, no passo da linha (background de 200 janelas de treino).
-13. Persiste dicionarios de embedding, `.pt`, meta e saidas.
+10. Monta o background SHAP (200 janelas de treino), persistido no `.pt`.
+11. Persiste dicionarios de embedding, `.pt` e meta.
 
-Etapas 2-6 sao puladas quando ha checkpoint valido e cache de pre-processamento com o mesmo fingerprint.
+Etapas 2-6 sao puladas quando ha checkpoint valido e cache de pre-processamento com o mesmo fingerprint (que so depende de painel_train/painel_test).
+
+Score (`score_pipeline`, 8 etapas, 9.5): pontua o painel_score por linha (erro do passo de cada linha), enriquece com dict_iqr (avg/median; fallback global do treino em mont_mi bruto), gera SHAP temporal da janela de pontuacao de cada linha atipica, no passo da linha, com o background persistido, e grava as saidas.
 
 ### 9.2 Sinal e threshold
 
@@ -208,7 +210,7 @@ Etapas 2-6 sao puladas quando ha checkpoint valido e cache de pre-processamento 
 
 Se `tcnautoencoder_checkpoint.pt` existir, o script pergunta se deve retomar. Sem TTY (por exemplo, subprocesso do `src/run_pipeline.py`, que roda com `stdin=DEVNULL`) ou com `CONTABIL_NONINTERACTIVE=1`, nao pergunta: usa `CONTABIL_TCN_RESUME` (`1` = retomar, padrao; `0` = ignorar o checkpoint e treinar do zero) e imprime a decisao.
 
-A resposta e so a intencao: o checkpoint grava um `fingerprint` (SHA-256 do conteudo das matrizes/indices `.npy` de treino e validacao, que derivam dos paineis com vocabulario e padronizacao, das janelas, da config de treino sem os campos de execucao, das formas do modelo, de `CHECKPOINT_SCHEMA_VERSION`, de `SCORE_ONLY_SCHEMA_VERSION` e de `AMOUNT_TRANSFORM`), e `_train_model` so o retoma se o fingerprint for igual ao da execucao corrente. Checkpoint sem fingerprint (versao anterior) ou de outra execucao e ignorado com aviso (stdout + evento `8/13 - checkpoint obsoleto ignorado`) e o treino comeca do zero, sobrescrevendo-o. Se o checkpoint compativel nao puder ser carregado, o modelo volta ao estado inicial (nunca continua com pesos parciais), otimizador e scheduler sao recriados e o treino recomeca do zero, com evento registrado no log.
+A resposta e so a intencao: o checkpoint grava um `fingerprint` (SHA-256 do conteudo das matrizes/indices `.npy` de treino e validacao, que derivam dos paineis com vocabulario e padronizacao, das janelas, da config de treino sem os campos de execucao, das formas do modelo, de `CHECKPOINT_SCHEMA_VERSION`, de `SCORE_ONLY_SCHEMA_VERSION` e de `AMOUNT_TRANSFORM`), e `_train_model` so o retoma se o fingerprint for igual ao da execucao corrente. Checkpoint sem fingerprint (versao anterior) ou de outra execucao e ignorado com aviso (stdout + evento `8/11 - checkpoint obsoleto ignorado`) e o treino comeca do zero, sobrescrevendo-o. Se o checkpoint compativel nao puder ser carregado, o modelo volta ao estado inicial (nunca continua com pesos parciais), otimizador e scheduler sao recriados e o treino recomeca do zero, com evento registrado no log.
 
 ### 9.5 Modo score-only
 
@@ -221,19 +223,19 @@ A resposta e so a intencao: o checkpoint grava um `fingerprint` (SHA-256 do cont
 5. SHAP com o `shap_background` persistido (o esquema 3 sempre o grava; a reconstrucao a partir do painel_train para artefatos antigos foi removida). Sem background, pula o SHAP com aviso e grava as colunas `shap_*` vazias (NaN).
 6. Drift log com `stage = "score_only"` e pipeline log com etapas `score-only k/8 - ...`; ao final imprime `Modo: score-only (artefato: ...; treinado em <created_at>)`.
 
-O teste `tests/test_score_only_roundtrip.py -k tcnautoencoder` treina em paineis sinteticos e verifica que o score-only reproduz exatamente a saida do treino + score (incluindo `shap_*`) sem alterar os artefatos.
+O teste `tests/test_score_only_roundtrip.py -k tcnautoencoder` treina em paineis sinteticos e verifica que o score-only reproduz exatamente a saida da execucao padrao (incluindo `shap_*`) sem alterar os artefatos; `tests/test_tcn_autoencoder.py` cobre `--train-only` sem painel_score e a igualdade `--train-only` + `--score-only` vs padrao.
 
 ## 10. Logging e drift
 
-- `log/pipeline_log.jsonl` recebe apenas linhas JSON (`log_execution_event`): 13 etapas do treino (ou 8 do score-only), um evento por epoca (train_loss, val_loss, lr, janelas de validacao, batches com loss nao finita descartados), retomada/falha de checkpoint. Banners, metricas por epoca, avisos e as mensagens finais ("CSV salvo" etc.) vao para stdout.
-- Linhas e grupos nao pontuados (grupos com menos de `sequence_length` lancamentos) sao contados em painel_test e painel_score, impressos (`TCN: painel_score: X de N linhas em G de M grupos ... nao pontuadas ...`) e registrados nas etapas 6 (treino) e 4 (score-only); a contagem usa apenas grupos observados (chaves convertidas para str, `groupby(observed=True)`), nao o produto cartesiano das categorias.
-- `log/drift_monitor.jsonl` com threshold_degree, score_rows, scored_rows, unscored_rows, unscored_groups, score_windows, anomaly_rows (stage `score` no treino, `score_only` no modo score-only).
+- `log/pipeline_log.jsonl` recebe apenas linhas JSON (`log_execution_event`): 11 etapas do treino e 8 do score (`score-only k/8`, tambem na execucao padrao), um evento por epoca (train_loss, val_loss, lr, janelas de validacao, batches com loss nao finita descartados), retomada/falha de checkpoint. Banners, metricas por epoca, avisos e as mensagens finais ("CSV salvo" etc.) vao para stdout.
+- Linhas e grupos nao pontuados (grupos com menos de `sequence_length` lancamentos) sao contados no painel_test (treino) e no painel_score (score), impressos (`TCN: painel_score: X de N linhas em G de M grupos ... nao pontuadas ...`) e registrados nas etapas 6 (treino) e 4 (score); a contagem usa apenas grupos observados (chaves convertidas para str, `groupby(observed=True)`), nao o produto cartesiano das categorias.
+- `log/drift_monitor.jsonl` com threshold_degree, score_rows, scored_rows, unscored_rows, unscored_groups, score_windows, anomaly_rows e model_created_at, emitido so pelo score (stage `score_only`, inclusive na execucao padrao).
 
 ## 11. Testes disponiveis
 
 | Arquivo de teste | Número de testes | O que cobre |
 | --- | --- | --- |
-| tests/test_tcn_autoencoder.py | 56 | preparo de features (montante so de mont_mi_z, em signed_log1p e fora da padronizacao; matriz do score-only igual a do treino; treino com abs(z) em milhares com perda/pesos finitos; fingerprints do cache e do checkpoint dependem de AMOUNT_TRANSFORM; score-only recusa artefato sem `amount_transform`; sign do mont_mi bruto) e padronizacao, janelas (equivalencia com a implementacao anterior), mapa linha -> janela/posicao, erro por linha (a linha extrema e a unica sinalizada, inclusive entre as 23 primeiras do grupo; grupos curtos NaN), contagem de linhas/grupos nao pontuados, threshold, stats globais, SHAP temporal por posicao, cache de pre-processamento (versao), checkpoint (prompt interativo/nao interativo, fingerprint, retomada, checkpoint obsoleto ignorado, recuperacao de checkpoint corrompido), troca OOV no treino, subconjunto de validacao, formas do modelo por kernel_size, aviso de bottleneck_time, CSV BRL, persistencia e modo score-only (esquema minimo) |
+| tests/test_tcn_autoencoder.py | 58 | modos de execucao (padrao = treino e depois score; `train_only` sem painel_score, sem arquivos de score no cache nem no meta; fingerprint e cache de treino inalterados por um novo painel_score; `train_only` + `score_only` identico ao padrao em runtime sintetico), preparo de features (montante so de mont_mi_z, em signed_log1p e fora da padronizacao; matriz do score-only igual a do treino; treino com abs(z) em milhares com perda/pesos finitos; fingerprints do cache e do checkpoint dependem de AMOUNT_TRANSFORM; score-only recusa artefato sem `amount_transform`; sign do mont_mi bruto) e padronizacao, janelas (equivalencia com a implementacao anterior), mapa linha -> janela/posicao, erro por linha (a linha extrema e a unica sinalizada, inclusive entre as 23 primeiras do grupo; grupos curtos NaN), contagem de linhas/grupos nao pontuados, threshold, stats globais, SHAP temporal por posicao, cache de pre-processamento (versao), checkpoint (prompt interativo/nao interativo, fingerprint, retomada, checkpoint obsoleto ignorado, recuperacao de checkpoint corrompido), troca OOV no treino, subconjunto de validacao, formas do modelo por kernel_size, aviso de bottleneck_time, CSV BRL, persistencia e modo score-only (esquema minimo) |
 | tests/test_models_main_happy_paths.py (test_tcn_main_happy_path) | 1 | caminho feliz de `main()` com dependencias patchadas |
 | tests/test_score_only_roundtrip.py (-k tcnautoencoder) | 2 | treino + score vs score-only em paineis sinteticos; falha sem `score_only_schema_version` |
 

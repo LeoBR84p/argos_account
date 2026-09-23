@@ -7,7 +7,7 @@
 - **Arquivo:** src/models/_isoforest.py
 - **Tipo:** Detector de anomalia baseado em isolamento (tree ensemble)
 - **Posicao no ensemble:** votante 2 de 15 elegiveis (catálogo com 16 modelos; Benford padrão e check estrutural)
-- **Execução típica:** 3 min - calculado pelo log/pipeline_log.jsonl da ultima execução completa (inicio da etapa 1/9 ate fim da etapa 9/9, antes do diagnostico fora da amostra, que acrescenta um ajuste; hoje sao 10 etapas) - AMD Ryzen 3 5400U (4 nucleos e 8 threads), 16 GB de memoria RAM, sem CUDA, rodando sistema operacional de 64 bits
+- **Execução típica:** 3 min - calculado pelo log/pipeline_log.jsonl da ultima execução completa (inicio da etapa 1/9 ate fim da etapa 9/9, antes do diagnostico fora da amostra, que acrescenta um ajuste, e antes da separacao treino/score; hoje o treino tem 8 etapas e o score 6) - AMD Ryzen 3 5400U (4 nucleos e 8 threads), 16 GB de memoria RAM, sem CUDA, rodando sistema operacional de 64 bits
 
 ## 2. Objetivo
 
@@ -148,16 +148,18 @@ As secoes 8.1+ deste arquivo registram os deltas as-is do modelo sobre esse cont
 
 ### 9.1 Pipeline de execução
 
-1. Carrega train/test/score com colunas necessarias.
+Treino (`train_pipeline`, 8 etapas; nao le o painel_score nem grava saidas):
+
+1. Carrega train/test com colunas necessarias (painel_score e dict_iqr nao sao exigidos).
 2. Valida colunas obrigatorias (mont_mi_z e mont_mi; erro em stderr + evento JSON no log).
 3. Carrega dicionarios IK (sha256 do arquivo lido) e valida dimensoes/tokens.
 4. Concatena train+test, prepara chaves (normalização vetorizada de area_depto, sign por mont_mi bruto; nulo continua nulo) e aplica cap de treino (downsample estratificado por período|no_conta_1d, sem copiar o painel).
 5. Diagnostico fora da amostra: floresta auxiliar so no painel_train, pontuando o painel_test por `_predict_isolation_forest` (pulado com aviso se o painel_train estiver vazio).
 6. Monta matriz numerica: 7 escalares + embeddings de conta + embeddings de area (lookup vetorizado por índice de tokens; desconhecido -> vetor OOV).
 7. Treina IsolationForest.
-8. Monta a matriz do score uma vez e chama score_samples em lotes (<= ISOFOR_SCORE_MAX_BATCH_ROWS linhas) pontuados em paralelo por threads (ISOFOR_N_JOBS lotes simultaneos; dentro de cada lote o sklearn percorre as arvores em sequencia); aplica threshold_degree = -model.offset_ comparando em float64 antes do cast para float32; loga estatísticas de drift (all/anomalies).
-9. Filtra atipicos e so entao enriquece com avg/median (dict_iqr; fallback global_avg/global_median de train+test, em mont_mi bruto).
-10. Persiste modelo/meta e saídas parquet/csv (CSV BRL formatado de forma vetorizada).
+8. Persiste modelo/meta (nada derivado do painel_score).
+
+Score (`score_pipeline`, 6 etapas, secao 13): monta a matriz do score uma vez e chama score_samples em lotes (<= ISOFOR_SCORE_MAX_BATCH_ROWS linhas) pontuados em paralelo por threads (ISOFOR_N_JOBS lotes simultaneos; dentro de cada lote o sklearn percorre as arvores em sequencia); aplica o threshold_degree (= -model.offset_) do artefato comparando em float64 antes do cast para float32; loga estatísticas de drift (all/anomalies); filtra atipicos e so entao enriquece com avg/median (dict_iqr; fallback global_avg/global_median de train+test, em mont_mi bruto); grava as saídas parquet/csv (CSV BRL formatado de forma vetorizada).
 
 ### 9.1.1 Fluxo de calibração de contamination na rodada
 
@@ -232,14 +234,14 @@ $$
 
 - drift_stats_all: count, mean, std, p50, p90, p95, p99, max
 - drift_stats_anomalies: mesmas estatísticas para subconjunto atipico
-- extra (treino): contamination, threshold_degree, holdout_diagnostics_enabled, holdout_skipped_reason, threshold_train_only, threshold_test_calibrated, anomaly_rate_test, threshold_delta_rel, threshold_stability_warning, n_test, score_rows, anomaly_rows
-- extra (score-only): contamination (do artefato), config_contamination (do config), threshold_degree, score_rows, anomaly_rows, model_created_at
+- o drift log e emitido so pelo score (`stage = "score_only"`, inclusive na execucao padrao); o treino nao gera evento de drift.
+- extra: contamination (do artefato), config_contamination (do config), threshold_degree, score_rows, anomaly_rows, model_created_at e holdout_diagnostics (bloco do meta: enabled, skipped_reason, threshold_train_only, threshold_test_calibrated, anomaly_rate_test, threshold_delta_rel, threshold_stability_warning, n_test)
 
 ## 12. Testes disponiveis
 
 | Arquivo de teste | Número de testes | O que cobrem |
 | --- | --- | --- |
-| tests/test_isoforest.py | 37 | normalização, embeddings, downsample (estratos com data invalida/conta nula), estatísticas, referências (sign nulo para mont_mi NaN, conta nula), contrato mont_mi_z sem fallback, formatacao, diagnostico fora da amostra (auxiliar so no painel_train, flag False, painel_train vazio pulado com aviso, score identico com a flag), persistência/score-only (schema 2, hashes, threshold do artefato, rejeição de NaN), treino real + score-only em runtime sintetico (aviso e drift log de contamination, troca de dict IK -> RuntimeError, score vazio) e equivalência numérica das otimizações com a implementação anterior (downsample, embeddings, matriz, score em lotes, CSV BRL) |
+| tests/test_isoforest.py | 39 | modos de execucao (padrao = treino e depois score; `train_only` treina sem painel_score e sem gravar saida nem referencia ao score no meta; `train_only` + `score_only` identico ao padrao em runtime sintetico), normalização, embeddings, downsample (estratos com data invalida/conta nula), estatísticas, referências (sign nulo para mont_mi NaN, conta nula), contrato mont_mi_z sem fallback, formatacao, diagnostico fora da amostra (auxiliar so no painel_train, flag False, painel_train vazio pulado com aviso, score identico com a flag), persistência/score-only (schema 2, hashes, threshold do artefato, rejeição de NaN), treino real + score-only em runtime sintetico (aviso e drift log de contamination, troca de dict IK -> RuntimeError, score vazio) e equivalência numérica das otimizações com a implementação anterior (downsample, embeddings, matriz, score em lotes, CSV BRL) |
 
 ### 12.1 Como monitorar o desempenho do modelo
 
@@ -248,7 +250,15 @@ $$
 3. Monitorar variação de volume de atipicos e drift_stats (quando disponivel) por período.
 4. Revisar casos top degree com apoio de avg/median e campos de explicabilidade (quando houver SHAP).
 
-## 13. Modo score-only
+## 13. Modos de execucao (treino apartado do score)
+
+- `python src/models/_isoforest.py` (padrao): `train_pipeline()` e depois `score_pipeline()`; so o score exige o painel_score.
+- `python src/models/_isoforest.py --train-only`: so treina e persiste o artefato; nao le o painel_score (pode nao existir) nem grava `output/isoforest.*`.
+- `python src/models/_isoforest.py --score-only`: so pontua com o artefato existente (abaixo). `--train-only` e `--score-only` sao mutuamente exclusivos; `--train-only` seguido de `--score-only` gera a mesma saida da execucao padrao.
+
+O treino nunca le o painel_score nem grava no payload/meta nada derivado dele (o meta nao lista mais o painel_score em `input_files`); informacoes do score vao para o pipeline_log/drift log do score.
+
+### 13.1 Score (`--score-only`)
 
 `python src/models/_isoforest.py --score-only` pontua apenas `painel_score.parquet` com o artefato ja treinado, sem treinar e sem ler `painel_train`/`painel_test`:
 
@@ -257,7 +267,7 @@ $$
 3. Confere o sha256 atual de dict_account_ik.json e dict_unit_ik.json com o gravado no treino (diferente -> `RuntimeError` pedindo retreino) e valida `feature_names`, `embedding_sizes` e `scalar_features` do payload contra os dicionarios atuais (divergencia -> `ValueError`). Erros de validacao vao para stderr e para o pipeline_log como evento JSON.
 4. ISOFOR_CONTAMINATION do config diferente da contamination do artefato: aviso explicito (console + evento JSON); o threshold do artefato continua valendo (mudar contamination exige retreino). O drift log registra `contamination` do artefato e `config_contamination`.
 5. Pontua com `threshold_degree` do artefato (nunca recalculado), enriquece com `dict_iqr` + `global_avg/global_median` do meta, filtra `atipico == 1` e grava apenas `output/isoforest.csv|.parquet` e os logs (`pipeline_log.jsonl` com `process_step = "score-only k/6 - ..."`, `drift_monitor.jsonl` com `stage = "score_only"`). painel_score vazio grava saida vazia. Nenhum arquivo de `model_artifacts/` e alterado.
-6. Prints finais iguais ao treino mais a linha `Modo: score-only (artefato: ...; treinado em <created_at>)`.
+6. Prints finais (CSV/Parquet salvos, total de atipicos) mais a linha `Modo: score-only (artefato: ...; treinado em <created_at>)`, tambem na execucao padrao.
 
-O treino (`main()` sem flag) persiste tudo que o score-only precisa: `score_only_schema_version`, `threshold_degree = -offset_`, `global_avg`, `global_median` (coluna `mont_mi` bruta de train+test, a mesma usada para `sign`), `reference_base_column = "mont_mi"`, `contamination`, `embedding_dict_sha256`, `training_period` e `training_rows_fit` (tamanho medido apos o downsample). Valores nao finitos abortam a persistencia (`ValueError`; o JSON e gravado com `allow_nan=False`).
+O treino (`train_pipeline`, na execucao padrao ou com `--train-only`) persiste tudo que o score-only precisa: `score_only_schema_version`, `threshold_degree = -offset_`, `global_avg`, `global_median` (coluna `mont_mi` bruta de train+test, a mesma usada para `sign`), `reference_base_column = "mont_mi"`, `contamination`, `embedding_dict_sha256`, `training_period` e `training_rows_fit` (tamanho medido apos o downsample). Valores nao finitos abortam a persistencia (`ValueError`; o JSON e gravado com `allow_nan=False`).
 

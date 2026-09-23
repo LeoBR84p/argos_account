@@ -7,7 +7,7 @@
 - **Arquivo:** src/models/_lof.py
 - **Tipo:** Detector de anomalia por densidade local relativa (LOF)
 - **Posicao no ensemble:** votante 4 de 15 elegiveis (catálogo com 16 modelos; Benford padrão e check estrutural)
-- **Execução típica:** 35 min - calculado pelo log/pipeline_log.jsonl da ultima execução completa (inicio da etapa 1/9 ate fim da etapa 9/9, antes do diagnostico fora da amostra; hoje sao 10 etapas), medido ainda com algorithm=ball_tree (antes da migracao para brute e do lookup vetorizado de embeddings; nao remedido) - AMD Ryzen 5 5400U (4 nucleos e 8 threads), 16 GB de memoria RAM DDR4 de 3200 MHz, placa de video integrada AMD Radeon Graphics e SSD de 238 GB, rodando sistema operacional de 64 bits
+- **Execução típica:** 35 min - calculado pelo log/pipeline_log.jsonl da ultima execução completa (inicio da etapa 1/9 ate fim da etapa 9/9, antes do diagnostico fora da amostra e da separacao treino/score; hoje o treino tem 8 etapas e o score 6), medido ainda com algorithm=ball_tree (antes da migracao para brute e do lookup vetorizado de embeddings; nao remedido) - AMD Ryzen 5 5400U (4 nucleos e 8 threads), 16 GB de memoria RAM DDR4 de 3200 MHz, placa de video integrada AMD Radeon Graphics e SSD de 238 GB, rodando sistema operacional de 64 bits
 
 ## 2. Objetivo
 
@@ -146,20 +146,24 @@ As secoes 8.1+ deste arquivo registram os deltas as-is do modelo sobre esse cont
 
 ### 9.1 Pipeline de execução
 
-1. Carrega paineis.
+Treino (`train_pipeline`, 8 etapas; nao le o painel_score nem grava saidas):
+
+1. Carrega paineis train/test (painel_score e dict_iqr nao sao exigidos).
 2. Valida colunas obrigatorias (mont_mi_z e mont_mi obrigatorios; erro em stderr + evento JSON no log).
 3. Carrega dicionarios IK (com sha256 do arquivo lido).
 4. Prepara treino (train+test) e aplica cap estratificado.
 5. Diagnostico fora da amostra (LOF auxiliar so no painel_train, pontuando o painel_test por `_predict_lof`); pulado com aviso se o painel_train tiver menos de n_neighbors + 1 linhas.
 6. Ajusta o StandardScaler das 7 escalares nas linhas de ajuste (mont_mi_z forcado a identidade) e monta a matriz [escalares (mont_mi_z passthrough) | embedding conta | embedding area].
 7. Treina o LOF final.
-8. Aplica score em lotes no painel_score e registra drift stats e threshold_degree.
-9. Filtra atipicos e enriquece com referências (dict_iqr; fallback final = media/mediana globais do treino, em mont_mi bruto).
-10. Persiste modelo/meta/saídas.
+8. Persiste modelo/meta (nada derivado do painel_score; o meta nao lista o painel_score em `input_files`).
 
-### 9.1.2 Modo score-only
+Score (`score_pipeline`, 6 etapas, 9.1.2): aplica score em lotes no painel_score com o threshold_degree do artefato e registra drift stats; filtra atipicos e enriquece com referências (dict_iqr; fallback final = media/mediana globais do treino, em mont_mi bruto); grava as saídas.
 
-- Execução: `python src/models/_lof.py --score-only` (sem a flag, `main()` executa treino + score como antes).
+### 9.1.2 Modos de execucao e score-only
+
+- `python src/models/_lof.py` (padrao): `train_pipeline()` e depois `score_pipeline()`; so o score exige o painel_score.
+- `python src/models/_lof.py --train-only`: so treina e persiste o artefato; nao le o painel_score (pode nao existir) nem grava output/lof.*. Mutuamente exclusivo com `--score-only`; `--train-only` seguido de `--score-only` gera a mesma saida da execucao padrao.
+- Execução do score: `python src/models/_lof.py --score-only`.
 - Le SOMENTE painel_score, model_artifacts/lof.joblib, lof_meta.json, dict_iqr.json e os dicionarios IK; nao le painel_train/painel_test e nao recalcula threshold nem scaler (usa `payload["threshold_degree"]` e `payload["feature_scaler"]`).
 - Exige artefato treinado com `score_only_schema_version >= 2` (payload com `feature_scaler`, `scaled_feature_names`, `embedding_dict_sha256`, `contamination`, `threshold_degree = -offset_`; meta com `global_avg`, `global_median`); artefato anterior gera `RuntimeError` pedindo retreino. sha256 atual de dict_account_ik.json ou dict_unit_ik.json diferente do gravado no treino gera `RuntimeError` pedindo retreino. Divergencia de `feature_names`, `embedding_sizes`, `scalar_features` ou do scaler gera `ValueError`. Erros de validacao vao para stderr e para o pipeline_log como evento JSON.
 - LOF_CONTAMINATION do config diferente da contamination do artefato: aviso explicito (console + evento JSON); o threshold do artefato continua valendo (mudar contamination exige retreino). O drift log registra `contamination` = valor do artefato e `config_contamination` = valor do config.
@@ -217,15 +221,15 @@ Notas operacionais:
 
 ## 10. Logging e drift
 
-1. execution log em 10 etapas (treino) e 6 (score-only), com avisos (`AVISO: ...`) e erros de validacao (`ERRO: ...`) como eventos JSON.
-2. drift log com threshold_degree, contamination, holdout_diagnostics_enabled, holdout_skipped_reason, threshold_train_only, threshold_test_calibrated, anomaly_rate_test, threshold_delta_rel, threshold_stability_warning, n_test, score_rows e anomaly_rows; no score-only, `contamination` do artefato e `config_contamination`.
+1. execution log em 8 etapas (treino) e 6 (score, `score-only k/6`), com avisos (`AVISO: ...`) e erros de validacao (`ERRO: ...`) como eventos JSON.
+2. drift log emitido so pelo score (`stage = "score_only"`, inclusive na execucao padrao) com threshold_degree, `contamination` do artefato, `config_contamination`, score_rows, anomaly_rows, model_created_at e o bloco holdout_diagnostics do meta (enabled, skipped_reason, threshold_train_only, threshold_test_calibrated, anomaly_rate_test, threshold_delta_rel, threshold_stability_warning, n_test).
 3. Meta: bloco `holdout_diagnostics = {enabled, method, holdout_months, skipped_reason, threshold_train_only, threshold_test_calibrated, anomaly_rate_test, contamination, threshold_delta_abs, threshold_delta_rel, threshold_stability_warning, n_test}`.
 
 ## 11. Testes disponiveis
 
 | Arquivo de teste | Número de testes | O que cobre |
 | --- | --- | --- |
-| tests/test_lof.py | 45 | mont_mi_z passthrough (identidade no scaler, roundtrip joblib, analyze_contamination aplica o mesmo transform; desvios moderados plantados entram no top-K so com passthrough), normalização vetorizada, embeddings (lookup vetorizado vs implementacao anterior; sha256), StandardScaler das 7 escalares (constante -> escala 1, embeddings intactos) e experimento "dias_ultimo nao domina" (montantes extremos plantados voltam ao topo), sign nulo para mont_mi NaN e conta nula, estratos com data invalida/conta nula, contrato mont_mi_z sem fallback, algoritmo e leaf_size, downsample (identico a implementacao anterior), score em lotes, threshold do artefato no score, painel vazio sem chamar o scaler, diagnostico fora da amostra (auxiliar so no painel_train, flag False sem ajuste extra, painel_train pequeno pulado com aviso, score identico com a flag), persistencia (schema 2, scaler, hashes, rejeicao de NaN), treino real + score-only em runtime sintetico (aviso e drift log de contamination, troca de dict IK -> RuntimeError, score vazio sobrescreve a saida), score_pipeline e despacho de main |
+| tests/test_lof.py | 47 | modos de execucao (padrao = treino e depois score; `train_only` treina sem painel_score e sem gravar saida nem contagens do score no meta; `train_only` + `score_only` identico ao padrao em runtime sintetico), mont_mi_z passthrough (identidade no scaler, roundtrip joblib, analyze_contamination aplica o mesmo transform; desvios moderados plantados entram no top-K so com passthrough), normalização vetorizada, embeddings (lookup vetorizado vs implementacao anterior; sha256), StandardScaler das 7 escalares (constante -> escala 1, embeddings intactos) e experimento "dias_ultimo nao domina" (montantes extremos plantados voltam ao topo), sign nulo para mont_mi NaN e conta nula, estratos com data invalida/conta nula, contrato mont_mi_z sem fallback, algoritmo e leaf_size, downsample (identico a implementacao anterior), score em lotes, threshold do artefato no score, painel vazio sem chamar o scaler, diagnostico fora da amostra (auxiliar so no painel_train, flag False sem ajuste extra, painel_train pequeno pulado com aviso, score identico com a flag), persistencia (schema 2, scaler, hashes, rejeicao de NaN), treino real + score-only em runtime sintetico (aviso e drift log de contamination, troca de dict IK -> RuntimeError, score vazio sobrescreve a saida), score_pipeline e despacho de main |
 
 ### 11.1 Como monitorar o desempenho do modelo
 
