@@ -167,6 +167,17 @@ Aplicado na segunda rodada:
 - GMM com `n_components` por BIC; com k = 1 sai da votação em `outcome_reader`/`probability`.
 - `scheduler_patience = 3` no AE; CSV vazio não quebra mais `_format_brl_series`.
 
+Aplicado na quarta rodada (verificação geral, 2026-09-23):
+
+- **Features/ingestão**: mesma coluna `mont_mi_z` bruta (régua winsorizada do painel_train) no treino e no score; winsorização só no painel_train; `log1p_var_median_3m = sign(r)·log1p(|r|)`, `r = (V−M)/|M|`, mediana 3m só do passado; `dict_iqr` sobre `mont_mi` bruto com `n`; ordenação determinística; sin/cos com ano bissexto.
+- **Embeddings IK**: `psi` efetivo com mínimo `IK_PSI_MIN` (fim dos embeddings nulos), sha256 dos dicionários validado no score-only e em `analyze_contamination`.
+- **Modelos escalares**: MCD/GMM só com features contínuas; FastABOD, kNN, LOF e EIF com `StandardScaler` persistido; IQR com `IQR_MIN_GROUP_N` também no nível 1d; diagnóstico fora da amostra em ECOD, IsoForest e LOF; testes com pyod real.
+- **Benford**: limites Nigrini corretos no teste de dois dígitos; BenfordRegression com dígitos brutos e thresholds K-fold.
+- **KDE**: threshold de decisão calibrado no painel_test por (grupo, janela do período de score) com auxiliar só do painel_train (taxa em painel novo ≈ contamination; antes ~0,40); fallback LOO registrado em `threshold_source`.
+- **Autoencoders**: TCN atribui o erro à linha da própria posição; checkpoint retomado só com impressão digital idêntica; embedding OOV treinado.
+- **Consolidação**: `analyze_contamination` com dicionários IK, scalers e colunas ativas por modelo, cotovelo por proeminência do log(delta); `analyze_ia` lê `score_r_pct` numérico; `outcome_reader` por (emp, no_doc); `run_pipeline` com resumo sempre gravado; proxy sem senha em shell/`setx`; testes isolados de `log/` e com pyod real fixado no conftest.
+- Todos os artefatos mudaram de schema: exige `features.py` + retreino completo.
+
 Pendente:
 
 - Modelo probabilístico de `k`/φ em `probability.py`: aguarda definição de φ e dados de revisão humana.
