@@ -3,7 +3,6 @@ import json
 import logging
 import sys
 import tempfile
-import types
 import unittest
 from contextlib import ExitStack, redirect_stdout
 from pathlib import Path
@@ -15,6 +14,8 @@ import pandas as pd
 
 
 class DummyCOPOD:
+    """Modelo substituto (soma das features) para testar o fluxo do modulo sem depender do scorer real."""
+
     def __init__(self, contamination: float = 0.1, n_jobs: int = -1):
         self.contamination = contamination
         self.n_jobs = n_jobs
@@ -31,16 +32,6 @@ class DummyCOPOD:
         self.decision_calls += 1
         return np.asarray(X, dtype=np.float32).sum(axis=1)
 
-
-fake_pyod = types.ModuleType("pyod")
-setattr(fake_pyod, "__version__", "2.0.7")
-fake_pyod_models = types.ModuleType("pyod.models")
-fake_pyod_models_copod = types.ModuleType("pyod.models.copod")
-setattr(fake_pyod_models_copod, "COPOD", DummyCOPOD)
-setattr(fake_pyod, "models", fake_pyod_models)
-sys.modules.setdefault("pyod", fake_pyod)
-sys.modules.setdefault("pyod.models", fake_pyod_models)
-sys.modules.setdefault("pyod.models.copod", fake_pyod_models_copod)
 
 ROOT = Path(__file__).resolve().parents[1]
 SRC = ROOT / "src"
@@ -75,6 +66,7 @@ def _holdout_panel(n: int, seed: int, start: str, days: int, z_shift: float = 0.
 
 
 _HOLDOUT_IQR_PAYLOAD = {
+    "feature": "mont_mi",
     "rows": [{"no_conta_5d": "11001", "area_depto": "ADM", "sign": "positive", "avg": 100.0, "median": 99.0}],
     "rows_no_conta_1d": [
         {"no_conta_1d": "1", "sign": "positive", "avg": 100.0, "median": 99.0},
@@ -87,8 +79,9 @@ _HOLDOUT_N_TRAIN = 120
 _HOLDOUT_N_TEST = 40
 
 
-def _run_copod_train_pipeline(tmp: Path, holdout_enabled: bool) -> tuple[list[np.ndarray], pd.DataFrame, dict]:
-    """Executa o train_pipeline real em diretorio temporario; devolve (matrizes recebidas pelo fit, saida, meta)."""
+def _run_copod_train_pipeline(tmp: Path, holdout_enabled: bool, train_only: bool = False) -> tuple[list[np.ndarray], pd.DataFrame | None, dict]:
+    """Executa o main() real (treino + score; so treino com train_only, sem painel_score) em diretorio temporario;
+    devolve (matrizes recebidas pelo fit, saida ou None, meta)."""
     train_path, test_path, score_path = tmp / "train.parquet", tmp / "test.parquet", tmp / "score.parquet"
     iqr_path = tmp / "dict_iqr.json"
     _holdout_panel(_HOLDOUT_N_TRAIN, 1, "2024-01-01", 270).to_parquet(train_path, index=False)
@@ -111,7 +104,7 @@ def _run_copod_train_pipeline(tmp: Path, holdout_enabled: bool) -> tuple[list[np
     patchers = [
         patch.object(copod, "TRAIN_PATH", train_path),
         patch.object(copod, "TEST_PATH", test_path),
-        patch.object(copod, "SCORE_PATH", score_path),
+        patch.object(copod, "SCORE_PATH", tmp / "ausente.parquet" if train_only else score_path),
         patch.object(copod, "DICT_IQR_PATH", iqr_path),
         patch.object(copod, "MODEL_PATH", tmp / "model.joblib"),
         patch.object(copod, "MODEL_META_PATH", tmp / "meta.json"),
@@ -128,8 +121,8 @@ def _run_copod_train_pipeline(tmp: Path, holdout_enabled: bool) -> tuple[list[np
         for p in patchers:
             stack.enter_context(p)
         stack.enter_context(redirect_stdout(io.StringIO()))
-        copod.train_pipeline()
-    output = pd.read_parquet(tmp / "out.parquet")
+        copod.main(train_only=train_only)
+    output = None if train_only else pd.read_parquet(tmp / "out.parquet")
     meta = json.loads((tmp / "meta.json").read_text(encoding="utf-8"))
     return fit_inputs, output, meta
 
@@ -210,10 +203,10 @@ def _synthetic_training_frame(n: int = 400, seed: int = 11) -> pd.DataFrame:
 
 class TestCopod(unittest.TestCase):
     def test_prepare_scalar_matrix_uses_7_features(self):
-        """Verifica conjunto de features configurado para COPOD e fallback de mont_mi_wz."""
+        """Verifica conjunto de features configurado para COPOD; mont_mi_z obrigatorio (sem fallback para mont_mi_wz)."""
         df = pd.DataFrame(
             {
-                "mont_mi_wz": [1.0, 2.0],
+                "mont_mi_z": [1.0, 2.0],
                 "tipo_doc_hot": [0.0, 1.0],
                 "sin_data": [0.1, 0.2],
                 "cos_data": [0.9, 0.8],
@@ -226,6 +219,8 @@ class TestCopod(unittest.TestCase):
         self.assertEqual(feature_names, copod.COPOD_FEATURE_COLUMNS)
         self.assertEqual(matrix.shape, (2, 7))
         self.assertAlmostEqual(float(matrix[0, 0]), 1.0, places=4)
+        with self.assertRaises(KeyError):
+            copod._prepare_scalar_matrix(df.rename(columns={"mont_mi_z": "mont_mi_wz"}))
 
     def test_select_active_features_excludes_zero_variance(self):
         """Verifica exclusao de coluna constante via mesma politica do ECOD/HBOS."""
@@ -342,19 +337,14 @@ class TestCopod(unittest.TestCase):
                     holdout=copod._build_holdout_diagnostics(
                         enabled=True, threshold_train_only=0.25, threshold_test_calibrated=0.20, anomaly_rate_test=0.03, n_test=5
                     ),
-                    score_rows=8,
-                    anomaly_rows=2,
-                    drift_stats_all={"count": 8.0, "p95": 1.2},
-                    drift_stats_anomalies={"count": 2.0, "p95": 2.4},
                     train_rows_after_downsampling=6,
                 )
                 payload = copod.joblib.load(model_path)
                 self.assertEqual(payload["scoring_mode"], "batched")
                 self.assertNotIn("n_jobs_effective", payload)
                 self.assertNotIn("features_dropped_constant", payload)
-                self.assertAlmostEqual(float(payload["threshold_delta_abs"]), 0.05, places=6)
-                self.assertTrue(payload["threshold_stability_warning"])
-                self.assertTrue(payload["holdout_diagnostics"]["enabled"])
+                self.assertNotIn("fill_values", payload)
+                self.assertAlmostEqual(float(payload["threshold_degree"]), 0.75, places=6)
                 with open(meta_path, "r", encoding="utf-8-sig") as fp:
                     meta = json.load(fp)
                 self.assertEqual(meta["model_type"], "COPOD")
@@ -370,12 +360,19 @@ class TestCopod(unittest.TestCase):
                 self.assertIn("sin_data", meta["active_features"])
                 self.assertIn("cos_data", meta["active_features"])
                 self.assertIn("e_primeiro", meta["active_features"])
-                self.assertAlmostEqual(float(meta["threshold_train_model"]), 0.75, places=6)
-                self.assertAlmostEqual(float(meta["threshold_test_calibrated"]), 0.20, places=6)
-                self.assertAlmostEqual(float(meta["threshold_delta_abs"]), 0.05, places=6)
-                self.assertAlmostEqual(float(meta["threshold_delta_rel"]), 0.20, places=6)
-                self.assertTrue(meta["threshold_stability_warning"])
+                self.assertAlmostEqual(float(meta["threshold_degree"]), 0.75, places=6)
+                # sem chaves duplicadas: diagnosticos so no bloco holdout_diagnostics
+                for dup in ("threshold_train_model", "threshold_test_calibrated", "threshold_delta_abs",
+                            "threshold_delta_rel", "threshold_stability_warning", "train_rows_after_downsampling"):
+                    self.assertNotIn(dup, meta)
+                self.assertNotIn("threshold_degree", meta["parameters"])
+                self.assertEqual(meta["feature_fill_values"]["dias_ultimo"], -1.0)
                 holdout = meta["holdout_diagnostics"]
+                self.assertAlmostEqual(float(holdout["threshold_test_calibrated"]), 0.20, places=6)
+                self.assertAlmostEqual(float(holdout["threshold_delta_abs"]), 0.05, places=6)
+                self.assertAlmostEqual(float(holdout["threshold_delta_rel"]), 0.20, places=6)
+                self.assertTrue(holdout["threshold_stability_warning"])
+                self.assertEqual(holdout["stability_alert"], copod.COPOD_THRESHOLD_STABILITY_ALERT)
                 self.assertTrue(holdout["enabled"])
                 self.assertAlmostEqual(float(holdout["threshold_train_only"]), 0.25, places=6)
                 self.assertAlmostEqual(float(holdout["anomaly_rate_test"]), 0.03, places=6)
@@ -408,7 +405,6 @@ class TestCopodScoreOnly(unittest.TestCase):
             "training_period_end": "2024-01-31",
             "global_avg": 5.0,
             "global_median": 4.0,
-            "reference_base_column": "mont_mi_w",
         }
 
     def test_persist_model_writes_score_only_keys(self):
@@ -430,10 +426,6 @@ class TestCopodScoreOnly(unittest.TestCase):
                     training_meta=self._training_meta(),
                     threshold_train_model=float(model.threshold_),
                     holdout=copod._build_holdout_diagnostics(enabled=False),
-                    score_rows=8,
-                    anomaly_rows=2,
-                    drift_stats_all={"count": 8.0},
-                    drift_stats_anomalies={"count": 2.0},
                     train_rows_after_downsampling=6,
                 )
                 payload = copod.joblib.load(model_path)
@@ -443,10 +435,12 @@ class TestCopodScoreOnly(unittest.TestCase):
             self.assertEqual(store["score_only_schema_version"], copod.SCORE_ONLY_SCHEMA_VERSION)
             self.assertAlmostEqual(float(store["global_avg"]), 5.0, places=6)
             self.assertAlmostEqual(float(store["global_median"]), 4.0, places=6)
-            self.assertEqual(store["reference_base_column"], "mont_mi_w")
             self.assertAlmostEqual(float(store["threshold_degree"]), float(model.threshold_), places=6)
         self.assertEqual(meta["training_period"], {"start": "2024-01-01", "end": "2024-01-31"})
         self.assertEqual(meta["implementation"], copod.IMPLEMENTATION_NOTE)
+        self.assertEqual(copod.SCORE_ONLY_SCHEMA_VERSION, 3)
+        self.assertNotIn("reference_base_column", meta)
+        self.assertIn("mont_mi_z", meta["amount_contract"])
 
     def test_score_pipeline_raises_without_schema_version(self):
         """Verifica falha clara pedindo retreino quando o meta nao tem score_only_schema_version."""
@@ -471,15 +465,30 @@ class TestCopodScoreOnly(unittest.TestCase):
         self.assertIn("python src/models/_copod.py", str(ctx.exception))
 
     def test_main_dispatches_to_pipelines(self):
-        """Verifica que main(score_only=True) chama score_pipeline e main() chama train_pipeline."""
-        with patch("models._copod.score_pipeline") as score_mock, patch("models._copod.train_pipeline") as train_mock:
-            copod.main(score_only=True)
-            score_mock.assert_called_once_with()
-            train_mock.assert_not_called()
-        with patch("models._copod.score_pipeline") as score_mock, patch("models._copod.train_pipeline") as train_mock:
+        """main(): treino e depois score; score_only so score; train_only so treino; ambos juntos e erro."""
+        calls: list[str] = []
+        with patch("models._copod.train_pipeline", side_effect=lambda: calls.append("train")), patch("models._copod.score_pipeline", side_effect=lambda: calls.append("score")):
             copod.main()
-            train_mock.assert_called_once_with()
-            score_mock.assert_not_called()
+            self.assertEqual(calls, ["train", "score"])
+            calls.clear()
+            copod.main(score_only=True)
+            self.assertEqual(calls, ["score"])
+            calls.clear()
+            copod.main(train_only=True)
+            self.assertEqual(calls, ["train"])
+            with self.assertRaises(ValueError):
+                copod.main(score_only=True, train_only=True)
+
+    def test_train_only_does_not_read_score_panel(self):
+        """--train-only: treina sem painel_score (SCORE_PATH inexistente), nao grava saida e o meta nao guarda nada do score."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            fit_inputs, output, meta = _run_copod_train_pipeline(Path(tmpdir), holdout_enabled=False, train_only=True)
+            self.assertFalse((Path(tmpdir) / "out.parquet").exists())
+        self.assertIsNone(output)
+        self.assertEqual(len(fit_inputs), 1)
+        self.assertNotIn("score", meta["input_files"])
+        for key in ("score_rows", "anomaly_rows", "drift_stats_all", "drift_stats_anomalies"):
+            self.assertNotIn(key, meta)
 
 
 class TestCopodFixes(unittest.TestCase):
@@ -499,18 +508,22 @@ class TestCopodFixes(unittest.TestCase):
         self.assertEqual(copod._format_brl_series(series).tolist(), expected)
 
     def test_validate_required_columns_requires_used_features(self):
-        """C7: todas as features usadas sao obrigatorias; mont_mi|mont_mi_w tambem."""
+        """C7: todas as features usadas sao obrigatorias; contrato de montante exige mont_mi e mont_mi_z."""
         base = {
             "id": ["1"], "emp": ["E"], "no_doc": ["D"], "tipo_doc": ["AA"], "no_conta_5d": ["11001"],
             "area_depto": ["ADM"], "data_lancto": ["2024-01-01"], "tipo_doc_hot": [0], "sin_data": [0.0],
             "cos_data": [1.0], "dias_ultimo": [1], "e_primeiro": [0], "log1p_var_median_3m": [0.1],
-            "mont_mi_wz": [0.1], "mont_mi_w": [10.0],
+            "mont_mi_z": [0.1], "mont_mi": [10.0],
         }
         copod._validate_required_columns(pd.DataFrame(base), "ok")
         with self.assertRaises(KeyError):
             copod._validate_required_columns(pd.DataFrame({k: v for k, v in base.items() if k != "e_primeiro"}), "x")
+        # colunas legadas (winsorizadas) nao substituem o contrato
         with self.assertRaises(KeyError):
-            copod._validate_required_columns(pd.DataFrame({k: v for k, v in base.items() if k != "mont_mi_w"}), "x")
+            copod._validate_required_columns(pd.DataFrame({**{k: v for k, v in base.items() if k != "mont_mi"}, "mont_mi_w": [1.0]}), "x")
+        with self.assertRaises(KeyError):
+            copod._validate_required_columns(pd.DataFrame({**{k: v for k, v in base.items() if k != "mont_mi_z"}, "mont_mi_wz": [1.0]}), "x")
+        self.assertNotIn("mont_mi_wz", copod.LOAD_COLUMNS)
         self.assertNotIn("sign", copod.LOAD_COLUMNS)
         self.assertNotIn("no_conta_1d", copod.LOAD_COLUMNS)
 
@@ -548,9 +561,18 @@ class TestCopodFixes(unittest.TestCase):
                         excluded_features=[], active_mask=[True] + [False] * 6, feature_variances={},
                         training_meta={"training_rows_total": 1, "training_period_start": None, "training_period_end": None, "global_avg": 1.0, "global_median": 1.0},
                         threshold_train_model=float("nan"), holdout=copod._build_holdout_diagnostics(enabled=False),
-                        score_rows=1, anomaly_rows=0, drift_stats_all={}, drift_stats_anomalies={},
                         train_rows_after_downsampling=1,
                     )
+
+    def test_constants_come_from_config(self):
+        """Lote e limite de estabilidade vem de config.py (sem definicao local nem TODO(config))."""
+        import config
+
+        self.assertEqual(copod.COPOD_SCORE_BATCH_SIZE, config.COPOD_SCORE_BATCH_SIZE)
+        self.assertEqual(copod.COPOD_THRESHOLD_STABILITY_ALERT, config.COPOD_THRESHOLD_STABILITY_ALERT)
+        source = Path(copod.__file__).read_text(encoding="utf-8")
+        self.assertNotIn("TODO(config)", source)
+        self.assertNotIn("COPOD_SCORE_BATCH_SIZE = ", source)
 
     def test_fit_copod_returns_ecdf_scorer(self):
         """O fit usa EcdfOutlierScorer em modo copod (ECDF do treino), nao o objeto pyod."""
@@ -582,9 +604,6 @@ class TestCopodHoldoutDiagnostics(unittest.TestCase):
         # painel_test deslocado (deriva): taxa fora da amostra acima da contamination configurada
         self.assertGreater(float(holdout["anomaly_rate_test"]), float(holdout["contamination"]))
         self.assertLessEqual(float(holdout["anomaly_rate_test"]), 1.0)
-        self.assertEqual(meta["threshold_test_calibrated"], holdout["threshold_test_calibrated"])
-        self.assertEqual(meta["threshold_delta_rel"], holdout["threshold_delta_rel"])
-        self.assertEqual(meta["threshold_stability_warning"], holdout["threshold_stability_warning"])
         self.assertAlmostEqual(
             float(holdout["threshold_delta_abs"]),
             abs(float(holdout["threshold_train_only"]) - float(holdout["threshold_test_calibrated"])),
@@ -602,7 +621,6 @@ class TestCopodHoldoutDiagnostics(unittest.TestCase):
         for key in ["threshold_train_only", "threshold_test_calibrated", "anomaly_rate_test", "threshold_delta_abs",
                     "threshold_delta_rel", "threshold_stability_warning"]:
             self.assertIsNone(holdout[key])
-        self.assertIsNone(meta["threshold_test_calibrated"])
 
     def test_score_identical_with_or_without_diagnostics(self):
         """O score (atipico e threshold de decisao) nao depende de HOLDOUT_DIAGNOSTICS."""
@@ -610,7 +628,6 @@ class TestCopodHoldoutDiagnostics(unittest.TestCase):
             _, out_on, meta_on = _run_copod_train_pipeline(Path(tmp_on), holdout_enabled=True)
             _, out_off, meta_off = _run_copod_train_pipeline(Path(tmp_off), holdout_enabled=False)
         self.assertEqual(meta_on["threshold_degree"], meta_off["threshold_degree"])
-        self.assertEqual(meta_on["threshold_train_model"], meta_off["threshold_train_model"])
         self.assertGreater(len(out_on), 0)
         pd.testing.assert_frame_equal(out_on, out_off)
 

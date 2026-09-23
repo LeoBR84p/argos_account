@@ -14,15 +14,13 @@ import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
-import pandas as pd
 from sklearn.decomposition import TruncatedSVD
-from sklearn.neighbors import NearestNeighbors
 
-from config import IK_MIN_LANCAMENTOS, IK_N_ESTIMATORS, IK_PSI, IK_RANDOM_STATE
+from config import IK_MIN_LANCAMENTOS, IK_N_ESTIMATORS, IK_PSI, IK_PSI_MIN, IK_RANDOM_STATE
 from helpers import get_general_logger, log_execution_event
-from paths import ANALYZE_DIR, PANEL_TRAIN_PATH
-# Mesmas funcoes do treino (perfis, feature map, psi, chaves, centralizacao e limiares):
-# a analise avalia exatamente o mapa que train_embedding_ik.py comprime.
+from paths import ANALYZE_DIR, PANEL_TEST_PATH, PANEL_TRAIN_PATH
+# Mesmas funcoes do treino (paineis train+test, perfis, feature map, psi, chaves, centralizacao,
+# overlap com empates e limiares): a analise avalia exatamente o mapa que train_embedding_ik.py comprime.
 from train_embedding_ik import (
     CUMVAR_MIN,
     OVERLAP_MIN,
@@ -30,9 +28,16 @@ from train_embedding_ik import (
     SVD_CENTERED,
     _build_ik_feature_map,
     _center_feature_map,
+    _check_informative_map,
     _compute_entity_profiles,
+    _is_distance_degenerate,
+    _knn_membership,
+    _load_panel,
+    _membership_overlap,
+    _pairwise_euclidean,
     _prepare_reference_keys,
     _resolve_psi,
+    _warn,
 )
 
 
@@ -46,7 +51,9 @@ def main() -> None:
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
 
-    df = _load_panel(PANEL_TRAIN_PATH)
+    df = _load_panel()
+    n_train = int(df.attrs.get("n_train", len(df)))
+    n_test = int(df.attrs.get("n_test", 0))
     df = _prepare_reference_keys(df)
 
     profiles_account, ids_acc, excl_acc = _compute_entity_profiles(
@@ -62,7 +69,7 @@ def main() -> None:
         min_lancamentos=IK_MIN_LANCAMENTOS,
     )
 
-    # psi resolvido por tipo de entidade, como no treino (fracao de n -> inteiro)
+    # psi resolvido por tipo de entidade, como no treino (fracao -> [IK_PSI_MIN, n]; absoluto -> <= n)
     psi_acc = _resolve_psi(IK_PSI, len(ids_acc))
     psi_unit = _resolve_psi(IK_PSI, len(ids_unit))
 
@@ -78,6 +85,12 @@ def main() -> None:
         psi=psi_unit,
         random_state=IK_RANDOM_STATE,
     )
+
+    # Mapa degenerado (todas as particoes degeneradas) -> ValueError, como no treino.
+    deg_acc = int(sum(1 for _, _, ref_side in partitions_account if int(ref_side) == -1))
+    deg_unit = int(sum(1 for _, _, ref_side in partitions_unit if int(ref_side) == -1))
+    _check_informative_map(fm_account, label="contas", psi=psi_acc, n_degenerate=deg_acc)
+    _check_informative_map(fm_unit, label="areas", psi=psi_unit, n_degenerate=deg_unit)
 
     k_eff_acc = _effective_k_candidates(K_CANDIDATES, fm_account.shape[0], IK_N_ESTIMATORS)
     k_eff_unit = _effective_k_candidates(K_CANDIDATES, fm_unit.shape[0], IK_N_ESTIMATORS)
@@ -137,25 +150,30 @@ def main() -> None:
         and (rec_cum_unit is not None and rec_ov_unit is not None and rec_cum_unit >= CUMVAR_MIN and rec_ov_unit >= OVERLAP_MIN)
     )
 
-    if rec_cum_acc is not None and rec_cum_acc < CUMVAR_MIN:
-        print(f"WARNING: contas cumvar abaixo do limiar no k recomendado ({recommended_k}): {rec_cum_acc:.4f}")
-    if rec_ov_acc is not None and rec_ov_acc < OVERLAP_MIN:
-        print(f"WARNING: contas overlap@10 abaixo do limiar no k recomendado ({recommended_k}): {rec_ov_acc:.4f}")
-    if rec_cum_unit is not None and rec_cum_unit < CUMVAR_MIN:
-        print(f"WARNING: areas cumvar abaixo do limiar no k recomendado ({recommended_k}): {rec_cum_unit:.4f}")
-    if rec_ov_unit is not None and rec_ov_unit < OVERLAP_MIN:
-        print(f"WARNING: areas overlap@10 abaixo do limiar no k recomendado ({recommended_k}): {rec_ov_unit:.4f}")
-
-    deg_acc = int(sum(1 for _, _, ref_side in partitions_account if int(ref_side) == -1))
-    deg_unit = int(sum(1 for _, _, ref_side in partitions_unit if int(ref_side) == -1))
+    for label, metric, value, limit in (
+        ("contas", "cumvar", rec_cum_acc, CUMVAR_MIN),
+        ("contas", "overlap@10", rec_ov_acc, OVERLAP_MIN),
+        ("areas", "cumvar", rec_cum_unit, CUMVAR_MIN),
+        ("areas", "overlap@10", rec_ov_unit, OVERLAP_MIN),
+    ):
+        if value is not None and value < limit:
+            _warn(
+                f"{label} {metric} abaixo do limiar no k recomendado ({recommended_k}): {value:.4f}",
+                executed_file=__file__,
+                process_step="analyze_embedding - aviso",
+            )
 
     analysis = {
         "generated_at": datetime.now().isoformat(timespec="seconds"),
         "painel_train_path": str(PANEL_TRAIN_PATH),
+        "painel_test_path": str(PANEL_TEST_PATH),
         "n_lancamentos_treino": int(len(df)),
+        "n_lancamentos_train": n_train,
+        "n_lancamentos_test": n_test,
         "params": {
             "ik_n_estimators": IK_N_ESTIMATORS,
             "psi_config": float(IK_PSI),
+            "psi_min": int(IK_PSI_MIN),
             "psi_effective_accounts": int(psi_acc),
             "psi_effective_units": int(psi_unit),
             "ik_random_state": IK_RANDOM_STATE,
@@ -200,12 +218,6 @@ def main() -> None:
     print(f"JSON: {analysis_json}")
     print(f"HTML: {html_report}")
     print(f"Template: {decisions_template}")
-
-    
-def _load_panel(path: Path) -> pd.DataFrame:
-    if not path.exists():
-        raise FileNotFoundError(f"Arquivo nao encontrado: {path}")
-    return pd.read_parquet(path, engine="pyarrow")
 
 
 def _effective_k_candidates(k_candidates: list[int], n_entities: int, n_estimators: int) -> list[int]:
@@ -300,17 +312,6 @@ def _moving_average_3(arr: np.ndarray) -> np.ndarray:
     return np.convolve(arr, kernel, mode="same")
 
 
-def _knn_overlap_indices(a: np.ndarray, b: np.ndarray, top_n: int) -> float:
-    if top_n <= 0:
-        return 0.0
-    overlaps: list[float] = []
-    for i in range(a.shape[0]):
-        set_a = set(a[i, :top_n].tolist())
-        set_b = set(b[i, :top_n].tolist())
-        overlaps.append(float(len(set_a.intersection(set_b))) / float(top_n))
-    return float(np.mean(overlaps)) if overlaps else 0.0
-
-
 def _criterion_knn_overlap(
     feature_map: np.ndarray,
     k_candidates: list[int],
@@ -345,26 +346,27 @@ def _criterion_knn_overlap(
             f"original={n_neighbors}; usado={n_neighbors_eff}"
         )
 
-    nn_orig = NearestNeighbors(n_neighbors=n_neighbors_eff + 1, metric="euclidean")
-    nn_orig.fit(X)
-    idx_orig_raw = nn_orig.kneighbors(X, return_distance=False)
-    idx_orig = np.asarray(idx_orig_raw, dtype=np.int64)[:, 1 : n_neighbors_eff + 1]
+    # Vizinhancas com empates tratados (mesma medida do treino): distancias iguais nao
+    # produzem overlap artificial pela ordem de desempate.
+    tops = sorted({n_neighbors_eff, min(5, n_neighbors_eff), min(1, n_neighbors_eff)})
+    d_orig = _pairwise_euclidean(X)
+    degenerate = _is_distance_degenerate(d_orig)
+    p_orig = {top: _knn_membership(d_orig, top) for top in tops}
 
     overlap10: list[float] = []
     overlap5: list[float] = []
     overlap1: list[float] = []
 
     for k in k_candidates:
-        svd = TruncatedSVD(n_components=int(k), random_state=int(random_state))
-        Z = svd.fit_transform(X_svd)
-        nn_k = NearestNeighbors(n_neighbors=n_neighbors_eff + 1, metric="euclidean")
-        nn_k.fit(Z)
-        idx_k_raw = nn_k.kneighbors(Z, return_distance=False)
-        idx_k = np.asarray(idx_k_raw, dtype=np.int64)[:, 1 : n_neighbors_eff + 1]
-
-        overlap10.append(_knn_overlap_indices(idx_orig, idx_k, n_neighbors_eff))
-        overlap5.append(_knn_overlap_indices(idx_orig, idx_k, min(5, n_neighbors_eff)))
-        overlap1.append(_knn_overlap_indices(idx_orig, idx_k, min(1, n_neighbors_eff)))
+        if degenerate:
+            overlap_by_top = {top: float("nan") for top in tops}
+        else:
+            svd = TruncatedSVD(n_components=int(k), random_state=int(random_state))
+            d_k = _pairwise_euclidean(svd.fit_transform(X_svd))
+            overlap_by_top = {top: _membership_overlap(p_orig[top], _knn_membership(d_k, top), top) for top in tops}
+        overlap10.append(overlap_by_top[n_neighbors_eff])
+        overlap5.append(overlap_by_top[min(5, n_neighbors_eff)])
+        overlap1.append(overlap_by_top[min(1, n_neighbors_eff)])
 
     deltas_raw: list[float] = []
     if len(k_candidates) >= 2:
@@ -509,8 +511,8 @@ def _generate_html_report(analysis: dict[str, Any], timestamp: str) -> Path:
   <h1>Embedding Size Analysis</h1>
   <div class=\"box\">
     <p><strong>Generated at:</strong> {analysis['generated_at']}</p>
-    <p><strong>Painel train:</strong> {analysis['painel_train_path']}</p>
-    <p><strong>n_lancamentos_treino:</strong> {analysis['n_lancamentos_treino']}</p>
+    <p><strong>Paineis (train + test):</strong> {analysis['painel_train_path']} + {analysis.get('painel_test_path', '')}</p>
+    <p><strong>n_lancamentos_treino (train + test):</strong> {analysis['n_lancamentos_treino']}</p>
   </div>
 
   <h2>Sumario</h2>
@@ -557,7 +559,8 @@ def _generate_html_report(analysis: dict[str, Any], timestamp: str) -> Path:
   <ul>
     <li>Feature map e binario: um corte alinhado a um eixo por estimador (psi define o intervalo do limiar); colunas degeneradas recebem 0.5.</li>
     <li>Criterio 1 avalia compressao por variancia acumulada da SVD sobre o mapa centralizado (PCA), como no treino.</li>
-    <li>Criterio 2 avalia preservacao de vizinhanca no espaco comprimido.</li>
+    <li>Criterio 2 avalia preservacao de vizinhanca no espaco comprimido (overlap esperado com empates divididos entre os pontos empatados).</li>
+    <li>Perfis calculados sobre painel_train + painel_test, a mesma base do treino dos dicts IK.</li>
     <li>Recomendacao final usa k global conservador: max(elbow_contas, elbow_areas).</li>
   </ul>
 </body>

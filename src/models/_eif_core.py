@@ -164,14 +164,13 @@ class ExtendedIsolationForest:
 		n_estimators: int,
 		max_samples: int,
 		max_depth: int,
-		contamination: float,
 		random_state: int,
 		n_jobs: int = 1,
 	) -> None:
+		# Sem contamination: o threshold e calculado por _eif.py (quantil dos scores de ajuste).
 		self.n_estimators = int(n_estimators)
 		self.max_samples = int(max_samples)
 		self.max_depth = int(max_depth)
-		self.contamination = float(contamination)
 		self.random_state = int(random_state)
 		self.n_jobs = max(1, int(n_jobs))
 		self.trees: list[EIFTree] = []

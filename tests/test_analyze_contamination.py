@@ -1,4 +1,5 @@
 ﻿import json
+import os
 import sys
 import tempfile
 import unittest
@@ -95,10 +96,9 @@ class TestAnalyzeContamination(unittest.TestCase):
 			with (
 				patch.object(ac, "OUTPUT_DIR", tmp),
 				patch.object(ac, "tqdm", _DummyTqdm),
-				patch.object(ac, "_validate_inputs"),
-				patch.object(ac, "_load_panel", return_value=score_df),
-				patch.object(ac, "_prepare_reference_keys", side_effect=lambda x: x),
-				patch.object(ac, "_load_embedding_dict", return_value={"embedding_dim": 2, "category_to_vector": {"OOV": [0, 0], "AUTO": [0, 0]}}),
+				patch.object(ac, "_validate_inputs") as validate_mock,
+				patch.object(ac, "_load_fit_panel", return_value=(score_df, self._source_info(len(score_df)))),
+				patch.object(ac, "_load_embedding_dict", return_value={"embedding_dim": 2, "category_to_vector": {"OOV": [0, 0], "AUTO": [0, 0]}}) as load_dict_mock,
 				patch.object(ac, "_load_or_build_precomputed_matrices", return_value=({}, "cache mocked")),
 				patch.object(ac, "_collect_scores_by_group", return_value=(all_scores, {}, {"enabled": False})),
 				patch.object(ac, "_build_scores_frame", return_value=score_df.copy()),
@@ -106,10 +106,30 @@ class TestAnalyzeContamination(unittest.TestCase):
 				patch.object(ac, "_compute_elbow_analysis", return_value=analysis),
 				patch.object(ac, "_save_analysis_json", return_value=tmp / "analysis.json"),
 				patch.object(ac, "_save_decisions_template", return_value=tmp / "template.json"),
-				patch.object(ac, "_generate_html_report", return_value=tmp / "report.html"),
-				patch.object(ac, "log_execution_event"),
+				patch.object(ac, "_generate_html_report", return_value=tmp / "report.html") as html_mock,
+				patch.object(ac, "log_execution_event") as log_mock,
 			):
 				ac.main(logger=object())
+		validate_mock.assert_called_once()
+		html_mock.assert_called_once()
+		# Dicionarios IK (os mesmos do treino de isoforest/eif/knn/lof), nunca os do autoencoder.
+		loaded_paths = [c.args[0] for c in load_dict_mock.call_args_list]
+		self.assertEqual(loaded_paths, [ac.DICT_ACCOUNT_IK_PATH, ac.DICT_UNIT_IK_PATH])
+		steps = [c.kwargs["process_step"] for c in log_mock.call_args_list]
+		self.assertTrue(any(step.startswith("21/21") for step in steps))
+
+	@staticmethod
+	def _source_info(n_rows: int) -> dict[str, Any]:
+		return {
+			"source": ac.FIT_DATA_LABEL,
+			"source_panels": [
+				{"name": "painel_train", "path": "train.parquet", "rows": n_rows, "rows_analyzed": n_rows},
+				{"name": "painel_test", "path": "test.parquet", "rows": 0, "rows_analyzed": 0},
+			],
+			"rows_total": n_rows,
+			"rows_analyzed": n_rows,
+			"sampling": {"applied": False, "max_rows": 10, "seed": 1, "units_sampled": 1, "units_total": 1},
+		}
 
 	def _build_score_df(self) -> pd.DataFrame:
 		return pd.DataFrame(
@@ -118,7 +138,7 @@ class TestAnalyzeContamination(unittest.TestCase):
 				"no_conta_5d": ["10000", "10000", "20000"],
 				"area_depto": ["ADM", None, "FIN"],
 				"data_lancto": pd.to_datetime(["2026-01-01", "2026-01-02", "2026-01-03"]),
-				"mont_mi_wz": [0.1, 0.2, 0.3],
+				"mont_mi_z": [0.1, 0.2, 0.3],
 				"tipo_doc_hot": [0, 1, 1],
 				"sin_data": [0.0, 0.5, 0.8],
 				"cos_data": [1.0, 0.9, 0.6],
@@ -149,11 +169,22 @@ class TestAnalyzeContamination(unittest.TestCase):
 		self.assertEqual(out.loc[1, "area_depto"], ac.AUTO_TOKEN)
 		self.assertEqual(out.loc[0, "no_conta_1d"], "1")
 
-	def test_prepare_scalar_matrix_uses_mont_mi_wz_fallback(self):
+	def test_prepare_scalar_matrix_uses_mont_mi_z(self):
 		df = self._build_score_df()
 		matrix = ac._prepare_scalar_matrix(df)
 		self.assertEqual(matrix.shape, (3, 7))
 		self.assertEqual(matrix.dtype, np.float32)
+		self.assertTrue(np.allclose(matrix[:, 0], [0.1, 0.2, 0.3]))
+
+	def test_prepare_matrices_require_mont_mi_z_without_wz_fallback(self):
+		"""Contrato: treino e score usam mont_mi_z; mont_mi_wz (winsorizado) nao substitui."""
+		df = self._build_score_df().rename(columns={"mont_mi_z": "mont_mi_wz"})
+		with self.assertRaises(KeyError) as ctx:
+			ac._prepare_scalar_matrix(df)
+		self.assertIn("mont_mi_z", str(ctx.exception))
+		emb = self._embedding_dict()
+		with self.assertRaises(KeyError):
+			ac._prepare_model_matrix(ac._prepare_reference_keys(df), emb, emb)
 
 	def test_compute_elbow_candidates_empty_and_nonempty(self):
 		empty = ac.compute_elbow_candidates(np.array([], dtype=np.float64))
@@ -361,13 +392,16 @@ class TestAnalyzeContamination(unittest.TestCase):
 			tmp = Path(tmpdir)
 			dummy_dict = tmp / "dummy_dict.json"
 			dummy_dict.write_text("{}", encoding="utf-8")
-			dummy_panel = tmp / "painel_score.parquet"
-			dummy_panel.write_bytes(b"0")
+			dummy_train = tmp / "painel_train.parquet"
+			dummy_test = tmp / "painel_test.parquet"
+			dummy_train.write_bytes(b"0")
+			dummy_test.write_bytes(b"1")
 			with (
 				patch("analyze_contamination.OUTPUT_DIR", tmp),
-				patch("analyze_contamination.PANEL_SCORE_PATH", dummy_panel),
-				patch("analyze_contamination.DICT_ACCOUNT_AUTOENCODER_PATH", dummy_dict),
-				patch("analyze_contamination.DICT_UNIT_AUTOENCODER_PATH", dummy_dict),
+				patch("analyze_contamination.PANEL_TRAIN_PATH", dummy_train),
+				patch("analyze_contamination.PANEL_TEST_PATH", dummy_test),
+				patch("analyze_contamination.DICT_ACCOUNT_IK_PATH", dummy_dict),
+				patch("analyze_contamination.DICT_UNIT_IK_PATH", dummy_dict),
 			):
 				precomputed_1, status_1 = ac._load_or_build_precomputed_matrices(score_df, emb, emb)
 				self.assertIn("cache miss", status_1)
@@ -397,7 +431,7 @@ class TestAnalyzeContamination(unittest.TestCase):
 		emb = self._embedding_dict()
 		precomputed = {
 			"scalar_matrix": ac._prepare_scalar_matrix(score_df),
-			"model_matrix_unscaled": ac._prepare_model_matrix(score_df, emb, emb, robust_scaler=None),
+			"model_matrix_unscaled": ac._prepare_model_matrix(score_df, emb, emb),
 		}
 		pbar = _DummyPbar()
 		stage_map = {name: idx for idx, name in enumerate(ac._ordered_model_names(), start=5)}
@@ -479,13 +513,16 @@ class TestAnalyzeContamination(unittest.TestCase):
 			tmp = Path(tmpdir)
 			dummy_dict = tmp / "dummy_dict.json"
 			dummy_dict.write_text("{}", encoding="utf-8")
-			dummy_panel = tmp / "painel_score.parquet"
-			dummy_panel.write_bytes(b"0")
+			dummy_train = tmp / "painel_train.parquet"
+			dummy_test = tmp / "painel_test.parquet"
+			dummy_train.write_bytes(b"0")
+			dummy_test.write_bytes(b"1")
 			with (
 				patch("analyze_contamination.OUTPUT_DIR", tmp),
-				patch("analyze_contamination.PANEL_SCORE_PATH", dummy_panel),
-				patch("analyze_contamination.DICT_ACCOUNT_AUTOENCODER_PATH", dummy_dict),
-				patch("analyze_contamination.DICT_UNIT_AUTOENCODER_PATH", dummy_dict),
+				patch("analyze_contamination.PANEL_TRAIN_PATH", dummy_train),
+				patch("analyze_contamination.PANEL_TEST_PATH", dummy_test),
+				patch("analyze_contamination.DICT_ACCOUNT_IK_PATH", dummy_dict),
+				patch("analyze_contamination.DICT_UNIT_IK_PATH", dummy_dict),
 				patch.dict("os.environ", {"ANALYZE_CONTAMINATION_DISABLE_CACHE": "1"}, clear=False),
 			):
 				precomputed, status = ac._load_or_build_precomputed_matrices(score_df, emb, emb)
@@ -568,7 +605,7 @@ class TestAnalyzeContamination(unittest.TestCase):
 		emb = self._embedding_dict()
 		precomputed = {
 			"scalar_matrix": ac._prepare_scalar_matrix(score_df),
-			"model_matrix_unscaled": ac._prepare_model_matrix(score_df, emb, emb, robust_scaler=None),
+			"model_matrix_unscaled": ac._prepare_model_matrix(score_df, emb, emb),
 		}
 		pbar = _DummyPbar()
 		from typing import cast
@@ -761,21 +798,18 @@ class TestAnalyzeContamination(unittest.TestCase):
 					msg=label,
 				)
 				self.assertEqual(other["candidates"][label]["fallback_used"], base["candidates"][label]["fallback_used"])
-			self.assertAlmostEqual(other["delta_stats"]["median"], base["delta_stats"]["median"], places=9)
-			self.assertAlmostEqual(other["delta_stats"]["mad"], base["delta_stats"]["mad"], places=9)
+			self.assertAlmostEqual(other["delta_stats"]["noise_log_delta"], base["delta_stats"]["noise_log_delta"], places=6)
 
 	def test_compute_elbow_candidates_detects_synthetic_jump(self):
 		scores = self._synthetic_tail_scores()
 		out = ac.compute_elbow_candidates(scores)
 		central = out["candidates"]["central"]
 		self.assertFalse(central["fallback_used"])
-		# A suavizacao gaussiana (sigma = 1% da janela) antecipa o salto em poucos centesimos de p.p.;
-		# o candidato deve cobrir a cauda sintetica sem ficar longe dela.
+		# O cotovelo e localizado no log-delta bruto ao redor do pico (sem o avanco causado pela suavizacao).
 		true_fraction = 120 / scores.size
-		self.assertGreaterEqual(central["contamination_suggested"], true_fraction)
-		self.assertLess(central["contamination_suggested"], true_fraction + 0.005)
-		self.assertIn("effective_mad", out["delta_stats"])
-		self.assertGreaterEqual(out["delta_stats"]["effective_mad"], out["delta_stats"]["mad"])
+		self.assertAlmostEqual(central["contamination_suggested"], true_fraction, delta=0.0005)
+		self.assertIn("noise_log_delta", out["delta_stats"])
+		self.assertGreater(central["peak_prominence"], central["threshold_prominence"])
 		self.assertIn("curve", out)
 		self.assertEqual(len(out["curve"]["percentiles"]), len(out["curve"]["scores_at_pct"]))
 
@@ -853,7 +887,7 @@ class TestAnalyzeContamination(unittest.TestCase):
 		emb = self._embedding_dict()
 		precomputed = {
 			"scalar_matrix": ac._prepare_scalar_matrix(score_df),
-			"model_matrix_unscaled": ac._prepare_model_matrix(score_df, emb, emb, robust_scaler=None),
+			"model_matrix_unscaled": ac._prepare_model_matrix(score_df, emb, emb),
 		}
 		pbar = _DummyPbar()
 		stage_map = {name: idx for idx, name in enumerate(ac._ordered_model_names(), start=5)}
@@ -902,39 +936,91 @@ class TestAnalyzeContamination(unittest.TestCase):
 		score_cols = [c for c in out.columns if c.startswith("score_")]
 		self.assertEqual(score_cols, ["score_isoforest", "score_ecod", "score_gmm"])
 
-	def test_normalize_category_series_matches_scalar(self):
+	def test_normalize_category_series(self):
 		values = [" A ", "", "   ", None, np.nan, "b", 12, pd.NA]
 		series = pd.Series(values, dtype=object)
-		for fill_auto in (True, False):
-			expected = [ac._normalize_category(v, fill_auto) for v in values]
-			got = ac._normalize_category_series(series, fill_auto).tolist()
-			self.assertEqual(got, expected)
+		self.assertEqual(
+			ac._normalize_category_series(series, True).tolist(),
+			["A", ac.AUTO_TOKEN, ac.AUTO_TOKEN, ac.AUTO_TOKEN, ac.AUTO_TOKEN, "b", "12", ac.AUTO_TOKEN],
+		)
+		self.assertEqual(
+			ac._normalize_category_series(series, False).tolist(),
+			["A", ac.OOV_TOKEN, ac.OOV_TOKEN, ac.OOV_TOKEN, ac.OOV_TOKEN, "b", "12", ac.OOV_TOKEN],
+		)
 		arrow_series = pd.Series(["x", None, " y"], dtype=pd.ArrowDtype(__import__("pyarrow").string()))
 		self.assertEqual(ac._normalize_category_series(arrow_series, True).tolist(), ["x", ac.AUTO_TOKEN, "y"])
 
-	def test_score_kdeadaptive_uses_payload_thresholds_and_degree(self):
-		score_df = ac._prepare_reference_keys(self._build_score_df())
-		captured: dict[str, Any] = {}
-
-		def fake_build_score_groups(df, **kwargs):
-			captured.update(kwargs)
-			return pd.DataFrame(
-				{
-					"no_conta_5d": ["10000", "20000"],
-					"area_depto": ["ADM", "FIN"],
-					"atipico_degree": [2.0, 0.5],
-					"score_raw": [4.0, 1.0],
-				}
-			)
-
+	def test_score_kdeadaptive_delegates_to_row_level_helper(self):
+		"""KDEAdaptive pontua por (conta, area, MES): o score por linha vem do helper do modulo, com o payload real."""
 		import types as _types
-		fake_module = _types.SimpleNamespace(_build_score_groups=fake_build_score_groups)
+
+		score_df = ac._prepare_reference_keys(self._build_score_df())
+		calls: list[Any] = []
+
+		def fake_helper(df, payload):
+			calls.append((len(df), payload))
+			return np.array([2.0, 0.0, 0.5])
+
+		fake_module = _types.SimpleNamespace(score_rows_atipico_degree=fake_helper)
 		payload = {"kde_models": {}, "global_kde": {}, "threshold": 2.0, "threshold_global": 2.0, "thresholds_by_size": None}
 		with patch.dict(sys.modules, {"models._kdeadaptive": cast(Any, fake_module)}):
 			out = ac._score_kdeadaptive(payload, score_df)
-		self.assertEqual(captured["threshold"], 2.0)
-		self.assertEqual(captured["threshold_global"], 2.0)
+		self.assertEqual(calls, [(3, payload)])
 		self.assertTrue(np.allclose(out, np.array([2.0, 0.0, 0.5])))
+
+	def test_score_kdeadaptive_multi_month_panel_aligns_by_row(self):
+		"""painel_score com 3 meses + linhas sem data: cada linha recebe o grau da sua unidade (conta, area, mes)."""
+		from models import _kdeadaptive as kde
+
+		rng = np.random.default_rng(0)
+
+		def panel(n: int, start: str, days: int) -> pd.DataFrame:
+			return pd.DataFrame(
+				{
+					"id": [f"{start}-{i}" for i in range(n)],
+					"no_conta_5d": rng.choice(["10000", "20000", "30000"], n),
+					"area_depto": rng.choice(["ADM", "FIN"], n),
+					"data_lancto": pd.Timestamp(start) + pd.to_timedelta(rng.integers(0, days, n), unit="D"),
+					"mont_mi": rng.normal(100.0, 10.0, n),
+					"mont_mi_z": rng.normal(0.0, 1.0, n),
+					"log1p_var_median_3m": np.abs(rng.normal(0.0, 0.5, n)),
+					"dias_ultimo": rng.poisson(5, n).astype(float),
+					"sin_data": rng.uniform(-1, 1, n),
+					"cos_data": rng.uniform(-1, 1, n),
+				}
+			)
+
+		train = kde._prepare_reference_keys(panel(600, "2025-01-01", 365))
+		models, global_kde, _ = kde._train_kde_models(train)
+		threshold, threshold_global, by_size, _ = kde._compute_decision_thresholds(train, kde_models=models, global_kde=global_kde, n_jobs=1)
+		payload = {"kde_models": models, "global_kde": global_kde, "threshold": threshold, "threshold_global": threshold_global, "thresholds_by_size": by_size}
+
+		score = panel(150, "2026-01-01", 90)  # jan..mar/2026
+		score.loc[score.index[:6], "data_lancto"] = pd.NaT
+		score = score.sample(frac=1.0, random_state=1).reset_index(drop=True)  # meses intercalados
+		score_df = ac._prepare_reference_keys(score)
+		self.assertGreaterEqual(score_df["data_lancto"].dt.to_period("M").nunique(), 3)
+
+		out = ac._score_kdeadaptive(payload, score_df)
+		self.assertEqual(out.shape, (len(score_df),))
+		self.assertTrue(np.all(np.isfinite(out)))
+
+		groups = kde._build_score_groups(
+			score_df, kde_models=models, global_kde=global_kde, threshold=threshold, threshold_global=threshold_global, thresholds_by_size=by_size, n_jobs=1
+		)
+		self.assertFalse(groups.duplicated(["no_conta_5d", "area_depto", kde.UNIT_MONTH_COLUMN]).any())
+		self.assertTrue(groups.duplicated(["no_conta_5d", "area_depto"]).any())  # mesmo grupo em varios meses
+		months = score_df["data_lancto"].dt.strftime("%Y-%m").fillna(kde.UNIT_NO_DATE)
+		idx = pd.MultiIndex.from_arrays([score_df["no_conta_5d"], score_df["area_depto"], months])
+		expected = groups.set_index(["no_conta_5d", "area_depto", kde.UNIT_MONTH_COLUMN])["atipico_degree"].reindex(idx)
+		np.testing.assert_array_equal(out, expected.to_numpy(dtype=np.float64))
+		# um mesmo grupo recebe graus diferentes em meses diferentes
+		per_group = pd.Series(out).groupby([score_df["no_conta_5d"], score_df["area_depto"]]).nunique()
+		self.assertGreater(int(per_group.max()), 1)
+		# o mes pontuado sozinho da os mesmos graus que dentro do painel de 3 meses
+		jan = (months == "2026-01").to_numpy()
+		out_jan = ac._score_kdeadaptive(payload, score_df.loc[jan].reset_index(drop=True))
+		np.testing.assert_allclose(out_jan, out[jan], rtol=1e-12, atol=0.0)
 
 	def test_plot_model_panel_accepts_meta_threshold_and_curve(self):
 		scores = self._synthetic_tail_scores()
@@ -944,6 +1030,470 @@ class TestAnalyzeContamination(unittest.TestCase):
 		table = ac._build_top_percentiles_table(scores, top_n=5, curve=elbow["curve"])
 		self.assertIn("delta_norm_prev", table)
 
+
+	# ------------------------------------------------------------------
+	# Rodada 4: dicionarios IK, scalers persistidos, elbow calibrado, threads.
+	# ------------------------------------------------------------------
+
+	@staticmethod
+	def _planted_scores(fraction: float, n: int = 200_000, seed: int = 0) -> np.ndarray:
+		"""Corpo N(0, 1) + grupo plantado N(6, 0.7) com a fracao pedida (0 = normal pura)."""
+		rng = np.random.default_rng(seed)
+		n_out = int(round(n * fraction))
+		return np.concatenate([rng.normal(size=n - n_out), rng.normal(6.0, 0.7, size=n_out)])
+
+	def test_elbow_pure_normal_has_no_robust_candidate(self):
+		"""Antes: a propria cauda crescente da normal virava 'salto' (0.5% a 1.2% sem anomalias)."""
+		for seed in (0, 1):
+			out = ac.compute_elbow_candidates(self._planted_scores(0.0, seed=seed))
+			for label in ("conservador", "central", "agressivo"):
+				self.assertTrue(out["candidates"][label]["fallback_used"], msg=(seed, label))
+		tpl = ac._build_decisions_template({"models": {"knn": out}}, analysis_file_path="x.json")
+		self.assertIsNone(tpl["decisions"]["knn"]["contamination_new"])
+
+	def test_elbow_planted_one_percent(self):
+		"""Antes: 1% plantado -> 1.3%-1.4% (suavizacao antecipava o salto)."""
+		for seed in (0, 1):
+			central = ac.compute_elbow_candidates(self._planted_scores(0.01, seed=seed))["candidates"]["central"]
+			self.assertFalse(central["fallback_used"])
+			self.assertAlmostEqual(central["contamination_suggested"], 0.01, delta=0.0006)
+
+	def test_elbow_planted_zero_point_three_percent(self):
+		"""Antes: 0.3% plantado -> 0.85% (central)."""
+		for seed in (0, 1):
+			central = ac.compute_elbow_candidates(self._planted_scores(0.003, seed=seed))["candidates"]["central"]
+			self.assertFalse(central["fallback_used"])
+			self.assertAlmostEqual(central["contamination_suggested"], 0.003, delta=0.0004)
+
+	def test_elbow_heavily_tied_scores_fall_back(self):
+		rng = np.random.default_rng(0)
+		scores = np.round(rng.normal(size=100_000), 1)
+		out = ac.compute_elbow_candidates(scores)
+		self.assertTrue(out["delta_stats"]["degenerate_ties"])
+		self.assertTrue(out["candidates"]["central"]["fallback_used"])
+
+	def test_cache_key_changes_when_ik_dict_content_changes(self):
+		with tempfile.TemporaryDirectory() as tmpdir:
+			tmp = Path(tmpdir)
+			acc = tmp / "dict_account_ik.json"
+			unit = tmp / "dict_unit_ik.json"
+			train = tmp / "painel_train.parquet"
+			test = tmp / "painel_test.parquet"
+			acc.write_text('{"a": 1}', encoding="utf-8")
+			unit.write_text('{"u": 1}', encoding="utf-8")
+			train.write_bytes(b"0")
+			test.write_bytes(b"1")
+			with (
+				patch.object(ac, "OUTPUT_DIR", tmp),
+				patch.object(ac, "PANEL_TRAIN_PATH", train),
+				patch.object(ac, "PANEL_TEST_PATH", test),
+				patch.object(ac, "DICT_ACCOUNT_IK_PATH", acc),
+				patch.object(ac, "DICT_UNIT_IK_PATH", unit),
+			):
+				key_1 = ac._matrix_cache_path()
+				st = acc.stat()
+				acc.write_text('{"b": 2}', encoding="utf-8")
+				os.utime(acc, ns=(st.st_atime_ns, st.st_mtime_ns))
+				key_2 = ac._matrix_cache_path()
+		self.assertNotEqual(key_1, key_2)
+
+	def test_validate_inputs_requires_ik_dicts_not_autoencoder(self):
+		with tempfile.TemporaryDirectory() as tmpdir:
+			tmp = Path(tmpdir)
+			train = tmp / "painel_train.parquet"
+			test = tmp / "painel_test.parquet"
+			train.write_bytes(b"0")
+			test.write_bytes(b"1")
+			model_paths = {}
+			for name in ac.MODEL_PATHS:
+				path = tmp / f"{name}.joblib"
+				path.write_bytes(b"0")
+				model_paths[name] = path
+			acc = tmp / "dict_account_ik.json"
+			unit = tmp / "dict_unit_ik.json"
+			with (
+				patch.object(ac, "PANEL_TRAIN_PATH", train),
+				patch.object(ac, "PANEL_TEST_PATH", test),
+				patch.dict(ac.MODEL_PATHS, model_paths),
+				patch.object(ac, "DICT_ACCOUNT_IK_PATH", acc),
+				patch.object(ac, "DICT_UNIT_IK_PATH", unit),
+			):
+				with self.assertRaises(FileNotFoundError) as ctx:
+					ac._validate_inputs()
+				self.assertIn("dict_account_ik.json", str(ctx.exception))
+				acc.write_text("{}", encoding="utf-8")
+				unit.write_text("{}", encoding="utf-8")
+				# Sem painel_score no diretorio: a analise nao depende dele.
+				self.assertFalse((tmp / "painel_score.parquet").exists())
+				ac._validate_inputs()
+				test.unlink()
+				with self.assertRaises(FileNotFoundError) as ctx:
+					ac._validate_inputs()
+				self.assertIn("painel_test.parquet", str(ctx.exception))
+
+	def test_score_group_b_applies_feature_scaler_only_to_scalar_columns(self):
+		from sklearn.preprocessing import StandardScaler
+
+		score_df = ac._prepare_reference_keys(self._build_score_df())
+		emb = self._embedding_dict()
+		raw = ac._prepare_model_matrix(score_df, emb, emb)
+		scaler = StandardScaler().fit(raw[:, :7] * 3.0 + 1.0)
+		seen: dict[str, np.ndarray] = {}
+
+		class Model:
+			def decision_function(self, X):
+				seen["X"] = np.array(X)
+				return np.zeros(X.shape[0])
+
+		for name in ("knn", "lof", "eif"):
+			payload = {"model": Model(), "feature_scaler": scaler, "scaled_feature_names": list(ac.SCALAR_FEATURES)}
+			ac._score_group_b(name, payload, raw, emb, emb)
+			self.assertTrue(np.allclose(seen["X"][:, :7], scaler.transform(raw[:, :7]), atol=1e-5), msg=name)
+			self.assertTrue(np.array_equal(seen["X"][:, 7:], raw[:, 7:]), msg=name)
+		# A matriz precomputada (compartilhada entre modelos) nao e alterada.
+		self.assertTrue(np.array_equal(raw, ac._prepare_model_matrix(score_df, emb, emb)))
+
+	def test_score_group_b_lof_prefers_feature_scaler_over_legacy_scaler(self):
+		score_df = ac._prepare_reference_keys(self._build_score_df())
+		emb = self._embedding_dict()
+		legacy = _DummyScaler()
+		feature_scaler = _DummyScaler()
+
+		class Model:
+			def decision_function(self, X):
+				return np.zeros(X.shape[0])
+
+		payload = {"model": Model(), "scaler": legacy, "feature_scaler": feature_scaler}
+		ac._score_group_b("lof", payload, score_df, emb, emb)
+		self.assertTrue(feature_scaler.called)
+		self.assertFalse(legacy.called)
+
+	def test_score_group_b_embedding_size_mismatch_raises(self):
+		score_df = ac._prepare_reference_keys(self._build_score_df())
+		emb = self._embedding_dict()
+		payload = {"model": _DummyModel([0.0, 0.0, 0.0]), "embedding_sizes": {"no_conta_5d": 10, "area_depto": 10}}
+		with self.assertRaises(RuntimeError):
+			ac._score_group_b("knn", payload, score_df, emb, emb)
+
+	def test_score_group_a_fastabod_applies_feature_scaler(self):
+		from sklearn.preprocessing import StandardScaler
+
+		score_df = ac._prepare_reference_keys(self._build_score_df())
+		raw = ac._prepare_scalar_matrix(score_df)
+		scaler = StandardScaler().fit(raw)
+		seen: dict[str, np.ndarray] = {}
+
+		class Model:
+			def decision_function(self, X):
+				seen["X"] = np.array(X)
+				return np.zeros(X.shape[0])
+
+		payload = {"model": Model(), "feature_scaler": scaler, "scaled_feature_names": list(ac.SCALAR_FEATURES)}
+		ac._score_group_a("fastabod", payload, raw)
+		self.assertTrue(np.allclose(seen["X"], scaler.transform(raw), atol=1e-5))
+
+	def test_score_group_a_uses_payload_scalar_features_subset(self):
+		"""MCD/GMM treinados so com as continuas: a matriz enviada tem as mesmas colunas, na mesma ordem."""
+		score_df = ac._prepare_reference_keys(self._build_score_df())
+		continuous = ["mont_mi_z", "sin_data", "cos_data", "dias_ultimo", "log1p_var_median_3m"]
+		seen: dict[str, np.ndarray] = {}
+
+		class Model:
+			def decision_function(self, X):
+				seen["X"] = np.array(X)
+				return np.zeros(X.shape[0])
+
+		expected = score_df[continuous].to_numpy(dtype=np.float32)
+		for key in ("scalar_features", "feature_names"):
+			ac._score_group_a("mcd", {"model": Model(), key: continuous}, score_df)
+			self.assertEqual(seen["X"].shape, (3, 5), msg=key)
+			self.assertTrue(np.allclose(seen["X"], expected), msg=key)
+
+	def test_score_group_a_hbos_compact_active_features_with_full_mask(self):
+		"""Payload HBOS atual: active_mask sobre as 7 features e active_features so com as ativas."""
+		score_df = ac._prepare_reference_keys(self._build_score_df())
+		mask = [True, False, True, True, True, False, True]
+		active = [f for f, keep in zip(ac.SCALAR_FEATURES, mask) if keep]
+		seen: dict[str, np.ndarray] = {}
+
+		class Model:
+			def decision_function(self, X):
+				seen["X"] = np.array(X)
+				return np.zeros(X.shape[0])
+
+		ac._score_group_a("hbos", {"model": Model(), "active_mask": mask, "active_features": active}, score_df)
+		full = ac._prepare_scalar_matrix(score_df)
+		self.assertTrue(np.array_equal(seen["X"], full[:, np.asarray(mask)]))
+
+	def test_score_group_b_rejects_changed_ik_dictionary(self):
+		score_df = ac._prepare_reference_keys(self._build_score_df())
+		emb = dict(self._embedding_dict(), sha256="novo")
+		payload = {
+			"model": _DummyModel([0.0, 0.0, 0.0]),
+			"embedding_dict_sha256": {"dict_account_ik": "treino", "dict_unit_ik": "novo"},
+		}
+		with self.assertRaises(RuntimeError) as ctx:
+			ac._score_group_b("isoforest", payload, score_df, emb, emb)
+		self.assertIn("dict_account_ik", str(ctx.exception))
+		payload["embedding_dict_sha256"] = {"dict_account_ik": "novo", "dict_unit_ik": "novo"}
+		self.assertEqual(ac._score_group_b("isoforest", payload, score_df, emb, emb).shape, (3,))
+
+	def test_load_embedding_dict_records_file_sha256(self):
+		import hashlib
+
+		with tempfile.TemporaryDirectory() as tmpdir:
+			path = Path(tmpdir) / "dict_account_ik.json"
+			path.write_text(json.dumps({"category_to_vector": {ac.OOV_TOKEN: [0.0, 1.0]}}), encoding="utf-8")
+			loaded = ac._load_embedding_dict(path)
+			self.assertEqual(loaded["sha256"], hashlib.sha256(path.read_bytes()).hexdigest())
+
+	def test_score_benfordregression_delegates_to_row_level_helper(self):
+		"""BenfordRegression pontua por (conta, area, MES): o score por linha vem do helper do modulo."""
+		import types as _types
+
+		score_df = ac._prepare_reference_keys(self._build_score_df())
+		calls: list[Any] = []
+
+		def fake_helper(df, payload):
+			calls.append((len(df), payload))
+			return np.array([0.5, 1.5, 0.0])
+
+		fake_module = _types.SimpleNamespace(score_rows_atipico_degree=fake_helper)
+		payload = {"periods_map": {"10000|ADM": 3}}
+		with patch.dict(sys.modules, {"models._benfordregression": cast(Any, fake_module)}):
+			out = ac._score_benfordregression(payload, score_df)
+		self.assertEqual(calls, [(3, payload)])
+		self.assertTrue(np.allclose(out, [0.5, 1.5, 0.0]))
+
+	def test_threads_per_worker_divides_n_jobs(self):
+		with patch.object(ac, "N_JOBS", 8):
+			self.assertEqual(ac._threads_per_worker(1), 8)
+			self.assertEqual(ac._threads_per_worker(3), 2)
+			self.assertEqual(ac._threads_per_worker(16), 1)
+
+	# ------------------------------------------------------------------
+	# Fonte = dados de ajuste (painel_train + painel_test), nunca o painel_score
+	# ------------------------------------------------------------------
+
+	@staticmethod
+	def _fit_panel(n: int, start: str, days: int, seed: int, prefix: str) -> pd.DataFrame:
+		rng = np.random.default_rng(seed)
+		return pd.DataFrame(
+			{
+				"id": [f"{prefix}-{i}" for i in range(n)],
+				"no_conta_5d": rng.choice(["10000", "20000", "30000", "40000"], n),
+				"area_depto": rng.choice(["ADM", "FIN", None], n),
+				"data_lancto": pd.Timestamp(start) + pd.to_timedelta(rng.integers(0, days, n), unit="D"),
+				"mont_mi": rng.normal(100.0, 10.0, n),
+				"mont_mi_z": rng.normal(0.0, 1.0, n),
+				"tipo_doc_hot": rng.integers(0, 2, n),
+				"sin_data": rng.uniform(-1, 1, n),
+				"cos_data": rng.uniform(-1, 1, n),
+				"dias_ultimo": rng.poisson(5, n).astype(float),
+				"e_primeiro": rng.integers(0, 2, n),
+				"log1p_var_median_3m": np.abs(rng.normal(0.0, 0.5, n)),
+			}
+		)
+
+	def _write_fit_panels(self, tmp: Path, n_train: int = 400, n_test: int = 120) -> tuple[Path, Path]:
+		train_path = tmp / "painel_train.parquet"
+		test_path = tmp / "painel_test.parquet"
+		self._fit_panel(n_train, "2025-01-01", 300, seed=0, prefix="tr").to_parquet(train_path, index=False)
+		self._fit_panel(n_test, "2025-11-01", 60, seed=1, prefix="te").to_parquet(test_path, index=False)
+		return train_path, test_path
+
+	@staticmethod
+	def _unit_keys(df: pd.DataFrame) -> pd.Series:
+		months = pd.to_datetime(df["data_lancto"], errors="coerce").dt.strftime("%Y-%m").fillna("sem_data")
+		area = ac._normalize_category_series(df["area_depto"], fill_auto=True)
+		return df["no_conta_5d"].astype(str) + "|" + area + "|" + months
+
+	def test_module_does_not_reference_score_panel(self):
+		"""analyze_contamination nao importa PANEL_SCORE_PATH: a contamination nunca e escolhida no painel_score."""
+		self.assertFalse(hasattr(ac, "PANEL_SCORE_PATH"))
+		self.assertEqual([name for name, _ in ac._source_panel_paths()], ["painel_train", "painel_test"])
+
+	def test_load_fit_panel_reads_train_and_test_only(self):
+		with tempfile.TemporaryDirectory() as tmpdir:
+			tmp = Path(tmpdir)
+			train_path, test_path = self._write_fit_panels(tmp)
+			self.assertFalse((tmp / "painel_score.parquet").exists())
+			with (
+				patch.object(ac, "PANEL_TRAIN_PATH", train_path),
+				patch.object(ac, "PANEL_TEST_PATH", test_path),
+				patch.object(ac, "_load_panel", wraps=ac._load_panel) as load_spy,
+			):
+				df, info = ac._load_fit_panel(max_rows=0, seed=7)
+		self.assertEqual([c.args[0] for c in load_spy.call_args_list], [train_path, test_path])
+		self.assertEqual(len(df), 520)
+		self.assertEqual(info["rows_total"], 520)
+		self.assertEqual(info["rows_analyzed"], 520)
+		self.assertFalse(info["sampling"]["applied"])
+		self.assertEqual([(p["name"], p["rows"], p["rows_analyzed"]) for p in info["source_panels"]], [("painel_train", 400, 400), ("painel_test", 120, 120)])
+		self.assertEqual(df["source_panel"].value_counts().to_dict(), {"painel_train": 400, "painel_test": 120})
+		# preparado como antes (chaves normalizadas, data como datetime) e com as features escalares
+		self.assertIn(ac.AUTO_TOKEN, set(df["area_depto"]))
+		self.assertEqual(ac._prepare_scalar_matrix(df).shape, (520, len(ac.SCALAR_FEATURES)))
+
+	def test_sample_fit_units_is_deterministic_and_keeps_units_whole(self):
+		df = self._fit_panel(3000, "2024-01-01", 720, seed=3, prefix="x")
+		pos_a, info_a = ac._sample_fit_units(df, max_rows=1000, seed=67)
+		pos_b, info_b = ac._sample_fit_units(df, max_rows=1000, seed=67)
+		np.testing.assert_array_equal(pos_a, pos_b)
+		self.assertEqual(info_a, info_b)
+		self.assertTrue(info_a["applied"])
+		self.assertLessEqual(pos_a.size, 1000)
+		self.assertGreater(pos_a.size, 900)  # unidades pequenas: o limite fica quase cheio
+		self.assertEqual(info_a["rows_sampled"], int(pos_a.size))
+		self.assertTrue(np.all(np.diff(pos_a) > 0))  # ordem original preservada
+		# unidades (conta, area, mes) inteiras: nenhuma unidade amostrada perde linhas
+		keys = self._unit_keys(df)
+		sampled_keys = set(keys.iloc[pos_a])
+		self.assertEqual(int(keys.isin(sampled_keys).sum()), int(pos_a.size))
+		self.assertEqual(info_a["units_sampled"], len(sampled_keys))
+		# outra seed -> outra amostra
+		pos_c, _ = ac._sample_fit_units(df, max_rows=1000, seed=68)
+		self.assertFalse(np.array_equal(pos_a, pos_c))
+		# independente da ordem das linhas (so do conteudo)
+		shuffled = df.sample(frac=1.0, random_state=5).reset_index(drop=True)
+		pos_s, _ = ac._sample_fit_units(shuffled, max_rows=1000, seed=67)
+		self.assertEqual(set(shuffled["id"].iloc[pos_s]), set(df["id"].iloc[pos_a]))
+
+	def test_sample_fit_units_no_sampling_within_limit_or_disabled(self):
+		df = self._fit_panel(200, "2024-01-01", 90, seed=4, prefix="x")
+		for max_rows in (0, -1, 200, 10_000):
+			pos, info = ac._sample_fit_units(df, max_rows=max_rows, seed=67)
+			np.testing.assert_array_equal(pos, np.arange(200))
+			self.assertFalse(info["applied"])
+			self.assertEqual(info["rows_sampled"], 200)
+
+	def test_load_fit_panel_sampling_is_reproducible(self):
+		with tempfile.TemporaryDirectory() as tmpdir:
+			tmp = Path(tmpdir)
+			train_path, test_path = self._write_fit_panels(tmp)
+			with patch.object(ac, "PANEL_TRAIN_PATH", train_path), patch.object(ac, "PANEL_TEST_PATH", test_path):
+				df_1, info_1 = ac._load_fit_panel(max_rows=200, seed=67)
+				df_2, info_2 = ac._load_fit_panel(max_rows=200, seed=67)
+		self.assertEqual(df_1["id"].tolist(), df_2["id"].tolist())
+		self.assertEqual(info_1, info_2)
+		self.assertTrue(info_1["sampling"]["applied"])
+		self.assertLessEqual(info_1["rows_analyzed"], 200)
+		self.assertEqual(sum(p["rows_analyzed"] for p in info_1["source_panels"]), info_1["rows_analyzed"])
+		self.assertEqual(df_1.index.tolist(), list(range(len(df_1))))
+
+	def test_main_runs_on_fit_panels_without_score_panel(self):
+		"""main le painel_train + painel_test (sem painel_score no disco) e registra a fonte no JSON e no HTML."""
+		with tempfile.TemporaryDirectory() as tmpdir:
+			tmp = Path(tmpdir)
+			train_path, test_path = self._write_fit_panels(tmp)
+			out_dir = tmp / "out"
+			out_dir.mkdir()
+
+			def fake_collect(score_df, **kwargs):
+				_ = kwargs
+				rng = np.random.default_rng(0)
+				scores = {"ecod": {"scores": rng.normal(size=len(score_df)), "aligned": True, "score_source": "mock", "threshold_current": 1.0}}
+				return scores, {}, {"enabled": False, "reason": "mock"}
+
+			with (
+				patch.object(ac, "OUTPUT_DIR", out_dir),
+				patch.object(ac, "PANEL_TRAIN_PATH", train_path),
+				patch.object(ac, "PANEL_TEST_PATH", test_path),
+				patch.object(ac, "CONTAMINATION_ANALYSIS_MAX_ROWS", 300),
+				patch.object(ac, "_validate_inputs"),
+				patch.object(ac, "_load_panel", wraps=ac._load_panel) as load_spy,
+				patch.object(ac, "_load_embedding_dict", return_value=self._embedding_dict()),
+				patch.object(ac, "_collect_scores_by_group", side_effect=fake_collect),
+				patch.object(ac, "_plot_model_panel", return_value="img"),
+				patch.object(ac, "log_execution_event"),
+				patch.dict("os.environ", {"ANALYZE_CONTAMINATION_DISABLE_CACHE": "1"}, clear=False),
+			):
+				ac.main(logger=object())
+			self.assertEqual([c.args[0] for c in load_spy.call_args_list], [train_path, test_path])
+			analysis_path = next(out_dir.glob("contamination_elbow_analysis_*.json"))
+			analysis = json.loads(analysis_path.read_text(encoding="utf-8"))
+			html = next(out_dir.glob("contamination_elbow_report_*.html")).read_text(encoding="utf-8")
+			scores_raw = pd.read_parquet(next(out_dir.glob("scores_raw_*.parquet")))
+		self.assertNotIn("painel_score_path", analysis)
+		self.assertEqual(analysis["source"], ac.FIT_DATA_LABEL)
+		self.assertEqual([p["name"] for p in analysis["source_panels"]], ["painel_train", "painel_test"])
+		self.assertEqual(analysis["source_rows_total"], 520)
+		self.assertTrue(analysis["sampling"]["applied"])
+		self.assertEqual(analysis["sampling"]["max_rows"], 300)
+		self.assertEqual(analysis["sampling"]["seed"], int(ac.RANDOM_SEED))
+		self.assertLessEqual(analysis["n_records_scored"], 300)
+		self.assertEqual(analysis["source_rows_analyzed"], analysis["n_records_scored"])
+		self.assertIn("painel_train", html)
+		self.assertIn("painel_test", html)
+		self.assertIn("Amostragem", html)
+		self.assertEqual(len(scores_raw), analysis["n_records_scored"])
+		self.assertIn("source_panel", scores_raw.columns)
+
+	def test_cache_key_depends_on_fit_panels_and_sampling(self):
+		with tempfile.TemporaryDirectory() as tmpdir:
+			tmp = Path(tmpdir)
+			acc = tmp / "dict_account_ik.json"
+			unit = tmp / "dict_unit_ik.json"
+			acc.write_text('{"a": 1}', encoding="utf-8")
+			unit.write_text('{"u": 1}', encoding="utf-8")
+			train = tmp / "painel_train.parquet"
+			test = tmp / "painel_test.parquet"
+			train.write_bytes(b"0")
+			test.write_bytes(b"1")
+			with (
+				patch.object(ac, "OUTPUT_DIR", tmp),
+				patch.object(ac, "PANEL_TRAIN_PATH", train),
+				patch.object(ac, "PANEL_TEST_PATH", test),
+				patch.object(ac, "DICT_ACCOUNT_IK_PATH", acc),
+				patch.object(ac, "DICT_UNIT_IK_PATH", unit),
+			):
+				key_base = ac._matrix_cache_path()
+				self.assertIn(f"matrix_cache_schema={ac.MATRIX_CACHE_SCHEMA}", ac._cache_key_inputs())
+				self.assertEqual(ac.MATRIX_CACHE_SCHEMA, "v3")
+				test.write_bytes(b"12")
+				key_test = ac._matrix_cache_path()
+				with patch.object(ac, "CONTAMINATION_ANALYSIS_MAX_ROWS", 123):
+					key_rows = ac._matrix_cache_path()
+				with patch.object(ac, "RANDOM_SEED", 1):
+					key_seed = ac._matrix_cache_path()
+		self.assertEqual(len({key_base, key_test, key_rows, key_seed}), 4)
+
+	def test_compute_elbow_analysis_records_source(self):
+		info = self._source_info(3)
+		info["sampling"] = {"applied": True, "max_rows": 2, "seed": 67, "rows_total": 5, "rows_sampled": 3, "units_total": 4, "units_sampled": 2, "method": "m"}
+		analysis = ac._compute_elbow_analysis(all_scores={}, errors={}, timestamp="t", n_records_scored=3, source_info=info)
+		self.assertEqual(analysis["source_panels"], info["source_panels"])
+		self.assertEqual(analysis["sampling"]["max_rows"], 2)
+		self.assertNotIn("painel_score_path", analysis)
+		html = ac._source_html(analysis)
+		self.assertIn("painel_train", html)
+		self.assertIn("3 de 5 linhas", html)
+		# sem source_info (uso direto): paineis esperados e limite do config
+		default = ac._compute_elbow_analysis(all_scores={}, errors={}, timestamp="t", n_records_scored=3)
+		self.assertEqual([p["name"] for p in default["source_panels"]], ["painel_train", "painel_test"])
+		self.assertEqual(default["sampling"]["max_rows"], int(ac.CONTAMINATION_ANALYSIS_MAX_ROWS))
+
+	def test_group_scored_models_on_sampled_fit_panel_match_full_panel(self):
+		"""kdeadaptive nos dados de ajuste: colunas presentes, mes da unidade e, com unidades inteiras na amostra,
+		o grau de cada linha amostrada e o mesmo do painel completo."""
+		from models import _kdeadaptive as kde
+
+		with tempfile.TemporaryDirectory() as tmpdir:
+			tmp = Path(tmpdir)
+			train_path, test_path = self._write_fit_panels(tmp, n_train=600, n_test=200)
+			with patch.object(ac, "PANEL_TRAIN_PATH", train_path), patch.object(ac, "PANEL_TEST_PATH", test_path):
+				full_df, _ = ac._load_fit_panel(max_rows=0)
+				sample_df, info = ac._load_fit_panel(max_rows=300)
+			train = kde._prepare_reference_keys(pd.concat([pd.read_parquet(train_path), pd.read_parquet(test_path)], ignore_index=True))
+		self.assertTrue(info["sampling"]["applied"])
+		models, global_kde, _ = kde._train_kde_models(train)
+		threshold, threshold_global, by_size, _ = kde._compute_decision_thresholds(train, kde_models=models, global_kde=global_kde, n_jobs=1)
+		payload = {"kde_models": models, "global_kde": global_kde, "threshold": threshold, "threshold_global": threshold_global, "thresholds_by_size": by_size}
+		with patch.object(kde, "N_JOBS", 1):
+			full_scores = pd.Series(ac._score_kdeadaptive(payload, full_df), index=full_df["id"].astype(str).to_numpy())
+			sample_scores = ac._score_kdeadaptive(payload, sample_df)
+		self.assertTrue(np.all(np.isfinite(sample_scores)))
+		np.testing.assert_allclose(sample_scores, full_scores.loc[sample_df["id"].astype(str)].to_numpy(), rtol=1e-12, atol=0.0)
 
 
 if __name__ == "__main__":

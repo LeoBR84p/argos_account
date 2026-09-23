@@ -2,12 +2,14 @@
   "_meta": {
     "generator": "convert_config2json.py",
     "source": "config.py",
-    "generated_at": "2026-09-23T01:31:05",
+    "generated_at": "2026-09-23T22:19:47",
     "description": "Parametros globais e por modelo extraidos de config.py",
-    "config_sha256": "0d5954a3084eb04cfbd01102b7da6d06f5c0eda7dd59420963b9a90f1a1939df"
+    "config_sha256": "31e0e119b21699515ccc2b48a51ed79aa3d75268fe480586fc59630582a30b8b"
   },
   "globals": {
+    "autoencoder_oov_train_rate": 0.01,
     "auto_token": "AUTO",
+    "contamination_analysis_max_rows": 1000000,
     "doc_auto": [
       "00",
       "12",
@@ -234,7 +236,9 @@
     "end_score": "2026-04-30",
     "end_train": "2025-12-31",
     "feature_abs_clip": 1000000.0,
+    "feature_history_lookback_days": 365,
     "holdout_diagnostics": true,
+    "iqr_min_group_n": 5,
     "iqr_multiplier": 3.0,
     "n_jobs": 4,
     "oov_token": "OOV",
@@ -244,9 +248,9 @@
     "random_seed": 67,
     "start_score": "2026-04-01",
     "start_train": "2024-01-01",
+    "tcn_oov_train_rate": 0.01,
     "test_holdout_months": 3,
-    "torch_num_threads": 4,
-    "totally_atypical": true
+    "torch_num_threads": 4
   },
   "models": {
     "autoencoder": {
@@ -315,17 +319,17 @@
         ],
         "tipo_teste_12": [
           {
-            "max": 0.012,
+            "max": 0.0012,
             "resultado": "OK"
           },
           {
-            "min": 0.012,
-            "max": 0.018,
+            "min": 0.0012,
+            "max": 0.0018,
             "resultado": "Aceitável"
           },
           {
-            "min": 0.018,
-            "max": 0.022,
+            "min": 0.0018,
+            "max": 0.0022,
             "resultado": "Atenção"
           }
         ]
@@ -348,8 +352,9 @@
     },
     "copod": {
       "contamination": 0.0071,
-      "n_jobs": 4,
       "random_state": 67,
+      "score_batch_size": 250000,
+      "threshold_stability_alert": 0.1,
       "training_rows_cap": 1000000,
       "zero_variance_epsilon": 1e-12
     },
@@ -364,9 +369,9 @@
         "e_primeiro",
         "log1p_var_median_3m"
       ],
-      "n_jobs": 4,
       "random_state": 67,
       "score_batch_size": 250000,
+      "threshold_stability_alert": 0.1,
       "training_rows_cap": 1000000,
       "zero_variance_epsilon": 1e-12
     },
@@ -375,16 +380,17 @@
       "max_depth": 8,
       "max_samples": 256,
       "n_estimators": 200,
+      "n_jobs": 4,
       "random_state": 67,
       "score_batch_size": 250000,
       "threshold_stability_alert": 0.1,
       "training_rows_cap": 1000000
     },
     "ensembler": {
-      "enable_degree_percentiles": true,
       "min_models": 14
     },
     "fastabod": {
+      "abod_batch_size": 50000,
       "algorithm": "brute",
       "contamination": 0.0085,
       "leaf_size": 30,
@@ -418,11 +424,11 @@
     },
     "hbos": {
       "contamination": 0.0032,
-      "fallback_bins": 10,
       "max_bins": 100,
       "min_bins": 5,
       "random_state": 67,
       "score_batch_size": 250000,
+      "threshold_stability_alert": 0.1,
       "training_rows_cap": 1000000,
       "zero_variance_epsilon": 1e-12
     },
@@ -431,6 +437,7 @@
       "min_lancamentos": 30,
       "n_estimators": 200,
       "psi": 0.0025,
+      "psi_min": 16,
       "random_state": 67
     },
     "isofor": {
@@ -452,6 +459,8 @@
       "n_jobs": 4,
       "random_state": 67,
       "score_batch_size": 250000,
+      "score_max_batch_rows": 125000,
+      "threshold_stability_alert": 0.1,
       "training_rows_cap": 1000000
     },
     "kdeadaptive": {
@@ -462,6 +471,7 @@
       "h_clip_min": 0.1,
       "h_global_min": 0.001,
       "min_lancamentos": 30,
+      "parallel_batch_groups": 64,
       "random_state": 67,
       "scale_epsilon": 1e-12,
       "score_chunk_size": 2048,
@@ -495,6 +505,7 @@
       "p": 2,
       "random_state": 67,
       "score_batch_size": 250000,
+      "threshold_stability_alert": 0.1,
       "training_rows_cap": 1000000
     },
     "mcd": {

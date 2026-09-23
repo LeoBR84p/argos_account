@@ -1,13 +1,13 @@
 ﻿# doc_model_gmm.md
 
-Última versão em: 22/09/2026
+Última versão em: 23/09/2026
 
 ## 1. Identificação
 
 - **Arquivo:** src/models/_gmm.py
 - **Tipo:** Detector de anomalia por mistura gaussiana (GMM)
 - **Posicao no ensemble:** votante condicional: participa da votacao so quando o BIC escolhe k* > 1 (`ensemble_eligible` no meta; ver 8.3). Com k* = 1 continua gerando outputs, mas outcome_reader.py/probability.py o excluem
-- **Execução típica:** 2 min - calculado pelo log/pipeline_log.jsonl da ultima execução completa (inicio da etapa 1/7 ate fim da etapa 7/7) - AMD Ryzen 5400U (4 nucleos e 8 threads), 16 GB de memoria RAM DDR4 de 3200 MHz, placa de video integrada AMD Radeon Graphics e SSD de 238 GB, rodando sistema operacional de 64 bits. Medido antes da selecao por BIC e do diagnostico fora da amostra: o treino agora ajusta ate 6 candidatos (GaussianMixture) + o GMM final + 1 auxiliar, portanto espera-se tempo maior (nao remedido)
+- **Execução típica:** 2 min - calculado pelo log/pipeline_log.jsonl da ultima execução completa (inicio da etapa 1/7 ate fim da etapa 7/7) - AMD Ryzen 5400U (4 nucleos e 8 threads), 16 GB de memoria RAM DDR4 de 3200 MHz, placa de video integrada AMD Radeon Graphics e SSD de 238 GB, rodando sistema operacional de 64 bits. Medido antes da selecao por BIC e do diagnostico fora da amostra: o treino agora ajusta ate 6 candidatos (GaussianMixture) no painel de ajuste (o GMM final reaproveita o ajuste do k escolhido) + ate 6 candidatos no painel_train para o auxiliar, portanto espera-se tempo maior (nao remedido)
 
 ## 2. Objetivo
 
@@ -20,7 +20,7 @@ O GMM ajusta uma mistura de gaussianas por EM e converte baixa densidade em scor
 No pipeline:
 
 - atipico_degree = decision_function(x) = $-\log p(x)$ (maior = mais anomalo)
-- atipico = 1 quando atipico_degree > threshold_train_model (comparacao em float64; NaN nunca vira atipico)
+- atipico = 1 quando atipico_degree > threshold_degree (threshold do modelo final; comparacao em float64; NaN nunca vira atipico)
 - $-\log p(x)$ pode ser negativo quando $p(x) > 1$ (plausivel em 7 dimensoes com colunas binarias): o sinal do threshold NAO e garantido e `threshold_delta_rel` usa `|threshold_train_only|` no denominador
 - n_components (k) escolhido por BIC entre `GMM_N_COMPONENTS_CANDIDATES = (1, 2, 3, 4, 5, 6)` (ver 4.1)
 - com k* = 1 o modelo e uma unica gaussiana: $-\log p(x) = \tfrac{1}{2}\,d^2(x) + \text{const}$, com $d^2$ a distancia de Mahalanobis classica (media/covariancia nao robustas) — versao nao robusta do MCD, portanto redundante com ele; por isso o GMM sai da votacao (`ensemble_eligible = false`). A leitura de multimodalidade so vale para $k^* > 1$
@@ -48,14 +48,15 @@ Pontos com baixa verossimilhanca $p(x)$ tendem a receber maior score de anomalia
 
 ## 4. Adaptações para o contexto BNDES
 
-1. Uso de 7 features escalares (sem embeddings).
+1. Uso apenas das 5 features escalares CONTINUAS: mont_mi_z, sin_data, cos_data, dias_ultimo, log1p_var_median_3m (sem embeddings e sem as binarias `tipo_doc_hot`/`e_primeiro`). Com binarias na matriz, cada combinacao de valores binarios vira um cluster de variancia ~0 e o BIC passa a escolher k so para separar essas classes (evidencia: 5 gaussianas correlacionadas + 2 binarias independentes -> k*=6; so as gaussianas -> k*=1). Sem elas, o BIC reflete a multimodalidade das continuas. O meta registra `excluded_binary_features` e `feature_selection_note`.
 2. n_components escolhido por BIC a cada treino (4.1); k* = 1 tira o GMM da votacao do ensemble.
 3. Registro explicito de convergencia EM, n_iter e lower_bound.
-4. Diagnosticos fora da amostra (4.2): modelo auxiliar ajustado so no painel_train, avaliado no painel_test (ultimos `TEST_HOLDOUT_MONTHS` meses), com alerta de estabilidade do threshold.
+4. Diagnosticos fora da amostra (4.2): modelo auxiliar ajustado so no painel_train (k escolhido por BIC so no painel_train), avaliado no painel_test (ultimos `TEST_HOLDOUT_MONTHS` meses), com alerta de estabilidade do threshold.
+5. Contrato de montante: a feature e `mont_mi_z = (mont_mi bruto - media) / desvio` da regua (winsorizado do painel_train), a MESMA coluna no treino e no score (sem fallback para `mont_mi_wz`); o modelo ve as caudas naturais no treino e `contamination` fica calibrada na escala do score. `mont_mi` bruto define `sign` (NaN sem sinal) e as referencias avg/median.
 
 ### 4.1 Selecao de n_components por BIC
 
-Para cada k em `GMM_N_COMPONENTS_CANDIDATES` ajusta-se um `sklearn.mixture.GaussianMixture` com os mesmos `covariance_type`, `tol`, `reg_covar`, `max_iter`, `n_init` e `random_state` do GMM final, na mesma matriz de ajuste (train + test, apos o cap). Escolhe-se o menor BIC; empate -> menor k. Candidatos com k > numero de amostras sao ignorados (`null` em `bic_by_k`/`aic_by_k`). O pyod GMM final e ajustado com `n_components = k*`.
+Para cada k em `GMM_N_COMPONENTS_CANDIDATES` ajusta-se um `sklearn.mixture.GaussianMixture` com os mesmos `covariance_type`, `tol`, `reg_covar`, `max_iter`, `n_init` e `random_state` do GMM final, na mesma matriz de ajuste (train + test, apos o cap). Escolhe-se o menor BIC; empate -> menor k. Candidatos com k > numero de amostras sao ignorados (`null` em `bic_by_k`/`aic_by_k`). O pyod GMM final NAO e reajustado: reaproveita a `GaussianMixture` do k* ja ajustada na selecao (mesmos hiperparametros e `random_state`, logo identico a `GMM(n_components=k*).fit`); `decision_scores_` = `decision_function` na matriz de ajuste e `threshold_` pelo quantil (1 - contamination). BIC/AIC do meta sao os da selecao para k*.
 
 $$\text{BIC}(k) = -2 \log L_k + p_k \log n, \qquad k^* = \arg\min_k \text{BIC}(k)$$
 
@@ -63,16 +64,16 @@ Meta: `n_components_selected`, `bic_by_k`, `aic_by_k`, `converged_by_k`, `ensemb
 
 ### 4.2 Diagnosticos fora da amostra (HOLDOUT_DIAGNOSTICS)
 
-O modelo final continua ajustado em painel_train + painel_test e o threshold de decisao (`threshold_degree = threshold_train_model`) continua o dele; nada muda no score. Com `HOLDOUT_DIAGNOSTICS = True`:
+O modelo final continua ajustado em painel_train + painel_test e o threshold de decisao (`threshold_degree`) continua o dele; nada muda no score. Com `HOLDOUT_DIAGNOSTICS = True`:
 
-1. ajusta-se um GMM AUXILIAR com o mesmo k*, parametros, `_prepare_reference_keys`, cap (`_downsample_training_frame`) e matriz (`_prepare_scalar_matrix`), usando SO o painel_train;
+1. ajusta-se um GMM AUXILIAR com os mesmos parametros, `_prepare_reference_keys`, cap (`_downsample_training_frame`) e matriz (`_prepare_scalar_matrix`), usando SO o painel_train, inclusive para escolher k por BIC (`n_components_selected_train_only` no bloco): o painel_test nao influencia nem o ajuste nem o k do auxiliar;
 2. `threshold_train_only` = threshold do auxiliar;
 3. o auxiliar pontua o painel_test; `threshold_test_calibrated` = quantil (1 - contamination) desses graus;
-4. `anomaly_rate_test` = fracao do painel_test com grau > `threshold_train_only` (comparar com `contamination`: acima indica deriva para mais alertas);
+4. `anomaly_rate_test` = fracao de TODAS as linhas do painel_test com grau > `threshold_train_only` (NaN nunca conta; comparar com `contamination`: acima indica deriva para mais alertas); `n_test` = linhas do painel_test e `n_test_scored` = linhas com grau finito;
 5. `threshold_delta_abs = |threshold_train_only - threshold_test_calibrated|`, `threshold_delta_rel = threshold_delta_abs / |threshold_train_only|` e `threshold_stability_warning = threshold_delta_rel > GMM_THRESHOLD_STABILITY_ALERT`;
 6. o auxiliar e descartado (nao persistido).
 
-Com `False`, nenhum ajuste extra e feito; os campos de diagnostico ficam `null` no meta e no drift e o log registra "diagnosticos desativados". Custo com `True`: um ajuste EM extra (mesmo k*).
+Com `False`, nenhum ajuste extra e feito; os campos de diagnostico ficam `null` no meta e no drift e o log registra "diagnosticos desativados". Custo com `True`: uma selecao por BIC extra (ate 6 ajustes EM) no painel_train.
 
 ## 5. Premissas adotadas
 
@@ -110,7 +111,7 @@ Com `False`, nenhum ajuste extra e feito; os campos de diagnostico ficam `null` 
 
 | Dataset | Colunas utilizadas | Motivo |
 | --- | --- | --- |
-| painel_train.parquet + painel_test.parquet | 7 escalares | Ajuste final (train + test) e selecao de k; auxiliar so com painel_train e diagnostico no painel_test |
+| painel_train.parquet + painel_test.parquet | mont_mi (bruto) e as 5 continuas | Ajuste final (train + test) e selecao de k; auxiliar so com painel_train e diagnostico no painel_test |
 | painel_score.parquet | mesmas + campos base | Inferencia |
 | dict_iqr.json | avg/median por grupo/fallback | Enriquecimento |
 
@@ -134,7 +135,7 @@ As secoes 8.1+ deste arquivo registram os deltas as-is do modelo sobre esse cont
 | output/gmm.parquet | Parquet snappy | Registros atipicos com degree |
 | output/gmm.csv | CSV BRL | Saída operacional |
 | model_artifacts/gmm.joblib | joblib lz4 | Modelo + pesos/componentes |
-| model_artifacts/gmm_meta.json | JSON | thresholds (`threshold_degree`), `n_components_selected`, `bic_by_k`/`aic_by_k`, `ensemble_eligible`/`ensemble_note`, bloco `holdout_diagnostics` (`enabled`, `method`, `holdout_months`, `threshold_train_only`, `threshold_test_calibrated`, `anomaly_rate_test`, `contamination`, `threshold_delta_abs`, `threshold_delta_rel`, `threshold_stability_warning`, `n_test`; chaves top-level antigas mantidas com os mesmos valores), convergencia EM, BIC/AIC do modelo final (`null` se nao finitos), `global_avg`/`global_median`, `training_period`, `score_only_schema_version` e drift. `allow_nan=False` |
+| model_artifacts/gmm_meta.json | JSON | thresholds (`threshold_degree`), `n_components_selected`, `bic_by_k`/`aic_by_k`, `ensemble_eligible`/`ensemble_note`, bloco `holdout_diagnostics` (`enabled`, `method`, `holdout_months`, `n_components_selected_train_only`, `threshold_train_only`, `threshold_test_calibrated`, `anomaly_rate_test`, `contamination`, `threshold_delta_abs`, `threshold_delta_rel`, `threshold_stability_warning`, `stability_alert`, `n_test`, `n_test_scored`; unico lugar desses valores), `excluded_binary_features`, `amount_contract`, `feature_fill_values`, convergencia EM, BIC/AIC do modelo final (`null` se nao finitos), `global_avg`/`global_median`, `training_period`, `score_only_schema_version` e drift. `allow_nan=False` |
 
 ### 8.2 Campos de output
 
@@ -165,9 +166,9 @@ As secoes 8.1+ deste arquivo registram os deltas as-is do modelo sobre esse cont
 
 ### 9.1 Pipeline
 
-1. Carrega paineis e valida colunas (exige tambem `mont_mi`/`mont_mi_w`).
+1. Carrega paineis e valida colunas (exige `mont_mi` bruto e as 5 features continuas, com `mont_mi_z`).
 2. Prepara treino (train + test) e aplica cap estratificado (sem copiar o painel; mesmas linhas amostradas); com `HOLDOUT_DIAGNOSTICS`, prepara tambem a matriz do auxiliar so com o painel_train (mesmo preparo/cap).
-3. Seleciona k por BIC (4.1), treina o GMM final em float64 com k* e coleta convergencia/BIC/AIC.
+3. Seleciona k por BIC (4.1); o GMM final (float64) reaproveita o ajuste do k* da selecao; coleta convergencia/BIC/AIC.
 4. Diagnosticos fora da amostra (4.2): auxiliar so no painel_train, avaliado no painel_test; ou "diagnosticos desativados".
 5. Pontua painel_score em lotes (matriz montada uma vez) com o threshold do modelo final.
 6. Loga drift stats.
@@ -176,24 +177,24 @@ As secoes 8.1+ deste arquivo registram os deltas as-is do modelo sobre esse cont
 ### 9.2 Sinal e threshold
 
 - atipico_degree = decision_function(x) = -log p(x)
-- atipico = 1 quando atipico_degree > threshold_train_model (float64); NaN -> atipico = 0
+- atipico = 1 quando atipico_degree > threshold_degree (float64); NaN -> atipico = 0
 - threshold pode ser negativo; threshold_delta_rel = |threshold_train_only - threshold_test_calibrated| / |threshold_train_only| (diagnostico; nao afeta a decisao)
 
 ### 9.3 Features utilizadas
 
-- mont_mi_z/mont_mi_wz, tipo_doc_hot, sin_data, cos_data, dias_ultimo, e_primeiro, log1p_var_median_3m.
+- mont_mi_z, sin_data, cos_data, dias_ultimo, log1p_var_median_3m (NaN/inf -> 0.0, ou -1.0 em dias_ultimo; `feature_fill_values` do meta). Sem `tipo_doc_hot`/`e_primeiro` (secao 4, item 1).
 - Sem embeddings.
 
 ## 10. Logging e drift
 
-- execution log em 7 etapas (treino) ou 5 etapas prefixadas `score-only` (modo score-only).
-- drift log (`stage = "score"` no treino, `"score_only"` no score-only) com threshold_train_model, anomaly_rate_train, n_components_selected, ensemble_eligible, holdout_diagnostics_enabled, threshold_train_only, threshold_test_calibrated, anomaly_rate_test, n_test_calibrated, threshold_delta_rel, threshold_stability_warning (`null` com diagnosticos desativados), score_rows e anomaly_rows.
+- execution log em 6 etapas (treino) e 5 etapas prefixadas `score-only` (score, na execucao padrao e no modo score-only).
+- drift log so no score (`stage = "score_only"`) com threshold_degree, score_rows e anomaly_rows. n_components_selected, ensemble_eligible e os diagnosticos fora da amostra (threshold_train_only, threshold_test_calibrated, anomaly_rate_test, n_test, n_test_scored, threshold_delta_rel, threshold_stability_warning) ficam no meta (bloco `holdout_diagnostics`) e no execution log do treino.
 
 ## 11. Testes disponiveis
 
 | Arquivo de teste | Número de testes | O que cobre |
 | --- | --- | --- |
-| tests/test_gmm.py | 27 | regra de score (threshold negativo, NaN), escala, calibração (taxa contra o threshold do auxiliar), batch scoring, matriz float64, delta relativo com abs, convergencia, BIC/AIC, selecao de k por BIC (unimodal -> 1, bimodal -> >= 2, mesmos hiperparametros, desempate pelo menor k, k > n ignorado), diagnosticos fora da amostra via `train_pipeline` real (auxiliar so com painel_train e final com train+test; flag False sem ajuste extra e diagnosticos `null`; score identico com a flag True/False), metadados (`ensemble_eligible`, `bic_by_k`, bloco `holdout_diagnostics`, `null` para diagnosticos nao finitos, `allow_nan=False`), score-only (chaves persistidas, erro sem schema, dispatch de main) |
+| tests/test_gmm.py | 31 | exclusao das binarias (BIC k=1 so com continuas vs k>1 com binarias), reuso do ajuste da selecao (um EM por candidato, identico ao pyod `GMM.fit`), validacao do painel real no score-only, n_test vs n_test_scored, regra de score (threshold negativo, NaN), escala, calibração (taxa contra o threshold do auxiliar), batch scoring, matriz float64, delta relativo com abs, convergencia, BIC/AIC, selecao de k por BIC (unimodal -> 1, bimodal -> >= 2, mesmos hiperparametros, desempate pelo menor k, k > n ignorado), diagnosticos fora da amostra via `train_pipeline` real (auxiliar so com painel_train e final com train+test; flag False sem ajuste extra e diagnosticos `null`; score identico com a flag True/False), metadados (`ensemble_eligible`, `bic_by_k`, bloco `holdout_diagnostics`, `null` para diagnosticos nao finitos, `allow_nan=False`), score-only (chaves persistidas, erro sem schema, dispatch de main); treino apartado do score (`--train-only` sem painel_score, meta sem contagens do score, dispatch de main) |
 
 ### 11.1 Como monitorar o desempenho do modelo
 
@@ -207,10 +208,18 @@ As secoes 8.1+ deste arquivo registram os deltas as-is do modelo sobre esse cont
 Executar `python src/models/_gmm.py --score-only` pontua apenas o painel_score com o artefato ja treinado, sem treinar:
 
 1. Exige `model_artifacts/gmm.joblib`, `model_artifacts/gmm_meta.json`, `model_artifacts/dict_iqr.json` e `input/processed/painel_score.parquet` (ausente -> `FileNotFoundError` com o caminho).
-2. O meta precisa ter `score_only_schema_version >= 1`, `global_avg`, `global_median` e `threshold_degree`; artefato antigo -> `RuntimeError` pedindo retreino (`python src/models/_gmm.py`). Nao ha fallback lendo painel_train.
-3. O payload e validado contra o painel de score (`feature_names` e `scalar_features` iguais aos do modulo); divergencia -> `ValueError`.
+2. O meta precisa ter `score_only_schema_version >= 2`, `global_avg`, `global_median` e `threshold_degree`; artefato antigo -> `RuntimeError` pedindo retreino (`python src/models/_gmm.py`). Nao ha fallback lendo painel_train.
+3. `_validate_score_artifact` confere o artefato contra o codigo e o painel REAL: `feature_names` do payload iguais a `FEATURE_NAMES` do modulo; cada feature presente no painel_score e com ao menos um valor numerico finito (senao `ValueError`); feature constante no painel (mais de 1 linha) gera aviso impresso e evento JSON no log.
 4. Le SOMENTE painel_score; pontua com `threshold_degree` do artefato (nunca recalcula threshold); enriquece com dict_iqr e `global_avg`/`global_median` do meta; filtra `atipico == 1`; grava `output/gmm.csv|.parquet`.
 5. Nao altera nada em `model_artifacts/`; escreve `pipeline_log.jsonl` (etapas `score-only k/5 - ...`) e `drift_monitor.jsonl` (`stage = "score_only"`).
 6. Prints finais: CSV/Parquet salvos, total de atipicos e `Modo: score-only (artefato: ...; treinado em <created_at>)`.
 
 Teste de ida e volta: `tests/test_score_only_roundtrip.py -k gmm` (treino -> score-only reproduz a mesma saida sem alterar os artefatos).
+
+## 13. Treino apartado do score (`--train-only`)
+
+- `python src/models/_gmm.py --train-only` treina (painel_train + painel_test) e persiste `model_artifacts/gmm.joblib` + `gmm_meta.json` sem ler `painel_score` (pode nem existir) e sem gravar `output/gmm.*`. E mutuamente exclusivo com `--score-only`.
+- A execucao padrao e `train_pipeline()` (so treino, 6 etapas no execution log) seguido de `score_pipeline()` (o mesmo codigo do `--score-only`): o artefato do `--train-only` e o mesmo da execucao padrao e `--train-only` seguido de `--score-only` gera output identico.
+- O meta do treino nao guarda nada derivado do painel_score: `score_rows`, `anomaly_rows`, `drift_stats_all`/`drift_stats_anomalies` e `input_files.score` sairam do meta e ficam no drift log do score (`stage = "score_only"`, gravado tambem na execucao padrao).
+- Orquestrador: `python src/run_pipeline.py models --models gmm --train-only` (nao exige painel_score).
+- Teste: `tests/test_score_only_roundtrip.py -k gmm` (`test_train_only_without_score_panel_then_score_only`: `--train-only` com o painel_score removido e depois `--score-only` reproduz o output da execucao padrao).

@@ -1,6 +1,6 @@
 ﻿# doc_set_contamination.md
 
-Última versão em: 29/03/2026
+Última versão em: 23/09/2026
 
 ## 1. Identificação
 
@@ -18,20 +18,21 @@ Para o modelo KDEAdaptive, o aplicador tambem pode atualizar parametros opcionai
 
 1. decisions JSON deve conter _metadata.approved = true.
 2. contamination_current de cada modelo deve bater com config.py atual.
-3. contamination_new, quando informado, deve estar em [0.0001, 0.10].
-4. analysis_file no metadata deve corresponder ao arquivo selecionado.
+3. contamination_new, quando informado, deve ser numero FINITO em [0.0001, 0.10]. NaN/Infinity (aceitos pelo json.load) sao rejeitados: `nan` no config.py resultante passava no ast.parse mas quebrava o import. contamination_current tambem precisa ser finito; `update_config_value_in_string` recusa valor nao finito.
+4. analysis_file no metadata deve corresponder ao arquivo selecionado (comparacao com `os.path.normcase`: ignora maiusculas so onde o sistema de arquivos ignora).
 5. Campos opcionais de KDEAdaptive, quando presentes, sao validados:
     - size_buckets_enabled_new: boolean
     - size_bucket_q1_new: numerico em [0.05, 0.90]
     - size_bucket_q2_new: numerico em [0.10, 0.99] e maior que q1
     - size_bucket_min_groups_new: inteiro >= 1
+6. Erros de validacao e avisos sao impressos em stderr (`ERRO: ...`/`AVISO: ...`) e registrados como evento JSON (`set_contamination - validacao`) no pipeline_log; nada de texto puro no JSONL.
 
 ## 4. Entradas
 
 | Entrada | Tipo | Função |
 | --- | --- | --- |
-| contamination_elbow_analysis.json | JSON | referência técnica da análise |
-| contamination_decisions_template_*.json | JSON | decisão aprovada do analista |
+| contamination_elbow_analysis_{timestamp}.json | JSON | referência técnica da análise |
+| contamination_decisions*.json (em output/analyze/) | JSON | decisão aprovada do analista; o modo interativo lista so decisoes de contamination (nao as de embedding) |
 | src/config.py | Python | alvo de alteracao |
 
 ## 5. Saídas e efeitos

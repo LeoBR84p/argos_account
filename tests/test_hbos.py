@@ -3,7 +3,6 @@ import json
 import logging
 import sys
 import tempfile
-import types
 import unittest
 from contextlib import ExitStack, redirect_stdout
 from pathlib import Path
@@ -15,6 +14,8 @@ import pandas as pd
 
 
 class DummyHBOS:
+    """Modelo substituto (histograma + soma das features) para testar o fluxo do modulo; pyod real no resto."""
+
     def __init__(self, contamination: float = 0.1, n_bins: int | str = 10):
         self.contamination = contamination
         self.n_bins = n_bins
@@ -36,16 +37,6 @@ class DummyHBOS:
     def decision_function(self, X: np.ndarray) -> np.ndarray:
         return np.asarray(X, dtype=np.float32).sum(axis=1)
 
-
-fake_pyod = types.ModuleType("pyod")
-setattr(fake_pyod, "__version__", "2.0.7")
-fake_pyod_models = types.ModuleType("pyod.models")
-fake_pyod_models_hbos = types.ModuleType("pyod.models.hbos")
-setattr(fake_pyod_models_hbos, "HBOS", DummyHBOS)
-setattr(fake_pyod, "models", fake_pyod_models)
-sys.modules.setdefault("pyod", fake_pyod)
-sys.modules.setdefault("pyod.models", fake_pyod_models)
-sys.modules.setdefault("pyod.models.hbos", fake_pyod_models_hbos)
 
 ROOT = Path(__file__).resolve().parents[1]
 SRC = ROOT / "src"
@@ -80,6 +71,7 @@ def _holdout_panel(n: int, seed: int, start: str, days: int, z_shift: float = 0.
 
 
 _HOLDOUT_IQR_PAYLOAD = {
+    "feature": "mont_mi",
     "rows": [{"no_conta_5d": "11001", "area_depto": "ADM", "sign": "positive", "avg": 100.0, "median": 99.0}],
     "rows_no_conta_1d": [
         {"no_conta_1d": "1", "sign": "positive", "avg": 100.0, "median": 99.0},
@@ -106,8 +98,9 @@ class _FakeHoldoutModel:
         return np.asarray(X, dtype=np.float64).sum(axis=1)
 
 
-def _run_hbos_train_pipeline(tmp: Path, holdout_enabled: bool) -> tuple[list[np.ndarray], pd.DataFrame, dict]:
-    """Executa o train_pipeline real em diretorio temporario; devolve (matrizes recebidas pelo fit, saida, meta)."""
+def _run_hbos_train_pipeline(tmp: Path, holdout_enabled: bool, train_only: bool = False) -> tuple[list[np.ndarray], pd.DataFrame | None, dict]:
+    """Executa o main() real (treino + score; so treino com train_only, sem painel_score) em diretorio temporario;
+    devolve (matrizes recebidas pelo fit, saida ou None, meta)."""
     train_path, test_path, score_path = tmp / "train.parquet", tmp / "test.parquet", tmp / "score.parquet"
     iqr_path = tmp / "dict_iqr.json"
     _holdout_panel(_HOLDOUT_N_TRAIN, 1, "2024-01-01", 270).to_parquet(train_path, index=False)
@@ -129,7 +122,7 @@ def _run_hbos_train_pipeline(tmp: Path, holdout_enabled: bool) -> tuple[list[np.
     patchers = [
         patch.object(hbos, "TRAIN_PATH", train_path),
         patch.object(hbos, "TEST_PATH", test_path),
-        patch.object(hbos, "SCORE_PATH", score_path),
+        patch.object(hbos, "SCORE_PATH", tmp / "ausente.parquet" if train_only else score_path),
         patch.object(hbos, "DICT_IQR_PATH", iqr_path),
         patch.object(hbos, "MODEL_PATH", tmp / "model.joblib"),
         patch.object(hbos, "MODEL_META_PATH", tmp / "meta.json"),
@@ -146,8 +139,8 @@ def _run_hbos_train_pipeline(tmp: Path, holdout_enabled: bool) -> tuple[list[np.
         for p in patchers:
             stack.enter_context(p)
         stack.enter_context(redirect_stdout(io.StringIO()))
-        hbos.train_pipeline()
-    output = pd.read_parquet(tmp / "out.parquet")
+        hbos.main(train_only=train_only)
+    output = None if train_only else pd.read_parquet(tmp / "out.parquet")
     meta = json.loads((tmp / "meta.json").read_text(encoding="utf-8"))
     return fit_inputs, output, meta
 
@@ -228,10 +221,10 @@ def _synthetic_training_frame(n: int = 400, seed: int = 11) -> pd.DataFrame:
 
 class TestHbos(unittest.TestCase):
     def test_prepare_scalar_matrix_uses_4_features(self):
-        """Verifica conjunto de features configurado para HBOS e fallback de mont_mi_wz."""
+        """Verifica conjunto de features configurado para HBOS; mont_mi_z obrigatorio (sem fallback para mont_mi_wz)."""
         df = pd.DataFrame(
             {
-                "mont_mi_wz": [1.0, 2.0],
+                "mont_mi_z": [1.0, 2.0],
                 "log1p_var_median_3m": [0.4, 0.6],
                 "dias_ultimo": [3.0, 7.0],
                 "tipo_doc_hot": [0.0, 1.0],
@@ -241,6 +234,8 @@ class TestHbos(unittest.TestCase):
         self.assertEqual(feature_names, hbos.HBOS_FEATURE_COLUMNS)
         self.assertEqual(matrix.shape, (2, 4))
         self.assertAlmostEqual(float(matrix[0, 0]), 1.0, places=4)
+        with self.assertRaises(KeyError):
+            hbos._prepare_scalar_matrix(df.rename(columns={"mont_mi_z": "mont_mi_wz"}))
 
     def test_prepare_scalar_matrix_applies_clip(self):
         """Verifica clipping de magnitude para estabilidade numerica."""
@@ -294,7 +289,7 @@ class TestHbos(unittest.TestCase):
 
     def test_fit_hbos_uses_vectorized_subclass(self):
         """Verifica que o fit instancia HBOSVectorized com n_bins='auto' (sem fallback morto)."""
-        with patch("models._hbos.HBOSVectorized", DummyHBOS) as ctor:
+        with patch("models._hbos.HBOSVectorized", DummyHBOS):
             model, strategy, pyod_version = hbos._fit_hbos(np.array([[1.0], [2.0]], dtype=np.float32))
         self.assertEqual(strategy, "auto")
         self.assertEqual(model.n_bins, "auto")
@@ -389,10 +384,6 @@ class TestHbos(unittest.TestCase):
                     holdout=hbos._build_holdout_diagnostics(
                         enabled=True, threshold_train_only=0.80, threshold_test_calibrated=0.70, anomaly_rate_test=0.02, n_test=4
                     ),
-                    score_rows=8,
-                    anomaly_rows=2,
-                    drift_stats_all={"count": 8.0, "p95": 1.2},
-                    drift_stats_anomalies={"count": 2.0, "p95": 2.4},
                     train_rows_after_downsampling=6,
                     n_bins_effective={"mont_mi_z": 7, "dias_ultimo": 120},
                     bins_out_of_range_warning={"dias_ultimo": 120},
@@ -416,15 +407,21 @@ class TestHbos(unittest.TestCase):
                 self.assertEqual(meta["bins_strategy_requested"], "auto")
                 self.assertEqual(meta["bins_strategy_applied"], "fallback_int")
                 self.assertEqual(meta["pyod_version"], "2.0.7")
-                self.assertEqual(meta["score_rows"], 8)
-                self.assertEqual(meta["anomaly_rows"], 2)
-                self.assertAlmostEqual(float(meta["parameters"]["threshold_train_model"]), 0.75, places=6)
-                self.assertAlmostEqual(float(meta["parameters"]["threshold_test_calibrated"]), 0.70, places=6)
-                self.assertAlmostEqual(float(meta["threshold_test_calibrated"]), 0.70, places=6)
-                self.assertAlmostEqual(float(meta["threshold_delta_abs"]), 0.10, places=6)
-                self.assertAlmostEqual(float(meta["threshold_delta_rel"]), 0.125, places=6)
-                self.assertTrue(meta["threshold_stability_warning"])
+                for key in ("score_rows", "anomaly_rows", "drift_stats_all", "drift_stats_anomalies"):
+                    self.assertNotIn(key, meta)
+                self.assertAlmostEqual(float(meta["threshold_degree"]), 0.75, places=6)
+                # sem chaves duplicadas: diagnosticos so no bloco holdout_diagnostics
+                for dup in ("threshold_train_model", "threshold_test_calibrated", "threshold_delta_abs",
+                            "threshold_delta_rel", "threshold_stability_warning", "train_rows_after_downsampling"):
+                    self.assertNotIn(dup, meta)
+                self.assertNotIn("threshold_train_model", meta["parameters"])
+                self.assertNotIn("threshold_test_calibrated", meta["parameters"])
+                self.assertEqual(sorted(meta["feature_fill_values"]), sorted(hbos.HBOS_FEATURE_COLUMNS))
                 holdout = meta["holdout_diagnostics"]
+                self.assertAlmostEqual(float(holdout["threshold_test_calibrated"]), 0.70, places=6)
+                self.assertAlmostEqual(float(holdout["threshold_delta_abs"]), 0.10, places=6)
+                self.assertAlmostEqual(float(holdout["threshold_delta_rel"]), 0.125, places=6)
+                self.assertTrue(holdout["threshold_stability_warning"])
                 self.assertTrue(holdout["enabled"])
                 self.assertAlmostEqual(float(holdout["threshold_train_only"]), 0.80, places=6)
                 self.assertAlmostEqual(float(holdout["anomaly_rate_test"]), 0.02, places=6)
@@ -457,7 +454,6 @@ class TestHbosScoreOnly(unittest.TestCase):
             "training_period_end": "2024-01-31",
             "global_avg": 5.0,
             "global_median": 4.0,
-            "reference_base_column": "mont_mi_w",
         }
 
     def test_persist_model_writes_score_only_keys(self):
@@ -479,10 +475,6 @@ class TestHbosScoreOnly(unittest.TestCase):
                     training_meta=self._training_meta(),
                     threshold_train_model=float(model.threshold_),
                     holdout=hbos._build_holdout_diagnostics(enabled=False),
-                    score_rows=8,
-                    anomaly_rows=2,
-                    drift_stats_all={"count": 8.0},
-                    drift_stats_anomalies={"count": 2.0},
                     train_rows_after_downsampling=6,
                     n_bins_effective={"mont_mi_z": 7, "dias_ultimo": 7},
                     bins_out_of_range_warning={},
@@ -494,12 +486,15 @@ class TestHbosScoreOnly(unittest.TestCase):
                 with open(meta_path, "r", encoding="utf-8-sig") as fp:
                     meta = json.load(fp)
         for store in (payload, meta):
-            self.assertEqual(store["score_only_schema_version"], 1)
+            self.assertEqual(store["score_only_schema_version"], hbos.SCORE_ONLY_SCHEMA_VERSION)
             self.assertAlmostEqual(float(store["global_avg"]), 5.0, places=6)
             self.assertAlmostEqual(float(store["global_median"]), 4.0, places=6)
-            self.assertEqual(store["reference_base_column"], "mont_mi_w")
             self.assertAlmostEqual(float(store["threshold_degree"]), float(model.threshold_), places=6)
-        self.assertAlmostEqual(float(payload["threshold_train_model"]), float(model.threshold_), places=6)
+            self.assertNotIn("reference_base_column", store)
+        self.assertEqual(hbos.SCORE_ONLY_SCHEMA_VERSION, 2)
+        self.assertNotIn("fill_values", payload)
+        self.assertNotIn("threshold_train_model", payload)
+        self.assertIn("mont_mi_z", meta["amount_contract"])
         self.assertEqual(meta["training_period"], {"start": "2024-01-01", "end": "2024-01-31"})
 
     def test_score_pipeline_raises_without_schema_version(self):
@@ -525,15 +520,30 @@ class TestHbosScoreOnly(unittest.TestCase):
         self.assertIn("python src/models/_hbos.py", str(ctx.exception))
 
     def test_main_dispatches_to_pipelines(self):
-        """Verifica que main(score_only=True) chama score_pipeline e main() chama train_pipeline."""
-        with patch("models._hbos.score_pipeline") as score_mock, patch("models._hbos.train_pipeline") as train_mock:
-            hbos.main(score_only=True)
-            score_mock.assert_called_once_with()
-            train_mock.assert_not_called()
-        with patch("models._hbos.score_pipeline") as score_mock, patch("models._hbos.train_pipeline") as train_mock:
+        """main(): treino e depois score; score_only so score; train_only so treino; ambos juntos e erro."""
+        calls: list[str] = []
+        with patch("models._hbos.train_pipeline", side_effect=lambda: calls.append("train")), patch("models._hbos.score_pipeline", side_effect=lambda: calls.append("score")):
             hbos.main()
-            train_mock.assert_called_once_with()
-            score_mock.assert_not_called()
+            self.assertEqual(calls, ["train", "score"])
+            calls.clear()
+            hbos.main(score_only=True)
+            self.assertEqual(calls, ["score"])
+            calls.clear()
+            hbos.main(train_only=True)
+            self.assertEqual(calls, ["train"])
+            with self.assertRaises(ValueError):
+                hbos.main(score_only=True, train_only=True)
+
+    def test_train_only_does_not_read_score_panel(self):
+        """--train-only: treina sem painel_score (SCORE_PATH inexistente), nao grava saida e o meta nao guarda nada do score."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            fit_inputs, output, meta = _run_hbos_train_pipeline(Path(tmpdir), holdout_enabled=False, train_only=True)
+            self.assertFalse((Path(tmpdir) / "out.parquet").exists())
+        self.assertIsNone(output)
+        self.assertEqual(len(fit_inputs), 1)
+        self.assertNotIn("score", meta["input_files"])
+        for key in ("score_rows", "anomaly_rows", "drift_stats_all", "drift_stats_anomalies"):
+            self.assertNotIn(key, meta)
 
 
 class TestHbosFixes(unittest.TestCase):
@@ -552,18 +562,29 @@ class TestHbosFixes(unittest.TestCase):
         expected = series.map(_legacy_format_brl_number).tolist()
         self.assertEqual(hbos._format_brl_series(series).tolist(), expected)
 
+    def test_stability_alert_comes_from_config(self):
+        import config
+
+        self.assertEqual(hbos.HBOS_THRESHOLD_STABILITY_ALERT, config.HBOS_THRESHOLD_STABILITY_ALERT)
+        source = Path(hbos.__file__).read_text(encoding="utf-8")
+        self.assertNotIn("TODO(config)", source)
+        self.assertNotIn("HBOS_THRESHOLD_STABILITY_ALERT = ", source)
+
     def test_validate_required_columns_requires_used_features(self):
-        """C7: as 4 features do HBOS e mont_mi|mont_mi_w sao obrigatorias."""
+        """C7: as 4 features do HBOS e o contrato de montante (mont_mi e mont_mi_z) sao obrigatorios."""
         base = {
             "id": ["1"], "emp": ["E"], "no_doc": ["D"], "tipo_doc": ["AA"], "no_conta_5d": ["11001"],
             "area_depto": ["ADM"], "data_lancto": ["2024-01-01"], "tipo_doc_hot": [0], "dias_ultimo": [1],
-            "log1p_var_median_3m": [0.1], "mont_mi_wz": [0.1], "mont_mi_w": [10.0],
+            "log1p_var_median_3m": [0.1], "mont_mi_z": [0.1], "mont_mi": [10.0],
         }
         hbos._validate_required_columns(pd.DataFrame(base), "ok")
         with self.assertRaises(KeyError):
             hbos._validate_required_columns(pd.DataFrame({k: v for k, v in base.items() if k != "dias_ultimo"}), "x")
         with self.assertRaises(KeyError):
-            hbos._validate_required_columns(pd.DataFrame({k: v for k, v in base.items() if k != "mont_mi_w"}), "x")
+            hbos._validate_required_columns(pd.DataFrame({**{k: v for k, v in base.items() if k != "mont_mi"}, "mont_mi_w": [1.0]}), "x")
+        with self.assertRaises(KeyError):
+            hbos._validate_required_columns(pd.DataFrame({**{k: v for k, v in base.items() if k != "mont_mi_z"}, "mont_mi_wz": [1.0]}), "x")
+        self.assertNotIn("mont_mi_wz", hbos.LOAD_COLUMNS)
         self.assertNotIn("sign", hbos.LOAD_COLUMNS)
         self.assertNotIn("sin_data", hbos.LOAD_COLUMNS)
 
@@ -610,8 +631,7 @@ class TestHbosFixes(unittest.TestCase):
                         model=cast(Any, DummyHBOS()), feature_names=hbos.HBOS_FEATURE_COLUMNS, active_features=["mont_mi_z"],
                         excluded_features=[], active_mask=[True, False, False, False], feature_variances={},
                         training_meta={"training_rows_total": 1, "training_period_start": None, "training_period_end": None, "global_avg": 1.0, "global_median": 1.0},
-                        threshold_train_model=float("inf"), holdout=hbos._build_holdout_diagnostics(enabled=False), score_rows=1, anomaly_rows=0,
-                        drift_stats_all={}, drift_stats_anomalies={}, train_rows_after_downsampling=1,
+                        threshold_train_model=float("inf"), holdout=hbos._build_holdout_diagnostics(enabled=False), train_rows_after_downsampling=1,
                         n_bins_effective={}, bins_out_of_range_warning={}, bins_strategy_requested="auto",
                         bins_strategy_applied="auto", pyod_version="x",
                     )
@@ -638,9 +658,7 @@ class TestHbosHoldoutDiagnostics(unittest.TestCase):
         # painel_test deslocado (deriva): taxa fora da amostra acima da contamination configurada
         self.assertGreater(float(holdout["anomaly_rate_test"]), float(holdout["contamination"]))
         self.assertLessEqual(float(holdout["anomaly_rate_test"]), 1.0)
-        self.assertEqual(meta["threshold_test_calibrated"], holdout["threshold_test_calibrated"])
-        self.assertEqual(meta["threshold_delta_rel"], holdout["threshold_delta_rel"])
-        self.assertEqual(meta["threshold_stability_warning"], holdout["threshold_stability_warning"])
+        self.assertEqual(holdout["stability_alert"], hbos.HBOS_THRESHOLD_STABILITY_ALERT)
         self.assertAlmostEqual(
             float(holdout["threshold_delta_abs"]),
             abs(float(holdout["threshold_train_only"]) - float(holdout["threshold_test_calibrated"])),
@@ -658,7 +676,6 @@ class TestHbosHoldoutDiagnostics(unittest.TestCase):
         for key in ["threshold_train_only", "threshold_test_calibrated", "anomaly_rate_test", "threshold_delta_abs",
                     "threshold_delta_rel", "threshold_stability_warning"]:
             self.assertIsNone(holdout[key])
-        self.assertIsNone(meta["threshold_test_calibrated"])
 
     def test_score_identical_with_or_without_diagnostics(self):
         """O score (atipico e threshold de decisao) nao depende de HOLDOUT_DIAGNOSTICS."""
@@ -666,7 +683,6 @@ class TestHbosHoldoutDiagnostics(unittest.TestCase):
             _, out_on, meta_on = _run_hbos_train_pipeline(Path(tmp_on), holdout_enabled=True)
             _, out_off, meta_off = _run_hbos_train_pipeline(Path(tmp_off), holdout_enabled=False)
         self.assertEqual(meta_on["threshold_degree"], meta_off["threshold_degree"])
-        self.assertEqual(meta_on["threshold_train_model"], meta_off["threshold_train_model"])
         self.assertGreater(len(out_on), 0)
         pd.testing.assert_frame_equal(out_on, out_off)
 

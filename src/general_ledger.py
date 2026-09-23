@@ -95,17 +95,21 @@ def _prepare_chunk(chunk: pd.DataFrame) -> pd.DataFrame:
 
 def _finalize_ledger(frames: list[pd.DataFrame]) -> pd.DataFrame:
     """Concatena os chunks, deduplica por (emp, ano, conta_do_razao) apos a canonicalizacao
-    (chaves distintas no SQL podem colapsar, ex.: '123' e '123.0') e tipa as colunas."""
+    (chaves distintas no SQL podem colapsar, ex.: '123' e '123.0') e tipa as colunas.
+
+    descricao e string explicita: toda nula (ou resultado vazio) nao vira o tipo Arrow `null`.
+    """
     if frames:
         out = pd.concat(frames, axis=0, ignore_index=True)
     else:
         out = pd.DataFrame({"emp": pd.Series(dtype="string"), "ano": pd.Series(dtype="string"),
-                            "conta_do_razao": pd.Series(dtype="string"), "descricao": pd.Series(dtype=object)})
+                            "conta_do_razao": pd.Series(dtype="string"), "descricao": pd.Series(dtype="string")})
     out = out.drop_duplicates(subset=UNIQUE_KEYS, keep="first").reset_index(drop=True)
     out["emp"] = out["emp"].astype("string").astype("category")
     out["ano"] = out["ano"].astype("string").astype("category")
     out["conta_do_razao"] = out["conta_do_razao"].astype("string").astype("category")
     out["no_conta_5d"] = out["conta_do_razao"].astype("string").str.slice(0, 5).astype("category")
+    out["descricao"] = out["descricao"].astype("string")
     return out[OUTPUT_COLUMNS]
 
 

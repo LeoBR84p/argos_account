@@ -16,16 +16,12 @@ import tempfile
 import traceback
 
 from helpers import get_general_logger, log_execution_event
-from paths import ANALYZE_DIR
+from paths import ANALYZE_DIR, PROJ_DIR, SRC_DIR
 
 
-__version__ = "1.0.0"
+__version__ = "1.1.0"
 
-_THIS = Path(__file__).resolve()
-SRC_DIR = _THIS.parent
-_DEFAULT_PROJ_DIR = _THIS.parents[1]
-_RUNTIME_ROOT = os.getenv("CONTABIL_RUNTIME_ROOT", "").strip()
-PROJ_DIR = Path(_RUNTIME_ROOT).resolve() if _RUNTIME_ROOT else _DEFAULT_PROJ_DIR
+PROCESS_STEP = "set_embedding - pipeline completo"
 CONFIG_PATH = SRC_DIR / "config.py"
 # Mesmo diretorio onde analyze_embedding.py grava (paths.ANALYZE_DIR = output/analyze).
 ANALYSIS_DIR = ANALYZE_DIR
@@ -49,7 +45,38 @@ def _sha256_bytes(data: bytes) -> str:
 
 
 def _canonical_path(path: Path) -> str:
-    return str(path.resolve()).replace("\\", "/").lower()
+    """Caminho absoluto normalizado para comparacao.
+
+    `os.path.normcase` so ignora a caixa onde o sistema de arquivos tambem ignora
+    (Windows); no POSIX `A.json` e `a.json` sao arquivos distintos e continuam distintos.
+    """
+    return os.path.normcase(str(path.resolve()))
+
+
+def _log_event(result: str) -> None:
+    now = datetime.now()
+    log_execution_event(
+        get_general_logger(__file__),
+        executed_file=__file__,
+        process_step="set_embedding - validacao",
+        start_time=now,
+        end_time=now,
+        result=result,
+    )
+
+
+def _report_errors(errors: list[str]) -> None:
+    """Erros no stderr e como evento JSON no pipeline_log.jsonl."""
+    for err in errors:
+        print(f"ERRO: {err}", file=sys.stderr)
+    _log_event("erro: " + " | ".join(errors))
+
+
+def _report_warnings(warnings: list[str]) -> None:
+    for msg in warnings:
+        print(f"WARNING: {msg}")
+    if warnings:
+        _log_event("aviso: " + " | ".join(warnings))
 
 
 def _is_number(value: Any) -> bool:
@@ -84,12 +111,16 @@ def _update_config_value(content: str, key: str, new_value: int) -> str:
 
 
 def _write_config_atomically(target_path: Path, content: str) -> None:
+    """Grava via arquivo temporario + replace, preservando as permissoes do config original."""
     with tempfile.NamedTemporaryFile(
         "w", encoding="utf-8", delete=False, dir=str(target_path.parent)
     ) as tf:
         tf.write(content)
         temp_name = tf.name
     try:
+        if target_path.exists():
+            # NamedTemporaryFile cria com 0600; sem copymode o config perderia as permissoes.
+            shutil.copymode(target_path, temp_name)
         Path(temp_name).replace(target_path)
     except Exception:
         Path(temp_name).unlink(missing_ok=True)
@@ -246,15 +277,14 @@ def apply_embedding_set(
     decisions_file: Path,
     no_confirm: bool,
 ) -> int:
-    if not analysis_file.exists():
-        print(f"ERRO: analysis file not found: {analysis_file}")
-        return 1
-    if not decisions_file.exists():
-        print(f"ERRO: decisions file not found: {decisions_file}")
-        return 1
-    if not CONFIG_PATH.exists():
-        print(f"ERRO: config file not found: {CONFIG_PATH}")
-        return 1
+    for label, path in (
+        ("arquivo de analise", analysis_file),
+        ("arquivo de decisao", decisions_file),
+        ("config.py", CONFIG_PATH),
+    ):
+        if not path.exists():
+            _report_errors([f"{label} nao encontrado: {path}"])
+            return 1
 
     analysis = _load_json(analysis_file)
     decisions_doc = _load_json(decisions_file)
@@ -267,16 +297,14 @@ def apply_embedding_set(
         config_text=config_before,
     )
 
-    for msg in warnings:
-        print(f"WARNING: {msg}")
+    _report_warnings(warnings)
 
     if errors:
-        for err in errors:
-            print(f"ERRO: {err}")
+        _report_errors(errors)
         return 1
 
     if curr_dim is None:
-        print("ERRO: valor atual de IK_EMBEDDING_DIM nao disponivel")
+        _report_errors([f"valor atual de {CONFIG_KEY} nao disponivel"])
         return 1
 
     new_dim = int(float(decisions_doc["ik_embedding_dim"]))
@@ -339,12 +367,12 @@ def _collect_decision_candidates() -> list[Path]:
 def _run_interactive() -> int:
     analysis_candidates = sorted(ANALYSIS_DIR.glob("embedding_size_analysis_*.json"), reverse=True)
     if not analysis_candidates:
-        print(f"ERRO: no analysis files found in {ANALYSIS_DIR}")
+        _report_errors([f"nenhum arquivo embedding_size_analysis_*.json em {ANALYSIS_DIR}"])
         return 1
 
     decision_candidates = _collect_decision_candidates()
     if not decision_candidates:
-        print("ERRO: no embedding decision JSON files found in workspace.")
+        _report_errors([f"nenhum arquivo de decisao (*embedding*decision*.json) em {ANALYSIS_DIR}"])
         return 1
 
     print("Embedding set apply")
@@ -374,7 +402,7 @@ def _run_cli() -> int:
         return _run_interactive()
 
     if not args.analysis_file or not args.decisions_file:
-        print("ERRO: --analysis-file e --decisions-file sao obrigatorios no modo CLI")
+        _report_errors(["--analysis-file e --decisions-file sao obrigatorios no modo CLI"])
         return 1
 
     return apply_embedding_set(
@@ -403,7 +431,7 @@ def main() -> int:
         log_execution_event(
             logger,
             executed_file=__file__,
-            process_step="set_embedding - pipeline completo",
+            process_step=PROCESS_STEP,
             start_time=step_start,
             end_time=step_end,
             result=result,

@@ -13,7 +13,6 @@ Parametros do detector ECOD (Empirical Cumulative Distribution Outlier Detection
 | Parametro | Valor | Intuição | Efeito | Premissa | Referência |
 | --- | --- | --- | --- | --- | --- |
 | ECOD_CONTAMINATION | 0.0025 | taxa alvo de anomalias | maior -> mais atipicos | valor inicial da rodada | PYOD DEVELOPERS. pyod.models.ecod.ECOD. Disponivel em: <https://pyod.readthedocs.io/en/latest/pyod.models.html#pyod.models.ecod.ECOD>. Acesso em: 15 mar. 2026. |
-| ECOD_N_JOBS | -1 | paralelismo | menor -> menor uso de CPU | ambiente suporta all cores | SCIKIT-LEARN DEVELOPERS. Parallelism. Disponivel em: <https://scikit-learn.org/stable/computing/parallelism.html>. Acesso em: 15 mar. 2026. |
 | ECOD_TRAINING_ROWS_CAP | 1000000 | limite de treino | maior -> maior custo | cap para operação estavel | Decisão de dominio no config.py |
 | ECOD_SCORE_BATCH_SIZE | 250000 | lote de inferencia | maior -> maior pico de memoria | balanceio throughput/memoria | Decisão de dominio no config.py |
 | ECOD_RANDOM_STATE | 71 | reproducibilidade | muda amostra sob cap | auditoria exige repetibilidade | SCIKIT-LEARN DEVELOPERS. Controlling randomness. Disponivel em: <https://scikit-learn.org/stable/common_pitfalls.html#controlling-randomness>. Acesso em: 15 mar. 2026. |

@@ -79,8 +79,8 @@ class TestHelpers(unittest.TestCase):
 
 
 class TestGetLoggers(unittest.TestCase):
-    def _clear_logger(self, name: str) -> None:
-        logger = logging.getLogger(name)
+    @staticmethod
+    def _clear(logger: logging.Logger) -> None:
         for h in logger.handlers[:]:
             try:
                 h.close()
@@ -88,62 +88,51 @@ class TestGetLoggers(unittest.TestCase):
                 pass
             logger.removeHandler(h)
 
-    def test_get_general_logger_creates_handler_and_returns_logger(self):
-        self._clear_logger("contabil")
+    def _check_factory(self, factory, *, with_file: bool) -> str:
         with tempfile.TemporaryDirectory() as tmpdir:
-            tmp_log = Path(tmpdir) / "test.log"
-            with patch("helpers.LOG_DIR", Path(tmpdir)):
-                result = helpers.get_general_logger("test.py", log_path=tmp_log)
-            self.assertIsInstance(result, logging.Logger)
-            self._clear_logger("contabil")
+            tmp_log = Path(tmpdir) / "sub" / "x.log"
+            args = ("test.py",) if with_file else ()
+            l1 = factory(*args, log_path=tmp_log)
+            try:
+                l2 = factory(*args, log_path=tmp_log)
+                self.assertIs(l1, l2)
+                self.assertEqual(len(l1.handlers), 1)
+                self.assertEqual(Path(l1.handlers[0].baseFilename), tmp_log.resolve())
+                self.assertTrue(tmp_log.parent.is_dir())
+                l1.info('{"a": 1}')
+                l1.handlers[0].flush()
+                self.assertEqual(tmp_log.read_text(encoding="utf-8").strip(), '{"a": 1}')
+                return l1.name
+            finally:
+                self._clear(l1)
 
-    def test_get_general_logger_returns_cached_on_second_call(self):
-        self._clear_logger("contabil")
-        with tempfile.TemporaryDirectory() as tmpdir:
-            tmp_log = Path(tmpdir) / "test.log"
-            with patch("helpers.LOG_DIR", Path(tmpdir)):
-                l1 = helpers.get_general_logger("test.py", log_path=tmp_log)
-                l2 = helpers.get_general_logger("test.py", log_path=tmp_log)
-            self.assertIs(l1, l2)
-            self._clear_logger("contabil")
+    def test_get_general_logger_writes_to_log_path_and_is_cached(self):
+        self.assertEqual(self._check_factory(helpers.get_general_logger, with_file=True).split(".file.")[0], "contabil")
 
-    def test_get_drift_logger_creates_handler(self):
-        self._clear_logger("contabil.drift")
-        with tempfile.TemporaryDirectory() as tmpdir:
-            tmp_log = Path(tmpdir) / "drift.log"
-            with patch("helpers.LOG_DIR", Path(tmpdir)):
-                result = helpers.get_drift_logger(log_path=tmp_log)
-            self.assertIsInstance(result, logging.Logger)
-            self._clear_logger("contabil.drift")
+    def test_get_drift_logger_writes_to_log_path_and_is_cached(self):
+        self.assertTrue(self._check_factory(helpers.get_drift_logger, with_file=False).startswith("contabil.drift.file."))
 
-    def test_get_drift_logger_returns_cached_on_second_call(self):
-        self._clear_logger("contabil.drift")
-        with tempfile.TemporaryDirectory() as tmpdir:
-            tmp_log = Path(tmpdir) / "drift.log"
-            with patch("helpers.LOG_DIR", Path(tmpdir)):
-                l1 = helpers.get_drift_logger(log_path=tmp_log)
-                l2 = helpers.get_drift_logger(log_path=tmp_log)
-            self.assertIs(l1, l2)
-            self._clear_logger("contabil.drift")
+    def test_get_tests_logger_writes_to_log_path_and_is_cached(self):
+        self.assertTrue(self._check_factory(helpers.get_tests_logger, with_file=False).startswith("contabil.tests.file."))
 
-    def test_get_tests_logger_creates_handler(self):
-        self._clear_logger("contabil.tests")
+    def test_general_logger_respects_distinct_log_paths(self):
+        """Antes, o primeiro log_path usado valia para todas as chamadas seguintes (handler em cache)."""
         with tempfile.TemporaryDirectory() as tmpdir:
-            tmp_log = Path(tmpdir) / "tests.log"
-            with patch("helpers.LOG_DIR", Path(tmpdir)):
-                result = helpers.get_tests_logger(log_path=tmp_log)
-            self.assertIsInstance(result, logging.Logger)
-            self._clear_logger("contabil.tests")
-
-    def test_get_tests_logger_returns_cached_on_second_call(self):
-        self._clear_logger("contabil.tests")
-        with tempfile.TemporaryDirectory() as tmpdir:
-            tmp_log = Path(tmpdir) / "tests.log"
-            with patch("helpers.LOG_DIR", Path(tmpdir)):
-                l1 = helpers.get_tests_logger(log_path=tmp_log)
-                l2 = helpers.get_tests_logger(log_path=tmp_log)
-            self.assertIs(l1, l2)
-            self._clear_logger("contabil.tests")
+            p1 = Path(tmpdir) / "a.jsonl"
+            p2 = Path(tmpdir) / "b.jsonl"
+            l1 = helpers.get_general_logger(log_path=p1)
+            l2 = helpers.get_general_logger(log_path=p2)
+            try:
+                self.assertIsNot(l1, l2)
+                l1.info("x")
+                l2.info("y")
+                for lg in (l1, l2):
+                    lg.handlers[0].flush()
+                self.assertEqual(p1.read_text(encoding="utf-8").strip(), "x")
+                self.assertEqual(p2.read_text(encoding="utf-8").strip(), "y")
+            finally:
+                self._clear(l1)
+                self._clear(l2)
 
 
 class TestRunLoggedUnittestMain(unittest.TestCase):

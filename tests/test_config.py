@@ -53,12 +53,11 @@ class TestConfig(unittest.TestCase):
         self.assertTrue(1 <= config.ENSEMBLER_MIN_MODELS <= 15)
 
     def test_copod_config(self):
-        """Verifica parametros basicos do COPOD e contrato sem score em batches."""
+        """Verifica parametros basicos do COPOD (ECDF do treino: score em lotes e consistente)."""
         self.assertGreater(config.COPOD_TRAINING_ROWS_CAP, 0)
         self.assertGreater(config.COPOD_ZERO_VARIANCE_EPSILON, 0.0)
-        self.assertEqual(config.COPOD_N_JOBS, config.N_JOBS)
         self.assertGreaterEqual(config.N_JOBS, 1)
-        self.assertFalse(hasattr(config, "COPOD_SCORE_BATCH_SIZE"))
+        self.assertGreater(config.COPOD_SCORE_BATCH_SIZE, 0)
 
     def test_benfordregression_config(self):
         """Verifica parametros basicos do BenfordRegression e contrato sem score em batches."""

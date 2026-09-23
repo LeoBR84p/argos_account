@@ -1,28 +1,52 @@
 ﻿import json
+import shutil
 import sys
 import tempfile
 import unittest
+from contextlib import ExitStack
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from typing import Any
+from unittest.mock import MagicMock, patch
 
+import joblib
 import numpy as np
 import pandas as pd
 from numpy.testing import assert_array_almost_equal
 
 ROOT = Path(__file__).resolve().parents[1]
 SRC = ROOT / "src"
-if str(SRC) not in sys.path:
-    sys.path.insert(0, str(SRC))
+TESTS_DIR = Path(__file__).resolve().parent
+for _p in (str(SRC), str(TESTS_DIR)):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
 
-from models import _isoforest as isoforest
+from models import _isoforest as isoforest  # noqa: E402
+from _score_only_fixture import build_runtime_root  # noqa: E402
+
+
+def _legacy_normalize_category(value, fill_auto):
+    if pd.isna(value):
+        return "AUTO" if fill_auto else "OOV"
+    text = str(value).strip()
+    if not text:
+        return "AUTO" if fill_auto else "OOV"
+    return text
+
+
+def _legacy_format_brl_number(value):
+    if pd.isna(value):
+        return ""
+    us = f"{float(value):,.2f}"
+    return us.replace(",", "_").replace(".", ",").replace("_", ".")
+
+
 class TestIsoforest(unittest.TestCase):
-    def test_normalize_category(self):
+    def test_normalize_category_series(self):
         """Verifica mapeamento de categoria nula e vazia para AUTO/OOV."""
-        self.assertEqual(isoforest._normalize_category(None, True), "AUTO")
-        self.assertEqual(isoforest._normalize_category(None, False), "OOV")
-        self.assertEqual(isoforest._normalize_category(" ", True), "AUTO")
-        self.assertEqual(isoforest._normalize_category(" AB ", False), "AB")
+        s = pd.Series([None, " ", " AB "], dtype=object)
+        self.assertEqual(isoforest._normalize_category_series(s, True).tolist(), ["AUTO", "AUTO", "AB"])
+        self.assertEqual(isoforest._normalize_category_series(s, False).tolist(), ["OOV", "OOV", "AB"])
 
     def test_to_float32_feature(self):
         """Verifica conversao para float32 com limpeza de NaN e infinitos."""
@@ -96,11 +120,23 @@ class TestIsoforest(unittest.TestCase):
         self.assertEqual(avg0, 0.0)
         self.assertEqual(med0, 0.0)
 
-    def test_format_brl_number(self):
+    def test_format_brl_series(self):
         """Verifica formatacao monetaria brasileira para casos padrao."""
-        self.assertEqual(isoforest._format_brl_number(1234.56), "1.234,56")
-        self.assertEqual(isoforest._format_brl_number(-10), "-10,00")
-        self.assertEqual(isoforest._format_brl_number(np.nan), "")
+        out = isoforest._format_brl_series(pd.Series([1234.56, -10, np.nan], dtype=object)).tolist()
+        self.assertEqual(out, ["1.234,56", "-10,00", ""])
+
+    def test_prepare_reference_keys_nan_amount_and_null_account(self):
+        """mont_mi NaN -> sign nulo (nao 'negative'); no_conta_5d nulo nao vira 'None'/'N'."""
+        df = pd.DataFrame({"no_conta_5d": pd.Series(["11001", None, " 21002 "], dtype=object), "area_depto": ["ADM", None, ""], "mont_mi": [5.0, np.nan, -2.0]})
+        out = isoforest._prepare_reference_keys(df)
+        self.assertEqual(out["sign"].tolist(), ["positive", None, "negative"])
+        self.assertEqual(out["no_conta_5d"].tolist(), ["11001", None, "21002"])
+        self.assertEqual(out["no_conta_1d"].tolist(), ["1", None, "2"])
+        self.assertEqual(out["area_depto"].tolist(), ["ADM", "AUTO", "AUTO"])
+
+    def test_isoforest_does_not_scale_features(self):
+        """Cortes por eixo: sem padronizacao (o payload nao tem feature_scaler)."""
+        self.assertFalse(hasattr(isoforest, "_fit_feature_scaler"))
 
 
 class TestIsoforestMainRaisesWhenMissing(unittest.TestCase):
@@ -134,7 +170,6 @@ class TestIsoforestScoreOnly(unittest.TestCase):
             "training_period_end": "2025-09-30",
             "global_avg": 12.5,
             "global_median": 9.75,
-            "reference_base_column": "mont_mi_w",
             "training_rows_fit": 32,
         }
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -146,30 +181,30 @@ class TestIsoforestScoreOnly(unittest.TestCase):
                 patch("models._isoforest.MODEL_PATH", model_path),
                 patch("models._isoforest.MODEL_META_PATH", meta_path),
             ):
-                isoforest._persist_model(
-                    model,
-                    [f"f{i}" for i in range(27)],
-                    {"no_conta_5d": 10, "area_depto": 10},
-                    training_meta,
-                    16,
-                    {"account_dim": 10, "unit_dim": 10, "account_categories": 100, "unit_categories": 20},
-                )
+                isoforest._persist_model(**_persist_kwargs(model, training_meta))
             payload = joblib.load(model_path)
             with open(meta_path, "r", encoding="utf-8-sig") as fp:
                 meta = json.load(fp)
         for container in (payload, meta):
-            self.assertEqual(container["score_only_schema_version"], 1)
+            self.assertEqual(container["score_only_schema_version"], isoforest.SCORE_ONLY_SCHEMA_VERSION)
+            self.assertGreaterEqual(container["score_only_schema_version"], 2)
             self.assertAlmostEqual(float(container["threshold_degree"]), float(-model.offset_), places=6)
             self.assertAlmostEqual(float(container["global_avg"]), 12.5, places=6)
             self.assertAlmostEqual(float(container["global_median"]), 9.75, places=6)
-            self.assertEqual(container["reference_base_column"], "mont_mi_w")
+            self.assertEqual(container["reference_base_column"], "mont_mi")
+            self.assertEqual(container["embedding_dict_sha256"], {"dict_account_ik": "a" * 64, "dict_unit_ik": "b" * 64})
         self.assertEqual(meta["training_period"], {"start": "2024-01-01", "end": "2025-09-30"})
         self.assertEqual(meta["training_rows_fit"], 32)
+        self.assertAlmostEqual(payload["contamination"], float(isoforest.ISOFOR_CONTAMINATION))
+        self.assertNotIn("fill_values", payload)
+        self.assertNotIn("feature_scaler", payload)
+        self.assertTrue(meta["holdout_diagnostics"]["enabled"])
+        self.assertEqual(meta["holdout_diagnostics"]["n_test"], 40)
 
     def test_persist_model_rejects_non_finite_threshold(self):
         """Verifica que threshold/estatisticas nao finitos impedem a persistencia (nunca NaN no JSON)."""
         model = SimpleNamespace(offset_=np.nan)
-        training_meta = {"training_rows_total": 10, "training_rows_fit": 10, "training_period_start": None, "training_period_end": None, "global_avg": 1.0, "global_median": 1.0, "reference_base_column": "mont_mi"}
+        training_meta = {"training_rows_total": 10, "training_rows_fit": 10, "training_period_start": None, "training_period_end": None, "global_avg": 1.0, "global_median": 1.0}
         with tempfile.TemporaryDirectory() as tmpdir:
             tmp = Path(tmpdir)
             with (
@@ -178,18 +213,15 @@ class TestIsoforestScoreOnly(unittest.TestCase):
                 patch("models._isoforest.MODEL_META_PATH", tmp / "m.json"),
             ):
                 with self.assertRaises(ValueError):
-                    isoforest._persist_model(model, ["f"], {"no_conta_5d": 1, "area_depto": 1}, training_meta, 1, {"account_dim": 1, "unit_dim": 1, "account_categories": 1, "unit_categories": 1})
+                    isoforest._persist_model(**_persist_kwargs(model, training_meta))
                 self.assertFalse((tmp / "m.joblib").exists())
 
-    def test_collect_training_metadata_reports_reference_base_column(self):
-        # Mesma coluna que _prepare_reference_keys usa para mont_mi/sign (mont_mi se existir, senao mont_mi_w).
+    def test_collect_training_metadata_uses_raw_amount(self):
+        # Mesma coluna de mont_mi/sign: montante bruto (nunca o winsorizado).
         df = pd.DataFrame({"data_lancto": ["2024-01-01", "2024-02-01"], "mont_mi_w": [10.0, 20.0], "mont_mi": [1.0, 2.0]})
         meta = isoforest._collect_training_metadata(df)
-        self.assertEqual(meta["reference_base_column"], "mont_mi")
         self.assertAlmostEqual(meta["global_avg"], 1.5, places=4)
-        meta_no_mi = isoforest._collect_training_metadata(df.drop(columns=["mont_mi"]))
-        self.assertEqual(meta_no_mi["reference_base_column"], "mont_mi_w")
-        self.assertAlmostEqual(meta_no_mi["global_avg"], 15.0, places=4)
+        self.assertEqual(isoforest.REFERENCE_BASE_COLUMN, "mont_mi")
 
     def test_predict_isolation_forest_uses_artifact_threshold(self):
         """Verifica que o threshold do artefato prevalece sobre -offset_ quando informado."""
@@ -251,16 +283,23 @@ class TestIsoforestScoreOnly(unittest.TestCase):
             with self.assertRaises(FileNotFoundError):
                 isoforest.score_pipeline()
 
-    def test_main_dispatches_by_score_only_flag(self):
-        """Verifica que main() chama train_pipeline e main(score_only=True) chama score_pipeline."""
-        with patch.object(isoforest, "train_pipeline") as train_mock, patch.object(isoforest, "score_pipeline") as score_mock:
+    def test_main_dispatches_by_mode_flags(self):
+        """Padrao: train_pipeline e depois score_pipeline; score_only so pontua; train_only so treina."""
+        calls: list[str] = []
+        with (
+            patch.object(isoforest, "train_pipeline", side_effect=lambda: calls.append("train")),
+            patch.object(isoforest, "score_pipeline", side_effect=lambda: calls.append("score")),
+        ):
             isoforest.main()
-            train_mock.assert_called_once_with()
-            score_mock.assert_not_called()
-        with patch.object(isoforest, "train_pipeline") as train_mock, patch.object(isoforest, "score_pipeline") as score_mock:
+            self.assertEqual(calls, ["train", "score"])
+            calls.clear()
             isoforest.main(score_only=True)
-            score_mock.assert_called_once_with()
-            train_mock.assert_not_called()
+            self.assertEqual(calls, ["score"])
+            calls.clear()
+            isoforest.main(train_only=True)
+            self.assertEqual(calls, ["train"])
+            with self.assertRaises(ValueError):
+                isoforest.main(score_only=True, train_only=True)
 
 
 def _legacy_downsample_stratified(train_full: pd.DataFrame, cap: int, seed: int) -> pd.DataFrame:
@@ -311,7 +350,7 @@ def _legacy_extract_embedding_matrix(series, category_to_vector, embedding_dim, 
     """Implementacao anterior (map(dict) + vstack por linha) usada como referencia de equivalencia."""
     fallback_oov = np.asarray(category_to_vector["OOV"], dtype=np.float32)
     if normalize:
-        normalized = series.map(lambda raw: isoforest._normalize_category(raw, fill_auto=fill_auto)).astype(str)
+        normalized = series.map(lambda raw: _legacy_normalize_category(raw, fill_auto=fill_auto)).astype(str)
     else:
         normalized = series.map(lambda raw: ("AUTO" if fill_auto else "OOV") if pd.isna(raw) else raw)
     mapped = normalized.map(category_to_vector)
@@ -370,7 +409,7 @@ class TestIsoforestEquivalence(unittest.TestCase):
     def test_normalize_category_series_matches_scalar(self):
         s = pd.Series(["A", " B ", "", "   ", None, np.nan, 1.5, 7, True], dtype=object)
         for fill_auto in (True, False):
-            expected = s.map(lambda x: isoforest._normalize_category(x, fill_auto=fill_auto)).astype(object)
+            expected = s.map(lambda x: _legacy_normalize_category(x, fill_auto=fill_auto)).astype(object)
             out = isoforest._normalize_category_series(s, fill_auto=fill_auto)
             self.assertEqual(out.tolist(), expected.tolist())
         cat = pd.Series(["x", None, "y"], dtype="category")
@@ -417,7 +456,7 @@ class TestIsoforestEquivalence(unittest.TestCase):
 
     def test_format_brl_series_matches_scalar_formatter(self):
         s = pd.Series([1234.56, -10, 0.0, np.nan, 1e9, -0.005, 999999.995, None], dtype=object)
-        expected = s.apply(isoforest._format_brl_number).tolist()
+        expected = s.apply(_legacy_format_brl_number).tolist()
         self.assertEqual(isoforest._format_brl_series(s).tolist(), expected)
 
     def test_validate_required_columns_requires_used_features(self):
@@ -427,7 +466,21 @@ class TestIsoforestEquivalence(unittest.TestCase):
             isoforest._validate_required_columns(df.drop(columns=["sin_data"]), "painel")
         with self.assertRaises(KeyError):
             isoforest._validate_required_columns(df.drop(columns=["mont_mi"]), "painel")
-        isoforest._validate_required_columns(df.drop(columns=["mont_mi"]).assign(mont_mi_w=1.0), "painel")
+        # contrato de montante: sem fallback para as colunas winsorizadas
+        with self.assertRaises(KeyError):
+            isoforest._validate_required_columns(df.drop(columns=["mont_mi"]).assign(mont_mi_w=1.0), "painel")
+        with self.assertRaises(KeyError) as ctx:
+            isoforest._validate_required_columns(df.drop(columns=["mont_mi_z"]).assign(mont_mi_wz=1.0), "painel_train")
+        self.assertIn("mont_mi_z", str(ctx.exception))
+        self.assertNotIn("mont_mi_wz", isoforest.LOAD_COLUMNS)
+
+    def test_stratum_labels_invalid_date_and_null_account_keep_legacy_groups(self):
+        """NaT -> 'unknown' e conta nula -> '?': mesmos grupos (e mesma amostra) da implementacao anterior."""
+        df = _synthetic_panel(400, seed=3)
+        with patch("models._isoforest.ISOFOR_TRAINING_ROWS_CAP", 100), patch("models._isoforest.ISOFOR_RANDOM_STATE", 11):
+            new = isoforest._downsample_training_frame(df)
+        old = _legacy_downsample_stratified(df, 100, 11)
+        np.testing.assert_array_equal(new["row_id"].to_numpy(), old["row_id"].to_numpy())
 
     def test_load_columns_exclude_recomputed_keys(self):
         self.assertNotIn("sign", isoforest.LOAD_COLUMNS)
@@ -449,6 +502,266 @@ class TestIsoforestEquivalence(unittest.TestCase):
         out, _ = isoforest._predict_isolation_forest(_Model(), score_df, acc, unit)
         self.assertEqual(int(out["atipico"].sum()), 3)
         self.assertEqual(out["atipico_degree"].dtype, np.float32)
+
+
+def _persist_kwargs(model: Any, training_meta: dict) -> dict:
+    return {
+        "model": model,
+        "feature_names": [f"f{i}" for i in range(27)],
+        "embedding_sizes": {"no_conta_5d": 10, "area_depto": 10},
+        "training_meta": training_meta,
+        "resolved_max_samples": 16,
+        "embedding_meta": {"account_dim": 10, "unit_dim": 10, "account_categories": 100, "unit_categories": 20},
+        "embedding_hashes": {"dict_account_ik": "a" * 64, "dict_unit_ik": "b" * 64},
+        "holdout_diagnostics": isoforest._holdout_diagnostics_block(enabled=True, threshold_train_only=0.5, threshold_test_calibrated=0.55, anomaly_rate_test=0.01, n_test=40),
+    }
+
+
+class _FakeIsoModel:
+    """Isolation Forest falso e deterministico (distancia ao centro); offset_ no quantil 1-contamination."""
+
+    def __init__(self, X):
+        X = np.asarray(X, dtype=np.float64)
+        self.center_ = X.mean(axis=0)
+        self.offset_ = -float(np.quantile(-self.score_samples(X), 1.0 - float(isoforest.ISOFOR_CONTAMINATION)))
+
+    def score_samples(self, X):
+        return -np.linalg.norm(np.asarray(X, dtype=np.float64) - self.center_, axis=1)
+
+
+def _pipeline_panel(n: int, start: str, end: str, seed: int) -> pd.DataFrame:
+    rng = np.random.default_rng(seed)
+    dates = pd.to_datetime(rng.integers(pd.Timestamp(start).value // 10**9, pd.Timestamp(end).value // 10**9, size=n), unit="s").normalize()
+    mont = rng.normal(100.0, 30.0, size=n)
+    return pd.DataFrame(
+        {
+            "id": [f"{seed}-{i}" for i in range(n)],
+            "emp": ["E1"] * n,
+            "no_doc": [f"D{i}" for i in range(n)],
+            "tipo_doc": ["AA"] * n,
+            "no_conta_5d": rng.choice(["10000", "20000"], size=n),
+            "area_depto": rng.choice(["ADM", "FIN"], size=n),
+            "data_lancto": dates,
+            "mont_mi": mont,
+            "mont_mi_z": (mont - 100.0) / 30.0,
+            "tipo_doc_hot": rng.integers(0, 2, size=n),
+            "sin_data": np.sin(np.arange(n)),
+            "cos_data": np.cos(np.arange(n)),
+            "dias_ultimo": rng.integers(1, 30, size=n).astype(float),
+            "e_primeiro": rng.integers(0, 2, size=n),
+            "log1p_var_median_3m": rng.normal(0.0, 0.2, size=n),
+        }
+    )
+
+
+class TestIsoforestHoldoutDiagnostics(unittest.TestCase):
+    """Diagnostico fora da amostra: floresta auxiliar so no painel_train, final em train+test, score independente da flag."""
+
+    def _run(self, holdout_enabled: bool, n_train: int = 60) -> tuple[list[int], dict, pd.DataFrame]:
+        """Treino (sem painel_score) + score pelo main() padrao."""
+        train = _pipeline_panel(n_train, "2025-01-01", "2025-09-30", seed=1)
+        test = _pipeline_panel(25, "2025-10-01", "2025-12-31", seed=2)
+        score = _pipeline_panel(30, "2026-01-01", "2026-03-31", seed=3)
+        score.loc[0, "mont_mi_z"] = 50.0  # garante ao menos um atipico na saida
+        emb = {"OOV": [0.0, 0.0], "AUTO": [0.0, 0.0], "10000": [0.3, -0.2], "20000": [-0.1, 0.4], "ADM": [0.2, 0.1], "FIN": [-0.3, 0.2]}
+        fit_rows: list[int] = []
+
+        def _spy_fit(X):
+            fit_rows.append(int(X.shape[0]))
+            return _FakeIsoModel(X), int(X.shape[0])
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            dict_path = tmp / "emb.json"
+            dict_path.write_text(json.dumps({"category_to_vector": emb}), encoding="utf-8")
+            iqr_path = tmp / "dict_iqr.json"
+            iqr_path.write_text(json.dumps({"rows": [{"no_conta_5d": "10000", "area_depto": "ADM", "sign": "positive", "avg": 100.0, "median": 99.0}], "rows_no_conta_1d": [{"no_conta_1d": "1", "sign": "positive", "avg": 90.0, "median": 91.0}]}), encoding="utf-8")
+            score_path = tmp / "painel_score.parquet"
+            score.to_parquet(score_path, index=False)
+            with (
+                patch("models._isoforest._load_panels", return_value=(train.copy(), test.copy())),
+                patch("models._isoforest.SCORE_PATH", score_path),
+                patch("models._isoforest._fit_isolation_forest", side_effect=_spy_fit),
+                patch("models._isoforest.HOLDOUT_DIAGNOSTICS", holdout_enabled),
+                patch("models._isoforest.ISOFOR_TRAINING_ROWS_CAP", 0),
+                patch("models._isoforest.DICT_ACCOUNT_IK_PATH", dict_path),
+                patch("models._isoforest.DICT_UNIT_IK_PATH", dict_path),
+                patch("models._isoforest.DICT_IQR_PATH", iqr_path),
+                patch("models._isoforest.MODEL_ARTIFACTS_DIR", tmp),
+                patch("models._isoforest.MODEL_PATH", tmp / "isoforest.joblib"),
+                patch("models._isoforest.MODEL_META_PATH", tmp / "isoforest_meta.json"),
+                patch("models._isoforest.OUTPUT_DIR", tmp),
+                patch("models._isoforest.OUTPUT_CSV_PATH", tmp / "isoforest.csv"),
+                patch("models._isoforest.OUTPUT_PARQUET_PATH", tmp / "isoforest.parquet"),
+                patch("models._isoforest.get_general_logger"),
+                patch("models._isoforest.get_drift_logger"),
+                patch("models._isoforest.log_execution_event"),
+                patch("models._isoforest.log_drift_event"),
+            ):
+                isoforest.main()
+            meta = json.loads((tmp / "isoforest_meta.json").read_text(encoding="utf-8"))
+            output = pd.read_parquet(tmp / "isoforest.parquet")
+        return fit_rows, meta, output
+
+    def test_auxiliary_fit_uses_only_train_rows_and_final_uses_train_plus_test(self):
+        fit_rows, meta, _ = self._run(holdout_enabled=True)
+        self.assertEqual(fit_rows, [60, 85])
+        block = meta["holdout_diagnostics"]
+        self.assertTrue(block["enabled"])
+        self.assertEqual(block["n_test"], 25)
+        self.assertEqual(block["holdout_months"], int(isoforest.TEST_HOLDOUT_MONTHS))
+        for key in ["threshold_train_only", "threshold_test_calibrated", "anomaly_rate_test", "threshold_delta_abs", "threshold_delta_rel"]:
+            self.assertIsNotNone(block[key])
+        self.assertNotEqual(block["threshold_train_only"], meta["threshold_degree"])
+
+    def test_disabled_skips_auxiliary_fit(self):
+        fit_rows, meta, _ = self._run(holdout_enabled=False)
+        self.assertEqual(fit_rows, [85])
+        self.assertFalse(meta["holdout_diagnostics"]["enabled"])
+
+    def test_empty_train_panel_skips_diagnostic_without_aborting(self):
+        with patch("builtins.print") as print_mock:
+            fit_rows, meta, _ = self._run(holdout_enabled=True, n_train=0)
+        self.assertEqual(fit_rows, [25])
+        self.assertIn("painel_train vazio", meta["holdout_diagnostics"]["skipped_reason"])
+        self.assertTrue(any("AVISO" in str(c.args[0]) for c in print_mock.call_args_list if c.args))
+
+    def test_score_is_identical_with_flag_on_or_off(self):
+        _, meta_on, out_on = self._run(holdout_enabled=True)
+        _, meta_off, out_off = self._run(holdout_enabled=False)
+        self.assertEqual(meta_on["threshold_degree"], meta_off["threshold_degree"])
+        self.assertGreater(len(out_on), 0)
+        pd.testing.assert_frame_equal(out_on.reset_index(drop=True), out_off.reset_index(drop=True))
+
+
+def _runtime_patches(root: Path, drift_mock: MagicMock) -> list[Any]:
+    art = root / "model_artifacts"
+    proc = root / "input" / "processed"
+    out = root / "output"
+    targets = {
+        "TRAIN_PATH": proc / "painel_train.parquet",
+        "TEST_PATH": proc / "painel_test.parquet",
+        "SCORE_PATH": proc / "painel_score.parquet",
+        "DICT_IQR_PATH": art / "dict_iqr.json",
+        "DICT_ACCOUNT_IK_PATH": art / "dict_account_ik.json",
+        "DICT_UNIT_IK_PATH": art / "dict_unit_ik.json",
+        "MODEL_ARTIFACTS_DIR": art,
+        "MODEL_PATH": art / "isoforest.joblib",
+        "MODEL_META_PATH": art / "isoforest_meta.json",
+        "OUTPUT_DIR": out,
+        "OUTPUT_CSV_PATH": out / "isoforest.csv",
+        "OUTPUT_PARQUET_PATH": out / "isoforest.parquet",
+    }
+    patches = [patch(f"models._isoforest.{name}", value) for name, value in targets.items()]
+    patches += [
+        patch("models._isoforest.get_general_logger", return_value=MagicMock()),
+        patch("models._isoforest.get_drift_logger", return_value=MagicMock()),
+        patch("models._isoforest.log_drift_event", drift_mock),
+        patch("models._isoforest.ISOFOR_N_ESTIMATORS", 25),
+    ]
+    return patches
+
+
+class TestIsoforestRuntimeScoreOnly(unittest.TestCase):
+    """Treino real + score-only em runtime sintetico (fixture de tests/_score_only_fixture.py)."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls._tmp = Path(tempfile.mkdtemp(prefix="isoforest_rt_"))
+        cls.base_root = build_runtime_root(cls._tmp / "base", n_train=900, n_test=300, n_score=200)
+        with ExitStack() as stack:
+            for p in _runtime_patches(cls.base_root, MagicMock()):
+                stack.enter_context(p)
+            isoforest.train_pipeline()
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls._tmp, ignore_errors=True)
+
+    def _copy_root(self, name: str) -> Path:
+        root = self._tmp / name
+        shutil.copytree(self.base_root, root)
+        return root
+
+    def _score_only(self, root: Path, *extra: Any) -> MagicMock:
+        drift = MagicMock()
+        with ExitStack() as stack:
+            for p in [*_runtime_patches(root, drift), *extra]:
+                stack.enter_context(p)
+            isoforest.score_pipeline()
+        return drift
+
+    def test_artifact_has_hashes_and_holdout(self):
+        payload = joblib.load(self.base_root / "model_artifacts" / "isoforest.joblib")
+        meta = json.loads((self.base_root / "model_artifacts" / "isoforest_meta.json").read_text(encoding="utf-8"))
+        self.assertEqual(len(payload["embedding_dict_sha256"]["dict_account_ik"]), 64)
+        self.assertTrue(meta["holdout_diagnostics"]["enabled"])
+        self.assertIsNotNone(meta["holdout_diagnostics"]["anomaly_rate_test"])
+
+    def test_contamination_change_warns_and_drift_logs_artifact_value(self):
+        root = self._copy_root("contam")
+        artifact_contamination = float(joblib.load(root / "model_artifacts" / "isoforest.joblib")["contamination"])
+        with patch("builtins.print") as print_mock:
+            drift = self._score_only(root, patch("models._isoforest.ISOFOR_CONTAMINATION", 0.10))
+        printed = " ".join(str(c.args[0]) for c in print_mock.call_args_list if c.args)
+        self.assertIn("AVISO", printed)
+        extra = drift.call_args.kwargs["extra"]
+        self.assertEqual(extra["contamination"], artifact_contamination)
+        self.assertEqual(extra["config_contamination"], 0.10)
+
+    def test_score_only_fails_when_ik_dict_changes(self):
+        root = self._copy_root("swap")
+        dict_path = root / "model_artifacts" / "dict_account_ik.json"
+        payload = json.loads(dict_path.read_text(encoding="utf-8"))
+        payload["category_to_vector"]["11001"] = [v + 1.0 for v in payload["category_to_vector"]["11001"]]
+        dict_path.write_text(json.dumps(payload), encoding="utf-8")
+        with self.assertRaises(RuntimeError) as ctx:
+            with patch("sys.stderr"):
+                self._score_only(root)
+        self.assertIn("dict_account_ik", str(ctx.exception))
+
+    def test_score_only_empty_panel_writes_empty_output(self):
+        root = self._copy_root("empty")
+        score_path = root / "input" / "processed" / "painel_score.parquet"
+        pd.read_parquet(score_path).iloc[0:0].to_parquet(score_path, index=False)
+        out_parquet = root / "output" / "isoforest.parquet"
+        self._score_only(root)
+        self.assertEqual(len(pd.read_parquet(out_parquet)), 0)
+
+    def _main(self, root: Path, **kwargs: Any) -> None:
+        with ExitStack() as stack:
+            for p in _runtime_patches(root, MagicMock()):
+                stack.enter_context(p)
+            isoforest.main(**kwargs)
+
+    def test_train_only_without_score_panel(self):
+        """--train-only treina e persiste o artefato sem painel_score e sem gravar saidas nem referencias ao score."""
+        root = self._copy_root("train_only")
+        (root / "input" / "processed" / "painel_score.parquet").unlink()
+        for name in ("isoforest.joblib", "isoforest_meta.json"):
+            (root / "model_artifacts" / name).unlink()
+        self._main(root, train_only=True)
+        self.assertTrue((root / "model_artifacts" / "isoforest.joblib").exists())
+        self.assertFalse((root / "output" / "isoforest.parquet").exists())
+        meta_text = (root / "model_artifacts" / "isoforest_meta.json").read_text(encoding="utf-8")
+        self.assertNotIn("painel_score", meta_text)
+        self.assertNotIn("score_rows", meta_text)
+
+    def test_train_only_then_score_only_matches_default(self):
+        default_root = self._copy_root("default_run")
+        split_root = self._copy_root("split_run")
+        self._main(default_root)
+        self._main(split_root, train_only=True)
+        self.assertFalse((split_root / "output" / "isoforest.parquet").exists())
+        self._main(split_root, score_only=True)
+        expected = pd.read_parquet(default_root / "output" / "isoforest.parquet")
+        actual = pd.read_parquet(split_root / "output" / "isoforest.parquet")
+        self.assertGreater(len(expected), 0)
+        pd.testing.assert_frame_equal(actual, expected)
+        self.assertEqual(
+            (split_root / "output" / "isoforest.csv").read_bytes(),
+            (default_root / "output" / "isoforest.csv").read_bytes(),
+        )
 
 
 if __name__ == "__main__":

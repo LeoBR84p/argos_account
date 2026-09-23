@@ -1,6 +1,6 @@
 ﻿# doc_model_copod.md
 
-Última versão em: 29/03/2026
+Última versão em: 23/09/2026
 
 ## 1. Identificação
 
@@ -18,8 +18,8 @@ Detectar combinacoes raras no espaco escalar usando dependencia entre marginais 
 COPOD usa estimativas empiricas de cauda com agregação por dependencia entre variaveis. No projeto:
 
 - atipico_degree = decision_function(x)
-- threshold_train_model = model.threshold_
-- atipico = 1 quando atipico_degree > threshold_train_model
+- threshold_degree = model.threshold_ (threshold do modelo final, treinado em painel_train + painel_test)
+- atipico = 1 quando atipico_degree > threshold_degree
 
 **Referências (ABNT):**
 
@@ -35,34 +35,38 @@ $$
 score(x)\uparrow \ \text{quando}\ \text{caudas marginais conjuntas ficam mais extremas}
 $$
 
-Como o score depende da ECDF do conjunto processado, a avaliacao em batches pode alterar a referência estatística. Por isso, no projeto, o scoring e feito em full-batch para manter consistencia.
+No pyod, o score de dados novos recalcula a ECDF sobre treino + lote, e o grau de uma linha dependeria do lote. No projeto a ECDF e fixada no treino (`EcdfOutlierScorer`, `models/_scoring_core.py`; $U_{skew} = U_l$ se assimetria < 0, $U_r$ se > 0, $U_l + U_r$ se = 0), com piso de probabilidade $1/n$: o grau nao depende do lote e o score e feito em lotes (`COPOD_SCORE_BATCH_SIZE`).
 
 ## 4. Adaptações para o contexto BNDES
 
 1. Uso de 7 features escalares (sem embeddings).
 2. Inclusao explicita de sin_data/cos_data/e_primeiro por racional de dependencia no código.
-3. Scoring full-batch para manter consistencia do decision_function.
-4. Diagnosticos fora da amostra: COPOD auxiliar ajustado so no painel_train e avaliado no painel_test (ultimos `TEST_HOLDOUT_MONTHS` meses), com threshold_delta e anomaly_rate_test (secao 9.4).
+3. Score em lotes (`COPOD_SCORE_BATCH_SIZE`, config.py): a ECDF fixada no treino torna o grau independente do lote.
+4. Contrato de montante: a feature e `mont_mi_z = (mont_mi bruto - media) / desvio` da regua (winsorizado do painel_train), a MESMA coluna no treino e no score (sem fallback para `mont_mi_wz`); o modelo ve as caudas naturais no treino e `contamination` fica calibrada na escala do score. `mont_mi` bruto define `sign` (NaN sem sinal) e as referencias avg/median.
+5. Diagnosticos fora da amostra: COPOD auxiliar ajustado so no painel_train e avaliado no painel_test (ultimos `TEST_HOLDOUT_MONTHS` meses), com threshold_delta e anomaly_rate_test (secao 9.4).
 
 ## 5. Premissas adotadas
 
 1. Dependencia entre features melhora detecao de combinacoes raras.
-2. contamination inicial de 0,25%.
-3. Full-batch e obrigatório para coerencia de score.
+2. contamination vigente = `COPOD_CONTAMINATION` (config.py; atualizado por set_contamination.py).
+3. A ECDF de referencia e a do treino (score independente do lote).
 
 ## 6. Parâmetros configurados
 
 | Parametro | Valor | Localizacao em config.py | Justificativa |
 | --- | --- | --- | --- |
-| contamination | 0.0025 | COPOD_CONTAMINATION | taxa alvo inicial |
-| n_jobs | -1 | COPOD_N_JOBS | paralelismo |
+| contamination | 0.0071 | COPOD_CONTAMINATION | taxa alvo (calibrada por analyze/set_contamination) |
 | training_rows_cap | 1000000 | COPOD_TRAINING_ROWS_CAP | custo controlado |
+| score_batch_size | 250000 | COPOD_SCORE_BATCH_SIZE | memoria/throughput |
 | zero_variance_epsilon | 1e-12 | COPOD_ZERO_VARIANCE_EPSILON | estabilidade |
-| random_state | 79 | COPOD_RANDOM_STATE | reproducibilidade |
+| random_state | 67 | COPOD_RANDOM_STATE (= RANDOM_SEED) | reproducibilidade da amostragem |
+| threshold_stability_alert | 0.10 | COPOD_THRESHOLD_STABILITY_ALERT | alerta de estabilidade do threshold fora da amostra |
+
+O `EcdfOutlierScorer` pontua com `searchsorted` single-thread: nao ha `n_jobs`.
 
 ### 6.1 Fluxo de calibração de contamination na rodada
 
-1. Executar com 0,25%.
+1. Executar com o valor vigente de `COPOD_CONTAMINATION`.
 2. Avaliar em src/analyze_contamination.py.
 3. Persistir em src/set_contamination.py.
 4. Reexecutar src/models/_copod.py.
@@ -71,7 +75,7 @@ Como o score depende da ECDF do conjunto processado, a avaliacao em batches pode
 
 | Dataset | Colunas utilizadas | Motivo |
 | --- | --- | --- |
-| painel_train.parquet + painel_test.parquet | mont_mi_z/mont_mi_wz, tipo_doc_hot, sin_data, cos_data, dias_ultimo, e_primeiro, log1p_var_median_3m | Treino |
+| painel_train.parquet + painel_test.parquet | mont_mi (bruto), mont_mi_z, tipo_doc_hot, sin_data, cos_data, dias_ultimo, e_primeiro, log1p_var_median_3m | Treino |
 | painel_score.parquet | mesmas + campos base | Inferencia |
 | dict_iqr.json | avg/median por grupo/fallback | Enriquecimento |
 
@@ -95,7 +99,7 @@ As secoes 8.1+ deste arquivo registram os deltas as-is do modelo sobre esse cont
 | output/copod.parquet | Parquet snappy | Registros atipicos com degree |
 | output/copod.csv | CSV BRL | Saída operacional |
 | model_artifacts/copod.joblib | joblib lz4 | Modelo + features ativas |
-| model_artifacts/copod_meta.json | JSON | Thresholds, bloco `holdout_diagnostics` (deltas e anomaly_rate_test fora da amostra), n_jobs efetivo e drift |
+| model_artifacts/copod_meta.json | JSON | `threshold_degree`, bloco `holdout_diagnostics` (deltas e anomaly_rate_test fora da amostra), `amount_contract`, `feature_fill_values` e `score_only_schema_version = 3` (sem contagens do score: secao 13) |
 
 ### 8.2 Campos de output
 
@@ -125,48 +129,48 @@ As secoes 8.1+ deste arquivo registram os deltas as-is do modelo sobre esse cont
 
 ### 9.1 Pipeline
 
-1. Carrega paineis e valida colunas.
+1. Carrega paineis e valida colunas (inclui `mont_mi` e `mont_mi_z`).
 2. Prepara treino e aplica cap.
 3. Monta matriz escalar e remove variância zero.
-4. Treina COPOD e calcula threshold_train_model.
+4. Treina COPOD e calcula threshold_degree.
 5. Diagnosticos fora da amostra (se `HOLDOUT_DIAGNOSTICS`): ajusta COPOD auxiliar so no painel_train e calcula threshold_train_only, threshold_test_calibrated e anomaly_rate_test no painel_test (secao 9.4).
-6. Pontua score full-batch (sem batch slicing).
+6. Pontua o painel_score em lotes (`COPOD_SCORE_BATCH_SIZE`).
 7. Enriquece com dict_iqr, filtra atipicos e persiste artefatos.
 
 ### 9.2 Sinal e threshold
 
 - atipico_degree = decision_function(x)
-- atipico = 1 quando atipico_degree > threshold_train_model
+- atipico = 1 quando atipico_degree > threshold_degree
 - threshold_delta_rel monitora a estabilidade entre o threshold do auxiliar (so painel_train) e o quantil dos graus do painel_test (fora da amostra); nao altera o threshold de decisao.
 
 ### 9.3 Features utilizadas
 
-- 7 escalares: mont_mi_z/mont_mi_wz, tipo_doc_hot, sin_data, cos_data, dias_ultimo, e_primeiro, log1p_var_median_3m.
+- 7 escalares: mont_mi_z, tipo_doc_hot, sin_data, cos_data, dias_ultimo, e_primeiro, log1p_var_median_3m (NaN/inf -> `feature_fill_values` do meta: 0.0, ou -1.0 em dias_ultimo).
 - Sem embeddings.
 
 ### 9.4 Diagnosticos fora da amostra (HOLDOUT_DIAGNOSTICS)
 
-- O modelo final continua ajustado em painel_train + painel_test e o threshold de decisao (`threshold_degree` = `threshold_train_model`) e o do modelo final: o score (`atipico`, `atipico_degree`) e identico com a flag ligada ou desligada.
+- O modelo final continua ajustado em painel_train + painel_test e o threshold de decisao (`threshold_degree`) e o do modelo final: o score (`atipico`, `atipico_degree`) e identico com a flag ligada ou desligada.
 - Com `HOLDOUT_DIAGNOSTICS = True` (config.py), um COPOD auxiliar e ajustado SO no painel_train, com os mesmos parametros, cap e preparo do modelo final (`_prepare_reference_keys`, `_downsample_training_frame`, `_prepare_scalar_matrix`, `_select_active_features`, `_fit_copod`). O painel_test (ultimos `TEST_HOLDOUT_MONTHS` meses do periodo de treino) e pontuado pelo auxiliar, que depois e descartado (nao e persistido).
-- Bloco `holdout_diagnostics` do meta (as chaves top-level antigas `threshold_test_calibrated`, `threshold_delta_abs`, `threshold_delta_rel`, `threshold_stability_warning` continuam presentes com os mesmos valores):
+- Bloco `holdout_diagnostics` do meta (unico lugar desses valores; as antigas copias top-level e em `parameters` foram removidas):
   - `threshold_train_only`: threshold do auxiliar (ajustado so no painel_train);
   - `threshold_test_calibrated`: quantil (1 - contamination) dos graus do painel_test pelo auxiliar;
   - `anomaly_rate_test`: fracao do painel_test com grau > `threshold_train_only` (NaN nunca conta). E fora da amostra: comparar com `contamination`; valor bem acima indica deriva temporal ou threshold otimista;
-  - `threshold_delta_abs` = |threshold_train_only - threshold_test_calibrated|, `threshold_delta_rel` = delta_abs / |threshold_train_only| (0 quando o denominador e 0) e `threshold_stability_warning` = delta_rel > 0,10 (`COPOD_THRESHOLD_STABILITY_ALERT`, constante do modulo);
+  - `threshold_delta_abs` = |threshold_train_only - threshold_test_calibrated|, `threshold_delta_rel` = delta_abs / |threshold_train_only| (0 quando o denominador e 0) e `threshold_stability_warning` = delta_rel > 0,10 (`COPOD_THRESHOLD_STABILITY_ALERT`, config.py; gravado em `stability_alert`);
   - `enabled`, `method`, `holdout_months`, `contamination`, `n_test`.
 - Com `HOLDOUT_DIAGNOSTICS = False`: nenhum ajuste extra; os campos de diagnostico ficam `null` no meta e no drift log (`enabled = false`) e o log de execucao registra "diagnosticos desativados".
 - Custo: um ajuste extra do modelo por treino (no maximo `training_rows_cap` linhas do painel_train).
 
 ## 10. Logging e drift
 
-- execution log em 9 etapas.
-- drift log com threshold_train_model, holdout_diagnostics_enabled, threshold_train_only, threshold_test_calibrated, anomaly_rate_test, threshold_delta_abs/rel, threshold_stability_warning (null quando `HOLDOUT_DIAGNOSTICS = False`), contamination, score_rows e anomaly_rows.
+- execution log em 7 etapas (treino) e 5 etapas prefixadas `score-only` (score, na execucao padrao e no modo score-only).
+- drift log so no score (`stage = "score_only"`) com threshold_degree, contamination, score_rows, anomaly_rows e contagem de features ativas/excluidas. Os diagnosticos fora da amostra (threshold_train_only, threshold_test_calibrated, anomaly_rate_test, threshold_delta_abs/rel, threshold_stability_warning) ficam no bloco `holdout_diagnostics` do meta e no execution log do treino.
 
 ## 11. Testes disponiveis
 
 | Arquivo de teste | Número de testes | O que cobre |
 | --- | --- | --- |
-| tests/test_copod.py | 20 | features, exclusao de variancia zero, score em lotes, diagnosticos fora da amostra (quantil/taxa do painel_test, deltas com abs no denominador, auxiliar ajustado so no painel_train, flag desligada sem ajuste extra, score identico com a flag ligada ou desligada), metadados de threshold e score-only |
+| tests/test_copod.py | 22 | features (mont_mi_z obrigatorio, sem fallback), constantes do config, exclusao de variancia zero, score em lotes, diagnosticos fora da amostra (quantil/taxa do painel_test, deltas com abs no denominador, auxiliar ajustado so no painel_train, flag desligada sem ajuste extra, score identico com a flag ligada ou desligada), metadados de threshold e score-only; treino apartado do score (`--train-only` sem painel_score, meta sem contagens do score, dispatch de main) |
 
 ### 11.1 Como monitorar o desempenho do modelo
 
@@ -178,7 +182,15 @@ As secoes 8.1+ deste arquivo registram os deltas as-is do modelo sobre esse cont
 ## 12. Modo score-only (inferencia com artefato existente)
 
 - `python src/models/_copod.py --score-only` carrega `model_artifacts/copod.joblib` + `copod_meta.json` (e `dict_iqr.json`), pontua apenas `painel_score` e grava `output/copod.csv|.parquet` e os logs, sem treinar e sem alterar nenhum artefato.
-- Exige artefato gerado pela versao atual do codigo (`score_only_schema_version >= 1` no meta, com `global_avg`, `global_median` e o threshold persistidos). Artefato antigo gera erro pedindo retreino.
+- Exige artefato gerado pela versao atual do codigo (`score_only_schema_version >= 3` no meta, com `global_avg`, `global_median` e o threshold persistidos). Artefato antigo gera erro pedindo retreino.
 - O threshold nunca e recalculado no score-only; o `painel_score` deve ter sido gerado com o mesmo `ruler.json`/`dict_iqr.json` do treino (`python src/features.py --score-only`).
 - Teste de ida e volta: `tests/test_score_only_roundtrip.py -k copod` (treino+score vs score-only com saida identica e artefato inalterado).
 - Execucao paralela com outros modelos: `python src/run_pipeline.py models --models copod,... [--score-only]` (ver README, passo 16).
+
+## 13. Treino apartado do score (`--train-only`)
+
+- `python src/models/_copod.py --train-only` treina (painel_train + painel_test) e persiste `model_artifacts/copod.joblib` + `copod_meta.json` sem ler `painel_score` (pode nem existir) e sem gravar `output/copod.*`. E mutuamente exclusivo com `--score-only`.
+- A execucao padrao e `train_pipeline()` (so treino, 7 etapas no execution log) seguido de `score_pipeline()` (o mesmo codigo do `--score-only`): o artefato do `--train-only` e o mesmo da execucao padrao e `--train-only` seguido de `--score-only` gera output identico.
+- O meta do treino nao guarda nada derivado do painel_score: `score_rows`, `anomaly_rows`, `drift_stats_all`/`drift_stats_anomalies` e `input_files.score` sairam do meta e ficam no drift log do score (`stage = "score_only"`, gravado tambem na execucao padrao).
+- Orquestrador: `python src/run_pipeline.py models --models copod --train-only` (nao exige painel_score).
+- Teste: `tests/test_score_only_roundtrip.py -k copod` (`test_train_only_without_score_panel_then_score_only`: `--train-only` com o painel_score removido e depois `--score-only` reproduz o output da execucao padrao).

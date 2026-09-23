@@ -68,9 +68,16 @@ def main() -> None:
     fully_atypical_by_model: dict[str, pd.Series] = {}
     summary_rows: list[dict[str, Any]] = []
 
+    missing_outputs: list[str] = []
     for spec in models:
-        output_path = _find_latest_model_output(spec.model_name)
-        atyp_rows, model_no_doc_counts, _model_ids = _load_output_rows_and_no_doc_counts(output_path)
+        # Output ausente (modelo nao rodou): conta como zero alertas, com aviso (mesmo criterio do probability.py).
+        try:
+            output_path: Path | None = _find_latest_model_output(spec.model_name)
+            atyp_rows, model_no_doc_counts, _model_ids = _load_output_rows_and_no_doc_counts(output_path)
+        except FileNotFoundError:
+            output_path = None
+            atyp_rows, model_no_doc_counts = 0, _empty_doc_counts()
+            missing_outputs.append(spec.model_name)
         atyp_pct = (atyp_rows * 100.0 / total_score_rows) if total_score_rows > 0 else 0.0
 
         aligned_counts = model_no_doc_counts.reindex(no_doc_total_counts.index, fill_value=0)
@@ -85,7 +92,7 @@ def main() -> None:
             {
                 "model": spec.model_name,
                 "source": spec.source_file,
-                "output_file": output_path.name,
+                "output_file": output_path.name if output_path is not None else "(ausente)",
                 "atypical_rows": atyp_rows,
                 "atypical_pct_vs_score": atyp_pct,
                 "unique_no_doc": unique_no_doc,
@@ -125,10 +132,12 @@ def main() -> None:
         ]
         print("| " + " | ".join(cells) + " |")
     print(sep)
+    if missing_outputs:
+        print(f"AVISO: output ausente para {', '.join(missing_outputs)} (contado como zero alertas; rode o modelo).")
     print("=" * 130)
     print("NO_DOCS COM TODOS OS REGISTROS ATIPICOS (COBERTURA CUMULATIVA)")
     print("=" * 130)
-    print("criterio: no_doc em que 100% dos registros do score sao atipicos em >= k modelos")
+    print("criterio: documento (emp, no_doc) em que 100% dos registros do score sao atipicos em >= k modelos")
     print()
 
     print(f"++ Total de no_doc(s) unicos no score: {total_unique_no_doc:,} ++")
@@ -154,6 +163,7 @@ def main() -> None:
         fully_atypical_by_model=fully_atypical_by_model,
         phi=phi,
     )
+    print(SCORE_R_LIMITATION_NOTE.format(k=min_models))
     if args.only_prints:
         qualified_no_doc = coverage_by_model[coverage_by_model >= int(min_models)].index
         selected_no_doc = int(len(qualified_no_doc))
@@ -177,6 +187,16 @@ def main() -> None:
 
 
 # ── Helpers ──────────────────────────────────────────────────────────────────
+
+
+SCORE_R_LIMITATION_NOTE = (
+    "NOTA (limitacao conhecida, redesenho pendente do piloto): com k={k} quase todos os modelos votam em cada "
+    "documento exportado, entao ScoreR = phi * (1 - prod(1 - w_i)) fica praticamente constante (~phi) e pouco "
+    "discrimina; w_i mede concordancia com o consenso (>= 2 modelos), nao precisao confirmada por revisao."
+)
+
+# Chave de documento: (emp, no_doc). no_doc sozinho colide entre empresas (analyze_ia casa por emp tambem).
+DOC_KEY_COLUMNS = ["emp", "no_doc"]
 
 
 def _normalize_text_series(series: pd.Series) -> pd.Series:
@@ -206,53 +226,78 @@ def _canonical_doc_series(series: pd.Series) -> pd.Series:
     return text.mask(numeric_like, stripped).astype(str)
 
 
+def _normalize_emp_series(series: pd.Series) -> pd.Series:
+    return _normalize_text_series(series).fillna("").astype(str)
+
+
+def _empty_doc_counts() -> pd.Series:
+    index = pd.MultiIndex.from_arrays([[], []], names=DOC_KEY_COLUMNS)
+    return pd.Series([], index=index, dtype="int64")
+
+
+def _doc_counts(df: pd.DataFrame) -> pd.Series:
+    """Contagem de linhas por documento (emp, no_doc canonicos); no_doc vazio/NA fica de fora."""
+    valid = df["no_doc"] != ""
+    if not bool(valid.any()):
+        return _empty_doc_counts()
+    counts = df.loc[valid].groupby(DOC_KEY_COLUMNS, sort=True).size().astype("int64")
+    counts.index = counts.index.set_names(DOC_KEY_COLUMNS)
+    return counts
+
+
 def _find_latest_model_output(model_name: str) -> Path:
-    candidates = [
-        OUTPUT_DIR / f"{model_name}.parquet",
-        OUTPUT_DIR / f"{model_name}.csv",
-    ]
-    existing = [p for p in candidates if p.exists()]
-    if not existing:
-        raise FileNotFoundError(f"Nenhum output encontrado para modelo '{model_name}'.")
-    return max(existing, key=lambda p: p.stat().st_mtime_ns)
+    """Output do modelo: o parquet (tipos preservados) tem precedencia; o CSV so e usado sem parquet.
+
+    O CSV em formato BRL perde o tipo de no_doc (ex.: Int64 com nulo vira 100.0 ao reler).
+    """
+    for candidate in (OUTPUT_DIR / f"{model_name}.parquet", OUTPUT_DIR / f"{model_name}.csv"):
+        if candidate.exists():
+            return candidate
+    raise FileNotFoundError(f"Nenhum output encontrado para modelo '{model_name}'.")
 
 
 def _load_output_rows_and_no_doc_counts(path: Path) -> tuple[int, pd.Series, pd.Series]:
+    """(linhas atipicas, contagem por documento (emp, no_doc), ids atipicos) de um output de modelo."""
+    wanted = ["id", "emp", "no_doc", "atipico"]
     suffix = path.suffix.lower()
     if suffix == ".parquet":
         parquet_file = pq.ParquetFile(path)
         row_count = int(parquet_file.metadata.num_rows)
         if row_count > 0:
             schema_cols = set(parquet_file.schema_arrow.names)
-            read_cols = [c for c in ["id", "no_doc", "atipico"] if c in schema_cols]
+            read_cols = [c for c in wanted if c in schema_cols]
             df = pd.read_parquet(path, columns=read_cols)
         else:
-            df = pd.DataFrame(columns=["id", "no_doc", "atipico"])
+            df = pd.DataFrame(columns=wanted)
     elif suffix == ".csv":
         if path.stat().st_size == 0:
-            return 0, pd.Series(dtype="int64"), pd.Series(dtype="string")
+            return 0, _empty_doc_counts(), pd.Series(dtype="string")
         header_df = pd.read_csv(path, sep=";", encoding="utf-8-sig", nrows=0)
         available = set(str(c) for c in header_df.columns)
-        read_cols = [c for c in ["id", "no_doc", "atipico"] if c in available]
-        df = pd.read_csv(path, sep=";", encoding="utf-8-sig", usecols=read_cols, low_memory=False)
+        read_cols = [c for c in wanted if c in available]
+        # Chaves lidas como texto: sem isso, no_doc inteiro com nulo vira float ("100.0").
+        text_cols = {c: str for c in ("id", "emp", "no_doc") if c in read_cols}
+        df = pd.read_csv(path, sep=";", encoding="utf-8-sig", usecols=read_cols, dtype=text_cols, low_memory=False)
         row_count = int(len(df))
     else:
         raise ValueError(f"Formato nao suportado: {path}")
 
     if row_count == 0:
-        return 0, pd.Series(dtype="int64"), pd.Series(dtype="string")
+        return 0, _empty_doc_counts(), pd.Series(dtype="string")
+    missing = [c for c in ("emp", "no_doc") if c not in df.columns]
+    if missing:
+        raise ValueError(f"Output {path} sem as colunas {missing} (chave do documento = emp + no_doc).")
 
     if "atipico" in df.columns:
         atipico_mask = pd.to_numeric(df["atipico"], errors="coerce").fillna(0).eq(1)
         df = df.loc[atipico_mask, :].copy()
         row_count = int(len(df))
         if row_count == 0:
-            return 0, pd.Series(dtype="int64"), pd.Series(dtype="string")
+            return 0, _empty_doc_counts(), pd.Series(dtype="string")
 
-    df["no_doc"] = _normalize_text_series(df["no_doc"])
-    no_doc_valid = df["no_doc"].notna() & (df["no_doc"] != "")
-    no_doc_counts = df.loc[no_doc_valid].groupby("no_doc", dropna=True).size().astype("int64")
-    no_doc_counts.index = no_doc_counts.index.astype(str)
+    df["emp"] = _normalize_emp_series(df["emp"])
+    df["no_doc"] = _canonical_doc_series(df["no_doc"])
+    no_doc_counts = _doc_counts(df)
     if "id" in df.columns:
         atypical_ids = _canonical_doc_series(df["id"])
         atypical_ids = atypical_ids[atypical_ids != ""]
@@ -268,15 +313,26 @@ def _load_score_baseline() -> tuple[int, pd.Series, pd.DataFrame]:
     score_df = pd.read_parquet(SCORE_PATH, columns=["id", "emp", "no_doc", "data_lancto"])
     score_df["id"] = _canonical_doc_series(score_df["id"])
     score_df = score_df[score_df["id"] != ""].copy()
-    score_df["emp"] = _normalize_text_series(score_df["emp"]).fillna("").astype(str)
-    score_df["no_doc"] = _normalize_text_series(score_df["no_doc"])
+    score_df["emp"] = _normalize_emp_series(score_df["emp"])
+    score_df["no_doc"] = _canonical_doc_series(score_df["no_doc"])
     # data_lancto parseada uma unica vez aqui; _export_analyze_ia_csv so formata.
-    score_df["data_lancto"] = pd.to_datetime(score_df["data_lancto"], errors="coerce", dayfirst=True)
+    score_df["data_lancto"] = _parse_dates(score_df["data_lancto"])
     total_rows = int(len(score_df))
-    no_doc_valid = score_df["no_doc"].notna() & (score_df["no_doc"] != "")
-    no_doc_total_counts = score_df.loc[no_doc_valid].groupby("no_doc", dropna=True).size().astype("int64")
-    no_doc_total_counts.index = no_doc_total_counts.index.astype(str)
+    no_doc_total_counts = _doc_counts(score_df)
     return total_rows, no_doc_total_counts, score_df
+
+
+def _parse_dates(series: pd.Series) -> pd.Series:
+    """datetime ja tipado passa direto; texto ISO (AAAA-MM-DD) sem dayfirst; dd/mm/aaaa com dayfirst."""
+    if pd.api.types.is_datetime64_any_dtype(series):
+        return pd.to_datetime(series, errors="coerce")
+    text = series.astype("string").str.strip()
+    iso = text.str.match(r"^\d{4}-\d{2}-\d{2}", na=False)
+    out = pd.to_datetime(text.where(iso), errors="coerce", format="ISO8601")
+    other = ~iso & text.notna()
+    if bool(other.any()):
+        out = out.mask(other, pd.to_datetime(text.where(other), errors="coerce", dayfirst=True, format="mixed"))
+    return out
 
 
 def _build_period_tag(score_df: pd.DataFrame) -> str:
@@ -288,28 +344,43 @@ def _build_period_tag(score_df: pd.DataFrame) -> str:
     return f"{start}-{end}"
 
 
+def _doc_keys(df: pd.DataFrame) -> pd.MultiIndex:
+    return pd.MultiIndex.from_arrays([df["emp"].astype(str), df["no_doc"].astype(str)], names=DOC_KEY_COLUMNS)
+
+
 def _export_analyze_ia_csv(
     score_df: pd.DataFrame,
     coverage_by_model: pd.Series,
-    score_r_by_no_doc: dict[str, float],
+    score_r_by_no_doc: dict[tuple[str, str], float],
     min_models: int,
 ) -> tuple[Path, int]:
-    # Mesmo criterio exibido no print: no_doc em que 100% das partidas estao
-    # atipicas em >= k modelos.
-    qualified_no_doc = coverage_by_model[coverage_by_model >= int(min_models)].index
-    selected = score_df[score_df["no_doc"].isin(qualified_no_doc)].copy()
+    """Grava output/analyze_ia_[periodo].csv (entrada do analyze_ia.py).
+
+    Mesmo criterio exibido no print: documento (emp, no_doc) com 100% das partidas atipicas em >= k
+    modelos. score_r_pct e gravado como NUMERO com ponto decimal (ex.: 18.75), em pontos percentuais;
+    analyze_ia._load_input_csv le exatamente esse formato.
+    """
+    qualified = coverage_by_model[coverage_by_model >= int(min_models)].index
+    selected = score_df[_doc_keys(score_df).isin(qualified)].copy()
 
     out = selected[["emp", "no_doc", "data_lancto"]].copy()
     out["no_doc"] = out["no_doc"].astype(str)
-    score_r_series = pd.Series(score_r_by_no_doc, dtype="float64")
-    out["score_r_pct"] = (out["no_doc"].map(score_r_series).fillna(0.0) * 100.0).round(2)
+    score_r_series = pd.Series(
+        list(score_r_by_no_doc.values()),
+        index=pd.MultiIndex.from_tuples(list(score_r_by_no_doc.keys()), names=DOC_KEY_COLUMNS)
+        if score_r_by_no_doc
+        else pd.MultiIndex.from_arrays([[], []], names=DOC_KEY_COLUMNS),
+        dtype="float64",
+    )
+    score_r = score_r_series.reindex(_doc_keys(out)).fillna(0.0).to_numpy(dtype=np.float64)
+    out["score_r_pct"] = np.round(score_r * 100.0, 2)
     out["data_lancto"] = out["data_lancto"].dt.strftime("%d/%m/%Y")
     out = out.dropna(subset=["data_lancto"]).drop_duplicates().reset_index(drop=True)
 
     period = _build_period_tag(score_df)
     output_path = OUTPUT_DIR / f"analyze_ia_{period}.csv"
-    out.to_csv(output_path, sep=";", encoding="utf-8", index=False)
-    return output_path, int(len(qualified_no_doc))
+    out.to_csv(output_path, sep=";", encoding="utf-8", index=False, float_format="%.2f")
+    return output_path, int(len(qualified))
 
 
 def _sorted_models_by_source_file(models: Iterable[ModelSpec]) -> list[ModelSpec]:
@@ -381,7 +452,7 @@ def _parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description=(
             "Resume cobertura de atipicidade por modelo e gera output/analyze_ia_[periodo].csv "
-            "com registros cujo id foi atipico em >= k modelos."
+            "com os documentos (emp, no_doc) cujos registros foram todos atipicos em >= k modelos."
         )
     )
     parser.add_argument(
@@ -454,8 +525,10 @@ def _compute_score_r_by_no_doc(
     model_wi: dict[str, float],
     fully_atypical_by_model: dict[str, pd.Series],
     phi: float,
-) -> dict[str, float]:
-    """ScoreR por no_doc, vetorizado: R = phi * (1 - exp(FA @ log(1 - w))).
+) -> dict[Any, float]:
+    """ScoreR por documento, vetorizado: R = phi * (1 - exp(FA @ log(1 - w))).
+
+    Chaves = rotulos do indice das series (tuplas (emp, no_doc) no fluxo do main).
 
     FA (docs x modelos) e a matriz booleana de docs totalmente atipicos; w o vetor de w_i.
     Docs sem nenhum modelo votante recebem 0.0. Equivalente ao laco antigo por doc/modelo
@@ -482,8 +555,7 @@ def _compute_score_r_by_no_doc(
     r = np.where(has_voter, (1.0 - np.exp(log_sum)) * phi, 0.0)
     r = np.clip(r, 0.0, 1.0)
 
-    keys = [str(doc).strip() for doc in doc_index]
-    return dict(zip(keys, r.tolist()))
+    return dict(zip(list(doc_index), r.tolist()))
 
 
 if __name__ == "__main__":

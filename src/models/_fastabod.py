@@ -16,10 +16,12 @@ import numpy as np
 import pandas as pd
 import pyarrow as pa
 import pyarrow.parquet as pq
+from sklearn.preprocessing import StandardScaler
 from threadpoolctl import threadpool_limits
 from tqdm import tqdm
 
 from config import (
+	FABOD_ABOD_BATCH_SIZE,
 	FABOD_ALGORITHM,
 	FABOD_CONTAMINATION,
 	FABOD_LEAF_SIZE,
@@ -57,10 +59,13 @@ MODEL_PATH = FABOD_MODEL_PATH
 MODEL_META_PATH = FABOD_META_PATH
 OUTPUT_CSV_PATH = FABOD_OUTPUT_CSV_PATH
 OUTPUT_PARQUET_PATH = FABOD_OUTPUT_PARQUET_PATH
-# Lote interno do calculo angular (einsum (m, k, k) em float64): 50k linhas ~ 40 MB para k=10.
-FABOD_ABOD_BATCH_SIZE = 50_000  # TODO(config)
 
-SCALAR_FEATURES = [
+# 2: features padronizadas por StandardScaler do treino (persistido em feature_scaler) e contrato de montante
+# mont_mi_z; artefatos anteriores exigem retreino.
+SCORE_ONLY_SCHEMA_VERSION = 2
+# As 7 features escalares, padronizadas antes do ABOD: sem escala, dias_ultimo (dezenas/centenas de dias)
+# domina a distancia aos vizinhos e os angulos, e o score passa a medir quase so essa coluna.
+FEATURE_NAMES = [
 	"mont_mi_z",
 	"tipo_doc_hot",
 	"sin_data",
@@ -69,6 +74,25 @@ SCALAR_FEATURES = [
 	"e_primeiro",
 	"log1p_var_median_3m",
 ]
+FEATURE_FILL_VALUES = {
+	"mont_mi_z": 0.0,
+	"tipo_doc_hot": 0.0,
+	"sin_data": 0.0,
+	"cos_data": 0.0,
+	"dias_ultimo": -1.0,
+	"e_primeiro": 0.0,
+	"log1p_var_median_3m": 0.0,
+}
+# mont_mi_z ja chega padronizado pela regua robusta (media/desvio do painel_train winsorizado, src/features.py);
+# reescala-lo pelo desvio bruto (inflado pelas caudas contabeis) comprimiria os desvios moderados do montante.
+# No StandardScaler persistido essas colunas ficam como identidade (mean_=0, scale_=1, var_=1).
+PASSTHROUGH_FEATURES = ["mont_mi_z"]
+PASSTHROUGH_NOTE = "mont_mi_z ja padronizado pela regua winsorizada do painel_train; fora da reescala (identidade no feature_scaler)"
+AMOUNT_CONTRACT_NOTE = (
+	"mont_mi_z = (mont_mi bruto - media) / desvio da regua (winsorizado do painel_train), mesma coluna no treino e "
+	"no score: o modelo ve as caudas naturais no treino e contamination fica calibrada na escala do score. "
+	"mont_mi bruto define sign e as referencias avg/median."
+)
 OUTPUT_COLUMNS = [
 	"id",
 	"emp",
@@ -95,8 +119,6 @@ LOAD_COLUMNS = sorted(
 			"dias_ultimo",
 			"e_primeiro",
 			"log1p_var_median_3m",
-			"mont_mi_w",
-			"mont_mi_wz",
 		]
 	)
 )
@@ -104,17 +126,27 @@ _BRL_TRANSLATION = str.maketrans({",": ".", ".": ","})
 HOLDOUT_METHOD_NOTE = "modelo auxiliar ajustado so no painel_train; painel_test = ultimos TEST_HOLDOUT_MONTHS meses"
 
 
-def main(score_only: bool = False) -> None:
+def main(score_only: bool = False, train_only: bool = False) -> None:
+	"""Padrao: treino (painel_train + painel_test) e depois score do painel_score.
+
+	`score_only` pontua com o artefato existente; `train_only` so treina e persiste o artefato (nao le
+	painel_score). `train_only` seguido de `score_only` equivale a execucao padrao.
+	"""
+	if score_only and train_only:
+		raise ValueError("score_only e train_only sao mutuamente exclusivos")
 	if score_only:
 		score_pipeline()
 		return
 	train_pipeline()
+	if train_only:
+		return
+	score_pipeline()
 
 
 def train_pipeline() -> None:
+	"""Treina em painel_train + painel_test e persiste o artefato; nao le painel_score (score em score_pipeline)."""
 	logger = get_general_logger(__file__)
-	drift_logger = get_drift_logger()
-	total_steps = 7
+	total_steps = 6
 
 	def _log_step(step_idx: int, step_name: str, step_start: datetime, result: str) -> None:
 		log_execution_event(
@@ -128,14 +160,13 @@ def train_pipeline() -> None:
 
 	with tqdm(total=total_steps, desc="Pipeline FastABOD", unit="etapa") as pbar:
 		step_start = datetime.now()
-		train_df, test_df, score_df = _load_panels()
-		_log_step(1, "carregar paineis", step_start, f"train={len(train_df)}; test={len(test_df)}; score={len(score_df)}")
+		train_df, test_df = _load_panels()
+		_log_step(1, "carregar paineis", step_start, f"train={len(train_df)}; test={len(test_df)}")
 		pbar.update(1)
 
 		step_start = datetime.now()
 		_validate_required_columns(train_df, "painel_train")
 		_validate_required_columns(test_df, "painel_test")
-		_validate_required_columns(score_df, "painel_score")
 		_log_step(2, "validar colunas obrigatorias", step_start, "validacao_ok")
 		pbar.update(1)
 
@@ -145,7 +176,6 @@ def train_pipeline() -> None:
 		holdout_train_df = train_df if HOLDOUT_DIAGNOSTICS else None
 		del train_df
 		train_full = _prepare_reference_keys(train_full)
-		score_df = _prepare_reference_keys(score_df)
 		training_meta = _collect_training_metadata(train_full)
 		train_fit_df = _downsample_training_frame(train_full)
 		del train_full
@@ -161,12 +191,11 @@ def train_pipeline() -> None:
 		step_start = datetime.now()
 		X_train, feature_names = _prepare_scalar_matrix(train_fit_df)
 		del train_fit_df
-		model = _fit_fabod(X_train)
+		scaler = _fit_feature_scaler(X_train)
+		model = _fit_fabod(scaler.transform(X_train))
 		del X_train
 		threshold_train_model = float(getattr(model, "threshold_", 0.0))
 		_require_finite("threshold_train_model", threshold_train_model)
-		train_scores = np.asarray(getattr(model, "decision_scores_", np.asarray([], dtype=np.float64)), dtype=np.float64)
-		anomaly_rate_train = float((train_scores > threshold_train_model).mean()) if train_scores.size > 0 else 0.0
 		n_duplicates_removed = int(getattr(model, "n_duplicates_removed_", 0))
 		_log_step(
 			4,
@@ -174,7 +203,6 @@ def train_pipeline() -> None:
 			step_start,
 			(
 				f"threshold_train_model={threshold_train_model:.6f}; "
-				f"anomaly_rate_train={anomaly_rate_train:.6f}; "
 				f"n_neighbors={int(getattr(model, 'n_neighbors_', FABOD_N_NEIGHBORS))}; "
 				f"n_duplicates_removed={n_duplicates_removed}"
 			),
@@ -191,102 +219,18 @@ def train_pipeline() -> None:
 		pbar.update(1)
 
 		step_start = datetime.now()
-		result_df = _predict_fabod(
-			model=model,
-			score_df=score_df,
-			threshold_train_model=threshold_train_model,
-		)
-		score_nan_rows = _count_nan_scores(result_df)
-		if score_nan_rows > 0:
-			logger.warning(
-				json.dumps(
-					{
-						"level": "WARNING",
-						"arquivo": Path(__file__).name,
-						"etapa": "6/7 - pontuar score",
-						"evento": "fastabod_score_nan_rows",
-						"score_nan_rows": score_nan_rows,
-						"nota": "linhas com menos de 2 pares validos de vizinhos (vizinhos identicos ao ponto); atipico=0",
-					},
-					ensure_ascii=False,
-				)
-			)
-		all_stats = _compute_degree_stats(result_df["atipico_degree"].to_numpy(dtype=np.float32, copy=False))
-		anomaly_stats = _compute_degree_stats(
-			result_df.loc[result_df["atipico"] == 1, "atipico_degree"].to_numpy(dtype=np.float32, copy=False)
-		)
-		log_drift_event(
-			drift_logger,
-			executed_file=__file__,
-			model_name="fastabod",
-			stage="score",
-			stats_all=all_stats,
-			stats_anomalies=anomaly_stats,
-			extra={
-				"threshold_train_model": threshold_train_model,
-				"holdout_diagnostics_enabled": holdout["enabled"],
-				"threshold_train_only": holdout["threshold_train_only"],
-				"threshold_test_calibrated": holdout["threshold_test_calibrated"],
-				"threshold_delta_abs": holdout["threshold_delta_abs"],
-				"threshold_delta_rel": holdout["threshold_delta_rel"],
-				"threshold_stability_warning": holdout["threshold_stability_warning"],
-				"contamination": float(FABOD_CONTAMINATION),
-				"anomaly_rate_train": anomaly_rate_train,
-				"anomaly_rate_test": holdout["anomaly_rate_test"],
-				"n_test_calibrated": holdout["n_test_calibrated"],
-				"score_rows": int(len(result_df)),
-				"anomaly_rows": int((result_df["atipico"] == 1).sum()),
-				"score_nan_rows": score_nan_rows,
-				"n_duplicates_removed": n_duplicates_removed,
-			},
-		)
-		_log_step(
-			6,
-			"pontuar score",
-			step_start,
-			(
-				f"atipicos={int(result_df['atipico'].sum())}; "
-				f"threshold_train_model={threshold_train_model:.6f}; "
-				f"score_nan_rows={score_nan_rows}; "
-				f"p95={all_stats['p95']:.6f}; max={all_stats['max']:.6f}"
-			),
-		)
-		pbar.update(1)
-
-		step_start = datetime.now()
-		score_rows = int(len(result_df))
-		result_df = result_df.loc[result_df["atipico"] == 1]
-		anomaly_rows = int(len(result_df))
-		dict_pair_df, dict_1d_df = _load_iqr_dictionary(DICT_IQR_PATH)
-		result_df = _enrich_with_reference_stats(
-			result_df,
-			dict_pair_df,
-			dict_1d_df,
-			training_meta["global_avg"],
-			training_meta["global_median"],
-		).loc[:, OUTPUT_COLUMNS]
 		_persist_model(
 			model=model,
+			scaler=scaler,
 			feature_names=feature_names,
 			training_meta=training_meta,
-			threshold_train_model=threshold_train_model,
-			anomaly_rate_train=anomaly_rate_train,
 			holdout=holdout,
-			score_rows=score_rows,
-			score_nan_rows=score_nan_rows,
-			anomaly_rows=anomaly_rows,
-			drift_stats_all=all_stats,
-			drift_stats_anomalies=anomaly_stats,
 		)
-		_save_outputs(result_df)
-		_log_step(7, "persistir modelo e saidas", step_start, f"parquet_registros={len(result_df)}")
+		_log_step(6, "persistir modelo", step_start, f"threshold_degree={threshold_train_model:.6f}")
 		pbar.update(1)
 
-	print(f"CSV salvo: {OUTPUT_CSV_PATH}")
-	print(f"Parquet salvo: {OUTPUT_PARQUET_PATH}")
 	print(f"Modelo salvo: {MODEL_PATH}")
 	print(f"Metadados salvos: {MODEL_META_PATH}")
-	print(f"Total de registros atipicos: {len(result_df):,}")
 
 
 def score_pipeline() -> None:
@@ -308,6 +252,7 @@ def score_pipeline() -> None:
 		step_start = datetime.now()
 		meta, payload = _load_score_artifact()
 		model = payload["model"]
+		scaler = payload["feature_scaler"]
 		threshold_degree = float(payload["threshold_degree"])
 		_log_step(
 			1,
@@ -332,10 +277,12 @@ def score_pipeline() -> None:
 		step_start = datetime.now()
 		result_df = _predict_fabod(
 			model=model,
+			scaler=scaler,
 			score_df=score_df,
 			threshold_train_model=threshold_degree,
 		)
 		score_nan_rows = _count_nan_scores(result_df)
+		_warn_nan_scores(score_nan_rows)
 		all_stats = _compute_degree_stats(result_df["atipico_degree"].to_numpy(dtype=np.float32, copy=False))
 		anomaly_stats = _compute_degree_stats(
 			result_df.loc[result_df["atipico"] == 1, "atipico_degree"].to_numpy(dtype=np.float32, copy=False)
@@ -349,7 +296,6 @@ def score_pipeline() -> None:
 			stats_anomalies=anomaly_stats,
 			extra={
 				"threshold_degree": threshold_degree,
-				"threshold_train_model": float(meta.get("threshold_train_model", threshold_degree)),
 				"contamination": float(meta.get("parameters", {}).get("contamination", FABOD_CONTAMINATION)),
 				"artifact_created_at": meta.get("created_at"),
 				"score_rows": int(len(result_df)),
@@ -391,14 +337,15 @@ def score_pipeline() -> None:
 	print(f"CSV salvo: {OUTPUT_CSV_PATH}")
 	print(f"Parquet salvo: {OUTPUT_PARQUET_PATH}")
 	print(f"Total de registros atipicos: {len(result_df):,}")
-	print(f"Modo: score-only (artefato: {MODEL_PATH}; treinado em {meta.get('created_at')})")
+	print(f"Score (artefato: {MODEL_PATH}; treinado em {meta.get('created_at')})")
 
 
-def _load_panels() -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
-	for path in [TRAIN_PATH, TEST_PATH, SCORE_PATH, DICT_IQR_PATH]:
+def _load_panels() -> tuple[pd.DataFrame, pd.DataFrame]:
+	"""Paineis do treino (painel_train, painel_test); o painel_score so e lido no score_pipeline."""
+	for path in [TRAIN_PATH, TEST_PATH, DICT_IQR_PATH]:
 		if not path.exists():
 			raise FileNotFoundError(f"Arquivo nao encontrado: {path}")
-	return _read_panel(TRAIN_PATH), _read_panel(TEST_PATH), _read_panel(SCORE_PATH)
+	return _read_panel(TRAIN_PATH), _read_panel(TEST_PATH)
 
 
 def _check_score_only_inputs() -> None:
@@ -420,9 +367,10 @@ def _load_score_artifact() -> tuple[dict[str, Any], dict[str, Any]]:
 	_check_score_only_inputs()
 	with open(MODEL_META_PATH, "r", encoding="utf-8-sig") as fp:
 		meta = json.load(fp)
-	if int(meta.get("score_only_schema_version", 0) or 0) < 1:
+	if int(meta.get("score_only_schema_version", 0) or 0) < SCORE_ONLY_SCHEMA_VERSION:
 		raise RuntimeError(
-			f"Artefato {MODEL_META_PATH} sem suporte a score-only (score_only_schema_version ausente). {_retrain_hint()}"
+			f"Artefato {MODEL_META_PATH} sem suporte a score-only (score_only_schema_version ausente ou anterior a "
+			f"{SCORE_ONLY_SCHEMA_VERSION}). {_retrain_hint()}"
 		)
 	missing_keys = [key for key in ("global_avg", "global_median", "threshold_degree") if key not in meta]
 	if missing_keys:
@@ -437,23 +385,71 @@ def _load_score_artifact() -> tuple[dict[str, Any], dict[str, Any]]:
 		raise RuntimeError(
 			f"Artefato {MODEL_PATH} sem suporte a score-only (threshold_degree ausente no payload). {_retrain_hint()}"
 		)
+	scaler = payload.get("feature_scaler")
+	if not isinstance(scaler, StandardScaler) or list(payload.get("scaled_feature_names", [])) != list(FEATURE_NAMES):
+		raise RuntimeError(
+			f"Artefato {MODEL_PATH} sem feature_scaler/scaled_feature_names validos (features padronizadas pelo "
+			f"treino). {_retrain_hint()}"
+		)
 	return meta, payload
 
 
 def _validate_score_artifact(payload: dict[str, Any], score_df: pd.DataFrame) -> None:
-	_, score_feature_names = _prepare_scalar_matrix(score_df.iloc[:1])
+	"""Confere o artefato contra o codigo e o painel_score REAL antes de pontuar.
+
+	- feature_names do artefato == FEATURE_NAMES do modulo (artefato de outra versao exige retreino);
+	- cada feature existe no painel e tem ao menos um valor numerico finito (coluna inteira NaN/texto
+	  viraria o valor de preenchimento em todas as linhas e o score seria lixo silencioso);
+	- feature constante no painel (mais de 1 linha) gera aviso: pode ser legitimo (ex.: painel de um
+	  unico dia tem sin/cos constantes), mas tambem pode indicar coluna quebrada na geracao do painel.
+	"""
 	artifact_feature_names = list(payload.get("feature_names", []))
-	if artifact_feature_names != score_feature_names:
+	if artifact_feature_names != list(FEATURE_NAMES):
 		raise ValueError(
-			f"feature_names do artefato {MODEL_PATH} divergem do painel_score: "
-			f"artefato={artifact_feature_names}; painel={score_feature_names}. {_retrain_hint()}"
+			f"feature_names do artefato {MODEL_PATH} divergem do modulo: "
+			f"artefato={artifact_feature_names}; modulo={list(FEATURE_NAMES)}. {_retrain_hint()}"
 		)
-	artifact_scalar_features = list(payload.get("scalar_features", []))
-	if artifact_scalar_features != list(SCALAR_FEATURES):
+	missing = [name for name in FEATURE_NAMES if name not in score_df.columns]
+	if missing:
+		raise ValueError(f"painel_score sem as features do artefato {MODEL_PATH}: {missing}. Reexecute src/features.py")
+	if len(score_df) == 0:
+		return
+	without_values: list[str] = []
+	constant: list[str] = []
+	for name in FEATURE_NAMES:
+		values = pd.to_numeric(score_df[name], errors="coerce").to_numpy(dtype=np.float64)
+		finite = values[np.isfinite(values)]
+		if finite.size == 0:
+			without_values.append(name)
+		elif len(score_df) > 1 and float(finite.min()) == float(finite.max()):
+			constant.append(name)
+	if without_values:
 		raise ValueError(
-			f"scalar_features do artefato {MODEL_PATH} divergem do modulo: "
-			f"artefato={artifact_scalar_features}; modulo={list(SCALAR_FEATURES)}. {_retrain_hint()}"
+			f"painel_score com features sem nenhum valor numerico finito: {without_values}. Verifique src/features.py"
 		)
+	if constant:
+		_warn_event(
+			"score_feature_constante",
+			f"features constantes no painel_score ({len(score_df)} linhas): {constant}",
+			{"features": constant, "score_rows": int(len(score_df))},
+		)
+
+
+def _warn_event(evento: str, mensagem: str, extra: dict[str, Any] | None = None) -> None:
+	"""Aviso impresso e registrado como evento JSON (log_execution_event); nunca texto puro no log."""
+	print(f"AVISO [{Path(__file__).name}]: {mensagem}")
+	now = datetime.now()
+	result: dict[str, Any] = {"level": "WARNING", "evento": evento, "mensagem": mensagem}
+	if extra:
+		result.update(extra)
+	log_execution_event(
+		get_general_logger(__file__),
+		executed_file=__file__,
+		process_step=f"aviso - {evento}",
+		start_time=now,
+		end_time=now,
+		result=json.dumps(result, ensure_ascii=True, default=str),
+	)
 
 
 def _read_panel(path: Path) -> pd.DataFrame:
@@ -471,28 +467,15 @@ def _validate_required_columns(df: pd.DataFrame, label: str) -> None:
 		"no_conta_5d",
 		"area_depto",
 		"data_lancto",
-		"tipo_doc_hot",
-		"sin_data",
-		"cos_data",
-		"dias_ultimo",
-		"e_primeiro",
-		"log1p_var_median_3m",
+		"mont_mi",
+		*FEATURE_NAMES,
 	]
 	missing = [col for col in required if col not in df.columns]
 	if missing:
-		raise KeyError(f"Colunas obrigatorias ausentes em {label}: {missing}")
-	if "mont_mi_z" not in df.columns and "mont_mi_wz" not in df.columns:
-		raise KeyError(f"Coluna obrigatoria ausente em {label}: esperado 'mont_mi_z' ou 'mont_mi_wz'")
-	if "mont_mi" not in df.columns and "mont_mi_w" not in df.columns:
-		raise KeyError(f"Coluna obrigatoria ausente em {label}: esperado 'mont_mi' ou 'mont_mi_w'")
-
-
-def _resolve_reference_base_column(df: pd.DataFrame) -> str:
-	# Mesma regra em _prepare_reference_keys e _build_global_reference_stats: mont_mi se existir, senao mont_mi_w.
-	base_col = "mont_mi" if "mont_mi" in df.columns else "mont_mi_w"
-	if base_col not in df.columns:
-		raise KeyError("Coluna obrigatoria ausente para inferencia de sinal: mont_mi ou mont_mi_w")
-	return base_col
+		raise KeyError(
+			f"Colunas obrigatorias ausentes em {label}: {missing}. O contrato de montante exige mont_mi (bruto) e "
+			"mont_mi_z = (mont_mi - media) / desvio da regua do painel_train; reexecute src/features.py"
+		)
 
 
 def _normalize_category_series(series: pd.Series) -> pd.Series:
@@ -506,9 +489,11 @@ def _prepare_reference_keys(df: pd.DataFrame) -> pd.DataFrame:
 	df["no_conta_5d"] = df["no_conta_5d"].astype(str)
 	df["no_conta_1d"] = df["no_conta_5d"].str[0]
 	df["area_depto"] = _normalize_category_series(df["area_depto"])
-	base_col = _resolve_reference_base_column(df)
-	df["mont_mi"] = pd.to_numeric(df[base_col], errors="coerce")
-	df["sign"] = np.where(df["mont_mi"].ge(0) & df["mont_mi"].notna(), "positive", "negative")
+	if "mont_mi" not in df.columns:
+		raise KeyError("Coluna obrigatoria ausente para inferencia de sinal: mont_mi (valor bruto)")
+	df["mont_mi"] = pd.to_numeric(df["mont_mi"], errors="coerce")
+	# mont_mi NaN nao tem sinal: fica sem par no dict_iqr e recebe as referencias globais
+	df["sign"] = np.where(df["mont_mi"].isna(), None, np.where(df["mont_mi"].ge(0), "positive", "negative"))
 	return df
 
 
@@ -522,7 +507,6 @@ def _collect_training_metadata(train_full: pd.DataFrame) -> dict[str, Any]:
 		"training_period_end": None if pd.isna(train_end) else train_end.strftime("%Y-%m-%d"),
 		"global_avg": global_avg,
 		"global_median": global_median,
-		"reference_base_column": _resolve_reference_base_column(train_full),
 	}
 
 
@@ -535,9 +519,11 @@ def _downsample_training_frame(train_full: pd.DataFrame) -> pd.DataFrame:
 		return train_full
 
 	# Estratificacao por (mes, primeiro digito da conta) sem copiar o painel: so Series auxiliares.
-	period_ym = pd.to_datetime(train_full["data_lancto"], errors="coerce").dt.to_period("M").astype(str)
+	dates = pd.to_datetime(train_full["data_lancto"], errors="coerce")
+	# NaT vira o estrato "unknown" (to_period(...).astype(str) daria "NaT", que fillna nao alcanca)
+	period_ym = dates.dt.to_period("M").astype(str).mask(dates.isna(), "unknown")
 	no_conta_1d = train_full["no_conta_5d"].astype(str).str[0]
-	stratum = (period_ym.fillna("unknown") + "|" + no_conta_1d.fillna("?")).rename("stratum")
+	stratum = (period_ym + "|" + no_conta_1d).rename("stratum")
 
 	by_stratum = stratum.to_frame().groupby("stratum", sort=False).size().reset_index(name="n")
 	target = int(FABOD_TRAINING_ROWS_CAP)
@@ -591,20 +577,46 @@ def _to_float_feature(series: pd.Series, fill_value: float, dtype: Any = np.floa
 
 
 def _prepare_scalar_matrix(df: pd.DataFrame, dtype: Any = np.float64) -> tuple[np.ndarray, list[str]]:
-	mont_z_col = "mont_mi_z" if "mont_mi_z" in df.columns else "mont_mi_wz"
+	# sem fallback para mont_mi_wz: treino e score usam a mesma coluna mont_mi_z (contrato de montante)
+	missing = [name for name in FEATURE_NAMES if name not in df.columns]
+	if missing:
+		raise KeyError(f"Colunas de feature ausentes: {missing}")
 	matrix = np.column_stack(
-		[
-			_to_float_feature(df[mont_z_col], fill_value=0.0, dtype=dtype),
-			_to_float_feature(df["tipo_doc_hot"], fill_value=0.0, dtype=dtype),
-			_to_float_feature(df["sin_data"], fill_value=0.0, dtype=dtype),
-			_to_float_feature(df["cos_data"], fill_value=0.0, dtype=dtype),
-			_to_float_feature(df["dias_ultimo"], fill_value=-1.0, dtype=dtype),
-			_to_float_feature(df["e_primeiro"], fill_value=0.0, dtype=dtype),
-			_to_float_feature(df["log1p_var_median_3m"], fill_value=0.0, dtype=dtype),
-		]
+		[_to_float_feature(df[name], fill_value=float(FEATURE_FILL_VALUES[name]), dtype=dtype) for name in FEATURE_NAMES]
 	).astype(dtype, copy=False)
 	np.clip(matrix, -FEATURE_ABS_CLIP, FEATURE_ABS_CLIP, out=matrix)
-	return matrix, list(SCALAR_FEATURES)
+	return matrix, list(FEATURE_NAMES)
+
+
+def _fit_feature_scaler(X_train: np.ndarray) -> StandardScaler:
+	"""StandardScaler (media 0, desvio 1 por coluna) ajustado na matriz de ajuste do treino.
+
+	Coluna de desvio 0 recebe escala 1 (regra do sklearn), ficando apenas centrada. Com as 7 colunas de
+	FEATURE_NAMES, PASSTHROUGH_FEATURES (mont_mi_z) vira identidade (mean_=0, scale_=1, var_=1): o contrato do
+	payload (scaler com 7 colunas) e mantido e analyze_contamination aplica o mesmo transform.
+	"""
+	X_arr = np.asarray(X_train, dtype=np.float64)
+	scaler = StandardScaler().fit(X_arr)
+	if X_arr.ndim == 2 and X_arr.shape[1] == len(FEATURE_NAMES):
+		for name in PASSTHROUGH_FEATURES:
+			idx = FEATURE_NAMES.index(name)
+			scaler.mean_[idx] = 0.0
+			scaler.scale_[idx] = 1.0
+			scaler.var_[idx] = 1.0
+	return scaler
+
+
+def _scale_features(scaler: StandardScaler, X: np.ndarray) -> np.ndarray:
+	return np.asarray(scaler.transform(np.asarray(X, dtype=np.float64)), dtype=np.float64)
+
+
+def _warn_nan_scores(score_nan_rows: int) -> None:
+	if score_nan_rows > 0:
+		_warn_event(
+			"fastabod_score_nan_rows",
+			f"{score_nan_rows} linhas com score NaN (menos de 2 pares validos de vizinhos); atipico=0",
+			{"score_nan_rows": int(score_nan_rows)},
+		)
 
 
 def _fit_fabod(X_train: np.ndarray) -> AbodVectorized:
@@ -644,10 +656,13 @@ def _decision_scores_batched(model: Any, X: np.ndarray, batch_size: int, *, prog
 def _predict_fabod(
 	*,
 	model: Any,
+	scaler: StandardScaler,
 	score_df: pd.DataFrame,
 	threshold_train_model: float,
 ) -> pd.DataFrame:
-	X_all, _ = _prepare_scalar_matrix(score_df)
+	X_raw, _ = _prepare_scalar_matrix(score_df)
+	X_all = _scale_features(scaler, X_raw)
+	del X_raw
 	decision = _decision_scores_batched(model, X_all, int(FABOD_SCORE_BATCH_SIZE), progress=True)
 	del X_all
 	# comparacao em float64 (antes do cast); NaN nunca vira atipico
@@ -656,29 +671,36 @@ def _predict_fabod(
 	return score_df
 
 
-def _calibrate_threshold_test(model: Any, test_df: pd.DataFrame, threshold_reference: float) -> tuple[float | None, int, float | None]:
+def _calibrate_threshold_test(
+	model: Any,
+	scaler: StandardScaler,
+	test_df: pd.DataFrame,
+	threshold_reference: float,
+) -> tuple[float | None, int, float | None]:
 	"""Graus do painel_test pelo modelo auxiliar (mesma funcao de score do modelo final).
 
-	Retorna (threshold_test_calibrated, n_test_calibrated, anomaly_rate_test): quantil (1 - contamination) dos
+	Retorna (threshold_test_calibrated, n_test_scored, anomaly_rate_test): quantil (1 - contamination) dos
 	graus finitos, quantidade de graus finitos e fracao do painel_test com grau > threshold_reference (threshold
 	do modelo auxiliar; NaN nunca conta como atipico).
 	"""
 	if len(test_df) == 0:
 		return None, 0, None
 
-	X_test, _ = _prepare_scalar_matrix(test_df)
+	X_raw, _ = _prepare_scalar_matrix(test_df)
+	X_test = _scale_features(scaler, X_raw)
+	del X_raw
 	scores = _decision_scores_batched(model, X_test, int(FABOD_SCORE_BATCH_SIZE), progress=False)
 	del X_test
 	# comparacao em float64, mesma regra do score; NaN > t e False
 	anomaly_rate_test = float((scores > float(threshold_reference)).mean())
 	finite_scores = scores[np.isfinite(scores)]
-	n_test_calibrated = int(finite_scores.size)
-	if n_test_calibrated == 0:
+	n_test_scored = int(finite_scores.size)
+	if n_test_scored == 0:
 		return None, 0, anomaly_rate_test
 
 	quantile = min(max(1.0 - float(FABOD_CONTAMINATION), 0.0), 1.0)
 	threshold_test = float(np.quantile(finite_scores, q=quantile))
-	return threshold_test, n_test_calibrated, anomaly_rate_test
+	return threshold_test, n_test_scored, anomaly_rate_test
 
 
 def _compute_holdout_diagnostics(train_df: pd.DataFrame, test_df: pd.DataFrame) -> dict[str, Any]:
@@ -694,11 +716,13 @@ def _compute_holdout_diagnostics(train_df: pd.DataFrame, test_df: pd.DataFrame) 
 	del train_fit_df
 	if X_aux.shape[0] == 0:
 		return _build_holdout_diagnostics(enabled=True, n_test=n_test)
-	aux_model = _fit_fabod(X_aux)
+	# scaler proprio do auxiliar, ajustado so no painel_train
+	aux_scaler = _fit_feature_scaler(X_aux)
+	aux_model = _fit_fabod(_scale_features(aux_scaler, X_aux))
 	del X_aux
 	threshold_train_only = float(getattr(aux_model, "threshold_", 0.0))
-	threshold_test_calibrated, n_test_calibrated, anomaly_rate_test = _calibrate_threshold_test(
-		aux_model, test_df, threshold_train_only
+	threshold_test_calibrated, n_test_scored, anomaly_rate_test = _calibrate_threshold_test(
+		aux_model, aux_scaler, test_df, threshold_train_only
 	)
 	return _build_holdout_diagnostics(
 		enabled=True,
@@ -706,7 +730,7 @@ def _compute_holdout_diagnostics(train_df: pd.DataFrame, test_df: pd.DataFrame) 
 		threshold_test_calibrated=threshold_test_calibrated,
 		anomaly_rate_test=anomaly_rate_test,
 		n_test=n_test,
-		n_test_calibrated=n_test_calibrated,
+		n_test_scored=n_test_scored,
 	)
 
 
@@ -717,7 +741,7 @@ def _build_holdout_diagnostics(
 	threshold_test_calibrated: float | None = None,
 	anomaly_rate_test: float | None = None,
 	n_test: int | None = None,
-	n_test_calibrated: int | None = None,
+	n_test_scored: int | None = None,
 ) -> dict[str, Any]:
 	"""Bloco holdout_diagnostics do meta. Campos ausentes/nao finitos viram None (JSON null)."""
 	threshold_train_only = _finite_or_none(threshold_train_only)
@@ -740,8 +764,9 @@ def _build_holdout_diagnostics(
 		"threshold_delta_abs": threshold_delta_abs,
 		"threshold_delta_rel": threshold_delta_rel,
 		"threshold_stability_warning": threshold_stability_warning,
+		"stability_alert": float(FABOD_THRESHOLD_STABILITY_ALERT),
 		"n_test": None if n_test is None else int(n_test),
-		"n_test_calibrated": None if n_test_calibrated is None else int(n_test_calibrated),
+		"n_test_scored": None if n_test_scored is None else int(n_test_scored),
 	}
 
 
@@ -757,7 +782,7 @@ def _format_holdout_log(holdout: dict[str, Any]) -> str:
 		"threshold_delta_rel",
 		"threshold_stability_warning",
 		"n_test",
-		"n_test_calibrated",
+		"n_test_scored",
 	]
 	parts = []
 	for key in keys:
@@ -818,7 +843,8 @@ def _load_iqr_dictionary(path: Path) -> tuple[pd.DataFrame, pd.DataFrame]:
 	dict_pair_df = dict_pair_df[required_pair].copy()
 	dict_1d_df = dict_1d_df[required_1d].copy()
 	dict_pair_df["no_conta_5d"] = dict_pair_df["no_conta_5d"].astype(str)
-	dict_pair_df["area_depto"] = dict_pair_df["area_depto"].astype(str)
+	# mesma normalizacao do painel (_prepare_reference_keys): strip; nulo/vazio -> "AUTO"
+	dict_pair_df["area_depto"] = dict_pair_df["area_depto"].fillna("AUTO").astype(str).str.strip().replace("", "AUTO")
 	dict_pair_df["sign"] = dict_pair_df["sign"].astype(str)
 	dict_1d_df["no_conta_1d"] = dict_1d_df["no_conta_1d"].astype(str)
 	dict_1d_df["sign"] = dict_1d_df["sign"].astype(str)
@@ -855,8 +881,7 @@ def _enrich_with_reference_stats(
 
 
 def _build_global_reference_stats(train_full: pd.DataFrame) -> tuple[float, float]:
-	base_col = _resolve_reference_base_column(train_full)
-	series = pd.to_numeric(train_full[base_col], errors="coerce").dropna()
+	series = pd.to_numeric(train_full["mont_mi"], errors="coerce").dropna()
 	if series.empty:
 		return 0.0, 0.0
 	return float(series.mean()), float(series.median())
@@ -879,26 +904,17 @@ def _finite_or_none(value: Any) -> float | None:
 def _persist_model(
 	*,
 	model: Any,
+	scaler: StandardScaler,
 	feature_names: list[str],
 	training_meta: dict[str, Any],
-	threshold_train_model: float,
-	anomaly_rate_train: float,
 	holdout: dict[str, Any],
-	score_rows: int,
-	score_nan_rows: int,
-	anomaly_rows: int,
-	drift_stats_all: dict[str, float],
-	drift_stats_anomalies: dict[str, float],
 ) -> None:
 	MODEL_ARTIFACTS_DIR.mkdir(parents=True, exist_ok=True)
 	global_avg = _require_finite("global_avg", training_meta["global_avg"])
 	global_median = _require_finite("global_median", training_meta["global_median"])
-	reference_base_column = str(training_meta["reference_base_column"])
 	training_rows_total = int(training_meta["training_rows_total"])
 	training_rows_fit = int(training_meta["training_rows_fit"])
 	threshold_degree = _require_finite("threshold_degree", model.threshold_)
-	threshold_train_model = _require_finite("threshold_train_model", threshold_train_model)
-	anomaly_rate_train = _require_finite("anomaly_rate_train", anomaly_rate_train)
 	# diagnosticos fora da amostra: None (nao calculado) vira null; valor nao finito e rejeitado
 	holdout = dict(holdout)
 	for key in ["threshold_train_only", "threshold_test_calibrated", "anomaly_rate_test", "threshold_delta_abs", "threshold_delta_rel"]:
@@ -908,20 +924,12 @@ def _persist_model(
 	payload = {
 		"model": model,
 		"feature_names": feature_names,
-		"scalar_features": SCALAR_FEATURES,
-		"fill_values": {
-			"mont_mi_z": 0.0,
-			"tipo_doc_hot": 0,
-			"sin_data": 0.0,
-			"cos_data": 0.0,
-			"dias_ultimo": -1.0,
-			"e_primeiro": 0,
-			"log1p_var_median_3m": 0.0,
-		},
-		"score_only_schema_version": 1,
+		# lido tambem por analyze_contamination: X_modelo = feature_scaler.transform(X[:, scaled_feature_names])
+		"feature_scaler": scaler,
+		"scaled_feature_names": list(feature_names),
+		"score_only_schema_version": SCORE_ONLY_SCHEMA_VERSION,
 		"global_avg": global_avg,
 		"global_median": global_median,
-		"reference_base_column": reference_base_column,
 		"threshold_degree": threshold_degree,
 	}
 	joblib.dump(payload, MODEL_PATH, compress=("lz4", 3))  # type: ignore[arg-type]
@@ -934,7 +942,6 @@ def _persist_model(
 		"input_files": {
 			"train": str(TRAIN_PATH),
 			"test": str(TEST_PATH),
-			"score": str(SCORE_PATH),
 			"dict_iqr": str(DICT_IQR_PATH),
 		},
 		"output_files": {
@@ -960,35 +967,31 @@ def _persist_model(
 		"n_duplicates_removed": int(getattr(model, "n_duplicates_removed_", 0)),
 		"n_train_distinct": int(getattr(model, "n_train_", training_rows_fit)),
 		"feature_names": feature_names,
-		"score_only_schema_version": 1,
+		"feature_scaling": {
+			"method": "StandardScaler ajustado na matriz de ajuste do treino (desvio 0 -> escala 1), aplicado no score e no score-only",
+			"mean": {name: float(v) for name, v in zip(feature_names, np.asarray(scaler.mean_, dtype=np.float64).tolist())},
+			"scale": {name: float(v) for name, v in zip(feature_names, np.asarray(scaler.scale_, dtype=np.float64).tolist())},
+			"passthrough_features": list(PASSTHROUGH_FEATURES),
+			"passthrough_note": PASSTHROUGH_NOTE,
+		},
+		"score_only_schema_version": SCORE_ONLY_SCHEMA_VERSION,
 		"global_avg": global_avg,
 		"global_median": global_median,
-		"reference_base_column": reference_base_column,
+		"amount_contract": AMOUNT_CONTRACT_NOTE,
+		"feature_fill_values": {name: float(FEATURE_FILL_VALUES[name]) for name in FEATURE_NAMES},
+		"feature_fill_note": "valores ausentes ou infinitos de cada feature sao substituidos por feature_fill_values antes do fit e do score",
 		"training_period": {
 			"start": training_meta.get("training_period_start"),
 			"end": training_meta.get("training_period_end"),
 		},
 		"threshold_degree": threshold_degree,
-		"threshold_train_model": threshold_train_model,
-		"threshold_test_calibrated": holdout.get("threshold_test_calibrated"),
-		"n_test_calibrated": holdout.get("n_test_calibrated"),
-		"anomaly_rate_train": anomaly_rate_train,
-		"anomaly_rate_test": holdout.get("anomaly_rate_test"),
-		"threshold_delta_abs": holdout.get("threshold_delta_abs"),
-		"threshold_delta_rel": holdout.get("threshold_delta_rel"),
-		"threshold_stability_warning": holdout.get("threshold_stability_warning"),
 		"holdout_diagnostics": holdout,
 		"threshold_decision_note": "threshold de decisao = threshold do modelo final (painel_train + painel_test); holdout_diagnostics e apenas informativo",
 		"training_rows": training_rows_total,
 		"training_rows_fit": training_rows_fit,
-		"score_rows": int(score_rows),
-		"score_nan_rows": int(score_nan_rows),
-		"anomaly_rows": int(anomaly_rows),
-		"drift_stats_all": drift_stats_all,
-		"drift_stats_anomalies": drift_stats_anomalies,
 		"anomaly_degree_definition": "-Var(wcos) sobre pares de k vizinhos",
-		"signal_note": "scores sao <= 0 (variancia negada); atipico=1 quando decision_function > threshold_train_model; score NaN (menos de 2 pares validos) => atipico=0 e contagem em score_nan_rows",
-		"complementarity_note": "FastABOD usa a variancia angular ponderada entre os k vizinhos (mecanismo angular, distinto de distancia e densidade); usa apenas as 7 features escalares, sem embeddings.",
+		"signal_note": "scores sao <= 0 (variancia negada); atipico=1 quando decision_function > threshold_degree; score NaN (menos de 2 pares validos) => atipico=0 e contagem em score_nan_rows (log de drift do score)",
+		"complementarity_note": "FastABOD usa a variancia angular ponderada entre os k vizinhos (mecanismo angular, distinto de distancia e densidade); usa apenas as 7 features escalares padronizadas, sem embeddings.",
 		"duplicates_note": "linhas identicas do treino sao removidas antes do fit (n_duplicates_removed) para evitar pares de norma zero e scores NaN no proprio treino.",
 		"embedding_dicts_required": [],
 	}
@@ -1027,11 +1030,17 @@ def _save_csv_brl(df: pd.DataFrame, path: Path) -> None:
 if __name__ == "__main__":
 	import argparse
 
-	parser = argparse.ArgumentParser(description="Pipeline FastABOD: treino + score (padrao) ou apenas score do painel_score.")
-	parser.add_argument(
+	parser = argparse.ArgumentParser(description="Pipeline FastABOD: treino + score (padrao), apenas treino (--train-only) ou apenas score do painel_score (--score-only).")
+	mode = parser.add_mutually_exclusive_group()
+	mode.add_argument(
 		"--score-only",
 		action="store_true",
 		help="Pontua apenas painel_score usando o artefato treinado em model_artifacts/, sem treinar.",
 	)
+	mode.add_argument(
+		"--train-only",
+		action="store_true",
+		help="Apenas treina e persiste o artefato (painel_train + painel_test); nao le painel_score.",
+	)
 	args = parser.parse_args()
-	main(score_only=args.score_only)
+	main(score_only=args.score_only, train_only=args.train_only)

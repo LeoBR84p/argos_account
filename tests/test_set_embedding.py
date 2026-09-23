@@ -1,5 +1,7 @@
-﻿import json
+﻿import io
+import json
 import os
+import stat
 import sys
 import tempfile
 import unittest
@@ -146,10 +148,6 @@ class TestEmbeddingSet(unittest.TestCase):
             self.assertEqual(payload["execution_context"]["cwd"], os.getcwd())
             self.assertIsNotNone(payload["config_backup"])
             self.assertEqual(Path(payload["config_backup"]).parent, audit_dir)
-
-
-if __name__ == "__main__":
-    __import__("helpers").run_logged_unittest_main(module_name=__name__, module_file=__file__)
 
 
 class TestLoadJsonEmbedding(unittest.TestCase):
@@ -382,4 +380,97 @@ class TestEmbeddingCliFlows(unittest.TestCase):
 		m.assert_called_once()
 
 
+class TestRound4SetEmbedding(unittest.TestCase):
+	def _write_inputs(self, tmp: Path, dim: int = 15) -> tuple[Path, Path, Path]:
+		config_path = tmp / "config.py"
+		analysis_path = tmp / "analysis.json"
+		decisions_path = tmp / "decisions.json"
+		config_path.write_text("IK_EMBEDDING_DIM = 10  # c\n", encoding="utf-8")
+		analysis_path.write_text(json.dumps({"recommendation": {"ik_embedding_dim_suggested": dim}}), encoding="utf-8")
+		decisions_path.write_text(json.dumps({
+			"_metadata": {"analysis_file": str(analysis_path), "analyst": "a", "justification": "j", "approved": True},
+			"ik_embedding_dim": dim,
+			"justification": "ok",
+		}), encoding="utf-8")
+		return config_path, analysis_path, decisions_path
 
+	@unittest.skipIf(os.name == "nt", "permissoes POSIX")
+	def test_atomic_write_preserves_config_permissions(self):
+		"""Antes: o tempfile (0600) substituia o config e as permissoes originais se perdiam."""
+		with tempfile.TemporaryDirectory() as tmpdir:
+			tmp = Path(tmpdir)
+			config_path, analysis_path, decisions_path = self._write_inputs(tmp)
+			os.chmod(config_path, 0o644)
+			with patch.object(embs, "CONFIG_PATH", config_path), patch.object(embs, "AUDIT_DIR", tmp / "audit"):
+				code = embs.apply_embedding_set(analysis_file=analysis_path, decisions_file=decisions_path, no_confirm=True)
+			self.assertEqual(code, 0)
+			self.assertEqual(config_path.read_text(encoding="utf-8"), "IK_EMBEDDING_DIM = 15  # c\n")
+			self.assertEqual(stat.S_IMODE(config_path.stat().st_mode), 0o644)
+
+	def test_canonical_path_keeps_case_where_filesystem_does(self):
+		a = Path("/tmp/Dir/Analysis.json")
+		b = Path("/tmp/dir/analysis.json")
+		if os.name == "nt":
+			self.assertEqual(embs._canonical_path(a), embs._canonical_path(b))
+		else:
+			self.assertNotEqual(embs._canonical_path(a), embs._canonical_path(b))
+			self.assertIn("Analysis.json", embs._canonical_path(a))
+
+	def test_analysis_file_with_different_case_is_rejected_on_posix(self):
+		if os.name == "nt":
+			self.skipTest("Windows ignora caixa")
+		with tempfile.TemporaryDirectory() as tmpdir:
+			tmp = Path(tmpdir)
+			_, analysis_path, _ = self._write_inputs(tmp)
+			decisions = {
+				"_metadata": {"analysis_file": str(tmp / "ANALYSIS.json"), "analyst": "a", "justification": "j", "approved": True},
+				"ik_embedding_dim": 15,
+				"justification": "ok",
+			}
+			errors, _, _ = embs._validate_all(
+				analysis={}, analysis_file=analysis_path, decisions_doc=decisions, config_text="IK_EMBEDDING_DIM = 10\n",
+			)
+		self.assertTrue(any("analysis_file divergente" in e for e in errors))
+
+	def test_paths_come_from_paths_module(self):
+		import paths
+
+		self.assertEqual(embs.PROJ_DIR, paths.PROJ_DIR)
+		self.assertEqual(embs.CONFIG_PATH, paths.SRC_DIR / "config.py")
+		self.assertEqual(embs.AUDIT_DIR, paths.PROJ_DIR / "audit")
+
+	def test_no_decision_files_message_names_analysis_dir(self):
+		"""Mensagem aponta o diretorio realmente varrido (nao 'workspace') e vai para o stderr."""
+		with tempfile.TemporaryDirectory() as tmpdir:
+			tmp = Path(tmpdir)
+			(tmp / "embedding_size_analysis_20260101_000000.json").write_text("{}", encoding="utf-8")
+			err = io.StringIO()
+			with patch.object(embs, "ANALYSIS_DIR", tmp), patch("sys.stderr", err), patch.object(embs, "log_execution_event") as log:
+				code = embs._run_interactive()
+		self.assertEqual(code, 1)
+		self.assertIn(str(tmp), err.getvalue())
+		self.assertNotIn("workspace", err.getvalue())
+		self.assertTrue(log.call_args.kwargs["result"].startswith("erro:"))
+
+	def test_validation_errors_go_to_stderr_and_json_event(self):
+		with tempfile.TemporaryDirectory() as tmpdir:
+			tmp = Path(tmpdir)
+			config_path, analysis_path, decisions_path = self._write_inputs(tmp, dim=3)
+			out, err = io.StringIO(), io.StringIO()
+			with (
+				patch.object(embs, "CONFIG_PATH", config_path),
+				patch("sys.stdout", out),
+				patch("sys.stderr", err),
+				patch.object(embs, "log_execution_event") as log,
+			):
+				code = embs.apply_embedding_set(analysis_file=analysis_path, decisions_file=decisions_path, no_confirm=True)
+		self.assertEqual(code, 1)
+		self.assertIn("ik_embedding_dim deve estar em", err.getvalue())
+		self.assertNotIn("ERRO", out.getvalue())
+		result = log.call_args.kwargs["result"]
+		self.assertTrue(result.startswith("erro:"))
+		self.assertIn("ik_embedding_dim", result)
+
+
+if __name__ == "__main__":
+    __import__("helpers").run_logged_unittest_main(module_name=__name__, module_file=__file__)

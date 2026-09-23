@@ -55,6 +55,12 @@ DOC_AUTO = [ "00" , "12" , "15" , "16" , "17" , "19" , "1A" , "1C" , "1E" , "1F"
 # (END_TRAIN - N meses, END_TRAIN]; painel_train = restante. O painel_test mede deriva temporal.
 TEST_HOLDOUT_MONTHS = 3
 
+# Historico extra (dias antes de START_TRAIN) extraido pela ingestao apenas para calcular features que
+# olham para o passado (dias_ultimo, e_primeiro, log1p_var_median_3m). Sem ele, o 1o lancamento de cada
+# conta em jan/2024 seria marcado como "primeiro" (censura a esquerda). As linhas desse periodo nao entram
+# em nenhum painel.
+FEATURE_HISTORY_LOOKBACK_DAYS = 365
+
 # Diagnosticos fora da amostra: os modelos que concatenam painel_train + painel_test no ajuste final
 # ajustam tambem um modelo auxiliar SO no painel_train para medir, no painel_test, a taxa de alertas e
 # a estabilidade do threshold. Custo: um ajuste extra por modelo. False = diagnosticos nao calculados.
@@ -81,9 +87,9 @@ BENFORD_CRITERIA = {
         {"min": 0.010, "max": 0.012, "resultado": "Atenção"},  # 0.010 < MAD <= 0.012
     ],
     "tipo_teste_12": [  # 1º e 2º dígito
-        {"max": 0.012, "resultado": "OK"},  # 0.000 <= MAD <= 0.012
-        {"min": 0.012, "max": 0.018, "resultado": "Aceitável"},  # 0.012 < MAD <= 0.018
-        {"min": 0.018, "max": 0.022, "resultado": "Atenção"},  # 0.018 < MAD <= 0.022
+        {"max": 0.0012, "resultado": "OK"},  # 0.0000 <= MAD <= 0.0012
+        {"min": 0.0012, "max": 0.0018, "resultado": "Aceitável"},  # 0.0012 < MAD <= 0.0018
+        {"min": 0.0018, "max": 0.0022, "resultado": "Atenção"},  # 0.0018 < MAD <= 0.0022
     ],
 }
 
@@ -102,16 +108,26 @@ PHI_CREDIBLE_LEVEL = 0.90
 
 # distancia interquartil
 IQR_MULTIPLIER = 3.0 # regra de negócio definida para identificar outliers extremos - Teste de Tukey padrão é 1,5
+# grupos (conta, area, sinal) com menos lancamentos que isto usam o nivel de fallback (no_conta_1d, sinal):
+# com n muito pequeno o IQR e zero e qualquer valor diferente seria atipico
+IQR_MIN_GROUP_N = 5
 
 # seed canônica do projeto
 RANDOM_SEED = 67
+
+# analyze_contamination: o cotovelo e procurado nos graus dos DADOS DE AJUSTE dos modelos (painel_train +
+# painel_test), nunca no painel_score: no pyod, contamination e a fracao de outliers do treino e o threshold
+# e o quantil 1-contamination dos graus de treino. Acima deste numero de linhas, amostram-se unidades
+# (no_conta_5d, area_depto, mes) inteiras com RANDOM_SEED (kdeadaptive/benfordregression pontuam por unidade).
+# 1_000_000 = cap de treino de isoforest/eif/lof/ecod/hbos/copod (*_TRAINING_ROWS_CAP): a curva tem a mesma
+# resolucao da amostra em que esses modelos calcularam o threshold (100 linhas por passo de 0.01 p.p.) e a
+# matriz (1M x 27 float32 ~ 108 MB) cabe na memoria de trabalho usada no treino. <= 0 desativa a amostragem.
+CONTAMINATION_ANALYSIS_MAX_ROWS = 1_000_000
 
 # ensemble de modelos
 # numero minimo de modelos votantes (de 15 detectores, GMM incluido) exigido pelo outcome_reader;
 # revisar apos backtest
 ENSEMBLER_MIN_MODELS = 14
-TOTALLY_ATYPICAL = True
-ENSEMBLER_ENABLE_DEGREE_PERCENTILES = True  # camada analitica; nao altera voto binario
 
 # isolation forest
 ISOFOR_N_ESTIMATORS = 200
@@ -123,6 +139,9 @@ ISOFOR_RANDOM_STATE = RANDOM_SEED
 ISOFOR_N_JOBS = N_JOBS
 ISOFOR_TRAINING_ROWS_CAP = 1000000
 ISOFOR_SCORE_BATCH_SIZE = 250000
+# limite de linhas por lote no score (memoria transitoria do sklearn); lotes pontuados em paralelo por threads
+ISOFOR_SCORE_MAX_BATCH_ROWS = 125_000
+ISOFOR_THRESHOLD_STABILITY_ALERT = 0.10
 
 ISOFOR_FEATURE_COLUMNS = [
     "mont_mi_z",
@@ -139,19 +158,24 @@ ISOFOR_FEATURE_COLUMNS = [
 # EIF (Extended Isolation Forest)
 EIF_N_ESTIMATORS = 200
 EIF_MAX_SAMPLES = 256
-
-# Isolation Kernel Embeddings (IK) - Configuração
-IK_EMBEDDING_DIM = 10  # valor default, será atualizado pelo pipeline
-IK_N_ESTIMATORS = 200
-IK_PSI = 0.0025
-IK_RANDOM_STATE = RANDOM_SEED
-IK_MIN_LANCAMENTOS = 30
 EIF_MAX_DEPTH = 8
 EIF_CONTAMINATION = 0.015
 EIF_SCORE_BATCH_SIZE = 250_000
 EIF_TRAINING_ROWS_CAP = 1_000_000
 EIF_RANDOM_STATE = RANDOM_SEED
 EIF_THRESHOLD_STABILITY_ALERT = 0.10
+EIF_N_JOBS = N_JOBS  # threads para a soma de caminhos por arvore no decision_function
+
+# Isolation Kernel Embeddings (IK) - Configuração
+IK_EMBEDDING_DIM = 10  # definido pela decisao humana aplicada por src/set_embedding.py
+IK_N_ESTIMATORS = 200
+# psi = tamanho da amostra de referencia de cada particao: fracao das entidades (0 < psi < 1) ou valor
+# absoluto (>= 1). Com fracao, o valor efetivo fica em [IK_PSI_MIN, n_entidades]: com psi = 1 todas as
+# particoes degeneram e os embeddings ficam constantes (ex.: 0.0025 x 30 areas = 1).
+IK_PSI = 0.0025
+IK_PSI_MIN = 16
+IK_RANDOM_STATE = RANDOM_SEED
+IK_MIN_LANCAMENTOS = 30
 
 # kNN (k-Nearest Neighbors)
 KNN_N_NEIGHBORS = 20
@@ -174,6 +198,7 @@ FABOD_ALGORITHM = "brute"
 FABOD_N_JOBS = N_JOBS
 FABOD_LEAF_SIZE = 30
 FABOD_SCORE_BATCH_SIZE = 250_000
+FABOD_ABOD_BATCH_SIZE = 50_000  # linhas por lote no calculo vetorizado do ABOD (memoria ~ lote x k x k x 8 B)
 FABOD_TRAINING_ROWS_CAP = 20_000
 FABOD_RANDOM_STATE = RANDOM_SEED
 FABOD_THRESHOLD_STABILITY_ALERT = 0.10
@@ -220,14 +245,15 @@ LOF_LEAF_SIZE = 50
 LOF_TRAINING_ROWS_CAP = 1_000_000
 LOF_SCORE_BATCH_SIZE = 250_000
 LOF_RANDOM_STATE = RANDOM_SEED
+LOF_THRESHOLD_STABILITY_ALERT = 0.10
 
 # ECOD (Empirical Cumulative Distribution Outlier Detection)
 ECOD_CONTAMINATION = 0.0111
-ECOD_N_JOBS = N_JOBS
 ECOD_TRAINING_ROWS_CAP = 1_000_000
 ECOD_SCORE_BATCH_SIZE = 250_000
 ECOD_RANDOM_STATE = RANDOM_SEED
 ECOD_ZERO_VARIANCE_EPSILON = 1e-12
+ECOD_THRESHOLD_STABILITY_ALERT = 0.10
 
 ECOD_FEATURE_COLUMNS = [
     "mont_mi_z",
@@ -246,18 +272,17 @@ HBOS_SCORE_BATCH_SIZE = 250_000
 HBOS_ZERO_VARIANCE_EPSILON = ECOD_ZERO_VARIANCE_EPSILON
 HBOS_MIN_BINS = 5
 HBOS_MAX_BINS = 100
-HBOS_FALLBACK_BINS = 10
 HBOS_RANDOM_STATE = RANDOM_SEED
+HBOS_THRESHOLD_STABILITY_ALERT = 0.10
 
 # COPOD (Copula-Based Outlier Detection)
 COPOD_CONTAMINATION = 0.0071
-COPOD_N_JOBS = N_JOBS
 COPOD_TRAINING_ROWS_CAP = 1_000_000
 COPOD_ZERO_VARIANCE_EPSILON = ECOD_ZERO_VARIANCE_EPSILON
 COPOD_RANDOM_STATE = RANDOM_SEED
-# COPOD_SCORE_BATCH_SIZE: nao aplicavel. O COPOD requer score completo em uma chamada,
-# pois decision_function recalcula ECDF sobre os dados passados e batches geram
-# scores inconsistentes entre lotes.
+# Com a ECDF fixada no treino (EcdfOutlierScorer) o score nao depende do lote.
+COPOD_SCORE_BATCH_SIZE = 250_000
+COPOD_THRESHOLD_STABILITY_ALERT = 0.10
 
 # Benford Adaptativo por Regressao
 BENFORDREGRESSION_CONTAMINATION = 0.0078
@@ -281,6 +306,7 @@ KDEADAPTIVE_H_CLIP_MAX = 10.0
 KDEADAPTIVE_H_GLOBAL_MIN = 1e-3
 KDEADAPTIVE_SCALE_EPSILON = 1e-12
 KDEADAPTIVE_SCORE_CHUNK_SIZE = 2048
+KDEADAPTIVE_PARALLEL_BATCH_GROUPS = 64  # grupos por lote enviado a cada worker do joblib
 KDEADAPTIVE_RANDOM_STATE = RANDOM_SEED
 KDEADAPTIVE_THRESHOLD_STABILITY_ALERT = 0.10
 KDEADAPTIVE_SIZE_BUCKETS_ENABLED = True
@@ -293,7 +319,7 @@ KDEADAPTIVE_SIZE_BUCKET_MIN_GROUPS = 20
 class AutoencoderConfig:
     # Runtime
     device: str = "cpu"
-    random_state: int = 67
+    random_state: int = RANDOM_SEED
     score_batch_size: int = 32768
     shap_sample: int = 200
     # DataLoader workers: 0 = fatiamento de tensores residentes no proprio processo (sem spawn/IPC);
@@ -334,6 +360,8 @@ class AutoencoderConfig:
 
 
 AUTOENCODER_CONFIG = AutoencoderConfig()
+# Fracao das linhas de cada lote de treino do AE com conta/area trocadas por OOV (treina o embedding OOV).
+AUTOENCODER_OOV_TRAIN_RATE = 0.01
 
 
 @dataclass(frozen=True)
@@ -375,3 +403,5 @@ class TcnAutoencoderConfig:
 
 
 TCN_AUTOENCODER_CONFIG = TcnAutoencoderConfig()
+# Fracao das janelas de cada lote de treino do TCN com conta/area trocadas por OOV (treina o embedding OOV).
+TCN_OOV_TRAIN_RATE = 0.01

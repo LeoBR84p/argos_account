@@ -33,13 +33,13 @@ class TestOutcomeReader(unittest.TestCase):
         out = ordr._sorted_models_by_source_file(models)
         self.assertEqual([m.source_file for m in out], ["_a.py", "_m.py", "_z.py"])
 
-    def test_find_latest_model_output_prefers_newest_mtime(self):
+    def test_find_latest_model_output_prefers_parquet_even_if_csv_is_newer(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             out_dir = Path(tmpdir)
             csv_path = out_dir / "knn.csv"
             parquet_path = out_dir / "knn.parquet"
 
-            csv_path.write_text("id;no_doc;atipico\n1;D1;1\n", encoding="utf-8")
+            csv_path.write_text("id;emp;no_doc;atipico\n1;E1;D1;1\n", encoding="utf-8")
             parquet_path.write_text("dummy", encoding="utf-8")
 
             base_ts = parquet_path.stat().st_mtime
@@ -47,26 +47,29 @@ class TestOutcomeReader(unittest.TestCase):
             os.utime(csv_path, (base_ts + 10, base_ts + 10))
 
             with patch("outcome_reader.OUTPUT_DIR", out_dir):
-                latest = ordr._find_latest_model_output("knn")
-
-            self.assertEqual(latest.name, "knn.csv")
+                self.assertEqual(ordr._find_latest_model_output("knn").name, "knn.parquet")
+                parquet_path.unlink()
+                self.assertEqual(ordr._find_latest_model_output("knn").name, "knn.csv")
+                csv_path.unlink()
+                with self.assertRaises(FileNotFoundError):
+                    ordr._find_latest_model_output("knn")
 
     def test_load_output_rows_and_no_doc_counts_filters_atipico_column(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             csv_path = Path(tmpdir) / "model.csv"
             csv_path.write_text(
-                "id;no_doc;atipico\n"
-                "1;DOC1;1\n"
-                "2;DOC1;0\n"
-                "3;DOC2;1\n",
+                "id;emp;no_doc;atipico\n"
+                "1;E1;DOC1;1\n"
+                "2;E1;DOC1;0\n"
+                "3;E1;DOC2;1\n",
                 encoding="utf-8",
             )
 
             rows, counts, _ids = ordr._load_output_rows_and_no_doc_counts(csv_path)
 
             self.assertEqual(rows, 2)
-            self.assertEqual(int(counts.loc["DOC1"]), 1)
-            self.assertEqual(int(counts.loc["DOC2"]), 1)
+            self.assertEqual(int(counts.loc[("E1", "DOC1")]), 1)
+            self.assertEqual(int(counts.loc[("E1", "DOC2")]), 1)
 
     def test_load_score_baseline_counts_total_and_docs(self):
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -84,12 +87,81 @@ class TestOutcomeReader(unittest.TestCase):
                 total_rows, counts, _score_df = ordr._load_score_baseline()
 
             self.assertEqual(total_rows, 3)
-            self.assertEqual(int(counts.loc["D1"]), 2)
-            self.assertEqual(int(counts.loc["D2"]), 1)
+            self.assertEqual(int(counts.loc[("E1", "D1")]), 2)
+            self.assertEqual(int(counts.loc[("E2", "D2")]), 1)
 
+    def test_same_no_doc_in_two_companies_are_distinct_documents(self):
+        """Chave do documento = (emp, no_doc): D1 da E1 e D1 da E2 nao se somam."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            score_path = tmp / "painel_score.parquet"
+            pd.DataFrame(
+                {"id": ["1", "2", "3"], "emp": ["E1", "E1", "E2"], "no_doc": ["D1", "D1", "D1"], "data_lancto": pd.to_datetime(["2026-01-01"] * 3)}
+            ).to_parquet(score_path, index=False)
+            out_path = tmp / "m.parquet"
+            # O modelo marca as duas linhas da E1 (documento completo) e nada da E2.
+            pd.DataFrame({"id": ["1", "2", "3"], "emp": ["E1", "E1", "E2"], "no_doc": ["D1", "D1", "D1"], "atipico": [1, 1, 0]}).to_parquet(out_path, index=False)
+            with patch("outcome_reader.SCORE_PATH", score_path):
+                _total, base, _df = ordr._load_score_baseline()
+            _rows, counts, _ids = ordr._load_output_rows_and_no_doc_counts(out_path)
+        fully = counts.reindex(base.index, fill_value=0).eq(base)
+        self.assertEqual(list(fully[fully].index), [("E1", "D1")])
 
-if __name__ == "__main__":
-    __import__("helpers").run_logged_unittest_main(module_name=__name__, module_file=__file__)
+    def test_csv_output_with_nullable_int_no_doc_matches_baseline(self):
+        """no_doc Int64 com nulo: o CSV relido virava 100.0/200.0 e nenhum documento casava com o score."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            score = pd.DataFrame(
+                {
+                    "id": pd.array([1, 2, 3, 4], dtype="Int64"),
+                    "emp": ["E1"] * 4,
+                    "no_doc": pd.array([100, 100, 200, None], dtype="Int64"),
+                    "data_lancto": pd.to_datetime(["2026-04-01"] * 4),
+                }
+            )
+            score_path = tmp / "painel_score.parquet"
+            score.to_parquet(score_path)
+            csv_path = tmp / "isoforest.csv"
+            out = score.copy()
+            out["atipico"] = 1
+            out["no_doc"] = out["no_doc"].astype("float64")  # como o pandas relia o CSV antes
+            out.to_csv(csv_path, sep=";", index=False)
+            with patch("outcome_reader.SCORE_PATH", score_path):
+                _total, base, _df = ordr._load_score_baseline()
+            _rows, counts, _ids = ordr._load_output_rows_and_no_doc_counts(csv_path)
+        self.assertEqual(sorted(base.index), [("E1", "100"), ("E1", "200")])
+        fully = counts.reindex(base.index, fill_value=0).eq(base)
+        self.assertEqual(sorted(fully[fully].index), [("E1", "100"), ("E1", "200")])
+
+    def test_output_without_emp_raises_clear_error(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            path = Path(tmpdir) / "m.csv"
+            path.write_text("id;no_doc;atipico\n1;D1;1\n", encoding="utf-8")
+            with self.assertRaises(ValueError) as ctx:
+                ordr._load_output_rows_and_no_doc_counts(path)
+        self.assertIn("emp", str(ctx.exception))
+
+    def test_export_csv_writes_score_r_pct_with_dot_decimal(self):
+        score_df = pd.DataFrame(
+            {
+                "id": ["1", "2", "3"],
+                "emp": ["E1", "E1", "E2"],
+                "no_doc": ["D1", "D2", "D1"],
+                "data_lancto": pd.to_datetime(["2026-04-01", "2026-04-02", "2026-04-03"]),
+            }
+        )
+        idx = pd.MultiIndex.from_tuples([("E1", "D1"), ("E1", "D2"), ("E2", "D1")], names=["emp", "no_doc"])
+        coverage = pd.Series([15, 15, 3], index=idx, dtype="int16")
+        score_r = {("E1", "D1"): 0.1875, ("E1", "D2"): 0.0025, ("E2", "D1"): 0.2}
+        with tempfile.TemporaryDirectory() as tmpdir:
+            with patch("outcome_reader.OUTPUT_DIR", Path(tmpdir)):
+                path, n_docs = ordr._export_analyze_ia_csv(score_df, coverage, score_r, min_models=14)
+            text = path.read_text(encoding="utf-8")
+        self.assertEqual(n_docs, 2)
+        self.assertEqual(
+            text.splitlines(),
+            ["emp;no_doc;data_lancto;score_r_pct", "E1;D1;01/04/2026;18.75", "E1;D2;02/04/2026;0.25"],
+        )
 
 
 class TestNormalizeTextSeries(unittest.TestCase):
@@ -115,12 +187,10 @@ class TestCanonicalDocSeries(unittest.TestCase):
     def test_nan_no_doc_excluded_from_counts(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             path = Path(tmpdir) / "model.parquet"
-            pd.DataFrame({"id": ["1", "2", "3"], "no_doc": ["DOC1", None, "DOC2"], "atipico": [1, 1, 1]}).to_parquet(path, index=False)
+            pd.DataFrame({"id": ["1", "2", "3"], "emp": ["E1"] * 3, "no_doc": ["DOC1", None, "DOC2"], "atipico": [1, 1, 1]}).to_parquet(path, index=False)
             rows, counts, _ids = ordr._load_output_rows_and_no_doc_counts(path)
         self.assertEqual(rows, 3)
-        self.assertEqual(sorted(counts.index.tolist()), ["DOC1", "DOC2"])
-        self.assertNotIn("nan", counts.index.tolist())
-        self.assertNotIn("<NA>", counts.index.tolist())
+        self.assertEqual(sorted(counts.index.tolist()), [("E1", "DOC1"), ("E1", "DOC2")])
 
 
 class TestCanonicalDocNumber(unittest.TestCase):
@@ -148,13 +218,15 @@ class TestLoadOutputRowsParquet(unittest.TestCase):
             path = Path(tmpdir) / "model.parquet"
             df = pd.DataFrame({
                 "id": ["1", "2", "3"],
+                "emp": ["E1", "E1", "E1"],
                 "no_doc": ["DOC1", "DOC1", "DOC2"],
                 "atipico": [1, 0, 1],
             })
             df.to_parquet(path, index=False)
             rows, counts, ids = ordr._load_output_rows_and_no_doc_counts(path)
         self.assertEqual(rows, 2)
-        self.assertIn("DOC1", counts.index)
+        self.assertIn(("E1", "DOC1"), counts.index)
+        self.assertEqual(ids.tolist(), ["1", "3"])
 
     def test_empty_csv_returns_zeros(self):
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -468,9 +540,41 @@ class TestEnsembleEligibility(unittest.TestCase):
         self.assertEqual(effective, 1)
         self.assertIn("usando k efetivo = max(1, min(3, 0)) = 1", buf.getvalue())
 
+    def test_main_tolerates_missing_model_output(self):
+        total_rows, no_doc_total_counts, score_df = TestMainOutcomeReader()._base_inputs()
+        models = [ordr.ModelSpec("m1", "_a.py"), ordr.ModelSpec("m2", "_b.py")]
+
+        def find_output(name: str) -> Path:
+            if name == "m2":
+                raise FileNotFoundError("sem output")
+            return Path(f"{name}.csv")
+
+        buf = io.StringIO()
+        with tempfile.TemporaryDirectory() as tmpdir, (
+            patch("outcome_reader.MODEL_ARTIFACTS_DIR", Path(tmpdir))
+        ), (
+            patch("outcome_reader.ENSEMBLE_MODELS", models)
+        ), patch("outcome_reader._parse_args", return_value=SimpleNamespace(k=1, only_prints=False, phi=0.25)), patch(
+            "outcome_reader._load_score_baseline", return_value=(total_rows, no_doc_total_counts, score_df)
+        ), patch("outcome_reader._find_latest_model_output", side_effect=find_output), patch(
+            "outcome_reader._load_output_rows_and_no_doc_counts",
+            return_value=(3, pd.Series({"D1": 2, "D2": 1}, dtype="int64"), pd.Series(["1", "2", "3"], dtype="string")),
+        ), patch("outcome_reader._export_analyze_ia_csv", return_value=(Path("fake.csv"), 2)) as export_mock, redirect_stdout(buf):
+            ordr.main()
+        out = buf.getvalue()
+        self.assertIn("AVISO: output ausente para m2", out)
+        self.assertIn("(ausente)", out)
+        coverage = export_mock.call_args.args[1]
+        self.assertEqual(int(coverage.max()), 1)
+        self.assertIn("NOTA (limitacao conhecida", out)
+
     def test_main_keeps_model_without_meta(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             read_paths, export_mock, out = self._run_main(3, Path(tmpdir))
         self.assertEqual(read_paths, ["m1", "m2", "gmm"])
         self.assertEqual(export_mock.call_args.kwargs["min_models"], 3)
         self.assertNotIn("AVISO", out)
+
+
+if __name__ == "__main__":
+    __import__("helpers").run_logged_unittest_main(module_name=__name__, module_file=__file__)

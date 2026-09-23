@@ -25,6 +25,7 @@ from config import (
 	HBOS_MIN_BINS,
 	HBOS_RANDOM_STATE,
 	HBOS_SCORE_BATCH_SIZE,
+	HBOS_THRESHOLD_STABILITY_ALERT,
 	HBOS_TRAINING_ROWS_CAP,
 	HBOS_ZERO_VARIANCE_EPSILON,
 	HOLDOUT_DIAGNOSTICS,
@@ -61,11 +62,16 @@ MODEL_META_PATH = HBOS_META_PATH
 OUTPUT_CSV_PATH = HBOS_OUTPUT_CSV_PATH
 OUTPUT_PARQUET_PATH = HBOS_OUTPUT_PARQUET_PATH
 
-SCORE_ONLY_SCHEMA_VERSION = 1
+# 2: contrato de montante (mont_mi_z bruto padronizado no treino e no score; sinal/referencias de mont_mi bruto).
+SCORE_ONLY_SCHEMA_VERSION = 2
 IMPLEMENTATION_NOTE = "HBOSVectorized (pyod HBOS com decision_function vetorizada)"
 BRL_TRANSLATION = str.maketrans({",": ".", ".": ","})
-# TODO(config): mover para config.py como HBOS_THRESHOLD_STABILITY_ALERT.
-HBOS_THRESHOLD_STABILITY_ALERT = 0.10
+AMOUNT_COLUMNS = ["mont_mi", "mont_mi_z"]
+AMOUNT_CONTRACT_NOTE = (
+	"mont_mi_z = (mont_mi bruto - media) / desvio da regua (winsorizado do painel_train), mesma coluna no treino e "
+	"no score: o modelo ve as caudas naturais no treino e contamination fica calibrada na escala do score. "
+	"mont_mi bruto define sign e as referencias avg/median."
+)
 HOLDOUT_METHOD_NOTE = "modelo auxiliar ajustado so no painel_train; painel_test = ultimos TEST_HOLDOUT_MONTHS meses"
 
 HBOS_FEATURE_COLUMNS = [
@@ -77,12 +83,9 @@ HBOS_FEATURE_COLUMNS = [
 
 FEATURE_FILL_VALUES = {
 	"mont_mi_z": 0.0,
-	"tipo_doc_hot": 0.0,
-	"sin_data": 0.0,
-	"cos_data": 0.0,
-	"dias_ultimo": -1.0,
-	"e_primeiro": 0.0,
 	"log1p_var_median_3m": 0.0,
+	"dias_ultimo": -1.0,
+	"tipo_doc_hot": 0.0,
 }
 
 FEATURE_EXCLUSION_RATIONALE = {
@@ -113,24 +116,32 @@ LOAD_COLUMNS = sorted(
 			"tipo_doc_hot",
 			"dias_ultimo",
 			"log1p_var_median_3m",
-			"mont_mi_w",
-			"mont_mi_wz",
 		]
 	)
 )
 
 
-def main(score_only: bool = False) -> None:
+def main(score_only: bool = False, train_only: bool = False) -> None:
+	"""Padrao: treino (painel_train + painel_test) e depois score do painel_score.
+
+	`score_only` pontua com o artefato existente; `train_only` so treina e persiste o artefato (nao le
+	painel_score). `train_only` seguido de `score_only` equivale a execucao padrao.
+	"""
+	if score_only and train_only:
+		raise ValueError("score_only e train_only sao mutuamente exclusivos")
 	if score_only:
 		score_pipeline()
 		return
 	train_pipeline()
+	if train_only:
+		return
+	score_pipeline()
 
 
 def train_pipeline() -> None:
+	"""Treina em painel_train + painel_test e persiste o artefato; nao le painel_score (score em score_pipeline)."""
 	logger = get_general_logger(__file__)
-	drift_logger = get_drift_logger()
-	total_steps = 10
+	total_steps = 7
 
 	def _log_step(step_idx: int, step_name: str, step_start: datetime, result: str) -> None:
 		log_execution_event(
@@ -144,14 +155,13 @@ def train_pipeline() -> None:
 
 	with tqdm(total=total_steps, desc="Pipeline HBOS", unit="etapa") as pbar:
 		step_start = datetime.now()
-		train_df, test_df, score_df = _load_panels()
-		_log_step(1, "carregar paineis", step_start, f"train={len(train_df)}; test={len(test_df)}; score={len(score_df)}")
+		train_df, test_df = _load_panels()
+		_log_step(1, "carregar paineis", step_start, f"train={len(train_df)}; test={len(test_df)}")
 		pbar.update(1)
 
 		step_start = datetime.now()
 		_validate_required_columns(train_df, "painel_train")
 		_validate_required_columns(test_df, "painel_test")
-		_validate_required_columns(score_df, "painel_score")
 		_log_step(2, "validar colunas obrigatorias", step_start, "validacao_ok")
 		pbar.update(1)
 
@@ -161,8 +171,6 @@ def train_pipeline() -> None:
 		holdout_train_df = train_df if HOLDOUT_DIAGNOSTICS else None
 		del train_df
 		train_full = _prepare_reference_keys(train_full)
-		score_df = _prepare_reference_keys(score_df)
-		score_rows = int(len(score_df))
 		training_meta = _collect_training_metadata(train_full)
 		train_fit_df = _downsample_training_frame(train_full)
 		del train_full
@@ -205,19 +213,24 @@ def train_pipeline() -> None:
 			if int(n_bins) < int(HBOS_MIN_BINS) or int(n_bins) > int(HBOS_MAX_BINS)
 		}
 		if bins_out_of_range_warning:
-			logger.warning(
+			warning_text = (
+				f"bins efetivos fora de [{int(HBOS_MIN_BINS)}, {int(HBOS_MAX_BINS)}] (n_bins='auto'): {bins_out_of_range_warning}"
+			)
+			print(f"AVISO [{Path(__file__).name}]: {warning_text}")
+			_log_step(
+				5,
+				"aviso - hbos_bins_out_of_range",
+				step_start,
 				json.dumps(
 					{
 						"level": "WARNING",
-						"arquivo": Path(__file__).name,
-						"etapa": f"5/{total_steps} - treinar hbos",
 						"evento": "hbos_bins_out_of_range",
 						"min_bins": int(HBOS_MIN_BINS),
 						"max_bins": int(HBOS_MAX_BINS),
 						"bins_out_of_range": bins_out_of_range_warning,
 					},
-					ensure_ascii=False,
-				)
+					ensure_ascii=True,
+				),
 			)
 		_log_step(
 			5,
@@ -242,56 +255,6 @@ def train_pipeline() -> None:
 		pbar.update(1)
 
 		step_start = datetime.now()
-		result_df, threshold_train_model = _predict_hbos(model, score_df, active_features)
-		del score_df
-		all_stats = _compute_degree_stats(result_df["atipico_degree"].to_numpy(dtype=np.float32, copy=False))
-		anomaly_stats = _compute_degree_stats(
-			result_df.loc[result_df["atipico"] == 1, "atipico_degree"].to_numpy(dtype=np.float32, copy=False)
-		)
-		anomaly_rows = int((result_df["atipico"] == 1).sum())
-		log_drift_event(
-			drift_logger,
-			executed_file=__file__,
-			model_name="hbos",
-			stage="score",
-			stats_all=all_stats,
-			stats_anomalies=anomaly_stats,
-			extra={
-				"threshold_train_model": threshold_train_model,
-				"holdout_diagnostics_enabled": holdout["enabled"],
-				"threshold_train_only": holdout["threshold_train_only"],
-				"threshold_test_calibrated": holdout["threshold_test_calibrated"],
-				"anomaly_rate_test": holdout["anomaly_rate_test"],
-				"threshold_delta_abs": holdout["threshold_delta_abs"],
-				"threshold_delta_rel": holdout["threshold_delta_rel"],
-				"threshold_stability_warning": holdout["threshold_stability_warning"],
-				"contamination": float(HBOS_CONTAMINATION),
-				"score_rows": int(len(result_df)),
-				"anomaly_rows": anomaly_rows,
-				"feature_count_total": len(feature_names),
-				"feature_count_active": len(active_features),
-				"feature_count_excluded": len(excluded_features),
-			},
-		)
-		_log_step(
-			7,
-			"pontuar score",
-			step_start,
-			(
-				f"atipicos={anomaly_rows}; "
-				f"threshold_train_model={threshold_train_model:.6f}; "
-				f"p50={all_stats['p50']:.6f}; p90={all_stats['p90']:.6f}; "
-				f"p95={all_stats['p95']:.6f}; p99={all_stats['p99']:.6f}; max={all_stats['max']:.6f}"
-			),
-		)
-		pbar.update(1)
-
-		step_start = datetime.now()
-		result_df = _enrich_anomalies(result_df, training_meta["global_avg"], training_meta["global_median"])
-		_log_step(8, "enriquecer referencias e filtrar", step_start, f"saida_parquet={len(result_df)}")
-		pbar.update(1)
-
-		step_start = datetime.now()
 		_persist_model(
 			model=model,
 			feature_names=feature_names,
@@ -302,10 +265,6 @@ def train_pipeline() -> None:
 			training_meta=training_meta,
 			threshold_train_model=threshold_train_model,
 			holdout=holdout,
-			score_rows=score_rows,
-			anomaly_rows=anomaly_rows,
-			drift_stats_all=all_stats,
-			drift_stats_anomalies=anomaly_stats,
 			train_rows_after_downsampling=train_rows_fit,
 			n_bins_effective=n_bins_effective,
 			bins_out_of_range_warning=bins_out_of_range_warning,
@@ -313,19 +272,11 @@ def train_pipeline() -> None:
 			bins_strategy_applied=bins_strategy_applied,
 			pyod_version=pyod_version,
 		)
-		_log_step(9, "persistir modelo e metadados", step_start, f"modelo={MODEL_PATH.name}; meta={MODEL_META_PATH.name}")
+		_log_step(7, "persistir modelo e metadados", step_start, f"modelo={MODEL_PATH.name}; meta={MODEL_META_PATH.name}")
 		pbar.update(1)
 
-		step_start = datetime.now()
-		_save_outputs(result_df)
-		_log_step(10, "persistir saidas", step_start, f"parquet_registros={len(result_df)}")
-		pbar.update(1)
-
-	print(f"CSV salvo: {OUTPUT_CSV_PATH}")
-	print(f"Parquet salvo: {OUTPUT_PARQUET_PATH}")
 	print(f"Modelo salvo: {MODEL_PATH}")
 	print(f"Metadados salvos: {MODEL_META_PATH}")
-	print(f"Total de registros atipicos: {len(result_df):,}")
 
 
 def score_pipeline() -> None:
@@ -387,7 +338,6 @@ def score_pipeline() -> None:
 			stats_all=all_stats,
 			stats_anomalies=anomaly_stats,
 			extra={
-				"threshold_train_model": threshold_train_model,
 				"threshold_degree": threshold_train_model,
 				"contamination": float(meta.get("parameters", {}).get("contamination", HBOS_CONTAMINATION)),
 				"score_rows": score_rows,
@@ -424,7 +374,7 @@ def score_pipeline() -> None:
 	print(f"CSV salvo: {OUTPUT_CSV_PATH}")
 	print(f"Parquet salvo: {OUTPUT_PARQUET_PATH}")
 	print(f"Total de registros atipicos: {len(result_df):,}")
-	print(f"Modo: score-only (artefato: {MODEL_PATH}; treinado em {meta.get('created_at')})")
+	print(f"Score (artefato: {MODEL_PATH}; treinado em {meta.get('created_at')})")
 
 
 def _load_score_artifacts() -> tuple[dict[str, Any], dict[str, Any]]:
@@ -438,8 +388,8 @@ def _load_score_artifacts() -> tuple[dict[str, Any], dict[str, Any]]:
 	required_meta = ["global_avg", "global_median", "threshold_degree"]
 	if schema_version < SCORE_ONLY_SCHEMA_VERSION or any(meta.get(key) is None for key in required_meta):
 		raise RuntimeError(
-			f"Artefato {MODEL_META_PATH} sem suporte a score-only (score_only_schema_version ausente). "
-			"Reexecute o treino: python src/models/_hbos.py"
+			f"Artefato {MODEL_META_PATH} sem suporte a score-only (score_only_schema_version ausente ou "
+			f"anterior a {SCORE_ONLY_SCHEMA_VERSION}). Reexecute o treino: python src/models/_hbos.py"
 		)
 
 	payload = joblib.load(MODEL_PATH)
@@ -471,15 +421,15 @@ def _load_score_panel() -> pd.DataFrame:
 	return _read_panel(SCORE_PATH)
 
 
-def _load_panels() -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
-	for path in [TRAIN_PATH, TEST_PATH, SCORE_PATH, DICT_IQR_PATH]:
+def _load_panels() -> tuple[pd.DataFrame, pd.DataFrame]:
+	"""Paineis do treino (painel_train, painel_test); o painel_score so e lido no score_pipeline."""
+	for path in [TRAIN_PATH, TEST_PATH, DICT_IQR_PATH]:
 		if not path.exists():
 			raise FileNotFoundError(f"Arquivo nao encontrado: {path}")
 
 	train_df = _read_panel(TRAIN_PATH)
 	test_df = _read_panel(TEST_PATH)
-	score_df = _read_panel(SCORE_PATH)
-	return train_df, test_df, score_df
+	return train_df, test_df
 
 
 def _read_panel(path: Path) -> pd.DataFrame:
@@ -505,15 +455,13 @@ def _validate_required_columns(df: pd.DataFrame, label: str) -> None:
 	if missing:
 		raise KeyError(f"Colunas obrigatorias ausentes em {label}: {missing}")
 
-	if "mont_mi_z" not in df.columns and "mont_mi_wz" not in df.columns:
-		raise KeyError(f"Coluna obrigatoria ausente em {label}: esperado 'mont_mi_z' ou 'mont_mi_wz'")
-	if "mont_mi" not in df.columns and "mont_mi_w" not in df.columns:
-		raise KeyError(f"Coluna obrigatoria ausente em {label}: esperado 'mont_mi' ou 'mont_mi_w'")
-
-
-def _resolve_reference_base_column(df: pd.DataFrame) -> str:
-	# mesma regra de _prepare_reference_keys para mont_mi/sign
-	return "mont_mi" if "mont_mi" in df.columns else "mont_mi_w"
+	# contrato de montante: mont_mi_z (feature, mesma coluna no treino e no score) e mont_mi bruto (sinal/referencias)
+	missing_amount = [col for col in AMOUNT_COLUMNS if col not in df.columns]
+	if missing_amount:
+		raise KeyError(
+			f"Colunas de montante ausentes em {label}: {missing_amount}. O contrato exige mont_mi (bruto) e "
+			"mont_mi_z = (mont_mi - media) / desvio da regua do painel_train; reexecute src/features.py"
+		)
 
 
 def _prepare_reference_keys(df: pd.DataFrame) -> pd.DataFrame:
@@ -521,11 +469,11 @@ def _prepare_reference_keys(df: pd.DataFrame) -> pd.DataFrame:
 	work["no_conta_5d"] = work["no_conta_5d"].astype(str)
 	work["no_conta_1d"] = work["no_conta_5d"].str[0]
 	work["area_depto"] = work["area_depto"].fillna("AUTO").astype(str).str.strip().replace("", "AUTO")
-	base_col = _resolve_reference_base_column(work)
-	if base_col not in work.columns:
-		raise KeyError("Coluna obrigatoria ausente para inferencia de sinal: mont_mi ou mont_mi_w")
-	work["mont_mi"] = pd.to_numeric(work[base_col], errors="coerce")
-	work["sign"] = np.where(work["mont_mi"].ge(0) & work["mont_mi"].notna(), "positive", "negative")
+	if "mont_mi" not in work.columns:
+		raise KeyError("Coluna obrigatoria ausente para inferencia de sinal: mont_mi (valor bruto)")
+	work["mont_mi"] = pd.to_numeric(work["mont_mi"], errors="coerce")
+	# mont_mi NaN nao tem sinal: fica sem par no dict_iqr e recebe as referencias globais
+	work["sign"] = np.where(work["mont_mi"].isna(), None, np.where(work["mont_mi"].ge(0), "positive", "negative"))
 	return work
 
 
@@ -539,7 +487,6 @@ def _collect_training_metadata(train_full: pd.DataFrame) -> dict[str, Any]:
 		"training_period_end": None if pd.isna(train_end) else train_end.strftime("%Y-%m-%d"),
 		"global_avg": global_avg,
 		"global_median": global_median,
-		"reference_base_column": _resolve_reference_base_column(train_full),
 	}
 
 
@@ -560,9 +507,11 @@ def _downsample_training_frame(train_full: pd.DataFrame) -> pd.DataFrame:
 	if total_rows == 0:
 		return train_full
 
-	period_ym = pd.to_datetime(train_full["data_lancto"], errors="coerce").dt.to_period("M").astype(str)
+	dates = pd.to_datetime(train_full["data_lancto"], errors="coerce")
+	# NaT vira o estrato "unknown" (to_period(...).astype(str) daria "NaT", que fillna nao alcanca)
+	period_ym = dates.dt.to_period("M").astype(str).mask(dates.isna(), "unknown")
 	no_conta_1d = train_full["no_conta_5d"].astype(str).str[0]
-	stratum = (period_ym.fillna("unknown") + "|" + no_conta_1d.fillna("?")).rename("stratum")
+	stratum = (period_ym + "|" + no_conta_1d).rename("stratum")
 
 	grouped = train_full.groupby(stratum, sort=False)
 	by_stratum = grouped.size().reset_index(name="n")
@@ -613,13 +562,10 @@ def _downsample_training_frame(train_full: pd.DataFrame) -> pd.DataFrame:
 
 
 def _resolve_feature_series(df: pd.DataFrame, feature_name: str) -> pd.Series:
-	if feature_name == "mont_mi_z":
-		source_col = "mont_mi_z" if "mont_mi_z" in df.columns else "mont_mi_wz"
-	else:
-		source_col = feature_name
-	if source_col not in df.columns:
-		raise KeyError(f"Coluna obrigatoria ausente para o HBOS: {source_col}")
-	return df[source_col]
+	# sem fallback para mont_mi_wz: treino e score usam a mesma coluna mont_mi_z (contrato de montante)
+	if feature_name not in df.columns:
+		raise KeyError(f"Coluna obrigatoria ausente para o HBOS: {feature_name}")
+	return df[feature_name]
 
 
 def _to_float32_feature(series: pd.Series, fill_value: float) -> np.ndarray:
@@ -752,6 +698,7 @@ def _build_holdout_diagnostics(
 		"threshold_delta_abs": threshold_delta_abs,
 		"threshold_delta_rel": threshold_delta_rel,
 		"threshold_stability_warning": threshold_stability_warning,
+		"stability_alert": float(HBOS_THRESHOLD_STABILITY_ALERT),
 		"n_test": None if n_test is None else int(n_test),
 	}
 
@@ -869,7 +816,8 @@ def _load_iqr_dictionary(path: Path) -> tuple[pd.DataFrame, pd.DataFrame]:
 	dict_pair_df = dict_pair_df[["no_conta_5d", "area_depto", "sign", "avg", "median"]].copy()
 	dict_1d_df = dict_1d_df[["no_conta_1d", "sign", "avg", "median"]].copy()
 	dict_pair_df["no_conta_5d"] = dict_pair_df["no_conta_5d"].astype(str)
-	dict_pair_df["area_depto"] = dict_pair_df["area_depto"].astype(str)
+	# mesma normalizacao do painel (_prepare_reference_keys): strip; nulo/vazio -> "AUTO"
+	dict_pair_df["area_depto"] = dict_pair_df["area_depto"].fillna("AUTO").astype(str).str.strip().replace("", "AUTO")
 	dict_pair_df["sign"] = dict_pair_df["sign"].astype(str)
 	dict_1d_df["no_conta_1d"] = dict_1d_df["no_conta_1d"].astype(str)
 	dict_1d_df["sign"] = dict_1d_df["sign"].astype(str)
@@ -915,8 +863,7 @@ def _enrich_anomalies(result_df: pd.DataFrame, global_avg: float, global_median:
 
 
 def _build_global_reference_stats(train_full: pd.DataFrame) -> tuple[float, float]:
-	base_col = _resolve_reference_base_column(train_full)
-	series = pd.to_numeric(train_full[base_col], errors="coerce").dropna()
+	series = pd.to_numeric(train_full["mont_mi"], errors="coerce").dropna()
 	if series.empty:
 		return 0.0, 0.0
 	return float(series.mean()), float(series.median())
@@ -940,10 +887,6 @@ def _persist_model(
 	training_meta: dict[str, Any],
 	threshold_train_model: float,
 	holdout: dict[str, Any],
-	score_rows: int,
-	anomaly_rows: int,
-	drift_stats_all: dict[str, float],
-	drift_stats_anomalies: dict[str, float],
 	train_rows_after_downsampling: int,
 	n_bins_effective: dict[str, int],
 	bins_out_of_range_warning: dict[str, int],
@@ -954,15 +897,13 @@ def _persist_model(
 	MODEL_ARTIFACTS_DIR.mkdir(parents=True, exist_ok=True)
 	threshold_degree = float(threshold_train_model)
 	holdout = dict(holdout)
-	threshold_test_calibrated = holdout.get("threshold_test_calibrated")
 	global_avg = float(training_meta["global_avg"])
 	global_median = float(training_meta["global_median"])
-	reference_base_column = str(training_meta.get("reference_base_column", "mont_mi"))
 	_require_finite(
 		{
 			"threshold_degree": threshold_degree,
 			"threshold_train_only": holdout.get("threshold_train_only"),
-			"threshold_test_calibrated": threshold_test_calibrated,
+			"threshold_test_calibrated": holdout.get("threshold_test_calibrated"),
 			"anomaly_rate_test": holdout.get("anomaly_rate_test"),
 			"threshold_delta_abs": holdout.get("threshold_delta_abs"),
 			"threshold_delta_rel": holdout.get("threshold_delta_rel"),
@@ -977,10 +918,6 @@ def _persist_model(
 		"excluded_features": excluded_features,
 		"active_mask": active_mask,
 		"feature_variances": feature_variances,
-		"fill_values": {name: FEATURE_FILL_VALUES[name] for name in HBOS_FEATURE_COLUMNS},
-		"threshold_train_model": threshold_degree,
-		"threshold_test_calibrated": threshold_test_calibrated,
-		"holdout_diagnostics": holdout,
 		"n_bins_effective": n_bins_effective,
 		"bins_out_of_range_warning": bins_out_of_range_warning,
 		"bins_strategy_requested": bins_strategy_requested,
@@ -990,7 +927,6 @@ def _persist_model(
 		"score_only_schema_version": SCORE_ONLY_SCHEMA_VERSION,
 		"global_avg": global_avg,
 		"global_median": global_median,
-		"reference_base_column": reference_base_column,
 		"implementation": IMPLEMENTATION_NOTE,
 	}
 	joblib.dump(payload, MODEL_PATH, compress="lz4")  # type: ignore[arg-type]
@@ -1002,12 +938,10 @@ def _persist_model(
 		"threshold_degree": threshold_degree,
 		"global_avg": global_avg,
 		"global_median": global_median,
-		"reference_base_column": reference_base_column,
 		"implementation": IMPLEMENTATION_NOTE,
 		"input_files": {
 			"train": str(TRAIN_PATH),
 			"test": str(TEST_PATH),
-			"score": str(SCORE_PATH),
 			"dict_iqr": str(DICT_IQR_PATH),
 		},
 		"output_files": {
@@ -1024,14 +958,10 @@ def _persist_model(
 			"training_rows_cap": HBOS_TRAINING_ROWS_CAP,
 			"score_batch_size": HBOS_SCORE_BATCH_SIZE,
 			"zero_variance_epsilon": HBOS_ZERO_VARIANCE_EPSILON,
-			"threshold_train_model": threshold_degree,
-			"threshold_test_calibrated": threshold_test_calibrated,
 		},
-		"threshold_train_model": threshold_degree,
-		"threshold_test_calibrated": threshold_test_calibrated,
-		"threshold_delta_abs": holdout.get("threshold_delta_abs"),
-		"threshold_delta_rel": holdout.get("threshold_delta_rel"),
-		"threshold_stability_warning": holdout.get("threshold_stability_warning"),
+		"amount_contract": AMOUNT_CONTRACT_NOTE,
+		"feature_fill_values": {name: float(FEATURE_FILL_VALUES[name]) for name in HBOS_FEATURE_COLUMNS},
+		"feature_fill_note": "valores ausentes ou infinitos de cada feature sao substituidos por feature_fill_values antes do fit e do score",
 		"holdout_diagnostics": holdout,
 		"threshold_decision_note": "threshold de decisao = threshold do modelo final (painel_train + painel_test); holdout_diagnostics e apenas informativo",
 		"configured_features": feature_names,
@@ -1051,11 +981,6 @@ def _persist_model(
 		"pyod_version": pyod_version,
 		"training_rows": training_meta["training_rows_total"],
 		"training_rows_fit": int(train_rows_after_downsampling),
-		"train_rows_after_downsampling": int(train_rows_after_downsampling),
-		"score_rows": int(score_rows),
-		"anomaly_rows": int(anomaly_rows),
-		"drift_stats_all": drift_stats_all,
-		"drift_stats_anomalies": drift_stats_anomalies,
 		"training_period": {
 			"start": training_meta["training_period_start"],
 			"end": training_meta["training_period_end"],
@@ -1104,11 +1029,17 @@ def _save_csv_brl(df: pd.DataFrame, path: Path) -> None:
 if __name__ == "__main__":
 	import argparse
 
-	parser = argparse.ArgumentParser(description="Treina e pontua o HBOS, ou apenas pontua painel_score com o artefato treinado.")
-	parser.add_argument(
+	parser = argparse.ArgumentParser(description="Treina e pontua o HBOS (padrao), apenas treina (--train-only) ou apenas pontua painel_score com o artefato treinado (--score-only).")
+	mode = parser.add_mutually_exclusive_group()
+	mode.add_argument(
 		"--score-only",
 		action="store_true",
 		help="Pontua apenas painel_score usando o artefato treinado em model_artifacts/, sem treinar.",
 	)
+	mode.add_argument(
+		"--train-only",
+		action="store_true",
+		help="Apenas treina e persiste o artefato (painel_train + painel_test); nao le painel_score.",
+	)
 	args = parser.parse_args()
-	main(score_only=args.score_only)
+	main(score_only=args.score_only, train_only=args.train_only)

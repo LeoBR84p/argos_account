@@ -1,14 +1,12 @@
 """Igualdade numerica de EcdfOutlierScorer e HBOSVectorized com o pyod real.
 
-Os testes unitarios dos modelos (test_ecod/test_hbos/test_copod) injetam fakes de pyod em
-sys.modules. Quando isso ja aconteceu na sessao (suite completa), cada verificacao roda em
-um subprocess isolado que importa o pyod instalado no .venv; rodando este arquivo sozinho,
-as verificacoes executam no proprio processo.
+Usa o pyod instalado no .venv. Nenhum arquivo de teste deixa stubs de pyod em sys.modules
+(os que precisam de fakes usam patch.dict com escopo do teste); se isso voltar a acontecer,
+setUpClass falha com mensagem explicita em vez de comparar contra um stub.
 """
 from __future__ import annotations
 
 import pickle
-import subprocess
 import sys
 import unittest
 from pathlib import Path
@@ -17,27 +15,17 @@ import numpy as np
 
 ROOT = Path(__file__).resolve().parents[1]
 SRC = ROOT / "src"
-TESTS = ROOT / "tests"
 if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
 
 
-def _pyod_is_real() -> bool:
-    """True so quando o pacote pyod e TODOS os submodulos usados sao os reais (com __file__).
-
-    Outros arquivos de teste injetam fakes via sys.modules.setdefault: o pacote `pyod` pode ser o
-    real (importado antes) enquanto `pyod.models.ecod` e um ModuleType sem __file__ com ECOD=object.
-    """
-    names = ("pyod", "pyod.models", "pyod.models.ecod", "pyod.models.copod", "pyod.models.hbos")
-    for name in names:
-        mod = sys.modules.get(name)
-        if mod is not None and getattr(mod, "__file__", None) is None:
-            return False
-    try:
-        import pyod  # noqa: F401
-    except ImportError:
-        return False
-    return getattr(sys.modules["pyod"], "__file__", None) is not None
+def _fake_pyod_modules() -> list[str]:
+    """Nomes de modulos pyod em sys.modules que nao sao o pacote real (ModuleType sem __file__)."""
+    return sorted(
+        name
+        for name, mod in list(sys.modules.items())
+        if (name == "pyod" or name.startswith("pyod.")) and mod is not None and getattr(mod, "__file__", None) is None
+    )
 
 
 def _make_train(seed: int = 3, n: int = 4000) -> np.ndarray:
@@ -139,22 +127,35 @@ def check_constant_column_matches_pyod(mode: str) -> None:
     np.testing.assert_allclose(scorer.decision_function(X), reference.decision_scores_, rtol=1e-12, atol=1e-12)
 
 
-def _run_isolated(call: str) -> None:
-    code = (
-        f"import sys; sys.path.insert(0, {str(SRC)!r}); sys.path.insert(0, {str(TESTS)!r}); "
-        f"import test_scoring_core as t; t.{call}"
-    )
-    proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, cwd=str(ROOT), timeout=600)
-    if proc.returncode != 0:
-        raise AssertionError(f"{call} falhou em subprocess isolado:\n{proc.stdout[-3000:]}\n{proc.stderr[-6000:]}")
+def check_symmetric_column_matches_pyod(mode: str) -> None:
+    """Coluna com skew exatamente 0: U_skew = U_l + U_r (formula do pyod), nao 0."""
+    from pyod.models.copod import COPOD
+    from pyod.models.ecod import ECOD
+    from scipy.stats import skew
+
+    from models._scoring_core import EcdfOutlierScorer
+
+    rng = np.random.default_rng(0)
+    sym = np.tile(np.array([-5.0, -2.0, -1.0, 0.0, 1.0, 2.0, 5.0], dtype=np.float32), 60)
+    X = np.column_stack([sym, rng.exponential(size=sym.size)]).astype(np.float32)
+    assert float(skew(X, axis=0)[0]) == 0.0
+    reference = (ECOD if mode == "ecod" else COPOD)(contamination=0.05, n_jobs=1).fit(X)
+    scorer = EcdfOutlierScorer(mode=mode, contamination=0.05).fit(X)
+    assert scorer.skew_sign_[0] == 0.0
+    np.testing.assert_allclose(scorer.decision_scores_, reference.decision_scores_, rtol=1e-12, atol=1e-12)
 
 
 class TestScoringCoreAgainstPyod(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        fakes = _fake_pyod_modules()
+        if fakes:
+            raise AssertionError(
+                f"stubs de pyod em sys.modules ({fakes}): algum arquivo de teste injetou fakes fora de patch.dict"
+            )
+
     def _run(self, call: str) -> None:
-        if _pyod_is_real():
-            eval(call, globals())
-        else:
-            _run_isolated(call)
+        eval(call, globals())
 
     def test_ecod_scores_and_threshold_match_pyod(self):
         self._run("check_ecdf_scorer_matches_pyod('ecod')")
@@ -179,6 +180,19 @@ class TestScoringCoreAgainstPyod(unittest.TestCase):
 
     def test_copod_constant_column_matches_pyod(self):
         self._run("check_constant_column_matches_pyod('copod')")
+
+    def test_ecod_symmetric_column_matches_pyod(self):
+        self._run("check_symmetric_column_matches_pyod('ecod')")
+
+    def test_copod_symmetric_column_matches_pyod(self):
+        self._run("check_symmetric_column_matches_pyod('copod')")
+
+    def test_docstring_describes_u_skew_for_zero_skew(self):
+        from models._scoring_core import EcdfOutlierScorer
+
+        doc = EcdfOutlierScorer.__doc__ or ""
+        self.assertIn("U_l + U_r se skew == 0", doc)
+        self.assertNotIn("0 se skew == 0", doc)
 
     def test_ecdf_scorer_rejects_invalid_mode(self):
         from models._scoring_core import EcdfOutlierScorer

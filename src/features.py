@@ -1,5 +1,6 @@
 import argparse
 import json
+import sys
 from datetime import datetime
 from pathlib import Path
 
@@ -13,6 +14,7 @@ from config import (
     DOC_AUTO,
     END_SCORE,
     END_TRAIN,
+    FEATURE_HISTORY_LOOKBACK_DAYS,
     IQR_MULTIPLIER,
     START_SCORE,
     START_TRAIN,
@@ -21,9 +23,12 @@ from config import (
 from helpers import get_general_logger, log_execution_event
 from paths import DICT_IQR_PATH, PANEL_SCORE_PATH, PANEL_TEST_PATH, PANEL_TRAIN_PATH, PROCESSED_DIR, RAW_LEDGER_PATH, RULER_PATH
 
+# Contrato de montante: mont_mi (bruto) e mont_mi_z = (mont_mi - mean_w) / std_w existem nos tres paineis,
+# com a mesma regua (media/desvio de mont_mi_w no painel_train). mont_mi_w/mont_mi_wz ficam apenas no
+# painel de treino/teste como referencia; os modelos usam mont_mi_z no treino e no score.
 TRAIN_COLS = [
     "id", "emp", "data_lancto", "no_doc", "no_conta_5d",
-    "mont_mi_w", "mont_mi_wz", "tipo_doc", "tipo_doc_hot", "conta_contr_5d", "area_depto",
+    "mont_mi", "mont_mi_z", "mont_mi_w", "mont_mi_wz", "tipo_doc", "tipo_doc_hot", "conta_contr_5d", "area_depto",
     "sin_data", "cos_data", "dias_ultimo", "e_primeiro", "log1p_var_median_3m",
 ]
 
@@ -41,7 +46,50 @@ LOAD_COLUMNS = [
     "mont_mi", "tipo_doc", "conta_contr_5d", "area_depto",
 ]
 
-LOGGER = get_general_logger(__file__)
+# Agrupamento e ordem dos lookups historicos. O desempate final por id torna o resultado independente
+# da ordem de leitura do parquet (a ingestao nao usa ORDER BY).
+LOOKUP_KEYS = ["area_depto", "no_conta_5d"]
+LOOKUP_SORT = LOOKUP_KEYS + ["data_lancto", "no_doc", "id"]
+
+# Janela (dias) da mediana historica de log1p_var_median_3m.
+VAR_MEDIAN_WINDOW_DAYS = 92
+
+# Quantis da winsorizacao por primeiro digito de no_conta_5d (cortes ajustados so no painel_train).
+WINSOR_LOWER_QUANTILE = 0.01
+WINSOR_UPPER_QUANTILE = 0.99
+
+# Numero maximo de exemplos citados nas mensagens de validacao.
+MAX_ERROR_EXAMPLES = 5
+
+# data_lancto em texto: "YYYY-MM-DD" ou "YYYY-MM-DD HH:MM[:SS[.fff]]" (grupo 1 = data).
+DATE_TEXT_PATTERN = r"^(\d{4}-\d{2}-\d{2})(?:[ T]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?)?$"
+
+
+def _log_event(process_step: str, result: object, start_time: datetime | None = None, end_time: datetime | None = None) -> None:
+    """Registra um evento JSON no pipeline_log.jsonl (nunca texto puro)."""
+    now = datetime.now()
+    log_execution_event(
+        get_general_logger(__file__),
+        executed_file=__file__,
+        process_step=process_step,
+        start_time=start_time or now,
+        end_time=end_time or now,
+        result=result,
+    )
+
+
+def _warn(process_step: str, message: str) -> None:
+    """Aviso: print no stdout e evento JSON no log."""
+    print(f"AVISO: {message}")
+    _log_event(process_step, {"aviso": message})
+
+
+def _fail(process_step: str, message: str, exc_type: type[Exception] = ValueError) -> None:
+    """Erro de validacao: print no stderr, evento JSON no log e excecao."""
+    print(f"ERRO: {message}", file=sys.stderr)
+    _log_event(process_step, {"erro": message})
+    raise exc_type(message)
+
 
 def main(score_only: bool = False) -> None:
     """Executa pipeline de features.
@@ -52,21 +100,28 @@ def main(score_only: bool = False) -> None:
     (nao recalcula ruler.json nem dict_iqr.json). Os lookups de dias_ultimo e
     log1p_var_median_3m continuam calculados na base completa, pois dependem do
     historico anterior ao periodo de score.
+
+    A base de entrada inclui FEATURE_HISTORY_LOOKBACK_DAYS dias antes de START_TRAIN
+    (extraidos pela ingestao) apenas para os lookups; essas linhas nao entram em nenhum painel.
     """
     logger = get_general_logger(__file__)
     total_steps = 4 if score_only else 5
     source_path = RAW_LEDGER_PATH
     if score_only and not RULER_PATH.exists():
-        raise FileNotFoundError(
+        _fail(
+            "validacao - ruler.json",
             f"Modo score-only exige ruler.json existente: {RULER_PATH}. "
-            "Execute o pipeline completo (python src/features.py) para gera-lo."
+            "Execute o pipeline completo (python src/features.py) para gera-lo.",
+            FileNotFoundError,
         )
-    logger.info("Lendo base de entrada: %s", source_path)
     with tqdm(total=total_steps, desc="Pipeline features", unit="etapa") as pbar:
         step_start = datetime.now()
         df = load_data(source_path)
-        # area_depto normalizado uma unica vez (AUTO para nulo/vazio), mantendo category.
+        # data_lancto validada antes dos lookups: NaT gera erro claro (etapas 2 e 3 exigem datas validas).
+        df = _validate_dates(df)
+        # area_depto normalizado uma unica vez (AUTO para nulo/vazio, strip), mantendo category.
         df = _fill_area_depto(df)
+        history_rows = _check_history_coverage(df)
         step_end = datetime.now()
         log_execution_event(
             logger,
@@ -74,7 +129,7 @@ def main(score_only: bool = False) -> None:
             process_step=f"1/{total_steps} - carregar base",
             start_time=step_start,
             end_time=step_end,
-            result=f"registros_lidos={len(df)}",
+            result={"fonte": str(source_path), "registros_lidos": len(df), "registros_historico": history_rows},
         )
         pbar.set_postfix_str(f"base={len(df):,} linhas")
         pbar.update(1)
@@ -146,7 +201,7 @@ def main(score_only: bool = False) -> None:
         print(f"Train/Test gerado a partir de: {train_path}")
     print(f"Score gerado em: {score_path}")
 
-# ler os dados de input em parquet
+
 def load_data(path: Path, columns: list[str] | None = None) -> pd.DataFrame:
     """Le o parquet de entrada carregando somente as colunas usadas pelo pipeline.
 
@@ -160,6 +215,56 @@ def load_data(path: Path, columns: list[str] | None = None) -> pd.DataFrame:
     return table.to_pandas()
 
 
+def _parse_dates(values: pd.Series) -> pd.Series:
+    """Converte data_lancto para datetime64 normalizado (so a data).
+
+    Aceita "YYYY-MM-DD" e "YYYY-MM-DD HH:MM:SS" (separador espaco ou T, segundos e fracao opcionais),
+    misturados; o horario e descartado, como no filtro date(...) do SQL da ingestao. Qualquer outro
+    formato (dd/mm/aaaa, fuso horario, dia juliano) vira NaT.
+    """
+    if pd.api.types.is_datetime64_any_dtype(values):
+        return values.dt.normalize()
+    date_part = values.astype("string").str.strip().str.extract(DATE_TEXT_PATTERN, expand=False)
+    return pd.to_datetime(date_part, format="%Y-%m-%d", errors="coerce")
+
+
+def _validate_dates(df: pd.DataFrame) -> pd.DataFrame:
+    """Normaliza data_lancto e falha com exemplos (id e valor original) se restar NaT."""
+    raw = df["data_lancto"]
+    parsed = _parse_dates(raw)
+    invalid = parsed.isna().to_numpy()
+    if invalid.any():
+        idx = np.flatnonzero(invalid)[:MAX_ERROR_EXAMPLES]
+        ids = df["id"].iloc[idx].tolist() if "id" in df.columns else [None] * len(idx)
+        examples = [f"id={i}: {v!r}" for i, v in zip(ids, raw.iloc[idx].tolist())]
+        _fail(
+            "validacao - data_lancto",
+            f"data_lancto invalida (NaT) em {int(invalid.sum())} linha(s) da base de entrada; "
+            f"exemplos: {'; '.join(examples)}. Formatos aceitos: YYYY-MM-DD e YYYY-MM-DD HH:MM:SS. "
+            "Corrija a fonte e rode a ingestao novamente.",
+        )
+    df["data_lancto"] = parsed
+    return df
+
+
+def _check_history_coverage(df: pd.DataFrame) -> int:
+    """Conta as linhas anteriores a START_TRAIN (historico dos lookups) e avisa se nao houver nenhuma.
+
+    Sem historico, os lookups de jan/START_TRAIN ficam censurados a esquerda (e_primeiro=1 e
+    log1p_var_median_3m NaN no primeiro lancamento de cada conta).
+    """
+    n_history = int((df["data_lancto"] < pd.Timestamp(START_TRAIN)).sum())
+    if n_history == 0 and len(df) > 0:
+        expected = (pd.Timestamp(START_TRAIN) - pd.Timedelta(days=int(FEATURE_HISTORY_LOOKBACK_DAYS))).date()
+        _warn(
+            "aviso - historico dos lookups",
+            f"base sem linhas anteriores a START_TRAIN={START_TRAIN}; a ingestao deveria extrair desde {expected} "
+            f"(FEATURE_HISTORY_LOOKBACK_DAYS={FEATURE_HISTORY_LOOKBACK_DAYS}). dias_ultimo, e_primeiro e "
+            "log1p_var_median_3m ficam censurados no inicio do treino; rode a ingestao novamente.",
+        )
+    return n_history
+
+
 def _count_parquet_rows(path: Path) -> int:
     """Conta linhas de um parquet pelo metadata (sem ler os dados)."""
     if not path.exists():
@@ -167,13 +272,21 @@ def _count_parquet_rows(path: Path) -> int:
     return int(pq.read_metadata(path).num_rows)
 
 
-def _save_standardization_ruler(path: Path, mean: float, std: float) -> None:
-    """Salva média e desvio padrão em JSON para reutilizar no score."""
+def _save_standardization_ruler(path: Path, mean: float, std: float, winsor_cuts: dict | None = None) -> None:
+    """Salva a regua (media e desvio de mont_mi_w no painel_train) e os cortes de winsorizacao em JSON.
+
+    A mesma regua padroniza mont_mi bruto em mont_mi_z nos tres paineis (e mont_mi_w em mont_mi_wz,
+    so como referencia). Os cortes sao informativos (o score nao winsoriza).
+    """
     payload = {
         "feature": "mont_mi_w",
         "mean": float(mean),
         "std": float(std),
+        "applied_to": {"mont_mi_z": "mont_mi", "mont_mi_wz": "mont_mi_w"},
+        "fit_panel": "painel_train",
     }
+    if winsor_cuts is not None:
+        payload["winsorization"] = _winsor_cuts_to_json(winsor_cuts)
     with open(path, "w", encoding="utf-8") as fp:
         json.dump(payload, fp, ensure_ascii=True, indent=2)
 
@@ -212,14 +325,14 @@ def _group_quantile_exact(values: np.ndarray, codes: np.ndarray, n_groups: int, 
 
 
 def _iqr_group_stats(ref: pd.DataFrame, keys: list[str], multiplier: float) -> pd.DataFrame:
-    """Estatisticas IQR de mont_mi_w por chave (n, q1, q3, avg, median, iqr, bounds).
+    """Estatisticas IQR de mont_mi por chave (n, q1, q3, avg, median, iqr, bounds).
 
     Quantis vetorizados por grupo com a interpolacao exata de Series.quantile.
     """
-    grouped = ref.groupby(keys, dropna=False, observed=True, sort=True)["mont_mi_w"]
+    grouped = ref.groupby(keys, dropna=False, observed=True, sort=True)["mont_mi"]
     stats_df = grouped.agg(n="size", avg="mean", median="median")
     codes = grouped.ngroup().to_numpy(dtype=np.intp)
-    values = ref["mont_mi_w"].to_numpy(dtype=np.float64)
+    values = ref["mont_mi"].to_numpy(dtype=np.float64)
     n_groups = len(stats_df)
     # Mesmo grouper (mesma ordem de grupos): atribuicao posicional.
     stats_df["q1"] = _group_quantile_exact(values, codes, n_groups, 0.25)
@@ -236,43 +349,38 @@ def _iqr_group_stats(ref: pd.DataFrame, keys: list[str], multiplier: float) -> p
 
 
 def _save_iqr_dictionary(path: Path, df: pd.DataFrame, multiplier: float) -> None:
-    """Salva dicionário IQR separando valores positivos e negativos por (no_conta_5d, area_depto, sign).
+    """Salva o dicionario IQR de mont_mi BRUTO por (no_conta_5d, area_depto, sign) e fallback por (no_conta_1d, sign).
 
-    no_conta_1d e derivado de no_conta_5d (mesma regra usada em _iqr.py no score).
-    Cada linha persiste tambem n, q1 e q3.
+    O sinal e os quartis sao do valor real do lancamento (sem winsorizacao), a mesma escala que o
+    _iqr.py compara no score. no_conta_1d e derivado de no_conta_5d (mesma regra do score).
+    Cada linha persiste n, q1, q3, iqr, lower_bound, upper_bound, avg e median.
     """
-    required = ["no_conta_5d", "area_depto", "mont_mi_w"]
+    required = ["no_conta_5d", "area_depto", "mont_mi"]
     missing = [c for c in required if c not in df.columns]
     if missing:
         raise KeyError(f"Colunas obrigatórias ausentes para dict_iqr: {missing}")
 
-    mont = pd.to_numeric(df["mont_mi_w"], errors="coerce").astype("float64")
+    mont = pd.to_numeric(df["mont_mi"], errors="coerce").astype("float64")
     no_conta_5d = df["no_conta_5d"].astype("string")
     ref = pd.DataFrame(
         {
             "no_conta_5d": no_conta_5d,
             "no_conta_1d": no_conta_5d.str[0],
             "area_depto": df["area_depto"].astype("string"),
-            "mont_mi_w": mont,
+            "mont_mi": mont,
         }
     )
     ref = ref[mont.notna().to_numpy()]
-
-    # Separa em positivos e negativos
-    ref["sign"] = np.where(ref["mont_mi_w"].to_numpy() >= 0.0, "positive", "negative")
+    ref["sign"] = np.where(ref["mont_mi"].to_numpy() >= 0.0, "positive", "negative")
 
     row_cols = ["sign", "n", "q1", "q3", "iqr", "lower_bound", "upper_bound", "avg", "median"]
-
-    # Calcula stats por (no_conta_5d, area_depto, sign)
     stats_df = _iqr_group_stats(ref, ["no_conta_5d", "area_depto", "sign"], multiplier)
     rows = stats_df[["no_conta_5d", "area_depto"] + row_cols].to_dict("records")
-
-    # Calcula stats por (no_conta_1d, sign)
     stats_1d_df = _iqr_group_stats(ref, ["no_conta_1d", "sign"], multiplier)
     rows_1d = stats_1d_df[["no_conta_1d"] + row_cols].to_dict("records")
 
     payload = {
-        "feature": "mont_mi_w",
+        "feature": "mont_mi",
         "period": {
             "start_train": START_TRAIN,
             "end_train": END_TRAIN,
@@ -286,52 +394,63 @@ def _save_iqr_dictionary(path: Path, df: pd.DataFrame, multiplier: float) -> Non
         json.dump(payload, fp, ensure_ascii=True, indent=2, allow_nan=False)
 
 
+def _sorted_lookup_frame(df: pd.DataFrame, extra_cols: list[str]) -> pd.DataFrame:
+    """Copia as colunas do lookup ordenadas por (area_depto, no_conta_5d, data_lancto, no_doc, id).
+
+    O desempate final por id torna dias_ultimo/e_primeiro independentes da ordem de leitura.
+    O indice de df e preservado (alinhamento por indice em build_train/build_score).
+    """
+    cols = ["id", "area_depto", "no_conta_5d", "data_lancto", "no_doc"] + extra_cols
+    ref = df[cols].copy()
+    ref["data_lancto"] = _parse_dates(ref["data_lancto"])
+    return ref.sort_values(LOOKUP_SORT, kind="mergesort")
+
+
 def _build_days_since_last_lookup(df: pd.DataFrame) -> pd.DataFrame:
     """Calcula dias desde o último registro por (area_depto, no_conta_5d) no dataset completo.
 
-    O resultado preserva o indice de df (alinhamento por indice em build_train/build_score).
+    Linhas da mesma data seguem a ordem (no_doc, id): a primeira recebe o intervalo ate a data
+    anterior e as seguintes dias_ultimo = 0. O resultado preserva o indice de df.
     """
-    ref = df[["id", "area_depto", "no_conta_5d", "data_lancto", "no_doc"]].copy()
-    ref["data_lancto"] = pd.to_datetime(ref["data_lancto"])
-    ref = ref.sort_values(["area_depto", "no_conta_5d", "data_lancto", "no_doc"])
-
-    prev_date = ref.groupby(["area_depto", "no_conta_5d"], dropna=False, observed=True, sort=False)["data_lancto"].shift(1)
+    ref = _sorted_lookup_frame(df, [])
+    prev_date = ref.groupby(LOOKUP_KEYS, dropna=False, observed=True, sort=False)["data_lancto"].shift(1)
     ref["dias_ultimo"] = (ref["data_lancto"] - prev_date).dt.days.astype("Int64")
     ref["e_primeiro"] = prev_date.isna().astype("Int64")
-
     return ref[["id", "dias_ultimo", "e_primeiro"]]
 
 
 def _build_log1p_var_median_3m_lookup(df: pd.DataFrame) -> pd.DataFrame:
-    """Calcula log1p(valor/mediana_92d) por (area_depto, no_conta_5d) no dataset completo.
+    """Variacao relativa de mont_mi a mediana historica de 92 dias do (area_depto, no_conta_5d).
 
-    Janela temporal de 92 dias fechada a direita, por grupo, na ordem (data_lancto, no_doc):
-    groupby.rolling("92D", on="data_lancto") tem a mesma semantica posicional da versao
-    anterior com set_index + rolling por grupo (datas duplicadas incluem apenas as linhas
-    anteriores na ordem). O resultado preserva o indice de df.
+    M = mediana de mont_mi das linhas do grupo com data em (data_lancto - 92 dias, data_lancto),
+    isto e, so o passado: a propria linha e as demais da mesma data ficam fora (groupby.rolling com
+    closed="neither"; independe da ordem de leitura).
+
+        r = (mont_mi - M) / |M|
+        log1p_var_median_3m = sign(r) * log1p(|r|)
+
+    Valor igual a mediana -> 0; o dobro -> log1p(1); zero -> -log1p(1). Sem historico na janela
+    ou M = 0 -> NaN (os modelos preenchem NaN com 0.0 = "sem variacao"). O resultado preserva o
+    indice de df.
     """
-    ref = df[["id", "area_depto", "no_conta_5d", "data_lancto", "no_doc", "mont_mi"]].copy()
-    ref["data_lancto"] = pd.to_datetime(ref["data_lancto"])
+    ref = _sorted_lookup_frame(df, ["mont_mi"])
     ref["mont_mi"] = pd.to_numeric(ref["mont_mi"], errors="coerce").astype("float64")
-    ref = ref.sort_values(["area_depto", "no_conta_5d", "data_lancto", "no_doc"])
 
     if len(ref) == 0:
         return pd.DataFrame({"id": ref["id"], "log1p_var_median_3m": np.empty(0, dtype=np.float64)})
 
     rolling = (
-        ref.groupby(["area_depto", "no_conta_5d"], dropna=False, sort=False, observed=True)[
-            ["data_lancto", "mont_mi"]
-        ]
-        .rolling(window="92D", on="data_lancto", min_periods=1)
+        ref.groupby(LOOKUP_KEYS, dropna=False, sort=False, observed=True)[["data_lancto", "mont_mi"]]
+        .rolling(window=f"{VAR_MEDIAN_WINDOW_DAYS}D", on="data_lancto", closed="neither", min_periods=1)
         .median()
     )
-    rolling_median = rolling["mont_mi"].droplevel([0, 1]).reindex(ref.index)
+    rolling_median = rolling["mont_mi"].droplevel(list(range(len(LOOKUP_KEYS)))).reindex(ref.index)
 
-    rolling_values = rolling_median.to_numpy(dtype=np.float64, copy=False)
+    median_values = rolling_median.to_numpy(dtype=np.float64, copy=False)
     mont_values = ref["mont_mi"].to_numpy(dtype=np.float64, copy=False)
-    denom = np.where(rolling_values == 0.0, np.nan, rolling_values)
-    ratio = mont_values / denom
-    ref["log1p_var_median_3m"] = np.sign(ratio) * np.log1p(np.abs(ratio))
+    denom = np.where(median_values == 0.0, np.nan, np.abs(median_values))
+    variation = (mont_values - median_values) / denom
+    ref["log1p_var_median_3m"] = np.sign(variation) * np.log1p(np.abs(variation))
 
     return ref[["id", "log1p_var_median_3m"]]
 
@@ -349,104 +468,161 @@ def _attach_lookup(df: pd.DataFrame, lookup: pd.DataFrame, cols: list[str]) -> p
 def _add_cyclical_date(df: pd.DataFrame) -> pd.DataFrame:
     """Adiciona sin_data e cos_data — codificação cíclica do dia do ano.
 
-    Transforma data_lancto em duas features contínuas que preservam a
-    ciclicidade anual: valores de 1 jan e 31 dez ficam próximos no espaço.
+    angle = 2*pi*(dia_do_ano - 1) / dias_no_ano   (dias_no_ano = 366 em ano bissexto)
+    sin_data = sin(angle); cos_data = cos(angle)
 
-    sin_data = sin(2π * day_of_year / 365)
-    cos_data = cos(2π * day_of_year / 365)
+    01/jan tem angulo 0 e 31/dez fica a um passo diario de 01/jan (proximos, mas distintos).
     """
-    day_of_year = pd.to_datetime(df["data_lancto"]).dt.day_of_year.astype("float64")
-    angle = 2 * np.pi * day_of_year / 365.0
+    dates = pd.to_datetime(df["data_lancto"])
+    day_of_year = dates.dt.day_of_year.astype("float64")
+    days_in_year = np.where(dates.dt.is_leap_year, 366.0, 365.0)
+    angle = 2 * np.pi * (day_of_year - 1.0) / days_in_year
     df["sin_data"] = np.sin(angle)
     df["cos_data"] = np.cos(angle)
     return df
 
 
 def _fill_area_depto(df: pd.DataFrame) -> pd.DataFrame:
-    """Substitui area_depto vazio ou string vazia por 'AUTO', tratando como categoria legítima.
+    """Normaliza area_depto: strip nos valores e 'AUTO' para nulo/vazio (categoria legitima).
 
-    Colunas category continuam category (categorias vazias sao remapeadas para AUTO).
+    Colunas category continuam category (categorias que colapsam apos o strip sao unificadas).
     """
     col = df["area_depto"]
     if isinstance(col.dtype, pd.CategoricalDtype):
-        cats = col.cat.categories
-        blank = [c for c in cats if isinstance(c, str) and c.strip() == ""]
-        if blank:
-            col = col.cat.remove_categories(blank)
-        if "AUTO" not in col.cat.categories:
-            col = col.cat.add_categories(["AUTO"])
-        df["area_depto"] = col.fillna("AUTO")
+        cats = pd.Index(col.cat.categories).astype("string").str.strip()
+        cats = cats.where(cats.notna() & (cats != ""), "AUTO")
+        new_cats = pd.Index(pd.unique(cats.to_numpy(dtype=object)))
+        old_to_new = new_cats.get_indexer(cats.to_numpy(dtype=object))
+        codes = col.cat.codes.to_numpy()
+        auto_code = new_cats.get_loc("AUTO") if "AUTO" in new_cats else len(new_cats)
+        if "AUTO" not in new_cats:
+            new_cats = new_cats.append(pd.Index(["AUTO"]))
+        new_codes = np.full(codes.shape, auto_code, dtype=np.int64)
+        valid = codes >= 0
+        new_codes[valid] = old_to_new[codes[valid]]
+        df["area_depto"] = pd.Categorical.from_codes(new_codes, categories=new_cats.astype(object))
         return df
-    col = col.astype(object)  # garante tipo object para comparação
-    df["area_depto"] = col.where(
-        col.notna() & (col.str.strip() != ""),
-        other="AUTO",
-    )
+    text = col.astype("string").str.strip()
+    df["area_depto"] = text.where(text.notna() & (text != ""), "AUTO").astype(object)
     return df
 
 
 def _add_tipo_doc_hot(df: pd.DataFrame) -> pd.DataFrame:
-    """Cria coluna hot-encoded tipo_doc_hot: 1 se tipo_doc está em DOC_AUTO, 0 caso contrário."""
-    df["tipo_doc"] = df["tipo_doc"].astype(str).str.strip().str.upper()
-    df["tipo_doc_hot"] = df["tipo_doc"].isin(DOC_AUTO).astype("int8")
+    """Normaliza tipo_doc (strip/upper, nulo continua nulo) e cria tipo_doc_hot = 1 se em DOC_AUTO."""
+    df["tipo_doc"] = df["tipo_doc"].astype("string").str.strip().str.upper()
+    df["tipo_doc_hot"] = df["tipo_doc"].isin(DOC_AUTO).fillna(False).astype("int8")
     return df
 
 
-def _windsorize_series(s: pd.Series, lower_quantile: float = 0.01, upper_quantile: float = 0.99) -> pd.Series:
-    """Aplica winsorização a uma série, limitando pelos quantis informados."""
-    lower = s.quantile(lower_quantile)
-    upper = s.quantile(upper_quantile)
-    return s.clip(lower=lower, upper=upper)
+def _drop_missing_amount(df: pd.DataFrame, panel: str) -> pd.DataFrame:
+    """Politica unica para mont_mi NaN (treino e score): a linha e descartada e a contagem logada.
+
+    Sem montante nao ha mont_mi_z nem sinal para os modelos; a mesma regra nos dois lados evita
+    que o score contenha linhas que o treino nunca viu.
+    """
+    mont = pd.to_numeric(df["mont_mi"], errors="coerce").astype("float64")
+    missing = mont.isna().to_numpy()
+    n_missing = int(missing.sum())
+    df = df.copy(deep=False)
+    df["mont_mi"] = mont.to_numpy()
+    if n_missing:
+        _warn(
+            f"aviso - mont_mi nulo ({panel})",
+            f"{panel}: {n_missing:,} linha(s) com mont_mi nulo descartada(s) de {len(df):,}.",
+        )
+    else:
+        _log_event(f"mont_mi nulo ({panel})", {"painel": panel, "linhas_descartadas": 0, "linhas": len(df)})
+    return df.loc[~missing].reset_index(drop=True)
 
 
-def _add_winsorized_column(
+def _first_digit_key(no_conta_5d: pd.Series) -> pd.Series:
+    """Primeiro digito de no_conta_5d como string; conta nula/vazia fica NA (grupo proprio, nunca 'n')."""
+    return no_conta_5d.astype("string").str.strip().str[0]
+
+
+def _winsor_cuts_by_digit(
     df: pd.DataFrame,
     column: str = "mont_mi",
-    lower_quantile: float = 0.01,
-    upper_quantile: float = 0.99,
-) -> pd.DataFrame:
-    """Adiciona coluna winsorizada ({column}_w) calculada exclusivamente sobre df.
+    lower_quantile: float = WINSOR_LOWER_QUANTILE,
+    upper_quantile: float = WINSOR_UPPER_QUANTILE,
+) -> dict:
+    """Cortes de winsorizacao (quantis) de `column` por primeiro digito de no_conta_5d, calculados so em df.
 
-    A winsorização é aplicada independentemente dentro de cada grupo formado
-    pelo primeiro dígito de no_conta_5d, de modo que os quantis de corte são
-    calculados e aplicados por grupo — não sobre a distribuição global.
-    Os limites são derivados apenas dos dados presentes em df (período de treino).
+    Deve receber apenas o painel_train. Retorna {"by_digit": {digito|None: (lower, upper, n)},
+    "global": (lower, upper, n), "lower_quantile": q, "upper_quantile": q}; o corte global (todo o df)
+    e o fallback para digitos ausentes de df.
     """
-    df = df.copy()
-    first_digit = df["no_conta_5d"].astype(str).str[0]
-    winsorized = pd.Series(index=df.index, dtype="float64")
+    values = pd.to_numeric(df[column], errors="coerce").astype("float64")
+    key = _first_digit_key(df["no_conta_5d"])
+    by_digit: dict = {}
+    for digit, grp in values.groupby(key, dropna=False, sort=True):
+        grp = grp.dropna()
+        if grp.empty:
+            continue
+        k = None if pd.isna(digit) else str(digit)
+        by_digit[k] = (float(grp.quantile(lower_quantile)), float(grp.quantile(upper_quantile)), int(grp.size))
+    valid = values.dropna()
+    global_cut = (
+        (float(valid.quantile(lower_quantile)), float(valid.quantile(upper_quantile)), int(valid.size))
+        if not valid.empty
+        else (float("nan"), float("nan"), 0)
+    )
+    return {
+        "by_digit": by_digit,
+        "global": global_cut,
+        "lower_quantile": float(lower_quantile),
+        "upper_quantile": float(upper_quantile),
+    }
 
-    digitos = sorted(first_digit.dropna().unique())
-    for digito in digitos:
-        mask = first_digit == digito
-        subset_df: pd.DataFrame = df[mask]
-        grupo: pd.Series = subset_df[column].dropna()
-        lower_val = float(grupo.quantile(lower_quantile))
-        upper_val = float(grupo.quantile(upper_quantile))
-        winsorized.loc[mask] = (
-            subset_df[column].clip(lower=lower_val, upper=upper_val).astype("float64")
-        )
-        LOGGER.info(
-            "no_conta_5d[%s*]: n=%s | corte [%.2f, %.2f]",
-            digito,
-            f"{int(mask.sum()):,}",
-            lower_val,
-            upper_val,
-        )
 
-    df[f"{column}_w"] = winsorized
-    return df
+def _apply_winsor_cuts(df: pd.DataFrame, cuts: dict, column: str = "mont_mi") -> tuple[pd.Series, int]:
+    """Aplica os cortes do painel_train a df (treino ou teste). Retorna (serie winsorizada, linhas no fallback global)."""
+    values = pd.to_numeric(df[column], errors="coerce").astype("float64")
+    key = _first_digit_key(df["no_conta_5d"]).astype(object)
+    is_na = key.isna().to_numpy(dtype=bool)
+    by_digit = cuts["by_digit"]
+    digits = {k: v for k, v in by_digit.items() if k is not None}
+    lower = key.map({k: v[0] for k, v in digits.items()}).to_numpy(dtype=np.float64)
+    upper = key.map({k: v[1] for k, v in digits.items()}).to_numpy(dtype=np.float64)
+    known = key.isin(list(digits)).to_numpy(dtype=bool) & ~is_na
+    if None in by_digit:
+        lower[is_na], upper[is_na] = by_digit[None][0], by_digit[None][1]
+        known |= is_na
+    g_lo, g_hi, _ = cuts["global"]
+    lower = np.where(known, lower, g_lo)
+    upper = np.where(known, upper, g_hi)
+    clipped = values.clip(lower=pd.Series(lower, index=values.index), upper=pd.Series(upper, index=values.index))
+    return clipped.astype("float64"), int((~known).sum())
+
+
+def _winsor_cuts_to_json(cuts: dict) -> dict:
+    """Serializa os cortes de winsorizacao (chave de digito nula vira null)."""
+    return {
+        "lower_quantile": cuts["lower_quantile"],
+        "upper_quantile": cuts["upper_quantile"],
+        "no_conta_1d": [
+            {"no_conta_1d": k, "lower": lo, "upper": hi, "n": n}
+            for k, (lo, hi, n) in sorted(cuts["by_digit"].items(), key=lambda kv: (kv[0] is None, kv[0] or ""))
+        ],
+        "global": {"lower": cuts["global"][0], "upper": cuts["global"][1], "n": cuts["global"][2]},
+    }
 
 
 def _temporal_holdout_cutoff(end_train: str | pd.Timestamp, holdout_months: int) -> pd.Timestamp:
     """Data de corte do split temporal: END_TRAIN - holdout_months meses.
 
+    Quando END_TRAIN e fim de mes, o cutoff tambem e fim de mes (2025-06-30 - 1 mes = 2025-05-31,
+    e nao 2025-05-30), para o painel_test conter meses inteiros.
     painel_train = data_lancto <= cutoff; painel_test = data_lancto > cutoff (ate END_TRAIN).
     """
     months = int(holdout_months)
     if months < 1:
         raise ValueError(f"TEST_HOLDOUT_MONTHS deve ser >= 1 (recebido: {holdout_months}).")
-    return pd.Timestamp(end_train) - pd.DateOffset(months=months)
+    end = pd.Timestamp(end_train)
+    cutoff = end - pd.DateOffset(months=months)
+    if end.is_month_end:
+        cutoff = cutoff + pd.offsets.MonthEnd(0)
+    return cutoff
 
 
 def _temporal_split_mask(data_lancto: pd.Series, cutoff: pd.Timestamp) -> np.ndarray:
@@ -478,22 +654,24 @@ def _write_panel(subset: pd.DataFrame, out_path: Path, label: str) -> None:
         if pa.types.is_dictionary(table.schema.field(idx).type):
             table = table.set_column(idx, "area_depto", table.column(idx).cast(pa.string()))
     pq.write_table(table, out_path, compression="snappy")
-    LOGGER.info("%s: %s registros -> %s", label, f"{len(subset):,}", out_path)
+    _log_event(f"gravar {label}", {"registros": len(subset), "arquivo": str(out_path)})
 
 
 def build_train(df: pd.DataFrame, dias_lookup: pd.DataFrame, var_3m_lookup: pd.DataFrame) -> Path:
-    """Filtra START_TRAIN..END_TRAIN, winsorizacao e salva painel_train.parquet.
+    """Filtra START_TRAIN..END_TRAIN, faz o split temporal, winsoriza e salva painel_train/painel_test.
 
-    Os limites de winsorização são calculados exclusivamente sobre os dados do
-    período de treino (START_TRAIN..END_TRAIN), sem considerar registros do
-    período de score. Os lookups sao anexados por alinhamento de indice
-    (devem ter sido construidos a partir do mesmo df). area_depto ja deve estar
-    normalizado (_fill_area_depto em main).
-
-    Split temporal: painel_test = linhas com data_lancto > END_TRAIN - TEST_HOLDOUT_MONTHS
-    meses; painel_train = as demais (meses mais antigos). ruler.json e calculado so no
-    painel_train; dict_iqr.json usa o periodo de treino inteiro (painel_train + painel_test),
-    coerente com o ajuste final dos modelos em train+test.
+    Ordem (sem vazamento do painel_test para o painel_train):
+    1. filtra START_TRAIN..END_TRAIN (o historico anterior a START_TRAIN so alimenta os lookups) e
+       anexa os lookups por alinhamento de indice (construidos a partir do mesmo df);
+    2. descarta mont_mi nulo (mesma politica do score) e salva dict_iqr.json sobre mont_mi BRUTO do
+       periodo de treino inteiro (painel_train + painel_test, coerente com o ajuste final dos modelos);
+    3. split temporal: painel_test = data_lancto > END_TRAIN - TEST_HOLDOUT_MONTHS meses;
+    4. cortes de winsorizacao (p1/p99 por primeiro digito de no_conta_5d) calculados SO no
+       painel_train e aplicados ao painel_train e ao painel_test (mont_mi_w);
+    5. regua (media/desvio de mont_mi_w) SO no painel_train -> ruler.json;
+       mont_mi_z = (mont_mi - mean)/std (bruto, a coluna usada pelos modelos) e
+       mont_mi_wz = (mont_mi_w - mean)/std (referencia) nos dois paineis.
+    area_depto ja deve estar normalizado (_fill_area_depto em main).
     """
     mask = (
         (df["data_lancto"] >= pd.Timestamp(START_TRAIN))
@@ -503,54 +681,58 @@ def build_train(df: pd.DataFrame, dias_lookup: pd.DataFrame, var_3m_lookup: pd.D
     train_df = _attach_lookup(train_df, dias_lookup, ["dias_ultimo", "e_primeiro"])
     train_df = _attach_lookup(train_df, var_3m_lookup, ["log1p_var_median_3m"])
     train_df = train_df.reset_index(drop=True)
-
-    LOGGER.info("Winsorizacao restrita ao periodo de treino (%s -> %s)", START_TRAIN, END_TRAIN)
-    train_df = _add_winsorized_column(train_df, column="mont_mi")
-
-    before_dropna = len(train_df)
-    train_df = train_df.dropna(subset=["mont_mi_w"]).reset_index(drop=True)
-    LOGGER.info("Dropna em mont_mi_w: %s linhas removidas", f"{before_dropna - len(train_df):,}")
+    train_df = _drop_missing_amount(train_df, "treino")
 
     _save_iqr_dictionary(DICT_IQR_PATH, train_df, multiplier=float(IQR_MULTIPLIER))
-    LOGGER.info("Dicionario IQR salvo em %s", DICT_IQR_PATH)
+    _log_event("salvar dict_iqr.json", {"arquivo": str(DICT_IQR_PATH), "feature": "mont_mi", "linhas": len(train_df)})
 
     # Split temporal: painel_test = ultimos TEST_HOLDOUT_MONTHS meses (cutoff, END_TRAIN];
     # painel_train = meses anteriores. Mede deriva temporal e preserva a continuidade das series.
     cutoff = _temporal_holdout_cutoff(END_TRAIN, TEST_HOLDOUT_MONTHS)
     test_mask = _temporal_split_mask(train_df["data_lancto"], cutoff)
-    LOGGER.info(
-        "Split temporal: cutoff=%s (END_TRAIN=%s - %s meses); treino: data_lancto <= cutoff; teste: data_lancto > cutoff",
-        cutoff.date(),
-        END_TRAIN,
-        int(TEST_HOLDOUT_MONTHS),
-    )
-    no_conta_1d = train_df["no_conta_5d"].astype(str).str[0].to_numpy()
+    no_conta_1d = _first_digit_key(train_df["no_conta_5d"]).fillna("null").to_numpy(dtype=object)
+    counts_by_digit = {}
     for key in sorted(pd.unique(no_conta_1d)):
         in_group = no_conta_1d == key
         n_test_grp = int((in_group & test_mask).sum())
         n_grp = int(in_group.sum())
-        LOGGER.info(
-            "Split no_conta_1d=%s: total=%s treino=%s teste=%s",
-            key,
-            f"{n_grp:,}",
-            f"{n_grp - n_test_grp:,}",
-            f"{n_test_grp:,}",
-        )
+        counts_by_digit[str(key)] = {"total": n_grp, "treino": n_grp - n_test_grp, "teste": n_test_grp}
+    _log_event(
+        "split temporal train/test",
+        {
+            "cutoff": str(cutoff.date()),
+            "end_train": END_TRAIN,
+            "holdout_meses": int(TEST_HOLDOUT_MONTHS),
+            "por_no_conta_1d": counts_by_digit,
+        },
+    )
 
     train_split_df = train_df.loc[~test_mask].reset_index(drop=True)
     test_split_df = train_df.loc[test_mask].reset_index(drop=True)
     del train_df
+
+    cuts = _winsor_cuts_by_digit(train_split_df, column="mont_mi")
+    train_split_df["mont_mi_w"], _ = _apply_winsor_cuts(train_split_df, cuts, column="mont_mi")
+    test_split_df["mont_mi_w"], n_fallback = _apply_winsor_cuts(test_split_df, cuts, column="mont_mi")
+    _log_event(
+        "winsorizacao (cortes do painel_train)",
+        {
+            **_winsor_cuts_to_json(cuts),
+            "painel_test_linhas_corte_global": n_fallback,
+        },
+    )
 
     mean_train = float(train_split_df["mont_mi_w"].mean())
     std_train = float(train_split_df["mont_mi_w"].std(ddof=0))
     if not np.isfinite(std_train) or std_train == 0.0:
         std_train = 1.0
 
-    _save_standardization_ruler(RULER_PATH, mean_train, std_train)
-    LOGGER.info("Regua salva em %s: mean=%.6f, std=%.6f", RULER_PATH, mean_train, std_train)
+    _save_standardization_ruler(RULER_PATH, mean_train, std_train, cuts)
+    _log_event("salvar ruler.json", {"arquivo": str(RULER_PATH), "mean": mean_train, "std": std_train})
 
-    train_split_df["mont_mi_wz"] = (train_split_df["mont_mi_w"] - mean_train) / std_train
-    test_split_df["mont_mi_wz"] = (test_split_df["mont_mi_w"] - mean_train) / std_train
+    for panel in (train_split_df, test_split_df):
+        panel["mont_mi_z"] = (panel["mont_mi"] - mean_train) / std_train
+        panel["mont_mi_wz"] = (panel["mont_mi_w"] - mean_train) / std_train
 
     train_split_df = _add_cyclical_date(train_split_df)
     train_split_df = _add_tipo_doc_hot(train_split_df)
@@ -573,9 +755,11 @@ def build_train(df: pd.DataFrame, dias_lookup: pd.DataFrame, var_3m_lookup: pd.D
 
 
 def build_score(df: pd.DataFrame, dias_lookup: pd.DataFrame, var_3m_lookup: pd.DataFrame) -> Path:
-    """Filtra START_SCORE..END_SCORE, adiciona features cíclicas e salva painel_score.parquet.
+    """Filtra START_SCORE..END_SCORE, adiciona features e salva painel_score.parquet.
 
-    Usa o ruler.json existente (nao recalcula). Lookups anexados por alinhamento de indice.
+    Usa o ruler.json existente (nao recalcula): mont_mi_z = (mont_mi - mean)/std, a mesma coluna
+    dos paineis de treino/teste. mont_mi nulo e descartado (mesma politica do treino).
+    Lookups anexados por alinhamento de indice.
     """
     mask = (
         (df["data_lancto"] >= pd.Timestamp(START_SCORE))
@@ -585,12 +769,12 @@ def build_score(df: pd.DataFrame, dias_lookup: pd.DataFrame, var_3m_lookup: pd.D
     score_df = _attach_lookup(score_df, dias_lookup, ["dias_ultimo", "e_primeiro"])
     score_df = _attach_lookup(score_df, var_3m_lookup, ["log1p_var_median_3m"])
     score_df = score_df.reset_index(drop=True)
+    score_df = _drop_missing_amount(score_df, "score")
 
     mean_train, std_train = _load_standardization_ruler(RULER_PATH)
     if not np.isfinite(std_train) or std_train == 0.0:
         raise ValueError(f"Desvio padrão inválido na régua: {std_train}")
 
-    # Score usa mont_mi bruto (sem winsorização), padronizando com a régua do treino.
     score_df["mont_mi_z"] = (score_df["mont_mi"] - mean_train) / std_train
 
     score_df = _add_cyclical_date(score_df)

@@ -10,19 +10,19 @@ import sys
 import time
 import unittest
 
-from paths import DRIFT_MONITOR_LOG_PATH, GENERAL_LOG_PATH, LOG_DIR, TESTS_LOG_PATH
+from paths import DRIFT_MONITOR_LOG_PATH, GENERAL_LOG_PATH, TESTS_LOG_PATH
 
 
-def get_general_logger(executed_file: str | Path, log_path: Path = GENERAL_LOG_PATH) -> logging.Logger:
-    """Create or retrieve a reusable file logger for project pipelines.
+def _get_jsonl_logger(name: str, log_path: Path) -> logging.Logger:
+    """Logger JSONL (mensagem crua por linha) gravando em `log_path`; handlers nao sao duplicados.
 
-    The logger writes structured JSONL records and guarantees the log folder
-    exists at the project root level.
+    O nome do logger inclui o caminho resolvido quando `log_path` difere do padrao, entao chamadas com
+    caminhos diferentes gravam em arquivos diferentes (antes, o primeiro caminho usado valia para todos).
     """
-    LOG_DIR.mkdir(parents=True, exist_ok=True)
+    log_path = Path(log_path)
     log_path.parent.mkdir(parents=True, exist_ok=True)
 
-    logger = logging.getLogger("contabil")
+    logger = logging.getLogger(name)
     logger.setLevel(logging.INFO)
     logger.propagate = False
 
@@ -37,42 +37,31 @@ def get_general_logger(executed_file: str | Path, log_path: Path = GENERAL_LOG_P
     return logger
 
 
+def _logger_name(base: str, log_path: Path, default_path: Path) -> str:
+    resolved = Path(log_path).resolve()
+    if resolved == Path(default_path).resolve():
+        return base
+    return f"{base}.file.{resolved.as_posix()}"
+
+
+def get_general_logger(executed_file: str | Path | None = None, log_path: Path = GENERAL_LOG_PATH) -> logging.Logger:
+    """Logger do pipeline (JSONL em `log_path`, padrao log/pipeline_log.jsonl).
+
+    `executed_file` nao e usado: o arquivo de origem de cada evento e informado em log_execution_event
+    (parametro mantido porque todos os scripts chamam get_general_logger(__file__)). Grave apenas
+    eventos JSON via log_execution_event; texto puro (logger.info("...")) quebra o formato JSONL.
+    """
+    return _get_jsonl_logger(_logger_name("contabil", log_path, GENERAL_LOG_PATH), log_path)
+
+
 def get_drift_logger(log_path: Path = DRIFT_MONITOR_LOG_PATH) -> logging.Logger:
-    """Create or retrieve the drift monitor JSONL logger."""
-    LOG_DIR.mkdir(parents=True, exist_ok=True)
-    log_path.parent.mkdir(parents=True, exist_ok=True)
-
-    logger = logging.getLogger("contabil.drift")
-    logger.setLevel(logging.INFO)
-    logger.propagate = False
-
-    if logger.handlers:
-        return logger
-
-    handler = logging.FileHandler(log_path, encoding="utf-8")
-    handler.setLevel(logging.INFO)
-    handler.setFormatter(logging.Formatter("%(message)s"))
-    logger.addHandler(handler)
-    return logger
+    """Logger JSONL do monitor de drift (padrao log/drift_monitor.jsonl)."""
+    return _get_jsonl_logger(_logger_name("contabil.drift", log_path, DRIFT_MONITOR_LOG_PATH), log_path)
 
 
 def get_tests_logger(log_path: Path = TESTS_LOG_PATH) -> logging.Logger:
-    """Create or retrieve the JSONL logger dedicated to test execution summaries."""
-    LOG_DIR.mkdir(parents=True, exist_ok=True)
-    log_path.parent.mkdir(parents=True, exist_ok=True)
-
-    logger = logging.getLogger("contabil.tests")
-    logger.setLevel(logging.INFO)
-    logger.propagate = False
-
-    if logger.handlers:
-        return logger
-
-    handler = logging.FileHandler(log_path, encoding="utf-8")
-    handler.setLevel(logging.INFO)
-    handler.setFormatter(logging.Formatter("%(message)s"))
-    logger.addHandler(handler)
-    return logger
+    """Logger JSONL dos resumos de execucao de testes (padrao log/tests_log.jsonl)."""
+    return _get_jsonl_logger(_logger_name("contabil.tests", log_path, TESTS_LOG_PATH), log_path)
 
 
 def log_execution_event(

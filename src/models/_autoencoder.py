@@ -4,6 +4,7 @@ from dataclasses import asdict
 from datetime import datetime
 from pathlib import Path
 from typing import Any
+import hashlib
 import json
 import os
 import random
@@ -26,7 +27,7 @@ from torch.optim.lr_scheduler import ReduceLROnPlateau
 from torch.utils.data import DataLoader, TensorDataset
 from tqdm import tqdm
 
-from config import AUTOENCODER_CONFIG, AUTO_TOKEN, EMBEDDING_DIM, FEATURE_ABS_CLIP, OOV_TOKEN
+from config import AUTOENCODER_CONFIG, AUTOENCODER_OOV_TRAIN_RATE, AUTO_TOKEN, EMBEDDING_DIM, FEATURE_ABS_CLIP, OOV_TOKEN
 from helpers import get_general_logger, log_execution_event
 from helpers import get_drift_logger, log_drift_event
 from paths import (
@@ -60,10 +61,35 @@ MODEL_META_PATH = AUTOENCODER_META_PATH
 OUTPUT_CSV_PATH = AUTOENCODER_OUTPUT_CSV_PATH
 OUTPUT_PARQUET_PATH = AUTOENCODER_OUTPUT_PARQUET_PATH
 CHECKPOINT_PATH = MODEL_PATH.with_name(f"{MODEL_PATH.stem}_checkpoint.pt")
-# Schema 2: alem das chaves do schema 1, o artefato carrega feature_mean/feature_std (padronizacao por feature).
-SCORE_ONLY_SCHEMA_VERSION = 2
+# Versao do esquema do artefato para o modo score-only (o score-only exige versao >= a atual):
+#   2 = alem das chaves do schema 1, o artefato carrega feature_mean/feature_std (padronizacao por feature);
+#   3 = montante sempre de mont_mi_z (valor bruto na regua do treino) nos tres paineis, embedding OOV treinado
+#       e referencias (sign, avg/median globais) em mont_mi bruto;
+#   4 = mont_mi_z entra como sign(z)*log1p(|z|) (amount_transform="signed_log1p") e fica fora da padronizacao
+#       (feature_mean=0, feature_std=1 nessa coluna).
+SCORE_ONLY_SCHEMA_VERSION = 4
+# Versao do checkpoint de treino: 3 = com fingerprint (dados + config de treino + esquema); checkpoints sem
+# fingerprint ou com fingerprint diferente sao ignorados (treino do zero).
+CHECKPOINT_SCHEMA_VERSION = 3
+# Fracao das linhas de cada lote de treino cujos indices de conta e de area (independentemente) sao trocados pelo
+# indice OOV, para o embedding OOV aprender "conta/area desconhecida" (no score, contas novas caem em OOV).
+# Gerador com semente fixa (random_state + 1), salvo no checkpoint. Nao se aplica a validacao nem ao score.
+OOV_TRAIN_RATE = AUTOENCODER_OOV_TRAIN_RATE  # config.py
+OOV_INDEX = 0
+# Coluna de montante usada como feature nos tres paineis (contrato de features): valor bruto padronizado pela
+# regua do painel_train (media/desvio do winsorizado). O modelo ve as caudas naturais no treino e o threshold
+# (quantil da validacao) fica na mesma escala do score.
+AMOUNT_FEATURE_COLUMN = "mont_mi_z"
+# mont_mi_z ja vem padronizado pela regua robusta (winsorizada) do painel_train; caudas contabeis (|z| em milhares)
+# dominariam o MSE e inflariam o desvio bruto. Na entrada vira sign(z)*log1p(|z|) (monotona, preserva o sinal e
+# comprime so a cauda) e fica fora de feature_mean/feature_std (identidade). Mesma transformacao no treino,
+# validacao, score, score-only, background/explicacao SHAP e alvo do denoising (tudo sai de _prepare_scalar_matrix).
+AMOUNT_TRANSFORM = "signed_log1p"
+# Base das referencias de saida (sign, avg/median globais), a mesma do dict_iqr: montante bruto.
+REFERENCE_BASE_COLUMN = "mont_mi"
 SHAP_SCOPE_NOTE = (
-    "shap_* cobrem apenas as 7 features escalares, no espaco padronizado (feature_mean/feature_std); "
+    "shap_* cobrem apenas as 7 features escalares, no espaco de entrada do modelo: mont_mi_z como sign(z)*log1p(|z|) "
+    "(fora da padronizacao), demais no espaco padronizado (feature_mean/feature_std); "
     "as contribuicoes dos embeddings de conta/area sao omitidas, logo os valores nao sao aditivos por construcao."
 )
 
@@ -99,10 +125,6 @@ LOAD_COLUMNS = sorted(
             "dias_ultimo",
             "e_primeiro",
             "log1p_var_median_3m",
-            "mont_mi_w",
-            "mont_mi_wz",
-            "sign",
-            "no_conta_1d",
         ]
     )
 )
@@ -176,21 +198,31 @@ class ReconstructionErrorDenseModel(nn.Module):
         return ((recon - scalar_target) ** 2).mean(dim=1, keepdim=True)
 
 
-def main(score_only: bool = False) -> None:
+def main(score_only: bool = False, train_only: bool = False) -> None:
+    """Padrao: treino (painel_train + painel_test) e depois score do painel_score.
+
+    `score_only` pontua com o artefato existente; `train_only` so treina e persiste o artefato (nao le
+    painel_score). `train_only` seguido de `score_only` equivale a execucao padrao.
+    """
+    if score_only and train_only:
+        raise ValueError("score_only e train_only sao mutuamente exclusivos")
     if score_only:
         score_pipeline()
         return
     train_pipeline()
+    if train_only:
+        return
+    score_pipeline()
 
 
 def train_pipeline() -> None:
+    """Treina em painel_train + painel_test e persiste o artefato; nao le painel_score (score em score_pipeline)."""
     cfg = AUTOENCODER_CONFIG
     _seed_everything(cfg.random_state)
     thread_info = _configure_torch_threads(cfg)
     device = torch.device(cfg.device)
     logger = get_general_logger(__file__)
-    drift_logger = get_drift_logger()
-    total_steps = 13
+    total_steps = 11
 
     def _log_step(step_idx: int, step_name: str, step_start: datetime, result: str) -> None:
         log_execution_event(
@@ -204,23 +236,21 @@ def train_pipeline() -> None:
 
     with tqdm(total=total_steps, desc="Pipeline Autoencoder", unit="etapa") as pbar:
         step_start = datetime.now()
-        train_df, test_df, score_df = _load_panels()
-        _log_step(1, "carregar paineis", step_start, f"train={len(train_df)}; test={len(test_df)}; score={len(score_df)}")
-        pbar.set_postfix_str(f"train={len(train_df):,} test={len(test_df):,} score={len(score_df):,}")
+        train_df, test_df = _load_panels()
+        _log_step(1, "carregar paineis", step_start, f"train={len(train_df)}; test={len(test_df)}")
+        pbar.set_postfix_str(f"train={len(train_df):,} test={len(test_df):,}")
         pbar.update(1)
 
         step_start = datetime.now()
         _validate_required_columns(train_df, "painel_train")
         _validate_required_columns(test_df, "painel_test")
-        _validate_required_columns(score_df, "painel_score")
         _log_step(2, "validar colunas obrigatorias", step_start, "validacao_ok")
         pbar.update(1)
 
         step_start = datetime.now()
         train_df = _prepare_reference_keys(train_df)
         test_df = _prepare_reference_keys(test_df)
-        score_df = _prepare_reference_keys(score_df)
-        _log_step(3, "preparar chaves de referencia", step_start, f"train={len(train_df)}; test={len(test_df)}; score={len(score_df)}")
+        _log_step(3, "preparar chaves de referencia", step_start, f"train={len(train_df)}; test={len(test_df)}")
         pbar.update(1)
 
         step_start = datetime.now()
@@ -232,13 +262,11 @@ def train_pipeline() -> None:
         step_start = datetime.now()
         x_train_scalar, scalar_feature_names = _prepare_scalar_matrix(train_df)
         x_test_scalar, _ = _prepare_scalar_matrix(test_df)
-        x_score_scalar, _ = _prepare_scalar_matrix(score_df)
-        # Padronizacao por feature (media/desvio do treino, apos fill/clip), aplicada a train/test/score
-        # e persistida no .pt para o modo score-only.
+        # Padronizacao por feature (media/desvio do treino, apos fill/clip), aplicada a train/test
+        # e persistida no .pt para o score (score_pipeline).
         feature_mean, feature_std = _fit_feature_scaler(x_train_scalar, cfg.standardize_features)
         x_train_scalar = _apply_feature_scaler(x_train_scalar, feature_mean, feature_std)
         x_test_scalar = _apply_feature_scaler(x_test_scalar, feature_mean, feature_std)
-        x_score_scalar = _apply_feature_scaler(x_score_scalar, feature_mean, feature_std)
         _log_step(
             5,
             "montar matriz de features",
@@ -251,14 +279,11 @@ def train_pipeline() -> None:
         step_start = datetime.now()
         train_account_idx = _map_category_to_index(train_df["no_conta_5d"], account_vocab, fill_auto=False)
         test_account_idx = _map_category_to_index(test_df["no_conta_5d"], account_vocab, fill_auto=False)
-        score_account_idx = _map_category_to_index(score_df["no_conta_5d"], account_vocab, fill_auto=False)
 
         train_unit_idx = _map_category_to_index(train_df["area_depto"], unit_vocab, fill_auto=True)
         test_unit_idx = _map_category_to_index(test_df["area_depto"], unit_vocab, fill_auto=True)
-        score_unit_idx = _map_category_to_index(score_df["area_depto"], unit_vocab, fill_auto=True)
         # Estatisticas de referencia calculadas aqui para liberar os paineis de treino/teste antes do treino.
         global_avg, global_median = _build_global_reference_stats(train_df)
-        reference_base_column = "mont_mi_w" if "mont_mi_w" in train_df.columns else "mont_mi"
         training_period = _build_training_period(train_df)
         train_rows, test_rows = len(train_df), len(test_df)
         del train_df, test_df
@@ -328,62 +353,11 @@ def train_pipeline() -> None:
         pbar.set_postfix_str(f"threshold={threshold:.6f}")
         pbar.update(1)
 
-        step_start = datetime.now()
-        score_errors = _compute_reconstruction_errors(
-            model,
-            x_score_scalar,
-            score_account_idx,
-            score_unit_idx,
-            cfg.score_batch_size,
-            device,
-            "Erro score",
-        )
-        anomaly_mask = score_errors > threshold
-        anomaly_count = int(anomaly_mask.sum())
-        all_stats = _compute_degree_stats(score_errors)
-        anomaly_stats = _compute_degree_stats(score_errors[anomaly_mask])
-        log_drift_event(
-            drift_logger,
-            executed_file=__file__,
-            model_name="autoencoder",
-            stage="score",
-            stats_all=all_stats,
-            stats_anomalies=anomaly_stats,
-            extra={
-                "threshold_degree": float(threshold),
-                "score_rows": int(score_errors.shape[0]),
-                "anomaly_rows": int(anomaly_count),
-            },
-        )
-        _log_step(
-            10,
-            "aplicar score no painel",
-            step_start,
-            (
-                f"atipicos={anomaly_count}; "
-                f"threshold_degree={threshold:.6f}; "
-                f"p50={all_stats['p50']:.6f}; p90={all_stats['p90']:.6f}; "
-                f"p95={all_stats['p95']:.6f}; p99={all_stats['p99']:.6f}; max={all_stats['max']:.6f}"
-            ),
-        )
-        pbar.set_postfix_str(f"atipicos={anomaly_count:,}")
-        pbar.update(1)
-
-        step_start = datetime.now()
-        result_df = score_df.loc[anomaly_mask].copy()
-        result_df["atipico"] = 1
-        result_df["atipico_degree"] = score_errors[anomaly_mask]
-
-        dict_pair_df, dict_1d_df = _load_iqr_dictionary(DICT_IQR_PATH)
-        result_df = _enrich_with_reference_stats(result_df, dict_pair_df, dict_1d_df, global_avg, global_median)
-        _log_step(11, "enriquecer referencias iqr", step_start, f"registros_saida={len(result_df)}")
-        pbar.update(1)
-
         shap_feature_names = list(scalar_feature_names)
 
         step_start = datetime.now()
-        # Background SHAP sempre calculado (mesmo sem atipicos) para ser persistido no artefato
-        # e reutilizado no modo score-only sem reler painel_train.
+        # Background SHAP calculado no treino e persistido no artefato; o score (score_pipeline) o reutiliza
+        # sem reler painel_train.
         bg_idx = np.random.default_rng(cfg.random_state).choice(
             len(x_train_scalar),
             size=min(cfg.shap_sample, len(x_train_scalar)),
@@ -397,27 +371,8 @@ def train_pipeline() -> None:
             cfg.score_batch_size,
             device,
         )
-        if anomaly_count > 0:
-            target_np = _compose_dense_numpy(
-                model,
-                x_score_scalar[anomaly_mask],
-                score_account_idx[anomaly_mask],
-                score_unit_idx[anomaly_mask],
-                cfg.score_batch_size,
-                device,
-            )
-            shap_values = _compute_shap_values_dense(model, background_np, target_np, cfg.score_batch_size, device)
-            shap_values = shap_values[:, : len(shap_feature_names)]
-            for idx, feature_name in enumerate(shap_feature_names):
-                result_df[f"shap_{feature_name}"] = shap_values[:, idx]
-        else:
-            for feature_name in shap_feature_names:
-                result_df[f"shap_{feature_name}"] = pd.Series(dtype="float32")
-        _log_step(12, "gerar explicabilidade shap", step_start, f"features_shap={len(shap_feature_names)}; atipicos={anomaly_count}")
+        _log_step(10, "montar background shap", step_start, f"features_shap={len(shap_feature_names)}; background={len(background_np)}")
         pbar.update(1)
-
-        ordered_columns = OUTPUT_BASE_COLUMNS + [f"shap_{name}" for name in shap_feature_names]
-        result_df = result_df.loc[:, [col for col in ordered_columns if col in result_df.columns]].copy()
 
         step_start = datetime.now()
         _save_embedding_dict(DICT_ACCOUNT_AUTOENCODER_PATH, "no_conta_5d", account_vocab, model.account_embedding.weight.detach().cpu().numpy())
@@ -425,7 +380,6 @@ def train_pipeline() -> None:
         training_meta = {
             "global_avg": float(global_avg),
             "global_median": float(global_median),
-            "reference_base_column": reference_base_column,
             "training_period": training_period,
             "feature_mean": feature_mean,
             "feature_std": feature_std,
@@ -435,17 +389,13 @@ def train_pipeline() -> None:
             "runtime": {"torch_threads": thread_info, "train_rows": int(train_rows), "test_rows": int(test_rows)},
         }
         _persist_model(model, shap_feature_names, threshold, cfg, train_history, warm_start_info, training_meta=training_meta)
-        _save_outputs(result_df)
-        _log_step(13, "persistir artefatos e saidas", step_start, f"parquet_registros={len(result_df)}")
+        _log_step(11, "persistir artefatos", step_start, f"modelo={MODEL_PATH}")
         pbar.update(1)
 
-    print(f"CSV salvo: {OUTPUT_CSV_PATH}")
-    print(f"Parquet salvo: {OUTPUT_PARQUET_PATH}")
     print(f"Modelo salvo: {MODEL_PATH}")
     print(f"Metadados salvos: {MODEL_META_PATH}")
     print(f"Dict account salvo: {DICT_ACCOUNT_AUTOENCODER_PATH}")
     print(f"Dict unit salvo: {DICT_UNIT_AUTOENCODER_PATH}")
-    print(f"Total de registros atipicos: {len(result_df):,}")
 
 
 def score_pipeline() -> None:
@@ -568,13 +518,11 @@ def score_pipeline() -> None:
         shap_feature_names = list(feature_names)
 
         step_start = datetime.now()
-        background_np, background_source = _resolve_shap_background(
-            payload, model, account_vocab, unit_vocab, feature_mean, feature_std, device
-        )
+        background_np, background_source = _resolve_shap_background(payload, model)
         if background_np is None:
             warning = (
-                f"artefato {MODEL_PATH} sem shap_background e painel_train ausente em {TRAIN_PATH}; "
-                "explicabilidade SHAP ignorada (colunas shap_* preenchidas com NaN)"
+                f"artefato {MODEL_PATH} sem shap_background valido; explicabilidade SHAP ignorada "
+                "(colunas shap_* preenchidas com NaN). Reexecute o treino para persistir o background"
             )
             print(f"Aviso: {warning}.")
             _log_warning(logger, f"score-only 6/{total_steps} - gerar explicabilidade shap", warning)
@@ -615,7 +563,7 @@ def score_pipeline() -> None:
     print(f"CSV salvo: {OUTPUT_CSV_PATH}")
     print(f"Parquet salvo: {OUTPUT_PARQUET_PATH}")
     print(f"Total de registros atipicos: {len(result_df):,}")
-    print(f"Modo: score-only (artefato: {MODEL_PATH}; treinado em {meta.get('created_at')})")
+    print(f"Score (artefato: {MODEL_PATH}; treinado em {meta.get('created_at')})")
 
 
 def _load_score_only_meta(meta_path: Path) -> dict[str, Any]:
@@ -629,6 +577,11 @@ def _load_score_only_meta(meta_path: Path) -> dict[str, Any]:
             f"Artefato {meta_path} sem suporte a score-only (score_only_schema_version ausente ou anterior a "
             f"{SCORE_ONLY_SCHEMA_VERSION}: encontrado {schema_version}"
             f"{'; chaves ausentes: ' + str(missing) if missing else ''}). "
+            "Reexecute o treino: python src/models/_autoencoder.py"
+        )
+    if meta.get("amount_transform") != AMOUNT_TRANSFORM:
+        raise RuntimeError(
+            f"Artefato {meta_path} com amount_transform={meta.get('amount_transform')!r}, exigido {AMOUNT_TRANSFORM!r}. "
             "Reexecute o treino: python src/models/_autoencoder.py"
         )
     return meta
@@ -651,6 +604,17 @@ def _restore_model_from_payload(
 ) -> tuple[Autoencoder, float, list[str], np.ndarray, np.ndarray]:
     if not isinstance(payload, dict) or "state_dict" not in payload:
         raise ValueError(f"Artefato {MODEL_PATH} sem state_dict. Reexecute o treino: python src/models/_autoencoder.py")
+    payload_version = int(payload.get("score_only_schema_version", 0) or 0)
+    if payload_version < SCORE_ONLY_SCHEMA_VERSION:
+        raise RuntimeError(
+            f"Artefato {MODEL_PATH} com score_only_schema_version {payload_version}, exigido >= {SCORE_ONLY_SCHEMA_VERSION}. "
+            "Reexecute o treino: python src/models/_autoencoder.py"
+        )
+    if payload.get("amount_transform") != AMOUNT_TRANSFORM:
+        raise RuntimeError(
+            f"Artefato {MODEL_PATH} com amount_transform={payload.get('amount_transform')!r}, exigido {AMOUNT_TRANSFORM!r}. "
+            "Reexecute o treino: python src/models/_autoencoder.py"
+        )
     state_dict = payload["state_dict"]
     feature_names = [str(name) for name in payload.get("feature_names", [])]
     if feature_names != list(SCALAR_FEATURES):
@@ -694,66 +658,34 @@ def _restore_model_from_payload(
         )
     if not (np.isfinite(feature_mean).all() and np.isfinite(feature_std).all() and (feature_std > 0).all()):
         raise ValueError(f"feature_mean/feature_std invalidos no artefato {MODEL_PATH}. Reexecute o treino: python src/models/_autoencoder.py")
+    amount_idx = SCALAR_FEATURES.index(AMOUNT_FEATURE_COLUMN)
+    if float(feature_mean[amount_idx]) != 0.0 or float(feature_std[amount_idx]) != 1.0:
+        raise ValueError(
+            f"feature_mean/feature_std do artefato {MODEL_PATH} padronizam {AMOUNT_FEATURE_COLUMN} (esperado 0/1: coluna fora "
+            "da padronizacao). Reexecute o treino: python src/models/_autoencoder.py"
+        )
     return model, threshold, feature_names, feature_mean, feature_std
 
 
-def _resolve_shap_background(
-    payload: dict[str, Any],
-    model: Autoencoder,
-    account_vocab: dict[str, int],
-    unit_vocab: dict[str, int],
-    feature_mean: np.ndarray,
-    feature_std: np.ndarray,
-    device: torch.device,
-) -> tuple[np.ndarray | None, str]:
-    """Devolve (background, origem). Prioridade: persistido no .pt; senao reconstruido do painel_train; senao None."""
+def _resolve_shap_background(payload: dict[str, Any], model: Autoencoder) -> tuple[np.ndarray | None, str]:
+    """Devolve (background, origem): o background SHAP persistido no .pt (schema >= 3 sempre o grava) ou (None, "ausente")."""
     persisted = payload.get("shap_background")
     if persisted is not None:
         background_np = np.asarray(persisted, dtype=np.float32)
         if background_np.ndim == 2 and background_np.shape[1] == int(model.input_dim) and len(background_np) > 0:
             return background_np, "artefato"
-
-    if not TRAIN_PATH.exists():
-        return None, "ausente"
-
-    # Fallback (artefato antigo sem background): mesma amostragem do treino, com a mesma seed.
-    model_cfg = payload.get("config") or asdict(AUTOENCODER_CONFIG)
-    random_state = int(model_cfg.get("random_state", AUTOENCODER_CONFIG.random_state))
-    shap_sample = int(model_cfg.get("shap_sample", AUTOENCODER_CONFIG.shap_sample))
-    score_batch_size = int(model_cfg.get("score_batch_size", AUTOENCODER_CONFIG.score_batch_size))
-
-    train_df = _read_panel(TRAIN_PATH)
-    _validate_required_columns(train_df, "painel_train")
-    train_df = _prepare_reference_keys(train_df)
-    x_train_scalar, _ = _prepare_scalar_matrix(train_df)
-    x_train_scalar = _apply_feature_scaler(x_train_scalar, feature_mean, feature_std)
-    train_account_idx = _map_category_to_index(train_df["no_conta_5d"], account_vocab, fill_auto=False)
-    train_unit_idx = _map_category_to_index(train_df["area_depto"], unit_vocab, fill_auto=True)
-    bg_idx = np.random.default_rng(random_state).choice(
-        len(x_train_scalar),
-        size=min(shap_sample, len(x_train_scalar)),
-        replace=False,
-    )
-    background_np = _compose_dense_numpy(
-        model,
-        x_train_scalar[bg_idx],
-        train_account_idx[bg_idx],
-        train_unit_idx[bg_idx],
-        score_batch_size,
-        device,
-    )
-    return background_np, "painel_train"
+    return None, "ausente"
 
 
-def _load_panels() -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
-    for path in [TRAIN_PATH, TEST_PATH, SCORE_PATH, DICT_IQR_PATH]:
+def _load_panels() -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Paineis de treino (train, test); o painel_score e lido so no score_pipeline."""
+    for path in [TRAIN_PATH, TEST_PATH]:
         if not path.exists():
             raise FileNotFoundError(f"Arquivo nao encontrado: {path}")
 
     train_df = _read_panel(TRAIN_PATH)
     test_df = _read_panel(TEST_PATH)
-    score_df = _read_panel(SCORE_PATH)
-    return train_df, test_df, score_df
+    return train_df, test_df
 
 
 def _read_panel(path: Path) -> pd.DataFrame:
@@ -781,24 +713,18 @@ def _validate_required_columns(df: pd.DataFrame, label: str) -> None:
     missing = [col for col in required if col not in df.columns]
     if missing:
         raise KeyError(f"Colunas obrigatorias ausentes em {label}: {missing}")
-
-    if "mont_mi_z" not in df.columns and "mont_mi_wz" not in df.columns:
-        raise KeyError(f"Coluna obrigatoria ausente em {label}: esperado 'mont_mi_z' ou 'mont_mi_wz'")
-    if "mont_mi" not in df.columns and "mont_mi_w" not in df.columns:
-        raise KeyError(f"Coluna obrigatoria ausente em {label}: esperado 'mont_mi' ou 'mont_mi_w'")
-
-
-def _normalize_category(value: Any, fill_auto: bool) -> str:
-    if pd.isna(value):
-        return AUTO_TOKEN if fill_auto else OOV_TOKEN
-    text = str(value).strip()
-    if not text:
-        return AUTO_TOKEN if fill_auto else OOV_TOKEN
-    return text
+    # Contrato de features: montante bruto (sinal e referencias) e mont_mi_z (feature) nos tres paineis, sem fallback.
+    missing_amount = [col for col in (REFERENCE_BASE_COLUMN, AMOUNT_FEATURE_COLUMN) if col not in df.columns]
+    if missing_amount:
+        raise KeyError(
+            f"Colunas de montante ausentes em {label}: {missing_amount}. O autoencoder usa 'mont_mi' (valor bruto) e "
+            f"'{AMOUNT_FEATURE_COLUMN}' (bruto padronizado pela regua do treino) em painel_train, painel_test e painel_score; "
+            "regenere os paineis com src/features.py."
+        )
 
 
 def _normalize_category_series(series: pd.Series, fill_auto: bool) -> pd.Series:
-    """Versao vetorizada de _normalize_category: NaN/None/vazio -> AUTO ou OOV; demais -> str().strip()."""
+    """Normaliza categorias: NaN/None/vazio -> AUTO (``fill_auto``) ou OOV; demais -> str().strip()."""
     token = AUTO_TOKEN if fill_auto else OOV_TOKEN
     text = series.astype("string").str.strip().fillna(token)
     text = text.mask(text == "", token)
@@ -833,16 +759,16 @@ def _map_category_to_index(series: pd.Series, vocab: dict[str, int], fill_auto: 
 
 
 def _prepare_reference_keys(df: pd.DataFrame) -> pd.DataFrame:
+    """Conta/area normalizadas, no_conta_1d, mont_mi numerico e sign (do mont_mi bruto; nulo quando o montante e nulo)."""
+    if REFERENCE_BASE_COLUMN not in df.columns:
+        raise KeyError("Coluna obrigatoria ausente para inferencia de sinal: mont_mi (valor bruto)")
     df = df.copy()
     # Conta ausente/vazia vira o token OOV (nunca a string "nan"), coerente com o vocabulario.
     df["no_conta_5d"] = _normalize_category_series(df["no_conta_5d"], fill_auto=False)
     df["no_conta_1d"] = df["no_conta_5d"].str[0]
     df["area_depto"] = _normalize_category_series(df["area_depto"], fill_auto=True)
-    base_col = "mont_mi" if "mont_mi" in df.columns else "mont_mi_w"
-    if base_col not in df.columns:
-        raise KeyError("Coluna obrigatoria ausente para inferencia de sinal: mont_mi ou mont_mi_w")
-    df["mont_mi"] = pd.to_numeric(df[base_col], errors="coerce")
-    df["sign"] = np.where(df["mont_mi"].ge(0) & df["mont_mi"].notna(), "positive", "negative")
+    df["mont_mi"] = pd.to_numeric(df[REFERENCE_BASE_COLUMN], errors="coerce")
+    df["sign"] = pd.Series(np.where(df["mont_mi"].ge(0), "positive", "negative"), index=df.index, dtype=object).where(df["mont_mi"].notna())
     return df
 
 
@@ -854,10 +780,13 @@ def _to_float32_feature(series: pd.Series, fill_value: float) -> np.ndarray:
 
 
 def _prepare_scalar_matrix(df: pd.DataFrame) -> tuple[np.ndarray, list[str]]:
-    mont_z_col = "mont_mi_z" if "mont_mi_z" in df.columns else "mont_mi_wz"
+    """Matriz (N x 7) float32 das features escalares com fill e clip (sem padronizacao); montante sempre de mont_mi_z,
+    ja na escala de entrada sign(z)*log1p(|z|) (AMOUNT_TRANSFORM)."""
+    if AMOUNT_FEATURE_COLUMN not in df.columns:
+        raise KeyError(f"Coluna '{AMOUNT_FEATURE_COLUMN}' ausente: o autoencoder nao usa outra coluna de montante como feature.")
     matrix = np.column_stack(
         [
-            _to_float32_feature(df[mont_z_col], fill_value=0.0),
+            _to_float32_feature(df[AMOUNT_FEATURE_COLUMN], fill_value=0.0),
             _to_float32_feature(df["tipo_doc_hot"], fill_value=0.0),
             _to_float32_feature(df["sin_data"], fill_value=0.0),
             _to_float32_feature(df["cos_data"], fill_value=0.0),
@@ -868,11 +797,24 @@ def _prepare_scalar_matrix(df: pd.DataFrame) -> tuple[np.ndarray, list[str]]:
     ).astype(np.float32, copy=False)
     # Colunas ja sao finitas (fill em _to_float32_feature); resta apenas o clip in place.
     np.clip(matrix, -FEATURE_ABS_CLIP, FEATURE_ABS_CLIP, out=matrix)
+    _apply_amount_transform(matrix)
     return matrix, list(SCALAR_FEATURES)
 
 
+def _apply_amount_transform(matrix: np.ndarray) -> np.ndarray:
+    """mont_mi_z (coluna 0) -> sign(z)*log1p(|z|) in place; devolve a propria matriz."""
+    if matrix.size:
+        idx = SCALAR_FEATURES.index(AMOUNT_FEATURE_COLUMN)
+        matrix[:, idx] = np.sign(matrix[:, idx]) * np.log1p(np.abs(matrix[:, idx]))
+    return matrix
+
+
 def _fit_feature_scaler(x_train: np.ndarray, standardize: bool) -> tuple[np.ndarray, np.ndarray]:
-    """Media e desvio (ddof=0) por feature no treino apos fill/clip; desvio zero ou nao finito -> 1."""
+    """Media e desvio (ddof=0) por feature no treino apos fill/clip; desvio zero ou nao finito -> 1.
+
+    A coluna de montante (mont_mi_z ja padronizado pela regua winsorizada e depois signed_log1p) fica fora da
+    padronizacao: mean=0, std=1.
+    """
     n_features = int(x_train.shape[1]) if x_train.ndim == 2 else 0
     if not standardize or len(x_train) == 0:
         return np.zeros(n_features, dtype=np.float32), np.ones(n_features, dtype=np.float32)
@@ -880,6 +822,10 @@ def _fit_feature_scaler(x_train: np.ndarray, standardize: bool) -> tuple[np.ndar
     std = np.asarray(x_train, dtype=np.float64).std(axis=0, ddof=0)
     std = np.where(np.isfinite(std) & (std > 0.0), std, 1.0)
     mean = np.where(np.isfinite(mean), mean, 0.0)
+    if n_features == len(SCALAR_FEATURES):
+        amount_idx = SCALAR_FEATURES.index(AMOUNT_FEATURE_COLUMN)
+        mean[amount_idx] = 0.0
+        std[amount_idx] = 1.0
     return mean.astype(np.float32), std.astype(np.float32)
 
 
@@ -986,8 +932,20 @@ def _train_autoencoder(
     device: torch.device,
     logger: Any,
 ) -> dict[str, Any]:
+    """Treina com early stopping, scheduler e checkpoint por epoca; devolve o historico.
+
+    A cada lote de treino, ``OOV_TRAIN_RATE`` das linhas tem conta e (independentemente) area trocadas pelo indice
+    OOV. O checkpoint grava o fingerprint de ``_checkpoint_fingerprint`` (matrizes/indices de treino e validacao,
+    config de treino, formas do modelo e esquema) e so e retomado se ele bater com o da execucao corrente; senao
+    e ignorado com aviso (stdout + evento JSON) e o treino comeca do zero.
+    """
     shuffle_generator = torch.Generator(device="cpu")
     shuffle_generator.manual_seed(int(cfg.random_state))
+    oov_generator = torch.Generator(device="cpu")
+    oov_generator.manual_seed(int(cfg.random_state) + 1)
+    fingerprint = _checkpoint_fingerprint(
+        model, (train_scalar, train_account_idx, train_unit_idx, val_scalar, val_account_idx, val_unit_idx), cfg
+    )
 
     def _capture_rng_state() -> dict[str, Any]:
         return {
@@ -996,6 +954,7 @@ def _train_autoencoder(
             "torch_random_state": torch.get_rng_state(),
             "torch_cuda_random_state_all": torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None,
             "shuffle_generator_state": shuffle_generator.get_state(),
+            "oov_generator_state": oov_generator.get_state(),
         }
 
     def _restore_rng_state(rng_state: dict[str, Any] | None) -> None:
@@ -1006,6 +965,9 @@ def _train_autoencoder(
         torch_state = rng_state.get("torch_random_state")
         torch_cuda_state_all = rng_state.get("torch_cuda_random_state_all")
         shuffle_state = rng_state.get("shuffle_generator_state")
+        oov_state = rng_state.get("oov_generator_state")
+        if oov_state is not None:
+            oov_generator.set_state(oov_state)
         if python_state is not None:
             random.setstate(python_state)
         if numpy_state is not None:
@@ -1027,7 +989,8 @@ def _train_autoencoder(
     ) -> None:
         checkpoint_payload = {
             "created_at": datetime.now().isoformat(timespec="seconds"),
-            "checkpoint_version": 2,
+            "checkpoint_version": CHECKPOINT_SCHEMA_VERSION,
+            "fingerprint": fingerprint,
             "epoch": int(epoch_idx),
             "epochs_target": int(cfg.epochs),
             "best_val_loss": float(best_val_loss),
@@ -1116,6 +1079,14 @@ def _train_autoencoder(
     if CHECKPOINT_PATH.exists():
         try:
             checkpoint = torch.load(CHECKPOINT_PATH, map_location="cpu", weights_only=False)
+            if not isinstance(checkpoint, dict) or checkpoint.get("fingerprint") != fingerprint:
+                message = (
+                    f"checkpoint {CHECKPOINT_PATH} ignorado: fingerprint ausente ou diferente da execucao atual "
+                    "(paineis, config de treino ou esquema mudaram); treino do zero"
+                )
+                print(f"Aviso: {message}.")
+                _log_warning(logger, "8/13 - treinar autoencoder - checkpoint obsoleto ignorado", message)
+                checkpoint = {}
             model_state_dict = checkpoint.get("model_state_dict")
             optimizer_state_dict = checkpoint.get("optimizer_state_dict")
             scheduler_state_dict = checkpoint.get("scheduler_state_dict")
@@ -1171,6 +1142,8 @@ def _train_autoencoder(
             leave=False,
             disable=not cfg.batch_progress,
         ):
+            account_idx = _apply_oov_dropout(account_idx, OOV_TRAIN_RATE, oov_generator)
+            unit_idx = _apply_oov_dropout(unit_idx, OOV_TRAIN_RATE, oov_generator)
             scalar_x = scalar_x.to(device)
             account_idx = account_idx.to(device)
             unit_idx = unit_idx.to(device)
@@ -1295,7 +1268,55 @@ def _train_autoencoder(
             "desligado" if not noise_enabled else ("reamostrado_por_lote" if cfg.noise_resample_each_epoch else "fixo_por_amostra")
         ),
         "batch_iteration": "dataloader" if int(getattr(cfg, "train_num_workers", 0) or 0) > 0 else "tensores_residentes",
+        "oov_train_rate": float(OOV_TRAIN_RATE),
+        "checkpoint_fingerprint": fingerprint,
     }
+
+
+# Campos do config que nao alteram o resultado do treino retomado (execucao/saida/inicializacao); fora do fingerprint.
+_CHECKPOINT_RUNTIME_KEYS = frozenset(
+    {
+        "device",
+        "score_batch_size",
+        "shap_sample",
+        "train_num_workers",
+        "torch_num_threads",
+        "batch_progress",
+        "log_epoch_metrics",
+        "warm_start",
+        "strict_warm_start",
+    }
+)
+
+
+def _checkpoint_fingerprint(model: nn.Module, arrays: tuple[np.ndarray, ...], cfg: Any) -> str:
+    """SHA-256 que identifica um treino: conteudo das matrizes/indices de treino e validacao (derivados dos paineis,
+    com vocabulario e padronizacao), config de treino (sem campos de execucao), formas dos parametros do modelo,
+    ``CHECKPOINT_SCHEMA_VERSION``, ``SCORE_ONLY_SCHEMA_VERSION`` e ``AMOUNT_TRANSFORM``."""
+    hasher = hashlib.sha256()
+    hasher.update(f"checkpoint_schema:{CHECKPOINT_SCHEMA_VERSION}|score_only_schema:{SCORE_ONLY_SCHEMA_VERSION}|".encode())
+    train_cfg = {key: value for key, value in asdict(cfg).items() if key not in _CHECKPOINT_RUNTIME_KEYS}
+    hasher.update(json.dumps(train_cfg, sort_keys=True, default=str).encode())
+    hasher.update(f"|oov_train_rate:{OOV_TRAIN_RATE!r}|scalar_features:{','.join(SCALAR_FEATURES)}|".encode())
+    hasher.update(f"amount_transform:{AMOUNT_FEATURE_COLUMN}={AMOUNT_TRANSFORM}|".encode())
+    hasher.update(";".join(f"{name}:{tuple(t.shape)}" for name, t in model.state_dict().items()).encode())
+    for array in arrays:
+        contiguous = np.ascontiguousarray(array)
+        hasher.update(f"|{contiguous.dtype.str}:{contiguous.shape}|".encode())
+        hasher.update(contiguous)
+    return hasher.hexdigest()
+
+
+def _apply_oov_dropout(index_batch: torch.Tensor, rate: float, generator: torch.Generator) -> torch.Tensor:
+    """Troca pelo indice OOV uma fracao ``rate`` dos indices do lote (sorteio com ``generator``); devolve um novo tensor."""
+    if rate <= 0.0 or index_batch.numel() == 0:
+        return index_batch
+    mask = torch.rand(index_batch.shape[0], generator=generator) < float(rate)
+    if not bool(mask.any()):
+        return index_batch
+    out = index_batch.clone()
+    out[mask] = OOV_INDEX
+    return out
 
 
 def _apply_noise_on_batch(x_target: torch.Tensor, fraction: float, noise_std: float) -> torch.Tensor:
@@ -1515,8 +1536,8 @@ def _enrich_with_reference_stats(
 
 
 def _build_global_reference_stats(train_df: pd.DataFrame) -> tuple[float, float]:
-    base_col = "mont_mi_w" if "mont_mi_w" in train_df.columns else "mont_mi"
-    series = pd.to_numeric(train_df[base_col], errors="coerce").dropna()
+    """Media e mediana globais do mont_mi bruto do treino (mesma base do dict_iqr), fallback de avg/median."""
+    series = pd.to_numeric(train_df[REFERENCE_BASE_COLUMN], errors="coerce").dropna()
     if series.empty:
         return 0.0, 0.0
     return float(series.mean()), float(series.median())
@@ -1569,7 +1590,10 @@ def _persist_model(
             "score_only_schema_version": SCORE_ONLY_SCHEMA_VERSION,
             "global_avg": global_avg,
             "global_median": global_median,
-            "reference_base_column": str(training_meta["reference_base_column"]),
+            "reference_base_column": REFERENCE_BASE_COLUMN,
+            "amount_feature_column": AMOUNT_FEATURE_COLUMN,
+            "amount_transform": AMOUNT_TRANSFORM,
+            "standardize_exempt_features": [AMOUNT_FEATURE_COLUMN],
             "training_period": training_meta.get("training_period", {"start": None, "end": None}),
             "standardize_features": bool(training_meta.get("standardize_features", True)),
         }
@@ -1592,8 +1616,6 @@ def _persist_model(
         "input_files": {
             "train": str(TRAIN_PATH),
             "test": str(TEST_PATH),
-            "score": str(SCORE_PATH),
-            "dict_iqr": str(DICT_IQR_PATH),
         },
         "output_files": {
             "model": str(MODEL_PATH),
@@ -1608,7 +1630,11 @@ def _persist_model(
         "feature_names": feature_names,
         "threshold": float(threshold),
         "threshold_source": "quantil de reconstruction error em painel_test",
-        "loss": "MSE(recon, entrada limpa) nas features escalares padronizadas; ruido aditivo so na entrada (denoising)",
+        "loss": (
+            "MSE(recon, entrada limpa) nas features escalares de entrada (mont_mi_z como sign(z)*log1p(|z|), demais "
+            "padronizadas); ruido aditivo so na entrada (denoising)"
+        ),
+        "oov_train_rate": float(OOV_TRAIN_RATE),
         "train": train_history,
         "warm_start": warm_start_info,
     }
@@ -1653,10 +1679,35 @@ def _build_training_period(train_df: pd.DataFrame) -> dict[str, str | None]:
 
 
 def _save_outputs(df: pd.DataFrame) -> None:
+    """Parquet (snappy) e CSV no formato BRL dos demais modelos (``;``, data dd/mm/aaaa, numeros 1.234,56)."""
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
     table = pa.Table.from_pandas(df, preserve_index=False)
     pq.write_table(table, OUTPUT_PARQUET_PATH, compression="snappy")
-    df.to_csv(OUTPUT_CSV_PATH, sep=";", encoding="utf-8", index=False)
+    _save_csv_brl(df, OUTPUT_CSV_PATH)
+
+
+_BRL_TRANSLATION = str.maketrans({",": ".", ".": ","})
+
+
+def _format_brl_series(series: pd.Series) -> pd.Series:
+    """Formata numeros no padrao BRL (1.234,56) de forma vetorizada; NaN vira string vazia."""
+    values = pd.to_numeric(series, errors="coerce").astype(np.float64)
+    out = pd.Series("", index=series.index, dtype=object)
+    mask = values.notna()
+    if mask.any():
+        out[mask] = values[mask].map("{:,.2f}".format).str.translate(_BRL_TRANSLATION)
+    return out
+
+
+def _save_csv_brl(df: pd.DataFrame, path: Path) -> None:
+    """CSV operacional: data em dd/mm/aaaa e montante, grau e referencias em BRL (2 casas); as demais colunas numericas (shap_*) com virgula decimal e precisao completa."""
+    csv_df = df.copy()
+    if "data_lancto" in csv_df.columns:
+        csv_df["data_lancto"] = pd.to_datetime(csv_df["data_lancto"], errors="coerce").dt.strftime("%d/%m/%Y")
+    for col in ["mont_mi", "atipico_degree", "avg", "median"]:
+        if col in csv_df.columns:
+            csv_df[col] = _format_brl_series(csv_df[col])
+    csv_df.to_csv(path, sep=";", encoding="utf-8", index=False, decimal=",")
 
 
 def _seed_everything(seed: int) -> None:
@@ -1669,11 +1720,17 @@ def _seed_everything(seed: int) -> None:
 if __name__ == "__main__":
     import argparse
 
-    parser = argparse.ArgumentParser(description="Autoencoder para deteccao de lancamentos atipicos (treino + score ou score-only).")
-    parser.add_argument(
+    parser = argparse.ArgumentParser(description="Autoencoder para deteccao de lancamentos atipicos (treino e score, --train-only ou --score-only).")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument(
         "--score-only",
         action="store_true",
         help="Pontua apenas painel_score usando o artefato treinado em model_artifacts/, sem treinar.",
     )
+    mode.add_argument(
+        "--train-only",
+        action="store_true",
+        help="Treina e persiste o artefato em model_artifacts/, sem ler o painel_score nem gravar saidas.",
+    )
     args = parser.parse_args()
-    main(score_only=args.score_only)
+    main(score_only=args.score_only, train_only=args.train_only)

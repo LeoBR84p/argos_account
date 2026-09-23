@@ -1,6 +1,6 @@
 ﻿# doc_ingestion.md
 
-Última versão em: 22/09/2026
+Última versão em: 23/09/2026
 
 ## 1. Identificação
 
@@ -28,12 +28,12 @@ Dependencias anteriores: nenhuma no pipeline de dados; requer apenas arquivo SQL
 
 | Arquivo | Conteúdo |
 | --- | --- |
-| input/lanc_contabeis_sap.parquet | Base filtrada (sem ordenacao: features.py reordena por grupo/data onde a ordem importa) com colunas selecionadas e colunas derivadas (no_conta_5d, conta_contr_5d, area_depto) |
+| input/lanc_contabeis_sap.parquet | Base filtrada de START_TRAIN - FEATURE_HISTORY_LOOKBACK_DAYS ate END_SCORE (sem ordenacao: features.py reordena por grupo/data/no_doc/id onde a ordem importa) com colunas selecionadas e colunas derivadas (no_conta_5d, conta_contr_5d, area_depto), em schema Arrow explicito |
 
 ## 6. Funcionamento
 
 1. Garante criação de diretorios base do projeto com ensure_project_dirs().
-2. Converte START_TRAIN e END_SCORE para DD/MM/YYYY e usa esses limites para consulta SQL.
+2. Define a janela da consulta SQL: de `extraction_start()` = START_TRAIN - FEATURE_HISTORY_LOOKBACK_DAYS ate END_SCORE (convertidos para DD/MM/YYYY). O historico anterior a START_TRAIN serve apenas para os lookups de features.py (dias_ultimo, e_primeiro, log1p_var_median_3m), evitando a censura a esquerda (sem ele, o 1o lancamento de cada conta em START_TRAIN seria "primeiro"); essas linhas nao entram em nenhum painel.
 3. Descobre colunas disponiveis na view lanctos_with_area_and_nature sem carregar dados (LIMIT 0).
 4. Remove colunas nao usadas (EXCLUDE_COLS), mantendo apenas colunas de interesse para o pipeline.
 5. Aplica filtros de dominio no SQL:
@@ -43,12 +43,16 @@ Dependencias anteriores: nenhuma no pipeline de dados; requer apenas arquivo SQL
    - cl em ('40','50')
    - estorno nulo ou vazio
 6. Gera colunas derivadas no proprio SQL para evitar pos-processamento pesado em Python.
-7. Le em chunks (default 1.000.000) com uma unica consulta, sem COUNT(*) previo (evita um segundo full-scan; o tqdm nao exibe total) e sem ORDER BY; converte tipos, aplica schema fixo Arrow e grava parquet incremental com compressão snappy.
-8. Registra eventos de execução em pipeline_log.jsonl (etapas 1/2 e 2/2).
+7. Le em chunks (default 1.000.000) com uma unica consulta, sem COUNT(*) previo (evita um segundo full-scan; o tqdm nao exibe total) e sem ORDER BY; converte tipos e grava parquet incremental com compressão snappy.
+   - Datas: o filtro SQL usa `date(data_lancto)`, que aceita data com ou sem horario; o Python aceita "YYYY-MM-DD" e "YYYY-MM-DD HH:MM[:SS[.fff]]" (separador espaco ou T), descarta o horario e grava so a data. Qualquer outro formato que o SQLite aceite (fuso horario, dia juliano) gera `ValueError` com ate 5 exemplos (id e valor original), impresso no stderr e registrado como evento JSON.
+   - Schema explicito (`_arrow_schema`), definido pelo nome da coluna e nao pelo conteudo do chunk: data_lancto timestamp; id, no_doc, no_conta, conta_contr int64 nullable; mont_mi float64; emp, tipo_doc, no_conta_5d, conta_contr_5d, area_depto dicionario int32 de string; qualquer outra coluna string. Uma coluna que chega toda nula no 1o chunk nao fixa mais o tipo `null` (antes o chunk seguinte falhava com "Unsupported cast from string to null").
+   - Periodo sem registros grava um parquet vazio no mesmo schema (o arquivo anterior nao sobrevive); falha no meio da extracao remove o parquet parcial.
+8. Registra eventos de execução em pipeline_log.jsonl (etapas 1/2 e 2/2; a etapa 2 registra a janela extraida).
 
 ## 7. Parâmetros relevantes
 
 - START_TRAIN, END_SCORE (config.py): definem janela temporal de extracao.
+- FEATURE_HISTORY_LOOKBACK_DAYS (config.py, default 365): dias extraidos antes de START_TRAIN para os lookups de features.
 - chunk_size (argumento de read_sqlite): controla memoria e throughput de leitura/escrita.
 
 ## 8. Padrão de serializacao e compressão
@@ -61,4 +65,4 @@ Dependencias anteriores: nenhuma no pipeline de dados; requer apenas arquivo SQL
 
 | Arquivo de teste | Cobertura principal |
 | --- | --- |
-| tests/test_ingestion.py (11 testes) | Criação de diretorios, leitura em chunks com mocks (sem IO real), ausencia de COUNT/ORDER BY na consulta e funcoes puras (_to_iso, _build_derived_clause, _upgrade_dict_indices, _prepare_chunk) |
+| tests/test_ingestion.py (17 testes) | Criação de diretorios, leitura em chunks com mocks, ausencia de COUNT/ORDER BY na consulta, funcoes puras (_to_iso, _build_derived_clause, _prepare_chunk com schema explicito) e SQLite real em arquivo temporario: coluna nula no 1o chunk, data com horario, data invalida (erro com exemplos e sem parquet parcial), periodo vazio e janela desde START_TRAIN - FEATURE_HISTORY_LOOKBACK_DAYS |

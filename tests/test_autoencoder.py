@@ -77,12 +77,12 @@ class TestAutoencoder(unittest.TestCase):
         self.assertEqual(tuple(errors.shape), (3, 1))
         self.assertTrue(torch.isfinite(errors).all().item())
 
-    def test_normalize_category(self):
-        """Verifica mapeamento de categoria para tokens AUTO/OOV no autoencoder."""
-        self.assertEqual(autoencoder._normalize_category(None, True), "AUTO")
-        self.assertEqual(autoencoder._normalize_category(None, False), "OOV")
-        self.assertEqual(autoencoder._normalize_category("", True), "AUTO")
-        self.assertEqual(autoencoder._normalize_category(" AB ", False), "AB")
+    def test_normalize_category_series(self):
+        """Verifica mapeamento de categoria para tokens AUTO/OOV no autoencoder (versao escalar removida por nao ter uso)."""
+        s = pd.Series([None, "", " AB "])
+        self.assertEqual(autoencoder._normalize_category_series(s, True).tolist(), ["AUTO", "AUTO", "AB"])
+        self.assertEqual(autoencoder._normalize_category_series(s, False).tolist(), ["OOV", "OOV", "AB"])
+        self.assertFalse(hasattr(autoencoder, "_normalize_category"))
 
     def test_to_float32_feature(self):
         """Verifica limpeza de NaN e infinitos para vetor float32."""
@@ -241,7 +241,7 @@ class TestAutoencoder(unittest.TestCase):
         self.assertGreaterEqual(history["best_epoch"], 1)
 
     def test_train_autoencoder_resumes_from_checkpoint(self):
-        """Verifica retomada de treino quando checkpoint valido existe."""
+        """Checkpoint com o mesmo fingerprint (mesmos dados/config/esquema) e retomado: historico vem do checkpoint."""
 
         class _IterTqdm:
             def __init__(self, iterable, *args, **kwargs):
@@ -289,6 +289,7 @@ class TestAutoencoder(unittest.TestCase):
             patience=cfg.scheduler_patience,
         )
         checkpoint_payload = {
+            "fingerprint": autoencoder._checkpoint_fingerprint(model, (train_scalar, train_idx, train_idx, val_scalar, val_idx, val_idx), cfg),
             "epoch": 0,
             "model_state_dict": model.state_dict(),
             "optimizer_state_dict": optimizer.state_dict(),
@@ -320,7 +321,116 @@ class TestAutoencoder(unittest.TestCase):
                     torch.device("cpu"),
                     logger=object(),
                 )
-        self.assertGreaterEqual(history["epochs_ran"], 1)
+        # epoch 0 concluida no checkpoint e epochs=1: nenhuma epoca nova; historico e best_val vem do checkpoint.
+        self.assertEqual(history["epochs_ran"], 1)
+        self.assertAlmostEqual(history["history"][0]["train_loss"], 0.2)
+        self.assertAlmostEqual(history["best_val_loss"], 0.1)
+
+    @staticmethod
+    def _synthetic_accounts(n: int, seed: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Dados da evidencia e4_ae: montante depende da conta (1..5); indice 0 (OOV) nunca aparece nos dados."""
+        rng = np.random.default_rng(seed)
+        x = rng.normal(0, 1, (n, 7)).astype(np.float32)
+        acc = rng.integers(1, 6, n).astype(np.int64)
+        x[:, 0] += acc * 0.8
+        unit = rng.integers(1, 3, n).astype(np.int64)
+        return x, acc, unit
+
+    def test_train_autoencoder_ignores_stale_checkpoint(self):
+        """Evidencia e4_ae (E5): checkpoint de outra execucao (sem fingerprint ou com fingerprint diferente, best_state
+        zerado, epoca final) e ignorado com aviso; o treino roda do zero e os pesos finais nao sao os zeros dele."""
+        cfg = replace(
+            autoencoder.AUTOENCODER_CONFIG, epochs=2, batch_size=64, train_num_workers=0, batch_progress=False,
+            log_epoch_metrics=False, early_stopping_patience=5,
+        )
+        x, acc, unit = self._synthetic_accounts(256, 0)
+        xv, accv, unitv = self._synthetic_accounts(64, 1)
+        model = autoencoder.Autoencoder(7, 6, 3, [8], 3, 0.0)
+        bogus = {k: torch.zeros_like(v) for k, v in model.state_dict().items()}
+        optimizer = autoencoder.AdamW(model.parameters(), lr=1e-3)
+        scheduler = autoencoder.ReduceLROnPlateau(optimizer)
+        stale = {
+            "epoch": cfg.epochs - 1, "best_val_loss": 1e-9, "best_epoch": 1, "model_state_dict": model.state_dict(),
+            "optimizer_state_dict": optimizer.state_dict(), "scheduler_state_dict": scheduler.state_dict(),
+            "best_state_dict": bogus, "train_rows": 12345, "val_rows": 1,
+        }
+        with tempfile.TemporaryDirectory() as tmpdir:
+            ckpt = Path(tmpdir) / "ckpt.pt"
+            for label, payload in (("sem fingerprint", stale), ("fingerprint diferente", {**stale, "fingerprint": "0" * 64})):
+                with self.subTest(label):
+                    torch.save(payload, ckpt)
+                    fresh = autoencoder.Autoencoder(7, 6, 3, [8], 3, 0.0)
+                    with (
+                        patch("models._autoencoder.CHECKPOINT_PATH", ckpt),
+                        patch("models._autoencoder.log_execution_event") as log_mock,
+                    ):
+                        history = autoencoder._train_autoencoder(fresh, x, acc, unit, xv, accv, unitv, cfg, torch.device("cpu"), logger=object())
+                    self.assertEqual(history["epochs_ran"], cfg.epochs)
+                    self.assertGreater(history["best_val_loss"], 1e-6)
+                    self.assertFalse(all(float(v.abs().sum()) == 0 for v in fresh.state_dict().values() if v.dtype.is_floating_point))
+                    warnings = [c.kwargs["result"] for c in log_mock.call_args_list if "ignorado" in str(c.kwargs.get("result", ""))]
+                    self.assertEqual(len(warnings), 1)
+                    self.assertTrue(warnings[0].startswith("aviso:"))
+                    self.assertFalse(ckpt.exists())
+
+    def test_checkpoint_fingerprint_changes_with_data_and_config(self):
+        """Fingerprint deterministico; muda com os dados e a config de treino, nao com campos de execucao."""
+        cfg = autoencoder.AUTOENCODER_CONFIG
+        model = autoencoder.Autoencoder(7, 6, 3, [8], 3, 0.0)
+        x, acc, unit = self._synthetic_accounts(32, 0)
+        arrays = (x, acc, unit, x, acc, unit)
+        fp = autoencoder._checkpoint_fingerprint(model, arrays, cfg)
+        self.assertEqual(fp, autoencoder._checkpoint_fingerprint(model, arrays, cfg))
+        x2 = x.copy()
+        x2[0, 0] += 1.0
+        self.assertNotEqual(fp, autoencoder._checkpoint_fingerprint(model, (x2, acc, unit, x, acc, unit), cfg))
+        self.assertNotEqual(fp, autoencoder._checkpoint_fingerprint(model, arrays, replace(cfg, learning_rate=0.5)))
+        self.assertEqual(fp, autoencoder._checkpoint_fingerprint(model, arrays, replace(cfg, batch_progress=True, score_batch_size=3)))
+
+    def test_apply_oov_dropout(self):
+        """OOV no treino: ~rate das linhas trocadas pelo indice OOV, sorteio reprodutivel, entrada intacta, rate 0 = identidade."""
+        idx = torch.full((5000,), 4, dtype=torch.long)
+        out1 = autoencoder._apply_oov_dropout(idx, 0.01, torch.Generator().manual_seed(9))
+        out2 = autoencoder._apply_oov_dropout(idx, 0.01, torch.Generator().manual_seed(9))
+        self.assertTrue(torch.equal(out1, out2))
+        self.assertTrue(bool((idx == 4).all()))
+        n_oov = int((out1 == autoencoder.OOV_INDEX).sum())
+        self.assertTrue(20 <= n_oov <= 80, n_oov)
+        self.assertIs(autoencoder._apply_oov_dropout(idx, 0.0, torch.Generator()), idx)
+
+    def test_training_updates_oov_embedding(self):
+        """Evidencia e4_ae: sem OOV no treino o embedding OOV (indice 0) nunca recebia gradiente (com weight_decay 0 ficava
+        identico ao inicial); com a troca de ~1% dos indices por OOV ele passa a ser treinado."""
+        cfg = replace(
+            autoencoder.AUTOENCODER_CONFIG, epochs=2, batch_size=256, train_num_workers=0, batch_progress=False,
+            log_epoch_metrics=False, weight_decay=0.0,
+        )
+        x, acc, unit = self._synthetic_accounts(3000, 0)
+        xv, accv, unitv = self._synthetic_accounts(500, 1)
+        torch.manual_seed(0)
+        model = autoencoder.Autoencoder(7, 6, 3, cfg.layer_dims, cfg.bottleneck_dim, cfg.dropout_rate)
+        w0 = model.account_embedding.weight.detach().clone()
+        u0 = model.unit_embedding.weight.detach().clone()
+        with tempfile.TemporaryDirectory() as tmpdir:
+            with (
+                patch("models._autoencoder.CHECKPOINT_PATH", Path(tmpdir) / "ckpt.pt"),
+                patch("models._autoencoder.log_execution_event"),
+            ):
+                history = autoencoder._train_autoencoder(model, x, acc, unit, xv, accv, unitv, cfg, torch.device("cpu"), logger=object())
+        self.assertEqual(history["oov_train_rate"], autoencoder.OOV_TRAIN_RATE)
+        self.assertGreater(float((model.account_embedding.weight.detach()[0] - w0[0]).norm()), 1e-4)
+        self.assertGreater(float((model.unit_embedding.weight.detach()[0] - u0[0]).norm()), 1e-4)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            torch.manual_seed(0)
+            model_no_oov = autoencoder.Autoencoder(7, 6, 3, cfg.layer_dims, cfg.bottleneck_dim, cfg.dropout_rate)
+            w0_no = model_no_oov.account_embedding.weight.detach().clone()
+            with (
+                patch("models._autoencoder.CHECKPOINT_PATH", Path(tmpdir) / "ckpt.pt"),
+                patch("models._autoencoder.log_execution_event"),
+                patch("models._autoencoder.OOV_TRAIN_RATE", 0.0),
+            ):
+                autoencoder._train_autoencoder(model_no_oov, x, acc, unit, xv, accv, unitv, cfg, torch.device("cpu"), logger=object())
+        self.assertEqual(float((model_no_oov.account_embedding.weight.detach()[0] - w0_no[0]).norm()), 0.0)
 
     def test_train_autoencoder_invalid_checkpoint_falls_back(self):
         """Verifica fallback para treino do zero quando checkpoint esta invalido."""
@@ -493,7 +603,6 @@ class TestAutoencoderScoreOnly(unittest.TestCase):
         training_meta = {
             "global_avg": 12.5,
             "global_median": 9.0,
-            "reference_base_column": "mont_mi_w",
             "training_period": {"start": "2024-01-01", "end": "2025-12-31"},
             "feature_mean": np.full(n_feat, 0.5, dtype=np.float32),
             "feature_std": np.full(n_feat, 2.0, dtype=np.float32),
@@ -526,7 +635,8 @@ class TestAutoencoderScoreOnly(unittest.TestCase):
             self.assertEqual(container["score_only_schema_version"], autoencoder.SCORE_ONLY_SCHEMA_VERSION)
             self.assertAlmostEqual(container["global_avg"], 12.5, places=6)
             self.assertAlmostEqual(container["global_median"], 9.0, places=6)
-            self.assertEqual(container["reference_base_column"], "mont_mi_w")
+            self.assertEqual(container["reference_base_column"], "mont_mi")
+            self.assertEqual(container["amount_feature_column"], "mont_mi_z")
             self.assertEqual(container["training_period"], {"start": "2024-01-01", "end": "2025-12-31"})
             self.assertAlmostEqual(container["threshold"], 0.5, places=6)
             self.assertTrue(container["standardize_features"])
@@ -613,19 +723,25 @@ class TestAutoencoderScoreOnly(unittest.TestCase):
         self.assertIn("/nonexistent/autoencoder.pt", str(ctx.exception))
 
     def test_main_dispatches_to_pipelines(self):
-        """(c) main(score_only=True) chama score_pipeline e main() chama train_pipeline."""
-        with patch("models._autoencoder.score_pipeline") as score_mock, patch("models._autoencoder.train_pipeline") as train_mock:
-            autoencoder.main(score_only=True)
-            score_mock.assert_called_once_with()
-            train_mock.assert_not_called()
-
-        with patch("models._autoencoder.score_pipeline") as score_mock, patch("models._autoencoder.train_pipeline") as train_mock:
+        """(c) Padrao: train_pipeline e depois score_pipeline; score_only so pontua; train_only so treina."""
+        calls: list[str] = []
+        with (
+            patch("models._autoencoder.train_pipeline", side_effect=lambda: calls.append("train")),
+            patch("models._autoencoder.score_pipeline", side_effect=lambda: calls.append("score")),
+        ):
             autoencoder.main()
-            train_mock.assert_called_once_with()
-            score_mock.assert_not_called()
+            self.assertEqual(calls, ["train", "score"])
+            calls.clear()
+            autoencoder.main(score_only=True)
+            self.assertEqual(calls, ["score"])
+            calls.clear()
+            autoencoder.main(train_only=True)
+            self.assertEqual(calls, ["train"])
+            with self.assertRaises(ValueError):
+                autoencoder.main(score_only=True, train_only=True)
 
     def test_score_pipeline_rebuilds_model_and_skips_shap_without_background(self):
-        """score_pipeline reconstroi o modelo de um .pt sintetico e pula SHAP sem background nem painel_train."""
+        """score_pipeline reconstroi o modelo de um .pt sintetico e pula SHAP (com aviso) sem background persistido."""
         torch.manual_seed(0)
         model = self._small_model()
         account_vocab = {"OOV": 0, "12345": 1, "54321": 2}
@@ -664,9 +780,9 @@ class TestAutoencoderScoreOnly(unittest.TestCase):
                     training_meta={
                         "global_avg": 3.0,
                         "global_median": 2.0,
-                        "reference_base_column": "mont_mi_w",
-                        "feature_mean": np.full(len(autoencoder.SCALAR_FEATURES), 0.25, dtype=np.float32),
-                        "feature_std": np.full(len(autoencoder.SCALAR_FEATURES), 4.0, dtype=np.float32),
+                        # mont_mi_z (coluna 0) fica fora da padronizacao: 0/1
+                        "feature_mean": np.array([0.0] + [0.25] * (len(autoencoder.SCALAR_FEATURES) - 1), dtype=np.float32),
+                        "feature_std": np.array([1.0] + [4.0] * (len(autoencoder.SCALAR_FEATURES) - 1), dtype=np.float32),
                     },
                 )
             # Sem background persistido: exercita o caminho sem SHAP.
@@ -714,6 +830,7 @@ class TestAutoencoderScoreOnly(unittest.TestCase):
         n_feat = len(autoencoder.SCALAR_FEATURES)
         feature_mean = np.linspace(-1.0, 1.0, n_feat).astype(np.float32)
         feature_std = np.linspace(0.5, 3.0, n_feat).astype(np.float32)
+        feature_mean[0], feature_std[0] = 0.0, 1.0  # mont_mi_z fora da padronizacao
         account_vocab = {"OOV": 0, "12345": 1, "54321": 2}
         unit_vocab = {"OOV": 0, "AUTO": 1, "ADM": 2}
         iqr_payload = {"rows": [], "rows_no_conta_1d": []}
@@ -741,7 +858,7 @@ class TestAutoencoderScoreOnly(unittest.TestCase):
                     replace(autoencoder.AUTOENCODER_CONFIG, layer_dims=[4], bottleneck_dim=2, dropout_rate=0.0),
                     {"epochs_ran": 1}, {"warm_start_used": False},
                     training_meta={
-                        "global_avg": 0.0, "global_median": 0.0, "reference_base_column": "mont_mi_w",
+                        "global_avg": 0.0, "global_median": 0.0,
                         "feature_mean": feature_mean, "feature_std": feature_std,
                     },
                 )
@@ -813,7 +930,7 @@ class TestAutoencoderFixes(unittest.TestCase):
         return values.astype(np.float32, copy=False)
 
     def test_normalize_category_series_matches_scalar_version(self):
-        """Vetorizacao de _normalize_category equivalente a versao escalar em dados mistos."""
+        """_normalize_category_series equivalente a antiga versao escalar (reproduzida no teste) em dados mistos."""
         raw = [None, np.nan, "", "  ", " AB ", "12345", 12345, 1.5, "OOV", "AUTO", pd.NA]
         for fill_auto in (False, True):
             for series in (pd.Series(raw, dtype=object), pd.Series(["A", None, "", " B "], dtype="category")):
@@ -835,7 +952,7 @@ class TestAutoencoderFixes(unittest.TestCase):
 
     def test_prepare_reference_keys_maps_missing_account_to_oov(self):
         """Conta NaN/vazia vira token OOV (nao a string 'nan') e entra no vocab como OOV (indice 0)."""
-        df = pd.DataFrame({"no_conta_5d": ["12345", None, "", np.nan], "area_depto": ["ADM", None, "", "FIN"], "mont_mi_w": [1.0, -2.0, 3.0, 4.0]})
+        df = pd.DataFrame({"no_conta_5d": ["12345", None, "", np.nan], "area_depto": ["ADM", None, "", "FIN"], "mont_mi": [1.0, -2.0, np.nan, 4.0]})
         out = autoencoder._prepare_reference_keys(df)
         self.assertEqual(out["no_conta_5d"].tolist(), ["12345", "OOV", "OOV", "OOV"])
         self.assertEqual(out["area_depto"].tolist(), ["ADM", "AUTO", "AUTO", "FIN"])
@@ -847,6 +964,45 @@ class TestAutoencoderFixes(unittest.TestCase):
         self.assertIn("AUTO", unit_vocab)
         idx = autoencoder._map_category_to_index(out["no_conta_5d"], account_vocab, fill_auto=False)
         self.assertEqual(idx.tolist(), [1, 0, 0, 0])
+        # sign do mont_mi bruto; montante nulo -> sign nulo (antes virava "negative").
+        self.assertEqual(out["sign"].iloc[0], "positive")
+        self.assertEqual(out["sign"].iloc[1], "negative")
+        self.assertTrue(pd.isna(out["sign"].iloc[2]))
+        with self.assertRaises(KeyError):
+            autoencoder._prepare_reference_keys(df.drop(columns=["mont_mi"]).assign(mont_mi_w=1.0))
+
+    def test_prepare_scalar_matrix_uses_only_mont_mi_z(self):
+        """Contrato de features: montante sempre de mont_mi_z (mesmo com mont_mi_wz presente); sem ela, KeyError."""
+        base = {"tipo_doc_hot": [1, 0], "sin_data": [0.1, 0.2], "cos_data": [0.3, 0.4], "dias_ultimo": [1, 2], "e_primeiro": [1, 0], "log1p_var_median_3m": [0.5, 0.6]}
+        both = pd.DataFrame({**base, "mont_mi_z": [100.0, 200.0], "mont_mi_wz": [1.0, 2.0]})
+        # mont_mi_z entra como sign(z)*log1p(|z|) (amount_transform="signed_log1p")
+        assert_array_almost_equal(autoencoder._prepare_scalar_matrix(both)[0][:, 0], np.log1p(np.array([100.0, 200.0], dtype=np.float32)), decimal=5)
+        with self.assertRaises(KeyError):
+            autoencoder._prepare_scalar_matrix(pd.DataFrame({**base, "mont_mi_wz": [1.0, 2.0]}))
+
+    def test_build_global_reference_stats_uses_raw_amount(self):
+        """Fallback global de avg/median no mont_mi bruto (mesma base do dict_iqr), ignorando mont_mi_w."""
+        avg, med = autoencoder._build_global_reference_stats(pd.DataFrame({"mont_mi": [1.0, 2.0, 9.0], "mont_mi_w": [1.0, 2.0, 3.0]}))
+        self.assertAlmostEqual(avg, 4.0)
+        self.assertAlmostEqual(med, 2.0)
+
+    def test_save_outputs_writes_brl_csv(self):
+        """CSV no formato BRL dos demais modelos: montante/grau/referencias 1.234,56 e data dd/mm/aaaa."""
+        df = pd.DataFrame(
+            {"id": ["1"], "mont_mi": [1234.5], "data_lancto": [pd.Timestamp("2026-03-05")], "atipico": [1], "atipico_degree": [12.3456], "avg": [np.nan], "median": [-9876543.21], "shap_mont_mi_z": [0.125]}
+        )
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            with (
+                patch("models._autoencoder.OUTPUT_DIR", tmp),
+                patch("models._autoencoder.OUTPUT_CSV_PATH", tmp / "o.csv"),
+                patch("models._autoencoder.OUTPUT_PARQUET_PATH", tmp / "o.parquet"),
+            ):
+                autoencoder._save_outputs(df)
+            text = (tmp / "o.csv").read_text(encoding="utf-8").splitlines()[1]
+            parquet = pd.read_parquet(tmp / "o.parquet")
+        self.assertEqual(text, "1;1.234,50;05/03/2026;1;12,35;;-9.876.543,21;0,125")
+        self.assertAlmostEqual(float(parquet["atipico_degree"].iloc[0]), 12.3456)
 
     def test_to_float32_feature_matches_old_implementation(self):
         """Conversao em uma passagem identica a antiga (float64 -> nan_to_num -> float32)."""
@@ -1038,6 +1194,277 @@ class TestAutoencoderMainRaisesWhenMissing(unittest.TestCase):
                 with patch("models._autoencoder.TEST_PATH", Path("/nonexistent/test.parquet")):
                     with self.assertRaises(FileNotFoundError):
                         autoencoder.main()
+
+
+class TestAutoencoderAmountTransform(unittest.TestCase):
+    """mont_mi_z -> sign(z)*log1p(|z|) na entrada e fora da padronizacao (feature_mean=0, feature_std=1)."""
+
+    @staticmethod
+    def _panel(n: int, seed: int, tail_frac: float = 0.05) -> pd.DataFrame:
+        rng = np.random.default_rng(seed)
+        z = rng.normal(size=n)
+        tail = rng.random(n) < tail_frac
+        z[tail] = rng.choice([-1.0, 1.0], int(tail.sum())) * rng.uniform(1000.0, 5000.0, int(tail.sum()))
+        return pd.DataFrame(
+            {
+                "mont_mi_z": z,
+                "tipo_doc_hot": (rng.random(n) < 0.7).astype(float),
+                "sin_data": rng.uniform(-1, 1, n),
+                "cos_data": rng.uniform(-1, 1, n),
+                "dias_ultimo": rng.exponential(30.0, n).round(),
+                "e_primeiro": (rng.random(n) < 0.05).astype(float),
+                "log1p_var_median_3m": rng.normal(0.0, 0.3, n),
+            }
+        )
+
+    def test_signed_log1p_and_amount_outside_standardization(self):
+        z = np.array([-3000.0, -5.0, 0.0, 5.0, 3000.0])
+        df = self._panel(5, seed=1).assign(mont_mi_z=z)
+        x, _ = autoencoder._prepare_scalar_matrix(df)
+        self.assertEqual(autoencoder.AMOUNT_TRANSFORM, "signed_log1p")
+        assert_array_almost_equal(x[:, 0], (np.sign(z) * np.log1p(np.abs(z))).astype(np.float32), decimal=5)
+        big = self._panel(400, seed=2)
+        mean, std = autoencoder._fit_feature_scaler(autoencoder._prepare_scalar_matrix(big)[0], standardize=True)
+        self.assertEqual((float(mean[0]), float(std[0])), (0.0, 1.0))
+        self.assertGreater(float(std[autoencoder.SCALAR_FEATURES.index("dias_ultimo")]), 5.0)
+
+    def test_training_with_thousand_z_outliers_is_finite(self):
+        """Cauda de |z| em milhares (5% das linhas): treino termina com loss finita e pesos finitos."""
+        train = self._panel(256, seed=3)
+        val = self._panel(64, seed=4)
+        x_train, _ = autoencoder._prepare_scalar_matrix(train)
+        x_val, _ = autoencoder._prepare_scalar_matrix(val)
+        self.assertLess(float(np.abs(x_train[:, 0]).max()), 10.0)  # log1p(5000) ~ 8.5
+        mean, std = autoencoder._fit_feature_scaler(x_train, standardize=True)
+        x_train = autoencoder._apply_feature_scaler(x_train, mean, std)
+        x_val = autoencoder._apply_feature_scaler(x_val, mean, std)
+        cfg = replace(
+            autoencoder.AUTOENCODER_CONFIG,
+            epochs=3, batch_size=32, train_num_workers=0, batch_progress=False, log_epoch_metrics=False,
+            early_stopping_patience=5,
+        )
+        torch.manual_seed(0)
+        model = autoencoder.Autoencoder(scalar_dim=7, account_vocab_size=3, unit_vocab_size=3, layer_dims=[16, 8], bottleneck_dim=4, dropout_rate=0.0)
+        idx_train = np.ones(len(x_train), dtype=np.int64)
+        idx_val = np.ones(len(x_val), dtype=np.int64)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            with (
+                patch("models._autoencoder.CHECKPOINT_PATH", Path(tmpdir) / "ckpt.pt"),
+                patch("models._autoencoder.log_execution_event"),
+            ):
+                history = autoencoder._train_autoencoder(
+                    model, x_train, idx_train, idx_train, x_val, idx_val, idx_val, cfg, torch.device("cpu"), logger=object()
+                )
+        self.assertEqual(history["epochs_ran"], 3)
+        self.assertEqual(history["nonfinite_train_batches"], 0)
+        self.assertEqual(history["nonfinite_val_batches"], 0)
+        self.assertTrue(np.isfinite(history["best_val_loss"]))
+        self.assertTrue(all(np.isfinite(h["train_loss"]) and np.isfinite(h["val_loss"]) for h in history["history"]))
+        self.assertTrue(all(torch.isfinite(t).all() for t in model.state_dict().values()))
+
+    def _persist(self, tmp: Path, model: Any) -> dict[str, Path]:
+        helper = TestAutoencoderScoreOnly()
+        n_feat = len(autoencoder.SCALAR_FEATURES)
+        feature_mean = np.linspace(-1.0, 1.0, n_feat).astype(np.float32)
+        feature_std = np.linspace(0.5, 3.0, n_feat).astype(np.float32)
+        feature_mean[0], feature_std[0] = 0.0, 1.0
+        account_vocab = {"OOV": 0, "12345": 1, "54321": 2}
+        unit_vocab = {"OOV": 0, "AUTO": 1, "ADM": 2}
+        paths = {
+            "model": tmp / "autoencoder.pt", "meta": tmp / "meta.json", "iqr": tmp / "iqr.json",
+            "score": tmp / "score.parquet", "acc": tmp / "acc.json", "unit": tmp / "unit.json",
+            "csv": tmp / "out.csv", "parquet": tmp / "out.parquet",
+        }
+        paths["iqr"].write_text(json.dumps({
+            "rows": [{"no_conta_5d": "x", "area_depto": "x", "sign": "positive", "avg": 1.0, "median": 1.0}],
+            "rows_no_conta_1d": [{"no_conta_1d": "x", "sign": "positive", "avg": 1.0, "median": 1.0}],
+        }), encoding="utf-8")
+        score_df = helper._score_df(4).assign(mont_mi_z=[-3000.0, 0.1, 4500.0, 5.0])
+        score_df.to_parquet(paths["score"], index=False)
+        with (
+            patch("models._autoencoder.MODEL_ARTIFACTS_DIR", tmp),
+            patch("models._autoencoder.MODEL_PATH", paths["model"]),
+            patch("models._autoencoder.MODEL_META_PATH", paths["meta"]),
+        ):
+            autoencoder._save_embedding_dict(paths["acc"], "no_conta_5d", account_vocab, model.account_embedding.weight.detach().numpy())
+            autoencoder._save_embedding_dict(paths["unit"], "area_depto", unit_vocab, model.unit_embedding.weight.detach().numpy())
+            autoencoder._persist_model(
+                model, list(autoencoder.SCALAR_FEATURES), 0.0,
+                replace(autoencoder.AUTOENCODER_CONFIG, layer_dims=[4], bottleneck_dim=2, dropout_rate=0.0),
+                {"epochs_ran": 1}, {"warm_start_used": False},
+                training_meta={"global_avg": 0.0, "global_median": 0.0, "feature_mean": feature_mean, "feature_std": feature_std},
+            )
+        paths["_mean"], paths["_std"], paths["_vocab"] = feature_mean, feature_std, (account_vocab, unit_vocab)  # type: ignore[assignment]
+        return paths
+
+    def _score_patches(self, paths: dict[str, Any]) -> list[Any]:
+        return [
+            patch("models._autoencoder.MODEL_PATH", paths["model"]),
+            patch("models._autoencoder.MODEL_META_PATH", paths["meta"]),
+            patch("models._autoencoder.DICT_IQR_PATH", paths["iqr"]),
+            patch("models._autoencoder.SCORE_PATH", paths["score"]),
+            patch("models._autoencoder.TRAIN_PATH", paths["score"].with_name("nao_existe.parquet")),
+            patch("models._autoencoder.DICT_ACCOUNT_AUTOENCODER_PATH", paths["acc"]),
+            patch("models._autoencoder.DICT_UNIT_AUTOENCODER_PATH", paths["unit"]),
+            patch("models._autoencoder.OUTPUT_DIR", paths["score"].parent),
+            patch("models._autoencoder.OUTPUT_CSV_PATH", paths["csv"]),
+            patch("models._autoencoder.OUTPUT_PARQUET_PATH", paths["parquet"]),
+            patch("models._autoencoder.log_execution_event"),
+            patch("models._autoencoder.log_drift_event"),
+        ]
+
+    def test_score_only_applies_amount_transform_like_training(self):
+        """Score-only: mont_mi_z entra como sign(z)*log1p(|z|) sem padronizacao; demais com feature_mean/feature_std."""
+        from contextlib import ExitStack
+
+        torch.manual_seed(2)
+        model = TestAutoencoderScoreOnly()._small_model()
+        with tempfile.TemporaryDirectory() as tmpdir:
+            paths = self._persist(Path(tmpdir), model)
+            payload = torch.load(paths["model"], map_location="cpu", weights_only=False)
+            meta = json.loads(paths["meta"].read_text(encoding="utf-8"))
+            for obj in (payload, meta):
+                self.assertEqual(obj["amount_transform"], "signed_log1p")
+                self.assertEqual(obj["score_only_schema_version"], autoencoder.SCORE_ONLY_SCHEMA_VERSION)
+            self.assertGreaterEqual(autoencoder.SCORE_ONLY_SCHEMA_VERSION, 4)
+            with ExitStack() as stack:
+                for ctx in self._score_patches(paths):
+                    stack.enter_context(ctx)
+                autoencoder.score_pipeline()
+            out_df = pd.read_parquet(paths["parquet"]).sort_values("id").reset_index(drop=True)
+            score_df = pd.read_parquet(paths["score"])
+        prepared = autoencoder._prepare_reference_keys(score_df)
+        x, _ = autoencoder._prepare_scalar_matrix(prepared)
+        z = prepared["mont_mi_z"].to_numpy(dtype=np.float64)
+        assert_array_almost_equal(x[:, 0], (np.sign(z) * np.log1p(np.abs(z))).astype(np.float32), decimal=5)
+        x = (x - paths["_mean"]) / paths["_std"]
+        account_vocab, unit_vocab = paths["_vocab"]
+        acc = autoencoder._map_category_to_index(prepared["no_conta_5d"], account_vocab, fill_auto=False)
+        unit = autoencoder._map_category_to_index(prepared["area_depto"], unit_vocab, fill_auto=True)
+        expected = autoencoder._compute_reconstruction_errors(model, x, acc, unit, 2, torch.device("cpu"), "ref")
+        assert_array_almost_equal(out_df["atipico_degree"].to_numpy(dtype=np.float32), expected, decimal=5)
+
+    def test_score_only_rejects_artifact_without_amount_transform(self):
+        """Artefato sem amount_transform (anterior ao schema 4) ou com mont_mi_z padronizado exige retreino."""
+        from contextlib import ExitStack
+
+        model = TestAutoencoderScoreOnly()._small_model()
+        for case in ("meta", "payload", "schema", "std"):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as tmpdir:
+                paths = self._persist(Path(tmpdir), model)
+                meta = json.loads(paths["meta"].read_text(encoding="utf-8"))
+                payload = torch.load(paths["model"], map_location="cpu", weights_only=False)
+                if case == "meta":
+                    meta.pop("amount_transform")
+                elif case == "payload":
+                    payload.pop("amount_transform")
+                elif case == "schema":
+                    meta["score_only_schema_version"] = payload["score_only_schema_version"] = 3
+                else:
+                    payload["feature_std"] = np.full(len(autoencoder.SCALAR_FEATURES), 2.0, dtype=np.float32)
+                paths["meta"].write_text(json.dumps(meta), encoding="utf-8")
+                torch.save(payload, paths["model"])
+                with ExitStack() as stack:
+                    for ctx in self._score_patches(paths):
+                        stack.enter_context(ctx)
+                    with self.assertRaises((RuntimeError, ValueError)) as err:
+                        autoencoder.score_pipeline()
+                self.assertIn("Reexecute o treino", str(err.exception))
+                if case != "std":
+                    self.assertIsInstance(err.exception, RuntimeError)
+
+
+def _fake_shap_values(model, background_np, target_np, batch_size, device):
+    """SHAP deterministico (o modulo shap e um MagicMock neste arquivo): desvio do alvo em relacao a media do background."""
+    _ = model, batch_size, device
+    return (np.asarray(target_np, dtype=np.float32) - np.asarray(background_np, dtype=np.float32).mean(axis=0)).astype(np.float32)
+
+
+def _ae_runtime_patches(root: Path) -> list[Any]:
+    art = root / "model_artifacts"
+    proc = root / "input" / "processed"
+    out = root / "output"
+    targets = {
+        "TRAIN_PATH": proc / "painel_train.parquet",
+        "TEST_PATH": proc / "painel_test.parquet",
+        "SCORE_PATH": proc / "painel_score.parquet",
+        "DICT_IQR_PATH": art / "dict_iqr.json",
+        "MODEL_ARTIFACTS_DIR": art,
+        "MODEL_PATH": art / "autoencoder.pt",
+        "MODEL_META_PATH": art / "autoencoder_meta.json",
+        "CHECKPOINT_PATH": art / "autoencoder_checkpoint.pt",
+        "DICT_ACCOUNT_AUTOENCODER_PATH": art / "dict_account_autoencoder.json",
+        "DICT_UNIT_AUTOENCODER_PATH": art / "dict_unit_autoencoder.json",
+        "OUTPUT_DIR": out,
+        "OUTPUT_CSV_PATH": out / "autoencoder.csv",
+        "OUTPUT_PARQUET_PATH": out / "autoencoder.parquet",
+    }
+    cfg = replace(autoencoder.AUTOENCODER_CONFIG, epochs=2, batch_size=512, shap_sample=50, anomaly_significance_level=0.05, log_epoch_metrics=False)
+    patches = [patch(f"models._autoencoder.{name}", value) for name, value in targets.items()]
+    patches += [
+        patch("models._autoencoder.AUTOENCODER_CONFIG", cfg),
+        patch("models._autoencoder.get_general_logger", return_value=MagicMock()),
+        patch("models._autoencoder.get_drift_logger", return_value=MagicMock()),
+        patch("models._autoencoder._compute_shap_values_dense", side_effect=_fake_shap_values),
+    ]
+    return patches
+
+
+class TestAutoencoderTrainOnly(unittest.TestCase):
+    """--train-only sem painel_score e igualdade train-only + score-only vs execucao padrao (runtime sintetico)."""
+
+    @classmethod
+    def setUpClass(cls):
+        import shutil
+
+        tests_dir = str(Path(__file__).resolve().parent)
+        if tests_dir not in sys.path:
+            sys.path.insert(0, tests_dir)
+        from _score_only_fixture import build_runtime_root
+
+        cls._rmtree = staticmethod(shutil.rmtree)
+        cls._tmp = Path(tempfile.mkdtemp(prefix="autoencoder_rt_"))
+        cls._build = staticmethod(lambda name: build_runtime_root(cls._tmp / name, n_train=900, n_test=300, n_score=200))
+
+    @classmethod
+    def tearDownClass(cls):
+        cls._rmtree(cls._tmp, ignore_errors=True)
+
+    def _main(self, root: Path, **kwargs: Any) -> None:
+        from contextlib import ExitStack
+
+        with ExitStack() as stack:
+            for p in _ae_runtime_patches(root):
+                stack.enter_context(p)
+            autoencoder.main(**kwargs)
+
+    def test_train_only_without_score_panel(self):
+        root = self._build("train_only")
+        (root / "input" / "processed" / "painel_score.parquet").unlink()
+        self._main(root, train_only=True)
+        art = root / "model_artifacts"
+        for name in ("autoencoder.pt", "autoencoder_meta.json", "dict_account_autoencoder.json", "dict_unit_autoencoder.json"):
+            self.assertTrue((art / name).exists(), name)
+        self.assertFalse((root / "output" / "autoencoder.parquet").exists())
+        meta_text = (art / "autoencoder_meta.json").read_text(encoding="utf-8")
+        self.assertNotIn("painel_score", meta_text)
+        self.assertNotIn("score_rows", meta_text)
+
+    def test_train_only_then_score_only_matches_default(self):
+        default_root = self._build("default_run")
+        split_root = self._build("split_run")
+        self._main(default_root)
+        self._main(split_root, train_only=True)
+        self.assertFalse((split_root / "output" / "autoencoder.parquet").exists())
+        self._main(split_root, score_only=True)
+        expected = pd.read_parquet(default_root / "output" / "autoencoder.parquet")
+        actual = pd.read_parquet(split_root / "output" / "autoencoder.parquet")
+        self.assertGreater(len(expected), 0)
+        pd.testing.assert_frame_equal(actual, expected)
+        self.assertEqual(
+            (split_root / "output" / "autoencoder.csv").read_bytes(),
+            (default_root / "output" / "autoencoder.csv").read_bytes(),
+        )
 
 
 if __name__ == "__main__":

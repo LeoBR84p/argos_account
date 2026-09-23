@@ -1,27 +1,43 @@
 ﻿import json
+import shutil
 import sys
 import tempfile
+import types
 import unittest
+from contextlib import ExitStack
 from pathlib import Path
 from typing import Any, cast
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
+import joblib
 import numpy as np
 import pandas as pd
 from numpy.testing import assert_array_almost_equal
 
 ROOT = Path(__file__).resolve().parents[1]
 SRC = ROOT / "src"
-if str(SRC) not in sys.path:
-    sys.path.insert(0, str(SRC))
+TESTS_DIR = Path(__file__).resolve().parent
+for _p in (str(SRC), str(TESTS_DIR)):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
 
-from models import _lof as lof
+from models import _lof as lof  # noqa: E402
+from _score_only_fixture import build_runtime_root  # noqa: E402
 
 
 # --- Implementacoes anteriores (referencia para os testes de equivalencia numerica) ---
+def _legacy_normalize_category(value, fill_auto):
+    if pd.isna(value):
+        return "AUTO" if fill_auto else "OOV"
+    text = str(value).strip()
+    if not text:
+        return "AUTO" if fill_auto else "OOV"
+    return text
+
+
 def _legacy_extract_embedding_matrix(series, category_to_vector, embedding_dim, fill_auto):
     fallback_oov = np.asarray(category_to_vector["OOV"], dtype=np.float32)
-    normalized = series.map(lambda raw: lof._normalize_category(raw, fill_auto=fill_auto)).astype(str)
+    normalized = series.map(lambda raw: _legacy_normalize_category(raw, fill_auto=fill_auto)).astype(str)
     mapped = normalized.map(category_to_vector)
     values = mapped.to_numpy(dtype=object)
     missing_mask = mapped.isna().to_numpy()
@@ -91,17 +107,49 @@ def _synthetic_training_frame(n: int = 400, seed: int = 11) -> pd.DataFrame:
             "mont_mi": rng.normal(size=n),
         }
     )
-    df.loc[df.index[:7], "data_lancto"] = pd.NaT  # estrato 'NaT|x'
+    df.loc[df.index[:7], "data_lancto"] = pd.NaT  # estrato de data invalida
     return df
 
 
+def _embedding_dicts(dim: int = 10) -> tuple[dict, dict]:
+    account_dict = {"embedding_dim": dim, "category_to_vector": {"OOV": [0.0] * dim, "AUTO": [0.0] * dim, "12345": [0.1] * dim, "10000": [0.1] * dim}}
+    unit_dict = {"embedding_dim": dim, "category_to_vector": {"OOV": [0.0] * dim, "AUTO": [0.0] * dim, "A": [0.2] * dim, "ADM": [0.2] * dim}}
+    return account_dict, unit_dict
+
+
+def _dummy_scaler() -> Any:
+    return lof.StandardScaler().fit(np.random.default_rng(0).normal(size=(20, len(lof.SCALAR_FEATURES))))
+
+
+def _dias_dominance_panel(n: int = 2000, seed: int = 11) -> tuple[pd.DataFrame, np.ndarray]:
+    """dias_ultimo em dias (exponencial, escala 365) e 20 montantes extremos plantados (|mont_mi_z| = 6)."""
+    rng = np.random.default_rng(seed)
+    train = pd.DataFrame(
+        {
+            "no_conta_5d": ["10000"] * n,
+            "area_depto": ["ADM"] * n,
+            "mont_mi": rng.normal(size=n),
+            "mont_mi_z": rng.normal(size=n),
+            "tipo_doc_hot": rng.integers(0, 2, size=n),
+            "sin_data": rng.uniform(-1, 1, size=n),
+            "cos_data": rng.uniform(-1, 1, size=n),
+            "dias_ultimo": rng.exponential(scale=365.0, size=n).round(),
+            "e_primeiro": np.zeros(n, dtype=int),
+            "log1p_var_median_3m": rng.normal(0.3, 0.2, size=n),
+        }
+    )
+    planted = np.arange(20)
+    train.loc[planted, "mont_mi_z"] = np.where(planted % 2 == 0, 6.0, -6.0)
+    train.loc[planted, "dias_ultimo"] = float(train["dias_ultimo"].median())
+    return train, planted
+
+
 class TestLof(unittest.TestCase):
-    def test_normalize_category(self):
+    def test_normalize_category_series(self):
         """Verifica mapeamento de categoria nula e vazia para tokens padrao."""
-        self.assertEqual(lof._normalize_category(None, True), "AUTO")
-        self.assertEqual(lof._normalize_category(None, False), "OOV")
-        self.assertEqual(lof._normalize_category("   ", True), "AUTO")
-        self.assertEqual(lof._normalize_category(" ABC ", False), "ABC")
+        s = pd.Series([None, "   ", " ABC "], dtype=object)
+        self.assertEqual(lof._normalize_category_series(s, True).tolist(), ["AUTO", "AUTO", "ABC"])
+        self.assertEqual(lof._normalize_category_series(s, False).tolist(), ["OOV", "OOV", "ABC"])
 
     def test_to_float32_feature(self):
         """Verifica saneamento de NaN e infinitos para fill_value em float32."""
@@ -124,13 +172,41 @@ class TestLof(unittest.TestCase):
         assert_array_almost_equal(out[1], np.array([9.0, 9.0, 9.0], dtype=np.float32), decimal=4)
         assert_array_almost_equal(out[2], np.array([0.0, 0.0, 0.0], dtype=np.float32), decimal=4)
 
-    def test_fit_log1p_robust_scaler(self):
-        """Verifica retorno de center e scale e normalizacao de scale zero para 1.0."""
-        df = pd.DataFrame({lof.ROBUST_SCALE_FEATURE: [1.0, 1.0, 1.0]})
-        scaler, info = lof._fit_log1p_robust_scaler(df)
-        self.assertIn("center", info)
-        self.assertIn("scale", info)
-        self.assertAlmostEqual(float(scaler.scale_[0]), 1.0, places=4)
+    def test_fit_feature_scaler_standardizes_all_scalars(self):
+        """StandardScaler nas escalares (nao so em log1p_var_median_3m), com mont_mi_z em passthrough (identidade);
+        desvio 0 -> escala 1; embeddings intactos."""
+        df = TestLofAdditionalBranches()._base_df().loc[[0, 0, 0]].reset_index(drop=True)
+        df["mont_mi_z"] = [0.0, 1.0, 2.0]
+        df["dias_ultimo"] = [1.0, 30.0, 300.0]
+        scaler = lof._fit_feature_scaler(df)
+        self.assertEqual(scaler.n_features_in_, len(lof.SCALAR_FEATURES))
+        self.assertEqual(float(scaler.scale_[lof.SCALAR_FEATURES.index("e_primeiro")]), 1.0)
+        acc, unit = _embedding_dicts(2)
+        X, _, _ = lof._prepare_model_matrix(df, acc, unit, scaler)
+        n_scalar = len(lof.SCALAR_FEATURES)
+        z_idx = lof.SCALAR_FEATURES.index("mont_mi_z")
+        scaled_cols = [i for i in range(n_scalar) if i != z_idx]
+        assert_array_almost_equal(X[:, scaled_cols].mean(axis=0), np.zeros(n_scalar - 1), decimal=5)
+        assert_array_almost_equal(X[:, z_idx], np.array([0.0, 1.0, 2.0]), decimal=6)
+        assert_array_almost_equal(X[:, lof.SCALAR_FEATURES.index("dias_ultimo")].std(), 1.0, decimal=5)
+        assert_array_almost_equal(X[:, n_scalar : n_scalar + 2], np.full((3, 2), 0.1, dtype=np.float32), decimal=6)
+        self.assertFalse(hasattr(lof, "ROBUST_SCALE_FEATURE"))
+        with self.assertRaises(ValueError):
+            lof._fit_feature_scaler(df.iloc[0:0])
+
+    def test_lof_not_dominated_by_dias_ultimo(self):
+        """Experimento do relatorio: sem padronizacao das escalares (antes: RobustScaler so em log1p_var_median_3m)
+        os 20 maiores graus sao caudas de dias_ultimo; com o StandardScaler os montantes extremos plantados voltam ao topo."""
+        train, planted = _dias_dominance_panel()
+        acc, unit = _embedding_dicts()
+        recall = {}
+        for label, scaler in (("sem_padronizacao", None), ("standard_scaler", lof._fit_feature_scaler(train))):
+            X_fit, _, _ = lof._prepare_model_matrix(train, acc, unit, scaler)
+            model = lof._fit_lof(X_fit)
+            top = np.argsort(np.asarray(model.negative_outlier_factor_))[: len(planted)]
+            recall[label] = len(set(top.tolist()) & set(planted.tolist())) / len(planted)
+        self.assertLessEqual(recall["sem_padronizacao"], 0.2)
+        self.assertGreaterEqual(recall["standard_scaler"], 0.7)
 
     def test_resolve_algorithm_name(self):
         """Verifica mapeamento dos codigos de algoritmo para nomes do sklearn."""
@@ -161,6 +237,18 @@ class TestLof(unittest.TestCase):
             sampled["stratum"] = pd.to_datetime(sampled["data_lancto"]).dt.to_period("M").astype(str) + "|" + sampled["no_conta_5d"].str[0]
             counts = sampled["stratum"].value_counts(normalize=True)
             self.assertGreater(counts.max(), 0.5)
+
+    def test_stratum_labels_treat_invalid_date_and_null_account(self):
+        df = pd.DataFrame({"data_lancto": [pd.NaT, "2024-03-05", "2024-03-06"], "no_conta_5d": ["11001", None, "21002"]})
+        self.assertEqual(lof._stratum_labels(df).tolist(), ["unknown|1", "2024-03|?", "2024-03|2"])
+
+    def test_prepare_reference_keys_nan_amount_and_null_account(self):
+        df = pd.DataFrame({"no_conta_5d": pd.Series(["11001", None, " 21002 "], dtype=object), "area_depto": ["ADM", None, ""], "mont_mi": [5.0, np.nan, -2.0]})
+        out = lof._prepare_reference_keys(df)
+        self.assertEqual(out["sign"].tolist(), ["positive", None, "negative"])
+        self.assertEqual(out["no_conta_5d"].tolist(), ["11001", None, "21002"])
+        self.assertEqual(out["no_conta_1d"].tolist(), ["1", None, "2"])
+        self.assertEqual(out["area_depto"].tolist(), ["ADM", "AUTO", "AUTO"])
 
     def test_collect_training_metadata(self):
         """Verifica metadados de periodo e estatisticas globais para serie conhecida."""
@@ -224,6 +312,11 @@ class TestLofAdditionalBranches(unittest.TestCase):
         df = self._base_df().drop(columns=["mont_mi_z"], errors="ignore")
         with self.assertRaises(KeyError):
             lof._validate_required_columns(df, "painel")
+        # sem fallback para o winsorizado: mont_mi_wz nao substitui mont_mi_z
+        with self.assertRaises(KeyError) as ctx:
+            lof._validate_required_columns(df.assign(mont_mi_wz=0.0), "painel_train")
+        self.assertIn("mont_mi_z", str(ctx.exception))
+        self.assertNotIn("mont_mi_wz", lof.LOAD_COLUMNS)
 
     def test_prepare_reference_keys_raises_without_mont_columns(self):
         df = pd.DataFrame({"no_conta_5d": ["12345"], "area_depto": ["A"]})
@@ -297,7 +390,7 @@ class TestLofAdditionalBranches(unittest.TestCase):
         df["sign"] = "positive"
         account_dict = {"embedding_dim": 10, "category_to_vector": {"OOV": [0.0] * 10, "AUTO": [0.0] * 10, "12345": [0.1] * 10}}
         unit_dict = {"embedding_dim": 10, "category_to_vector": {"OOV": [0.0] * 10, "AUTO": [0.0] * 10, "A": [0.2] * 10}}
-        scaler, _ = lof._fit_log1p_robust_scaler(df)
+        scaler = lof._fit_feature_scaler(df)
 
         class _Model:
             offset_ = -0.5
@@ -308,6 +401,25 @@ class TestLofAdditionalBranches(unittest.TestCase):
         out, thr = lof._predict_lof(cast(Any, _Model()), df.copy(), account_dict, unit_dict, scaler)
         self.assertAlmostEqual(thr, 0.5, places=6)
         self.assertEqual(out["atipico"].tolist(), [0, 1, 1])
+        # score-only: threshold do artefato (payload["threshold_degree"]) prevalece sobre -offset_
+        out2, thr2 = lof._predict_lof(cast(Any, _Model()), df.copy(), account_dict, unit_dict, scaler, threshold_degree=0.7)
+        self.assertAlmostEqual(thr2, 0.7, places=6)
+        self.assertEqual(out2["atipico"].tolist(), [0, 1, 0])
+
+    def test_predict_lof_empty_panel_does_not_call_scaler(self):
+        account_dict, unit_dict = _embedding_dicts(2)
+        scaler = MagicMock()
+
+        class _Model:
+            offset_ = -0.5
+
+            def score_samples(self, X):
+                raise AssertionError("score_samples nao deve ser chamado com painel vazio")
+
+        out, thr = lof._predict_lof(cast(Any, _Model()), self._base_df().iloc[0:0].copy(), account_dict, unit_dict, scaler)
+        scaler.transform.assert_not_called()
+        self.assertEqual(len(out), 0)
+        self.assertAlmostEqual(thr, 0.5)
 
     def test_predict_lof_batches_match_full_and_validate_size(self):
         """Verifica que o score em lotes (matriz montada uma vez) reproduz o score completo e valida o retorno."""
@@ -315,7 +427,7 @@ class TestLofAdditionalBranches(unittest.TestCase):
         df["mont_mi_z"] = np.linspace(-1.0, 1.0, 7)
         account_dict = {"embedding_dim": 2, "category_to_vector": {"OOV": [0.0] * 2, "AUTO": [0.0] * 2, "12345": [0.1] * 2}}
         unit_dict = {"embedding_dim": 2, "category_to_vector": {"OOV": [0.0] * 2, "AUTO": [0.0] * 2, "A": [0.2] * 2}}
-        scaler, _ = lof._fit_log1p_robust_scaler(df)
+        scaler = lof._fit_feature_scaler(df)
 
         class _Model:
             offset_ = -0.5
@@ -324,7 +436,7 @@ class TestLofAdditionalBranches(unittest.TestCase):
 
         with patch("models._lof.LOF_SCORE_BATCH_SIZE", 3):
             out_batch, _ = lof._predict_lof(cast(Any, _Model()), df.copy(), account_dict, unit_dict, scaler)
-        X_full, _, _ = lof._prepare_model_matrix(df, account_dict, unit_dict, robust_scaler=scaler)
+        X_full, _, _ = lof._prepare_model_matrix(df, account_dict, unit_dict, scaler)
         expected = (-_Model().score_samples(X_full)).astype(np.float32)
         assert_array_almost_equal(out_batch["atipico_degree"].to_numpy(dtype=np.float32), expected, decimal=6)
 
@@ -356,7 +468,7 @@ class TestLofVectorizedEquivalence(unittest.TestCase):
     def test_normalize_category_series_matches_scalar(self):
         series = pd.Series([" A ", "", None, np.nan, 12345, 1.5, pd.NA, "  ", "x y"], dtype=object)
         for fill_auto in (True, False):
-            expected = series.map(lambda v: lof._normalize_category(v, fill_auto)).tolist()
+            expected = series.map(lambda v: _legacy_normalize_category(v, fill_auto)).tolist()
             self.assertEqual(lof._normalize_category_series(series, fill_auto).tolist(), expected)
         cat = pd.Series(["B", None, ""], dtype="category")
         self.assertEqual(lof._normalize_category_series(cat, True).tolist(), ["B", "AUTO", "AUTO"])
@@ -377,6 +489,7 @@ class TestLofVectorizedEquivalence(unittest.TestCase):
             loaded = lof._load_embedding_dictionary(p, "f")
         self.assertIn("tokens", loaded)
         self.assertEqual(loaded["matrix"].shape, (5, 4))
+        self.assertEqual(len(loaded["sha256"]), 64)
         assert_array_almost_equal(
             lof._extract_embedding_matrix(series, loaded, fill_auto=False),
             _legacy_extract_embedding_matrix(series, c2v, 4, False),
@@ -404,75 +517,71 @@ class TestLofVectorizedEquivalence(unittest.TestCase):
         self.assertEqual(lof._format_brl_series(series).tolist(), expected)
         self.assertEqual(expected[2], "-1.234.567,89")
 
-    def test_build_global_reference_stats_uses_output_column(self):
+    def test_build_global_reference_stats_uses_raw_amount(self):
         df = pd.DataFrame({"mont_mi": [1.0, 3.0], "mont_mi_w": [100.0, 300.0]})
         self.assertEqual(lof._build_global_reference_stats(df), (2.0, 2.0))
-        self.assertEqual(lof._reference_base_column(df), "mont_mi")
-        self.assertEqual(lof._reference_base_column(df.drop(columns=["mont_mi"])), "mont_mi_w")
+        self.assertEqual(lof.REFERENCE_BASE_COLUMN, "mont_mi")
+
+
+def _persist_dummy(tmp: Path, offset: float = -0.5) -> tuple[Path, Path]:
+    model_path = tmp / "lof.joblib"
+    meta_path = tmp / "lof_meta.json"
+    with patch("models._lof.MODEL_ARTIFACTS_DIR", tmp), patch("models._lof.MODEL_PATH", model_path), patch("models._lof.MODEL_META_PATH", meta_path):
+        lof._persist_model(
+            model=cast(Any, types.SimpleNamespace(offset_=offset)),
+            feature_scaler=_dummy_scaler(),
+            feature_names=[f"f{i}" for i in range(27)],
+            embedding_sizes={"no_conta_5d": 10, "area_depto": 10},
+            training_meta={"training_rows_total": 1000, "training_rows_fit": 800, "training_period_start": "2024-01-01", "training_period_end": "2025-09-30", "global_avg": 12.5, "global_median": 9.0},
+            embedding_meta={"account_dim": 10, "unit_dim": 10, "account_categories": 100, "unit_categories": 20},
+            embedding_hashes={"dict_account_ik": "a" * 64, "dict_unit_ik": "b" * 64},
+            holdout_diagnostics=lof._holdout_diagnostics_block(enabled=True, threshold_train_only=0.5, threshold_test_calibrated=0.6, anomaly_rate_test=0.05, n_test=40),
+        )
+    return model_path, meta_path
 
 
 class TestLofScoreOnly(unittest.TestCase):
-    def _persist_dummy(self, tmp: Path) -> tuple[Path, Path]:
-        import types
-
-        model_path = tmp / "lof.joblib"
-        meta_path = tmp / "lof_meta.json"
-        model = types.SimpleNamespace(offset_=-0.5)
-        scaler, scaling_info = lof._fit_log1p_robust_scaler(pd.DataFrame({lof.ROBUST_SCALE_FEATURE: [0.1, 0.2, 0.3]}))
-        with patch("models._lof.MODEL_ARTIFACTS_DIR", tmp), patch("models._lof.MODEL_PATH", model_path), patch("models._lof.MODEL_META_PATH", meta_path):
-            lof._persist_model(
-                cast(Any, model),
-                [f"f{i}" for i in range(27)],
-                {"no_conta_5d": 10, "area_depto": 10},
-                {"training_rows_total": 1000, "training_rows_fit": 800, "training_period_start": "2024-01-01", "training_period_end": "2025-09-30", "global_avg": 12.5, "global_median": 9.0, "reference_base_column": "mont_mi_w"},
-                {"account_dim": 10, "unit_dim": 10, "account_categories": 100, "unit_categories": 20},
-                scaler,
-                scaling_info,
-            )
-        return model_path, meta_path
-
     def test_persist_model_rejects_non_finite_threshold(self):
-        import types
-
-        scaler, scaling_info = lof._fit_log1p_robust_scaler(pd.DataFrame({lof.ROBUST_SCALE_FEATURE: [0.1, 0.2, 0.3]}))
         with tempfile.TemporaryDirectory() as tmpdir:
-            tmp = Path(tmpdir)
-            with patch("models._lof.MODEL_ARTIFACTS_DIR", tmp), patch("models._lof.MODEL_PATH", tmp / "m.joblib"), patch("models._lof.MODEL_META_PATH", tmp / "m.json"):
-                with self.assertRaises(ValueError):
-                    lof._persist_model(
-                        cast(Any, types.SimpleNamespace(offset_=np.nan)),
-                        ["f0"],
-                        {"no_conta_5d": 1, "area_depto": 1},
-                        {"training_rows_total": 10, "training_rows_fit": 10, "training_period_start": None, "training_period_end": None, "global_avg": 1.0, "global_median": 1.0, "reference_base_column": "mont_mi"},
-                        {"account_dim": 1, "unit_dim": 1, "account_categories": 1, "unit_categories": 1},
-                        scaler,
-                        scaling_info,
-                    )
+            with self.assertRaises(ValueError):
+                _persist_dummy(Path(tmpdir), offset=np.nan)
 
     def test_persist_model_writes_score_only_keys(self):
-        """Verifica que payload e meta persistem as chaves exigidas pelo modo score-only."""
-        import joblib
-
+        """Verifica que payload e meta persistem as chaves exigidas pelo modo score-only (schema 2)."""
         with tempfile.TemporaryDirectory() as tmpdir:
-            model_path, meta_path = self._persist_dummy(Path(tmpdir))
+            model_path, meta_path = _persist_dummy(Path(tmpdir))
             payload = joblib.load(model_path)
             with open(meta_path, "r", encoding="utf-8-sig") as fp:
                 meta = json.load(fp)
 
         for obj in (payload, meta):
-            self.assertEqual(obj["score_only_schema_version"], 1)
+            self.assertEqual(obj["score_only_schema_version"], lof.SCORE_ONLY_SCHEMA_VERSION)
+            self.assertGreaterEqual(obj["score_only_schema_version"], 2)
             self.assertAlmostEqual(obj["threshold_degree"], 0.5, places=8)
             self.assertAlmostEqual(obj["global_avg"], 12.5, places=8)
             self.assertAlmostEqual(obj["global_median"], 9.0, places=8)
-            self.assertEqual(obj["reference_base_column"], "mont_mi_w")
+            self.assertEqual(obj["reference_base_column"], "mont_mi")
+            self.assertEqual(obj["embedding_dict_sha256"], {"dict_account_ik": "a" * 64, "dict_unit_ik": "b" * 64})
         self.assertEqual(meta["training_period"], {"start": "2024-01-01", "end": "2025-09-30"})
         self.assertEqual(meta["training_rows_fit"], 800)
+        self.assertAlmostEqual(payload["contamination"], float(lof.LOF_CONTAMINATION))
+        self.assertIsInstance(payload["feature_scaler"], lof.StandardScaler)
+        self.assertEqual(payload["scaled_feature_names"], lof.SCALAR_FEATURES)
+        self.assertNotIn("scaler", payload)
+        self.assertNotIn("fill_values", payload)
+        self.assertEqual(meta["feature_scaling"]["method"], "StandardScaler")
+        self.assertEqual(meta["feature_scaling"]["features_scaled"], [f for f in lof.SCALAR_FEATURES if f != "mont_mi_z"])
+        self.assertEqual(meta["feature_scaling"]["passthrough_features"], ["mont_mi_z"])
+        self.assertTrue(meta["holdout_diagnostics"]["enabled"])
+        self.assertAlmostEqual(meta["holdout_diagnostics"]["threshold_delta_rel"], 0.2)
+        self.assertEqual(lof._resolve_algorithm_name(), "brute")
+        self.assertNotIn("leaf_size", meta["parameters"])  # brute: leaf_size nao se aplica
 
     def test_score_pipeline_raises_without_schema_version(self):
         """Verifica que artefato antigo (sem score_only_schema_version) falha pedindo retreino."""
         with tempfile.TemporaryDirectory() as tmpdir:
             tmp = Path(tmpdir)
-            model_path, meta_path = self._persist_dummy(tmp)
+            model_path, meta_path = _persist_dummy(tmp)
             with open(meta_path, "r", encoding="utf-8-sig") as fp:
                 meta = json.load(fp)
             meta.pop("score_only_schema_version", None)
@@ -492,6 +601,8 @@ class TestLofScoreOnly(unittest.TestCase):
                 patch("models._lof.DICT_IQR_PATH", dict_iqr),
                 patch("models._lof.DICT_ACCOUNT_IK_PATH", dict_acc),
                 patch("models._lof.DICT_UNIT_IK_PATH", dict_unit),
+                patch("models._lof.get_general_logger", return_value=MagicMock()),
+                patch("models._lof.get_drift_logger", return_value=MagicMock()),
             ):
                 with self.assertRaises(RuntimeError) as ctx:
                     lof.score_pipeline()
@@ -503,16 +614,362 @@ class TestLofScoreOnly(unittest.TestCase):
                 lof.score_pipeline()
 
     def test_main_dispatches_by_mode(self):
-        """Verifica que main() delega a train_pipeline e main(score_only=True) a score_pipeline."""
-        with patch("models._lof.train_pipeline") as train_mock, patch("models._lof.score_pipeline") as score_mock:
+        """Padrao: train_pipeline e depois score_pipeline; score_only so pontua; train_only so treina."""
+        calls: list[str] = []
+        with (
+            patch("models._lof.train_pipeline", side_effect=lambda: calls.append("train")),
+            patch("models._lof.score_pipeline", side_effect=lambda: calls.append("score")),
+        ):
             lof.main()
-            train_mock.assert_called_once_with()
-            score_mock.assert_not_called()
-
-        with patch("models._lof.train_pipeline") as train_mock, patch("models._lof.score_pipeline") as score_mock:
+            self.assertEqual(calls, ["train", "score"])
+            calls.clear()
             lof.main(score_only=True)
-            score_mock.assert_called_once_with()
-            train_mock.assert_not_called()
+            self.assertEqual(calls, ["score"])
+            calls.clear()
+            lof.main(train_only=True)
+            self.assertEqual(calls, ["train"])
+            with self.assertRaises(ValueError):
+                lof.main(score_only=True, train_only=True)
+
+
+class _FakeLofModel:
+    """LOF falso e deterministico (distancia ao centro do ajuste); offset_ no quantil 1-contamination."""
+
+    def __init__(self, X):
+        X = np.asarray(X, dtype=np.float64)
+        self.center_ = X.mean(axis=0)
+        self.offset_ = -float(np.quantile(-self.score_samples(X), 1.0 - float(lof.LOF_CONTAMINATION)))
+
+    def score_samples(self, X):
+        return -np.linalg.norm(np.asarray(X, dtype=np.float64) - self.center_, axis=1)
+
+
+def _pipeline_panel(n: int, start: str, end: str, seed: int) -> pd.DataFrame:
+    rng = np.random.default_rng(seed)
+    dates = pd.to_datetime(rng.integers(pd.Timestamp(start).value // 10**9, pd.Timestamp(end).value // 10**9, size=n), unit="s").normalize()
+    mont = rng.normal(100.0, 30.0, size=n)
+    return pd.DataFrame(
+        {
+            "id": [f"{seed}-{i}" for i in range(n)],
+            "emp": ["E1"] * n,
+            "no_doc": [f"D{i}" for i in range(n)],
+            "tipo_doc": ["AA"] * n,
+            "no_conta_5d": rng.choice(["10000", "20000"], size=n),
+            "area_depto": rng.choice(["ADM", "FIN"], size=n),
+            "data_lancto": dates,
+            "mont_mi": mont,
+            "mont_mi_z": (mont - 100.0) / 30.0,
+            "tipo_doc_hot": rng.integers(0, 2, size=n),
+            "sin_data": np.sin(np.arange(n)),
+            "cos_data": np.cos(np.arange(n)),
+            "dias_ultimo": rng.integers(1, 30, size=n).astype(float),
+            "e_primeiro": rng.integers(0, 2, size=n),
+            "log1p_var_median_3m": rng.normal(0.0, 0.2, size=n),
+        }
+    )
+
+
+class TestLofHoldoutDiagnostics(unittest.TestCase):
+    """Diagnostico fora da amostra: auxiliar so no painel_train, final em train+test, score independente da flag."""
+
+    def _run(self, holdout_enabled: bool, n_train: int = 60) -> tuple[list[int], dict, pd.DataFrame]:
+        """Treino (sem painel_score) + score pelo main() padrao."""
+        train = _pipeline_panel(n_train, "2025-01-01", "2025-09-30", seed=1)
+        test = _pipeline_panel(25, "2025-10-01", "2025-12-31", seed=2)
+        score = _pipeline_panel(30, "2026-01-01", "2026-03-31", seed=3)
+        emb = {"OOV": [0.0, 0.0], "AUTO": [0.0, 0.0], "10000": [0.3, -0.2], "20000": [-0.1, 0.4], "ADM": [0.2, 0.1], "FIN": [-0.3, 0.2]}
+        fit_rows: list[int] = []
+
+        def _spy_fit(X):
+            fit_rows.append(int(X.shape[0]))
+            return _FakeLofModel(X)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            dict_path = tmp / "emb.json"
+            dict_path.write_text(json.dumps({"category_to_vector": emb}), encoding="utf-8")
+            iqr_path = tmp / "dict_iqr.json"
+            iqr_path.write_text(
+                json.dumps(
+                    {
+                        "rows": [{"no_conta_5d": "10000", "area_depto": "ADM", "sign": "positive", "avg": 100.0, "median": 99.0}],
+                        "rows_no_conta_1d": [{"no_conta_1d": "1", "sign": "positive", "avg": 90.0, "median": 91.0}],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            score_path = tmp / "painel_score.parquet"
+            score.to_parquet(score_path, index=False)
+            with (
+                patch("models._lof._load_panels", return_value=(train.copy(), test.copy())),
+                patch("models._lof.SCORE_PATH", score_path),
+                patch("models._lof._fit_lof", side_effect=_spy_fit),
+                patch("models._lof.HOLDOUT_DIAGNOSTICS", holdout_enabled),
+                patch("models._lof.LOF_TRAINING_ROWS_CAP", 0),
+                patch("models._lof.DICT_ACCOUNT_IK_PATH", dict_path),
+                patch("models._lof.DICT_UNIT_IK_PATH", dict_path),
+                patch("models._lof.DICT_IQR_PATH", iqr_path),
+                patch("models._lof.MODEL_ARTIFACTS_DIR", tmp),
+                patch("models._lof.MODEL_PATH", tmp / "lof.joblib"),
+                patch("models._lof.MODEL_META_PATH", tmp / "lof_meta.json"),
+                patch("models._lof.OUTPUT_DIR", tmp),
+                patch("models._lof.OUTPUT_CSV_PATH", tmp / "lof.csv"),
+                patch("models._lof.OUTPUT_PARQUET_PATH", tmp / "lof.parquet"),
+                patch("models._lof.get_general_logger"),
+                patch("models._lof.get_drift_logger"),
+                patch("models._lof.log_execution_event"),
+                patch("models._lof.log_drift_event"),
+            ):
+                lof.main()
+            meta = json.loads((tmp / "lof_meta.json").read_text(encoding="utf-8"))
+            output = pd.read_parquet(tmp / "lof.parquet")
+        return fit_rows, meta, output
+
+    def test_auxiliary_fit_uses_only_train_rows_and_final_uses_train_plus_test(self):
+        fit_rows, meta, _ = self._run(holdout_enabled=True)
+        self.assertEqual(fit_rows, [60, 85])  # auxiliar (so painel_train) e final (train+test)
+        block = meta["holdout_diagnostics"]
+        self.assertTrue(block["enabled"])
+        self.assertIsNone(block["skipped_reason"])
+        self.assertEqual(block["n_test"], 25)
+        for key in ["threshold_train_only", "threshold_test_calibrated", "anomaly_rate_test", "threshold_delta_abs", "threshold_delta_rel"]:
+            self.assertIsNotNone(block[key])
+        self.assertNotEqual(block["threshold_train_only"], meta["threshold_degree"])
+
+    def test_disabled_skips_auxiliary_fit(self):
+        fit_rows, meta, _ = self._run(holdout_enabled=False)
+        self.assertEqual(fit_rows, [85])
+        self.assertFalse(meta["holdout_diagnostics"]["enabled"])
+        self.assertIsNone(meta["holdout_diagnostics"]["anomaly_rate_test"])
+
+    def test_small_train_panel_skips_diagnostic_without_aborting(self):
+        with patch("builtins.print") as print_mock:
+            fit_rows, meta, _ = self._run(holdout_enabled=True, n_train=10)
+        self.assertEqual(fit_rows, [35])  # so o ajuste final
+        self.assertIn("n_neighbors + 1", meta["holdout_diagnostics"]["skipped_reason"])
+        self.assertTrue(any("AVISO" in str(c.args[0]) for c in print_mock.call_args_list if c.args))
+
+    def test_score_is_identical_with_flag_on_or_off(self):
+        _, meta_on, out_on = self._run(holdout_enabled=True)
+        _, meta_off, out_off = self._run(holdout_enabled=False)
+        self.assertEqual(meta_on["threshold_degree"], meta_off["threshold_degree"])
+        self.assertGreater(len(out_on), 0)
+        pd.testing.assert_frame_equal(out_on.reset_index(drop=True), out_off.reset_index(drop=True))
+
+
+def _runtime_patches(root: Path, drift_mock: MagicMock) -> list[Any]:
+    art = root / "model_artifacts"
+    proc = root / "input" / "processed"
+    out = root / "output"
+    targets = {
+        "TRAIN_PATH": proc / "painel_train.parquet",
+        "TEST_PATH": proc / "painel_test.parquet",
+        "SCORE_PATH": proc / "painel_score.parquet",
+        "DICT_IQR_PATH": art / "dict_iqr.json",
+        "DICT_ACCOUNT_IK_PATH": art / "dict_account_ik.json",
+        "DICT_UNIT_IK_PATH": art / "dict_unit_ik.json",
+        "MODEL_ARTIFACTS_DIR": art,
+        "MODEL_PATH": art / "lof.joblib",
+        "MODEL_META_PATH": art / "lof_meta.json",
+        "OUTPUT_DIR": out,
+        "OUTPUT_CSV_PATH": out / "lof.csv",
+        "OUTPUT_PARQUET_PATH": out / "lof.parquet",
+    }
+    patches = [patch(f"models._lof.{name}", value) for name, value in targets.items()]
+    patches += [
+        patch("models._lof.get_general_logger", return_value=MagicMock()),
+        patch("models._lof.get_drift_logger", return_value=MagicMock()),
+        patch("models._lof.log_drift_event", drift_mock),
+    ]
+    return patches
+
+
+class TestLofRuntimeScoreOnly(unittest.TestCase):
+    """Treino real + score-only em runtime sintetico (fixture de tests/_score_only_fixture.py)."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls._tmp = Path(tempfile.mkdtemp(prefix="lof_rt_"))
+        cls.base_root = build_runtime_root(cls._tmp / "base", n_train=900, n_test=300, n_score=200)
+        with ExitStack() as stack:
+            for p in _runtime_patches(cls.base_root, MagicMock()):
+                stack.enter_context(p)
+            lof.main()
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls._tmp, ignore_errors=True)
+
+    def _copy_root(self, name: str) -> Path:
+        root = self._tmp / name
+        shutil.copytree(self.base_root, root)
+        return root
+
+    def _score_only(self, root: Path, *extra: Any) -> MagicMock:
+        drift = MagicMock()
+        with ExitStack() as stack:
+            for p in [*_runtime_patches(root, drift), *extra]:
+                stack.enter_context(p)
+            lof.score_pipeline()
+        return drift
+
+    def test_artifact_has_scaler_hashes_and_holdout(self):
+        payload = joblib.load(self.base_root / "model_artifacts" / "lof.joblib")
+        meta = json.loads((self.base_root / "model_artifacts" / "lof_meta.json").read_text(encoding="utf-8"))
+        self.assertEqual(payload["feature_scaler"].n_features_in_, len(lof.SCALAR_FEATURES))
+        self.assertEqual(len(payload["embedding_dict_sha256"]["dict_unit_ik"]), 64)
+        self.assertTrue(meta["holdout_diagnostics"]["enabled"])
+        self.assertIsNotNone(meta["holdout_diagnostics"]["anomaly_rate_test"])
+        self.assertIsNotNone(meta["holdout_diagnostics"]["threshold_test_calibrated"])
+
+    def test_contamination_change_warns_and_drift_logs_artifact_value(self):
+        root = self._copy_root("contam")
+        artifact_contamination = float(joblib.load(root / "model_artifacts" / "lof.joblib")["contamination"])
+        with patch("builtins.print") as print_mock:
+            drift = self._score_only(root, patch("models._lof.LOF_CONTAMINATION", 0.10))
+        printed = " ".join(str(c.args[0]) for c in print_mock.call_args_list if c.args)
+        self.assertIn("AVISO", printed)
+        extra = drift.call_args.kwargs["extra"]
+        self.assertEqual(extra["contamination"], artifact_contamination)
+        self.assertEqual(extra["config_contamination"], 0.10)
+
+    def test_score_only_fails_when_ik_dict_changes(self):
+        root = self._copy_root("swap")
+        dict_path = root / "model_artifacts" / "dict_account_ik.json"
+        payload = json.loads(dict_path.read_text(encoding="utf-8"))
+        payload["category_to_vector"]["11001"] = [v + 1.0 for v in payload["category_to_vector"]["11001"]]
+        dict_path.write_text(json.dumps(payload), encoding="utf-8")
+        with self.assertRaises(RuntimeError) as ctx:
+            with patch("sys.stderr"):
+                self._score_only(root)
+        self.assertIn("dict_account_ik", str(ctx.exception))
+
+    def test_score_only_empty_panel_overwrites_output_with_empty(self):
+        """Painel de score vazio: nao chama o scaler e sobrescreve output/lof.* com saida vazia (sem output antigo)."""
+        root = self._copy_root("empty")
+        score_path = root / "input" / "processed" / "painel_score.parquet"
+        pd.read_parquet(score_path).iloc[0:0].to_parquet(score_path, index=False)
+        out_parquet = root / "output" / "lof.parquet"
+        out_csv = root / "output" / "lof.csv"
+        self.assertGreater(len(pd.read_parquet(out_parquet)), 0)  # saida antiga do treino
+        self._score_only(root)
+        self.assertEqual(len(pd.read_parquet(out_parquet)), 0)
+        self.assertEqual(len(pd.read_csv(out_csv, sep=";")), 0)
+
+    def _main(self, root: Path, **kwargs: Any) -> None:
+        with ExitStack() as stack:
+            for p in _runtime_patches(root, MagicMock()):
+                stack.enter_context(p)
+            lof.main(**kwargs)
+
+    def test_train_only_without_score_panel(self):
+        """--train-only treina e persiste o artefato sem painel_score e sem gravar saidas nem contagens do score."""
+        root = self._copy_root("train_only")
+        (root / "input" / "processed" / "painel_score.parquet").unlink()
+        for path in (root / "model_artifacts" / "lof.joblib", root / "model_artifacts" / "lof_meta.json", root / "output" / "lof.parquet", root / "output" / "lof.csv"):
+            path.unlink()
+        self._main(root, train_only=True)
+        self.assertTrue((root / "model_artifacts" / "lof.joblib").exists())
+        self.assertFalse((root / "output" / "lof.parquet").exists())
+        meta = json.loads((root / "model_artifacts" / "lof_meta.json").read_text(encoding="utf-8"))
+        for key in ("score_rows", "anomaly_rows", "drift_stats_all", "drift_stats_anomalies"):
+            self.assertNotIn(key, meta)
+        self.assertNotIn("painel_score", json.dumps(meta))
+
+    def test_train_only_then_score_only_matches_default(self):
+        default_root = self._copy_root("default_run")
+        split_root = self._copy_root("split_run")
+        (split_root / "output" / "lof.parquet").unlink()
+        self._main(default_root)
+        self._main(split_root, train_only=True)
+        self.assertFalse((split_root / "output" / "lof.parquet").exists())
+        self._main(split_root, score_only=True)
+        expected = pd.read_parquet(default_root / "output" / "lof.parquet")
+        actual = pd.read_parquet(split_root / "output" / "lof.parquet")
+        self.assertGreater(len(expected), 0)
+        pd.testing.assert_frame_equal(actual, expected)
+        self.assertEqual((split_root / "output" / "lof.csv").read_bytes(), (default_root / "output" / "lof.csv").read_bytes())
+
+
+def _heavy_tail_panel(n: int, seed: int, n_plant: int = 0) -> tuple[pd.DataFrame, np.ndarray]:
+    """Painel sintetico: mont_mi_z ~ N(0,1) (regua robusta), 0.5% de cauda com |z| em [200, 5000] e, opcionalmente,
+    n_plant desvios moderados plantados (|z| ~ U(4, 6), demais features tipicas)."""
+    rng = np.random.default_rng(seed)
+    z = rng.normal(size=n)
+    tail = rng.random(n) < 0.005
+    z[tail] = rng.choice([-1.0, 1.0], int(tail.sum())) * np.exp(rng.uniform(np.log(200.0), np.log(5000.0), int(tail.sum())))
+    planted = rng.choice(np.flatnonzero(~tail), n_plant, replace=False) if n_plant else np.array([], dtype=int)
+    z[planted] = rng.choice([-1.0, 1.0], n_plant) * rng.uniform(4.0, 6.0, n_plant)
+    df = pd.DataFrame(
+        {
+            "no_conta_5d": ["10000"] * n,
+            "area_depto": ["ADM"] * n,
+            "mont_mi": 100.0 + 10.0 * z,
+            "mont_mi_z": z,
+            "tipo_doc_hot": (rng.random(n) < 0.7).astype(float),
+            "sin_data": np.sin(rng.uniform(0, 2 * np.pi, n)),
+            "cos_data": np.cos(rng.uniform(0, 2 * np.pi, n)),
+            "dias_ultimo": rng.exponential(30.0, n).round(),
+            "e_primeiro": (rng.random(n) < 0.05).astype(float),
+            "log1p_var_median_3m": rng.normal(0.0, 0.3, n),
+        }
+    )
+    return df, planted
+
+
+class TestLofMontMiZPassthrough(unittest.TestCase):
+    """mont_mi_z ja vem padronizado pela regua winsorizada do painel_train: fica fora da reescala (identidade)."""
+
+    def test_scaler_identity_on_mont_mi_z_and_score_only_roundtrip(self):
+        import analyze_contamination as ac
+
+        df, _ = _heavy_tail_panel(600, seed=5)
+        df = lof._prepare_reference_keys(df)
+        scaler = lof._fit_feature_scaler(df)
+        z_idx = lof.SCALAR_FEATURES.index("mont_mi_z")
+        self.assertEqual(lof.PASSTHROUGH_FEATURES, ["mont_mi_z"])
+        self.assertEqual(int(scaler.n_features_in_), len(lof.SCALAR_FEATURES))
+        self.assertEqual((float(scaler.mean_[z_idx]), float(scaler.scale_[z_idx]), float(scaler.var_[z_idx])), (0.0, 1.0, 1.0))
+        dias_idx = lof.SCALAR_FEATURES.index("dias_ultimo")
+        self.assertGreater(float(scaler.scale_[dias_idx]), 10.0)  # demais escalares continuam padronizadas
+        acc, unit = _embedding_dicts(2)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            path = Path(tmpdir) / "payload.joblib"
+            joblib.dump({"feature_scaler": scaler, "scaled_feature_names": list(lof.SCALAR_FEATURES)}, path)
+            payload = joblib.load(path)
+        loaded = payload["feature_scaler"]
+        self.assertEqual((float(loaded.mean_[z_idx]), float(loaded.scale_[z_idx])), (0.0, 1.0))
+        X_module, _, _ = lof._prepare_model_matrix(df, acc, unit, loaded)
+        raw, _, _ = lof._prepare_model_matrix(df, acc, unit, None)
+        np.testing.assert_array_equal(X_module[:, z_idx], raw[:, z_idx])
+        # analyze_contamination aplica o mesmo scaler persistido (contrato de 7 colunas inalterado)
+        X_raw_ac = ac._prepare_model_matrix(ac._prepare_reference_keys(df.copy()), acc, unit)
+        n_scalar = len(lof.SCALAR_FEATURES)
+        column_names = list(ac.SCALAR_FEATURES) + [f"_emb_{i}" for i in range(X_raw_ac.shape[1] - n_scalar)]
+        X_ac = ac._apply_feature_scaler("lof", payload, X_raw_ac, column_names)
+        np.testing.assert_allclose(X_ac[:, :n_scalar], X_module[:, :n_scalar], rtol=0, atol=1e-6)
+
+    def test_passthrough_recovers_moderate_amount_deviations(self):
+        """Evidencia (scratchpad passthrough/evidence_knn_lof.py): com cauda pesada (|z| em milhares) o desvio bruto
+        de mont_mi_z (~140) comprime |z| ~ 4-6 para ~0.04 e os desvios moderados plantados somem do topo; com
+        mont_mi_z em passthrough eles entram no topo (top-K, K = contamination * n_score)."""
+        train, _ = _heavy_tail_panel(3000, seed=21)
+        score, planted = _heavy_tail_panel(1500, seed=22, n_plant=20)
+        train = lof._prepare_reference_keys(train)
+        acc, unit = _embedding_dicts(2)
+        k = int(np.ceil(float(lof.LOF_CONTAMINATION) * len(score)))
+        hits = {}
+        for label in ("antes", "depois"):
+            scaler = lof.StandardScaler().fit(lof._scalar_matrix(train)) if label == "antes" else lof._fit_feature_scaler(train)
+            X_fit, _, _ = lof._prepare_model_matrix(train, acc, unit, scaler)
+            model = lof._fit_lof(X_fit)
+            X_score, _, _ = lof._prepare_model_matrix(lof._prepare_reference_keys(score.copy()), acc, unit, scaler)
+            degree = -np.asarray(model.score_samples(X_score), dtype=np.float64)
+            top = np.argsort(-degree, kind="stable")[:k]
+            hits[label] = len(set(top.tolist()) & set(planted.tolist()))
+        self.assertLessEqual(hits["antes"], 4, msg=hits)
+        self.assertGreaterEqual(hits["depois"], 12, msg=hits)
+        self.assertGreaterEqual(hits["depois"] - hits["antes"], 10, msg=hits)
 
 
 if __name__ == "__main__":

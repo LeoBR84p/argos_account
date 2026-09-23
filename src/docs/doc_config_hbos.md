@@ -18,7 +18,6 @@ Parametros do detector HBOS, incluindo bins de histograma, filtragem de variânc
 | HBOS_ZERO_VARIANCE_EPSILON | 1e-12 | remover colunas constantes | maior -> mais exclusoes | evita ruido numerico | Decisão de dominio no config.py |
 | HBOS_MIN_BINS | 5 | mínimo de bins esperado | menor -> mais suavizacao | evita granularidade pobre | PYOD doc HBOS |
 | HBOS_MAX_BINS | 100 | maximo de bins esperado | maior -> maior granularidade | evita sobrefragmentacao | PYOD doc HBOS |
-| HBOS_FALLBACK_BINS | 10 | fallback quando auto falha | estabiliza fit | compatibilidade de versão | tests/test_hbos.py |
 | HBOS_RANDOM_STATE | 42 | reproducibilidade de amostragem | muda downsample | rastreabilidade | SCIKIT-LEARN random_state docs |
 
 ### Como modificar com segurança

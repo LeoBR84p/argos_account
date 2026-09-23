@@ -7,7 +7,6 @@ SRC_DIR = _THIS.parents[0]           # .../contabil/src
 _DEFAULT_PROJ_DIR = _THIS.parents[1]  # .../contabil
 _RUNTIME_ROOT = os.getenv("CONTABIL_RUNTIME_ROOT", "").strip()
 PROJ_DIR = Path(_RUNTIME_ROOT).resolve() if _RUNTIME_ROOT else _DEFAULT_PROJ_DIR
-HOME = SRC_DIR
 
 MODELS_DIR = SRC_DIR / "models"
 MODEL_ARTIFACTS_DIR = PROJ_DIR / "model_artifacts"
@@ -17,7 +16,6 @@ PREPROCESSED_DIR = INPUT_DIR / "preprocessed"
 OUTPUT_DIR = PROJ_DIR / "output"
 ANALYZE_DIR = OUTPUT_DIR / "analyze"
 LOG_DIR = PROJ_DIR / "log"
-AWS_KEY_PATH = PROJ_DIR / "aws.key"
 
 # Shared input files
 RAW_LEDGER_PATH = INPUT_DIR / "lanc_contabeis_sap.parquet"
@@ -36,10 +34,6 @@ DICT_ACCOUNT_AUTOENCODER_PATH = MODEL_ARTIFACTS_DIR / "dict_account_autoencoder.
 DICT_UNIT_AUTOENCODER_PATH = MODEL_ARTIFACTS_DIR / "dict_unit_autoencoder.json"
 DICT_ACCOUNT_TCN_AUTOENCODER_PATH = MODEL_ARTIFACTS_DIR / "dict_account_tcnautoencoder.json"
 DICT_UNIT_TCN_AUTOENCODER_PATH = MODEL_ARTIFACTS_DIR / "dict_unit_tcnautoencoder.json"
-
-# Backward-compatible aliases (pointing to autoencoder dictionaries)
-DICT_ACCOUNT_PATH = DICT_ACCOUNT_AUTOENCODER_PATH
-DICT_UNIT_PATH = DICT_UNIT_AUTOENCODER_PATH
 
 # Autoencoder artifacts
 AUTOENCODER_MODEL_PATH = MODEL_ARTIFACTS_DIR / "autoencoder.pt"
@@ -134,6 +128,7 @@ GMM_OUTPUT_PARQUET_PATH = OUTPUT_DIR / "gmm.parquet"
 BENFORD_OUTPUT_CSV_PATH = OUTPUT_DIR / "benford.csv"
 BENFORD_OUTPUT_PARQUET_PATH = OUTPUT_DIR / "benford.parquet"
 BENFORD_RESULT_JSON_PATH = MODEL_ARTIFACTS_DIR / "result_benford.json"
+BENFORD_SCORE_JSON_PATH = OUTPUT_DIR / "benford_score.json"
 
 # IQR artifacts
 IQR_OUTPUT_CSV_PATH = OUTPUT_DIR / "iqr.csv"
@@ -144,11 +139,3 @@ GENERAL_LOG_PATH = LOG_DIR / "pipeline_log.jsonl"
 DRIFT_MONITOR_LOG_PATH = LOG_DIR / "drift_monitor.jsonl"
 TESTS_LOG_PATH = LOG_DIR / "tests_log.jsonl"
 
-"""
-print(f"Models dir: {MODELS_DIR}")
-print(f"Input dir: {INPUT_DIR}")
-print(f"Output dir: {OUTPUT_DIR}")
-print(f"Project dir: {PROJ_DIR}")
-print(f"Source dir: {SRC_DIR}")
-print(f"Current file: {_THIS}")
-"""

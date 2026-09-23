@@ -159,5 +159,244 @@ class TestRunFull(_Base):
         self.assertEqual(rc, 0)
 
 
+class TestRodada4(_Base):
+    def _fake_models(self, names: list[str]) -> dict[str, tuple[str, float]]:
+        return {n: (self.rel, float(10 - i)) for i, n in enumerate(names)}
+
+    def test_cancelled_models_are_reported_instead_of_raising(self) -> None:
+        """Antes: CancelledError escapava de run_models/main e nenhum summary.json era gravado."""
+        names = ["a", "b", "c", "d"]
+        self.cfg.workers = 1
+        self.cfg.extra_env = {"FAKE_RC": "3"}
+        with patch.object(rp, "MODEL_SCRIPTS", self._fake_models(names)), patch.object(rp, "check_model_inputs", return_value=[]):
+            results = rp.run_models(names, self.cfg)
+        self.assertEqual(sorted(r.name for r in results), names)
+        cancelled = [r for r in results if r.cancelled]
+        self.assertTrue(cancelled)
+        self.assertTrue(all(not r.ok for r in cancelled))
+
+    def test_main_models_writes_summary_with_cancelled(self) -> None:
+        names = ["a", "b", "c"]
+        with (
+            patch.object(rp, "MODEL_SCRIPTS", self._fake_models(names)),
+            patch.object(rp, "check_model_inputs", return_value=[]),
+            patch.object(rp, "LOG_DIR", self.tmp / "log"),
+            patch.dict(os.environ, {"FAKE_RC": "3"}),
+            patch.object(rp, "log_execution_event") as log_mock,
+        ):
+            rc = rp.main(["models", "--models", "a,b,c", "--workers", "1"])
+        self.assertEqual(rc, 1)
+        summaries = list((self.tmp / "log").rglob("summary.json"))
+        self.assertEqual(len(summaries), 1)
+        payload = json.loads(summaries[0].read_text(encoding="utf-8"))
+        self.assertEqual(len(payload["results"]), 3)
+        log_mock.assert_called_once()
+
+    def _stages_with_error(self, calls: list[str]) -> dict[str, rp.Stage]:
+        def ok_stage(cfg):
+            calls.append("ok")
+            now = rp.datetime.now()
+            return [rp.RunResult("x", "x", [], 0, now, now, self.tmp / "x.log")]
+
+        def human(cfg):
+            raise RuntimeError("Etapa 'set_embedding' exige decisao humana")
+
+        stages = {n: rp.Stage(n, ok_stage) for n in rp.STAGE_ORDER}
+        stages["set_embedding"] = rp.Stage("set_embedding", human, human_decision=True)
+        return stages
+
+    def test_full_writes_summary_and_event_on_error(self) -> None:
+        calls: list[str] = []
+        with (
+            patch.object(rp, "build_stages", return_value=self._stages_with_error(calls)),
+            patch.object(rp, "LOG_DIR", self.tmp / "log"),
+            patch.object(rp, "log_execution_event") as log_mock,
+        ):
+            rc = rp.main(["full"])
+        self.assertEqual(rc, 2)
+        self.assertEqual(len(calls), 3)
+        summaries = list((self.tmp / "log").rglob("summary.json"))
+        self.assertEqual(len(summaries), 1)
+        payload = json.loads(summaries[0].read_text(encoding="utf-8"))
+        self.assertIn("exige decisao humana", payload["error"])
+        self.assertEqual(len(payload["results"]), 3)
+        self.assertIn("erro: RuntimeError", log_mock.call_args.kwargs["result"])
+
+    def test_full_score_only_skips_contamination_stages(self) -> None:
+        calls: list[str] = []
+
+        def rec(name):
+            def _run(cfg):
+                calls.append(name)
+                now = rp.datetime.now()
+                return [rp.RunResult(name, "x", [], 0, now, now, self.tmp / f"{name}.log")]
+
+            return _run
+
+        stages = {n: rp.Stage(n, rec(n)) for n in rp.STAGE_ORDER}
+        self.cfg.score_only = True
+        results = rp.run_full(["models", "analyze_contamination", "set_contamination", "models_rescore", "probability"], stages, self.cfg)
+        self.assertEqual(calls, ["models", "probability"])
+        skipped = [r.name for r in results if r.skipped]
+        self.assertEqual(skipped, ["analyze_contamination", "set_contamination", "models_rescore"])
+        self.assertTrue(all(r.ok for r in results))
+
+    def test_set_contamination_requires_analysis_generated_in_this_run(self) -> None:
+        analyze = self.tmp / "analyze"
+        analyze.mkdir()
+        generated = analyze / "contamination_elbow_analysis_20260923_120000.json"
+        generated.write_text("{}", encoding="utf-8")
+        old = analyze / "contamination_elbow_analysis_20260101_000000.json"
+        old.write_text("{}", encoding="utf-8")
+        decisions = self.tmp / "dec.json"
+        decisions.write_text(json.dumps({"_metadata": {"analysis_file": str(old)}}), encoding="utf-8")
+        with self.assertRaises(RuntimeError) as ctx:
+            rp._check_decision_matches_generated_analysis(decisions, generated)
+        self.assertIn("--from set_contamination", str(ctx.exception))
+        with self.assertRaises(RuntimeError):
+            rp._check_decision_matches_generated_analysis(decisions, None)
+        decisions.write_text(json.dumps({"_metadata": {"analysis_file": str(generated)}}), encoding="utf-8")
+        rp._check_decision_matches_generated_analysis(decisions, generated)
+
+        # Integrado ao estagio: com a analise desta execucao registrada, a decisao antiga e barrada.
+        decisions.write_text(json.dumps({"_metadata": {"analysis_file": str(old)}}), encoding="utf-8")
+        stages = rp.build_stages(self.cfg, models_spec=None, decisions_embedding=None, decisions_contamination=decisions)
+        self.cfg.generated["contamination_analysis"] = generated
+        with patch.object(rp, "run_script") as run_mock:
+            with self.assertRaises(RuntimeError):
+                stages["set_contamination"].run(self.cfg)
+        run_mock.assert_not_called()
+
+    def test_latest_analysis_since_picks_new_file(self) -> None:
+        analyze = self.tmp / "analyze"
+        analyze.mkdir()
+        old = analyze / "contamination_elbow_analysis_old.json"
+        old.write_text("{}", encoding="utf-8")
+        os.utime(old, (1_000_000, 1_000_000))
+        new = analyze / "contamination_elbow_analysis_new.json"
+        new.write_text("{}", encoding="utf-8")
+        with patch.object(rp, "ANALYZE_DIR", analyze):
+            self.assertEqual(rp._latest_analysis_since(new.stat().st_mtime - 0.5), new)
+            self.assertIsNone(rp._latest_analysis_since(new.stat().st_mtime + 10))
+
+    def test_embedding_stages_require_train_and_test_panels(self) -> None:
+        stages = rp.build_stages(self.cfg, models_spec=None, decisions_embedding=None, decisions_contamination=None)
+        for name in ("train_embedding_ik", "analyze_embedding"):
+            self.assertIn(rp.PANEL_TRAIN_PATH, stages[name].requires)
+            self.assertIn(rp.PANEL_TEST_PATH, stages[name].requires)
+
+    def test_docstring_examples_parse(self) -> None:
+        parsed = 0
+        for line in (rp.__doc__ or "").splitlines():
+            line = line.strip()
+            if not line.startswith("python src/run_pipeline.py"):
+                continue
+            argv = line.split("#")[0].split()[2:]
+            self.assertIn(rp.parse_args(argv).mode, {"models", "full", "plan"})  # SystemExit se o exemplo estiver errado
+            parsed += 1
+        self.assertGreaterEqual(parsed, 8)
+
+
+
+class TestTrainOnly(_Base):
+    """--train-only: treino apartado do score; nenhuma etapa exige painel_score e os filhos recebem --train-only."""
+
+    def _fake_models(self, names: list[str]) -> dict[str, tuple[str, float]]:
+        return {n: (self.rel, float(i)) for i, n in enumerate(names)}
+
+    def test_parse_args_train_only_is_exclusive_with_score_only(self) -> None:
+        self.assertTrue(rp.parse_args(["models", "--train-only"]).train_only)
+        self.assertFalse(rp.parse_args(["models"]).train_only)
+        with patch("sys.stderr"), self.assertRaises(SystemExit):
+            rp.parse_args(["models", "--train-only", "--score-only"])
+
+    def test_run_models_passes_train_only_to_children(self) -> None:
+        names = ["a", "b"]
+        self.cfg.train_only = True
+        with patch.object(rp, "MODEL_SCRIPTS", self._fake_models(names)), patch.object(rp, "check_model_inputs", return_value=[]) as check_mock:
+            results = rp.run_models(names, self.cfg)
+        self.assertTrue(all(r.ok for r in results))
+        for r in results:
+            self.assertEqual(r.args, ["--train-only"])
+            self.assertIn("args=--train-only", r.log_path.read_text(encoding="utf-8"))
+        self.assertEqual(check_mock.call_args.args[1:], (False, True))
+
+    def test_check_model_inputs_requires_score_panel_only_with_score(self) -> None:
+        score = self.tmp / "painel_score.parquet"
+        present = self.tmp / "presente.json"
+        present.write_text("{}", encoding="utf-8")
+        with (
+            patch.object(rp, "PANEL_SCORE_PATH", score),
+            patch.object(rp, "DICT_IQR_PATH", present),
+            patch.object(rp, "PANEL_TRAIN_PATH", present),
+            patch.object(rp, "DICT_ACCOUNT_IK_PATH", present),
+            patch.object(rp, "DICT_UNIT_IK_PATH", present),
+        ):
+            self.assertEqual(rp.check_model_inputs(["mcd", "lof", "iqr"], score_only=False, train_only=True), [])
+            self.assertEqual(rp.check_model_inputs(["iqr"], score_only=False, train_only=True), [])
+            for kwargs in ({"score_only": False}, {"score_only": True}):
+                problems = rp.check_model_inputs(["mcd"], **kwargs)
+                self.assertEqual(len(problems), 1)
+                self.assertIn(str(score), problems[0])
+        with patch.object(rp, "DICT_IQR_PATH", self.tmp / "x.json"), patch.object(rp, "PANEL_TRAIN_PATH", self.tmp / "t.parquet"):
+            self.assertEqual(len(rp.check_model_inputs(["mcd"], score_only=False, train_only=True)), 2)
+            self.assertEqual(rp.check_model_inputs(["iqr"], score_only=False, train_only=True), [])
+
+    def test_stages_require_score_panel_only_when_scoring(self) -> None:
+        stages = rp.build_stages(self.cfg, models_spec=None, decisions_embedding=None, decisions_contamination=None)
+        self.assertIn(rp.PANEL_SCORE_PATH, stages["models"].requires)
+        self.assertIn(rp.PANEL_SCORE_PATH, stages["models_rescore"].requires)
+        # analyze_contamination le painel_train + painel_test (nao o painel_score), em qualquer modo
+        self.assertEqual(stages["analyze_contamination"].requires, [rp.PANEL_TRAIN_PATH, rp.PANEL_TEST_PATH])
+        self.cfg.train_only = True
+        stages = rp.build_stages(self.cfg, models_spec=None, decisions_embedding=None, decisions_contamination=None)
+        for name, stage in stages.items():
+            self.assertNotIn(rp.PANEL_SCORE_PATH, stage.requires, name)
+        self.assertIn(rp.DICT_IQR_PATH, stages["models"].requires)
+
+    def test_benford_stage_receives_mode_flag(self) -> None:
+        for score_only, train_only, expected in ((False, False, []), (True, False, ["--score-only"]), (False, True, ["--train-only"])):
+            self.cfg.score_only, self.cfg.train_only = score_only, train_only
+            stages = rp.build_stages(self.cfg, models_spec=None, decisions_embedding=None, decisions_contamination=None)
+            now = rp.datetime.now()
+            with patch.object(rp, "run_script", return_value=rp.RunResult("benford", "x", [], 0, now, now, self.tmp / "b.log")) as run_mock:
+                stages["benford"].run(self.cfg)
+            self.assertEqual(run_mock.call_args.args[:3], ("benford", "src/models/_benford.py", expected))
+
+    def test_full_train_only_skips_score_consumers_and_runs_contamination(self) -> None:
+        calls: list[str] = []
+
+        def rec(name):
+            def _run(cfg):
+                calls.append(name)
+                now = rp.datetime.now()
+                return [rp.RunResult(name, "x", [], 0, now, now, self.tmp / f"{name}.log")]
+
+            return _run
+
+        stages = {n: rp.Stage(n, rec(n), requires=[self.tmp / "painel_score_ausente.parquet"] if n == "probability" else []) for n in rp.STAGE_ORDER}
+        self.cfg.train_only = True
+        names = ["benford", "models", "analyze_contamination", "set_contamination", "models_rescore", "probability", "outcome_reader"]
+        results = rp.run_full(names, stages, self.cfg)
+        self.assertEqual(calls, ["benford", "models", "analyze_contamination", "set_contamination", "models_rescore"])
+        self.assertEqual([r.name for r in results if r.skipped], ["probability", "outcome_reader"])
+        self.assertTrue(all(r.ok for r in results))
+
+    def test_main_models_train_only_records_mode_in_summary(self) -> None:
+        names = ["a", "b"]
+        with (
+            patch.object(rp, "MODEL_SCRIPTS", self._fake_models(names)),
+            patch.object(rp, "check_model_inputs", return_value=[]),
+            patch.object(rp, "LOG_DIR", self.tmp / "log"),
+            patch.object(rp, "log_execution_event"),
+        ):
+            rc = rp.main(["models", "--models", "a,b", "--train-only", "--workers", "1"])
+        self.assertEqual(rc, 0)
+        payload = json.loads(next((self.tmp / "log").rglob("summary.json")).read_text(encoding="utf-8"))
+        self.assertTrue(payload["train_only"])
+        self.assertFalse(payload["score_only"])
+        self.assertTrue(all(r["args"] == ["--train-only"] for r in payload["results"]))
+
+
 if __name__ == "__main__":
     unittest.main()

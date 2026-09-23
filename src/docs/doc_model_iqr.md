@@ -1,6 +1,6 @@
 ﻿# doc_model_iqr.md
 
-Última versão em: 29/03/2026
+Última versão em: 23/09/2026
 
 ## 1. Identificação
 
@@ -25,7 +25,7 @@ com $k = IQR\_MULTIPLIER$.
 
 Um registro e anomalo se $mont\_mi < L$ ou $mont\_mi > U$.
 
-Quando nao existe par especifico (no_conta_5d, area_depto, sign), o modelo usa fallback por (no_conta_1d, sign), reduzindo falhas por escassez de histórico fino.
+Quando nao existe par especifico (no_conta_5d, area_depto, sign) com ao menos `IQR_MIN_GROUP_N` lancamentos no treino, o modelo usa fallback por (no_conta_1d, sign), tambem exigindo n >= `IQR_MIN_GROUP_N`; sem nenhum dos dois, a linha fica `no_match` (sem limites, nunca atipica). Com n muito pequeno o IQR e ~0 e qualquer valor diferente viraria atipico (evidencia: par com um unico lancamento de 500,00 marcava 500,01 e 499,00).
 
 **Referências (ABNT):**
 
@@ -56,10 +56,12 @@ Intuição pratica: se o grupo tem dispersao pequena, o IQR fica pequeno e o met
 
 ## 4. Adaptações para o contexto BNDES
 
-1. Segmentacao por sinal (positive/negative) para respeitar assimetria de debito/credito.
-2. Fallback por no_conta_1d quando nao ha par fino no dict.
+1. Segmentacao por sinal (positive/negative) do `mont_mi` BRUTO, igual ao dict_iqr (calculado por features.py sobre mont_mi bruto, com `n`, `q1`, `q3`): um valor positivo raro em conta devedora usa as estatisticas do grupo positivo real. `mont_mi` NaN fica sem sinal (`no_match`).
+2. Fallback por no_conta_1d quando o par nao existe no dict ou tem n < `IQR_MIN_GROUP_N`; `no_match` quando nem o fallback tem n suficiente. As contagens por nivel (`par_no_conta_5d_area_depto`, `fallback_no_conta_1d`, `fallback_1d_por_n_pequeno`, `no_match`) sao impressas e registradas no log da etapa 5, com aviso quando ha `no_match`.
 3. Enriquecimento de saída com avg/median do mesmo nivel de referência usado no limite.
 4. Output final contem apenas atipicos (atipico == 1).
+5. `area_depto` normalizada como nos modelos (strip; nulo/vazio -> "AUTO") no painel e no dict antes do merge.
+6. O dict precisa declarar `feature = "mont_mi"` (quando presente) e ter a coluna `n`; senao erro pedindo reexecucao de features.py.
 
 ## 5. Premissas adotadas
 
@@ -72,13 +74,14 @@ Intuição pratica: se o grupo tem dispersao pequena, o IQR fica pequeno e o met
 | Parametro | Valor | Localizacao em config.py | Justificativa |
 | --- | --- | --- | --- |
 | IQR_MULTIPLIER | 3.0 | IQR_MULTIPLIER | Regra mais conservadora que 1.5 para reduzir falso positivo em caudas naturais. Segundo Tukey 3.0 é sinalizador de anomalia extrema. |
+| IQR_MIN_GROUP_N | 5 | IQR_MIN_GROUP_N | grupos (par ou no_conta_1d) com menos lancamentos no treino nao definem limites |
 
 ## 7. Dados de entrada
 
 | Dataset | Colunas utilizadas | Motivo |
 | --- | --- | --- |
 | painel_score.parquet | id, emp, no_doc, tipo_doc, no_conta_5d, area_depto, data_lancto, mont_mi | Chaves de identificacao + valor para teste de limite |
-| dict_iqr.json | rows/rows_no_conta_1d com iqr, lower_bound, upper_bound, avg, median | Limites de referência por par e fallback |
+| dict_iqr.json | rows/rows_no_conta_1d com n, iqr, lower_bound, upper_bound, avg, median (sobre mont_mi bruto) | Limites de referência por par e fallback |
 
 ## 8. Saídas produzidas
 
@@ -122,7 +125,7 @@ As secoes 8.1+ deste arquivo registram os deltas as-is do modelo sobre esse cont
 | upper_bound | float | Limite superior | Acima disto vira atipico |
 | lower_bound | float | Limite inferior | Abaixo disto vira atipico |
 | atipico | int8 | Flag binaria | 1 = fora dos limites |
-| iqr_nivel | str | Nivel de match | par_no_conta_5d_area_depto / fallback_no_conta_1d |
+| iqr_nivel | str | Nivel de match | par_no_conta_5d_area_depto / fallback_no_conta_1d (no_match nunca aparece: nao e atipico) |
 | avg | float | Media de referência | Contextualizacao |
 | median | float | Mediana de referência | Contextualizacao robusta |
 
@@ -132,9 +135,9 @@ As secoes 8.1+ deste arquivo registram os deltas as-is do modelo sobre esse cont
 
 1. Carrega painel_score.
 2. Valida colunas obrigatorias.
-3. Prepara chaves no_conta_1d e sign.
-4. Carrega dict_iqr (nivel par e fallback 1d).
-5. Faz merge com referências e aplica regra de limite.
+3. Prepara chaves no_conta_1d (de no_conta_5d), area_depto normalizada e sign (mont_mi bruto; NaN sem sinal).
+4. Carrega dict_iqr (nivel par e fallback 1d, com n).
+5. Faz merge com referências, escolhe o nivel (par/fallback/no_match por `IQR_MIN_GROUP_N`), aplica a regra de limite e registra as contagens por nivel.
 6. Filtra atipicos e salva parquet/csv.
 
 ### 9.2 Formula de score/regra
@@ -163,14 +166,14 @@ Complexidade aproximada:
 
 ## 11. Logging e drift
 
-- log_execution_event em 6 etapas no pipeline_log.jsonl.
+- log_execution_event em 6 etapas no pipeline_log.jsonl (com `--train-only`: um unico evento `train-only - sem treino (no-op)`).
 - Nao ha log_drift_event dedicado neste modelo.
 
 ## 12. Testes disponiveis
 
 | Arquivo de teste | Número de testes | O que cobre |
 | --- | --- | --- |
-| tests/test_iqr.py | 5 | validação de colunas, preparo de chaves, carga de dicionario, deteccao e formatacao BRL |
+| tests/test_iqr.py | 20 | validação de colunas, preparo de chaves (strip de area, NaN sem sinal), carga de dicionario (feature bruta, coluna n), fallback por n < IQR_MIN_GROUP_N, no_match contado e nunca atipico, sinal do mont_mi bruto, deteccao, formatacao BRL e main (contagens no log); treino apartado do score (`--train-only` sem painel_score, meta sem contagens do score, dispatch de main) |
 
 ### 12.1 Como monitorar o desempenho do modelo
 
@@ -178,3 +181,10 @@ Complexidade aproximada:
 2. Comparar threshold e percentis de atipico_degree entre rodadas consecutivas para detectar degradacao.
 3. Monitorar variação de volume de atipicos e drift_stats (quando disponivel) por período.
 4. Revisar casos top degree com apoio de avg/median e campos de explicabilidade (quando houver SHAP).
+
+## 13. Treino apartado do score (`--train-only`)
+
+- O IQR nao tem treino neste modulo: os limites (n/q1/q3 por grupo) vem de `model_artifacts/dict_iqr.json`, gerado por `src/features.py` sobre o painel de treino. O "treino" do IQR e, portanto, o features.py.
+- `python src/models/_iqr.py --train-only` e um no-op coerente com os demais modelos: imprime `Modo: train-only. IQR sem treino neste modulo ...`, registra um evento no pipeline_log e termina sem ler `painel_score` (pode nem existir) e sem gravar `output/iqr.*`. E mutuamente exclusivo com `--score-only` (que, como a execucao padrao, aplica o dict_iqr ao painel_score).
+- `--train-only` seguido de `--score-only` gera o mesmo output da execucao padrao; o orquestrador (`python src/run_pipeline.py models --train-only`) nao exige painel_score nem dict_iqr so para o IQR.
+- Teste: `tests/test_iqr.py` (no-op sem painel_score) e `tests/test_score_only_roundtrip.py -k iqr` (`test_train_only_without_score_panel_then_score_only`).

@@ -127,11 +127,14 @@ Registrar qualidade e contexto da geração dos embeddings IK.
 
 Resultado da análise Benford classica (`_benford.py`), usado como artefato forense e de apoio analítico.
 
-### 5.2 Observacao de schema as-is
+### 5.2 Schema
 
-O payload atual e mapeado por chaves de grupo (ex.: `BNDE_1`, `BNDE_2`) com blocos de testes (`1`, `2`, `12`) contendo campos como:
+Schema (score_only_schema_version=1):
 
-- `tipo_teste`, `df`, `calc_x2`, `x2_0.01`, `x2_0.05`, `mad`, `mad_result`.
+- envelope: score_only_schema_version, created_at, train_window, contagens, benford_min_n, groups
+- groups: por (emp, no_conta_1d), com blocos por teste (1, 2, 12)
+- campos por teste: n, df, calc_x2, x2_0.01, x2_0.05, mad, mad_result, freq_real
+- contem so dados de START_TRAIN..END_TRAIN; o score (output/benford_score.json) e comparado a esta referencia
 
 Importante:
 

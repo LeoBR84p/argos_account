@@ -1,6 +1,6 @@
 ﻿# doc_general_ledger.md
 
-Última versão em: 22/09/2026
+Última versão em: 23/09/2026
 
 ## 1. Identificação
 
@@ -47,10 +47,10 @@ Gerar um catálogo de razao geral a partir do SQLite, com registros unicos por `
 - `ano`: category (YYYY)
 - `conta_do_razao`: category
 - `no_conta_5d`: category
-- `descricao`: object
+- `descricao`: string (explicita: descricao toda nula ou resultado vazio nao vira o tipo Arrow `null`)
 
 ## 8. Testes relacionados
 
 | Arquivo de teste | Cobertura principal |
 | --- | --- |
-| tests/test_general_ledger.py (11 testes) | Diretorios, normalização/tipos, extracao chunked com mocks e funcoes puras (_canonical_account, _prepare_chunk, _finalize_ledger com dedupe entre chunks) |
+| tests/test_general_ledger.py (12 testes) | Diretorios, normalização/tipos, extracao chunked com mocks e funcoes puras (_canonical_account, _prepare_chunk, _finalize_ledger com dedupe entre chunks e descricao string) |

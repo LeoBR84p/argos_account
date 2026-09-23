@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import inspect
 import json
 import sys
 import tempfile
@@ -105,6 +106,11 @@ def _base_df(n: int = 4) -> pd.DataFrame:
     )
 
 
+def _split_train_score(mod) -> bool:
+    """Modulo ja no contrato treino/score apartados: main(train_only=...) e _load_panels -> (train, test)."""
+    return "train_only" in inspect.signature(mod.main).parameters
+
+
 def _result_df(n: int = 3) -> pd.DataFrame:
     df = _base_df(n).copy()
     df["atipico"] = [1] * n
@@ -143,13 +149,13 @@ class TestModelsMainHappyPaths(unittest.TestCase):
         test = _base_df(3)
         score = _base_df(3)
         ds_train = {
-            "X_df": pd.DataFrame([{k: 0.1 for k in breg.FEATURE_NAMES}]),
+            "X_df": pd.DataFrame([{k: 0.1 for k in breg.BASE_FEATURE_NAMES}]),
             "keys_df": pd.DataFrame([{"no_conta_5d": "12345", "area_depto": "ADM", "ano_mes": "2026-01", "no_conta_1d": "1", "total_validos": 1}]),
             "y_1d": np.full((1, 9), 1 / 9, dtype=np.float64),
             "y_2d": np.full((1, 10), 1 / 10, dtype=np.float64),
         }
         ds_score = {
-            "X_df": pd.DataFrame([{k: 0.1 for k in breg.FEATURE_NAMES}]),
+            "X_df": pd.DataFrame([{k: 0.1 for k in breg.BASE_FEATURE_NAMES}]),
             "keys_df": pd.DataFrame([{"no_conta_5d": "12345", "area_depto": "ADM", "ano_mes": "score_full", "no_conta_1d": "1", "total_validos": 1}]),
             "y_1d": np.full((1, 9), 1 / 9, dtype=np.float64),
             "y_2d": np.full((1, 10), 1 / 10, dtype=np.float64),
@@ -159,6 +165,8 @@ class TestModelsMainHappyPaths(unittest.TestCase):
                 {
                     "no_conta_5d": "12345",
                     "area_depto": "ADM",
+                    "ano_mes": "2026-01",
+                    "total_validos": 40,
                     "atipico": 1,
                     "atipico_degree": 1.5,
                     "mad_1d": 0.1,
@@ -174,7 +182,7 @@ class TestModelsMainHappyPaths(unittest.TestCase):
         )
         patchers = [
             patch("models._benfordregression.tqdm", _DummyTqdm),
-            patch("models._benfordregression._load_panels", return_value=(train, test, score)),
+            patch("models._benfordregression._load_panels", return_value=(train, test)),
             patch("models._benfordregression._validate_required_columns"),
             patch("models._benfordregression._prepare_reference_keys", side_effect=lambda x: x),
             patch("models._benfordregression._build_label_encoders", return_value=({"ADM": 0}, {"1": 0})),
@@ -193,6 +201,7 @@ class TestModelsMainHappyPaths(unittest.TestCase):
             patch("models._benfordregression._compute_degree_stats", return_value={"count": 1.0, "p95": 1.0, "p99": 1.0}),
             patch("models._benfordregression._persist_model"),
             patch("models._benfordregression._save_outputs"),
+            patch("models._benfordregression.score_pipeline"),
         ]
         with ExitStack() as stack:
             for p in patchers:
@@ -232,7 +241,7 @@ class TestModelsMainHappyPaths(unittest.TestCase):
             (eif, {"_predict_eif": result}),
             (hbos, {"_fit_hbos": (simple_model, "auto", "2.0.7"), "_predict_hbos": (result, 0.5)}),
             (fabod, {"_fit_fabod": simple_model, "_predict_fabod": result}),
-            (gmm, {"_fit_gmm": gmm_model, "_predict_gmm": result}),
+            (gmm, {"_fit_gmm": (gmm_model, {"n_components_selected": 1, "candidates": [1], "bic_by_k": {"1": 1.0}, "aic_by_k": {"1": 1.0}, "converged_by_k": {"1": True}}), "_predict_gmm": result}),
             (mcd, {"_fit_mcd": simple_model, "_predict_mcd": result}),
             (knn, {"_fit_knn": simple_model, "_predict_knn": result}),
             (lof, {"_fit_lof": simple_model, "_predict_lof": (result, 0.5)}),
@@ -243,7 +252,9 @@ class TestModelsMainHappyPaths(unittest.TestCase):
             with self.subTest(module=mod.__name__):
                 patches = [
                     patch.object(mod, "tqdm", _DummyTqdm),
-                    patch.object(mod, "_load_panels", return_value=(train, test, score)),
+                    patch.object(mod, "_load_panels", return_value=(train, test) if _split_train_score(mod) else (train, test, score)),
+                    # treino e score apartados: o score (painel_score + artefato) e coberto nos testes de cada modelo
+                    patch.object(mod, "score_pipeline"),
                     patch.object(mod, "_validate_required_columns"),
                     patch.object(mod, "_prepare_reference_keys", side_effect=lambda x: x),
                     patch.object(mod, "_collect_training_metadata", return_value={"training_rows_total": len(train), "global_avg": 1.0, "global_median": 1.0}),
@@ -267,7 +278,7 @@ class TestModelsMainHappyPaths(unittest.TestCase):
                 if hasattr(mod, "_prepare_model_matrix"):
                     patches.append(patch.object(mod, "_prepare_model_matrix", return_value=(np.ones((3, 4), dtype=np.float32), ["f1", "f2", "f3", "f4"], {"a": 2, "b": 2})))
                 if hasattr(mod, "_load_embedding_dictionary"):
-                    patches.append(patch.object(mod, "_load_embedding_dictionary", return_value={"embedding_dim": 2, "total_categories": 3, "category_to_vector": {"OOV": [0.0, 0.0], "AUTO": [0.0, 0.0], "12345": [0.1, 0.1], "ADM": [0.2, 0.2]}}))
+                    patches.append(patch.object(mod, "_load_embedding_dictionary", return_value={"embedding_dim": 2, "total_categories": 3, "category_to_vector": {"OOV": [0.0, 0.0], "AUTO": [0.0, 0.0], "12345": [0.1, 0.1], "ADM": [0.2, 0.2]}, "sha256": "0" * 64}))
                 if hasattr(mod, "_calibrate_threshold_test"):
                     if mod.__name__.endswith("_hbos"):
                         patches.append(patch.object(mod, "_calibrate_threshold_test", return_value=0.4))
@@ -308,9 +319,11 @@ class TestModelsMainHappyPaths(unittest.TestCase):
                 {
                     "no_conta_5d": "12345",
                     "area_depto": "ADM",
+                    "mes_lancto": "2026-01",
                     "atipico": 1,
                     "atipico_degree": 1.2,
                     "is_new_account": False,
+                    "is_small_group": False,
                     "is_fallback": False,
                     "score_raw": 1.1,
                 }
@@ -318,7 +331,7 @@ class TestModelsMainHappyPaths(unittest.TestCase):
         )
         patchers = [
             patch("models._kdeadaptive.tqdm", _DummyTqdm),
-            patch("models._kdeadaptive._load_panels", return_value=(train, test, score)),
+            patch("models._kdeadaptive._load_panels", return_value=(train, test)),
             patch("models._kdeadaptive._validate_required_columns"),
             patch("models._kdeadaptive._prepare_reference_keys", side_effect=lambda x: x),
             patch(
@@ -333,9 +346,9 @@ class TestModelsMainHappyPaths(unittest.TestCase):
                     },
                 ),
             ),
-            patch("models._kdeadaptive._stream_group_scores", return_value=(np.array([1.0]), np.array([False]), np.array([10]))),
-            patch("models._kdeadaptive._quantile_threshold", return_value=1.0),
-            patch("models._kdeadaptive._compute_thresholds_by_size_from_arrays", return_value={"enabled": False, "thresholds": {}, "cuts": {}}),
+            patch("models._kdeadaptive._compute_decision_thresholds", return_value=(1.0, 1.0, {"enabled": False, "thresholds": {}, "cuts": {}}, 1)),
+            patch("models._kdeadaptive._compute_holdout_calibration", return_value={"keys": [], "score_raw": np.empty(0), "is_fallback": np.empty(0, dtype=bool), "n_obs": np.empty(0, dtype=np.int64), "holdout": kde._holdout_diagnostics_block(enabled=False)}),
+            patch("models._kdeadaptive._report_problem"),
             patch("models._kdeadaptive._build_score_groups", return_value=score_groups),
             patch("models._kdeadaptive._load_iqr_dictionary", return_value=(pd.DataFrame(), pd.DataFrame())),
             patch("models._kdeadaptive._build_global_reference_stats", return_value=(1.0, 1.0)),
@@ -344,6 +357,7 @@ class TestModelsMainHappyPaths(unittest.TestCase):
             patch("models._kdeadaptive._persist_model"),
             patch("models._kdeadaptive._save_outputs"),
             patch("models._kdeadaptive.OUTPUT_COLUMNS", ["id", "emp", "no_doc", "tipo_doc", "no_conta_5d", "area_depto", "data_lancto", "mont_mi", "mont_mi_z", "atipico", "atipico_degree"]),
+            patch("models._kdeadaptive.score_pipeline"),
         ]
         with ExitStack() as stack:
             for p in patchers:
@@ -425,10 +439,11 @@ class TestModelsMainHappyPaths(unittest.TestCase):
                     with ExitStack() as stack:
                         for p in patchers:
                             stack.enter_context(p)
-                        train_df, test_df, score_df = mod._load_panels()
-                        self.assertEqual(len(train_df), len(df))
-                        self.assertEqual(len(test_df), len(df))
-                        self.assertEqual(len(score_df), len(df))
+                        panels = mod._load_panels()
+                        # (train, test) nos modulos com treino apartado do score; (train, test, score) nos demais
+                        self.assertEqual(len(panels), 2 if _split_train_score(mod) else 3)
+                        for panel in panels:
+                            self.assertEqual(len(panel), len(df))
 
                     pair_df, one_d_df = mod._load_iqr_dictionary(iqr_path)
                     self.assertEqual(len(pair_df), 1)
@@ -453,7 +468,7 @@ class TestModelsMainHappyPaths(unittest.TestCase):
         patchers = [
             patch("models._autoencoder.tqdm", _DummyTqdm),
             patch("models._autoencoder._seed_everything"),
-            patch("models._autoencoder._load_panels", return_value=(train, test, score)),
+            patch("models._autoencoder._load_panels", return_value=(train, test)),
             patch("models._autoencoder._validate_required_columns"),
             patch("models._autoencoder._prepare_reference_keys", side_effect=lambda x: x),
             patch("models._autoencoder._build_vocabs_from_train", return_value=({"OOV": 0, "12345": 1}, {"OOV": 0, "AUTO": 1, "ADM": 2})),
@@ -461,7 +476,6 @@ class TestModelsMainHappyPaths(unittest.TestCase):
                 "models._autoencoder._prepare_scalar_matrix",
                 side_effect=[
                     (np.ones((4, 3), dtype=np.float32), ["f1", "f2", "f3"]),
-                    (np.ones((3, 3), dtype=np.float32), ["f1", "f2", "f3"]),
                     (np.ones((3, 3), dtype=np.float32), ["f1", "f2", "f3"]),
                 ],
             ),
@@ -472,7 +486,7 @@ class TestModelsMainHappyPaths(unittest.TestCase):
             patch("models._autoencoder.Autoencoder", return_value=_Model()),
             patch("models._autoencoder._maybe_warm_start", return_value={"warm_start_used": False}),
             patch("models._autoencoder._train_autoencoder", return_value={"epochs_ran": 1, "best_epoch": 1, "best_val_loss": 0.1}),
-            patch("models._autoencoder._compute_reconstruction_errors", side_effect=[np.array([0.1, 0.2], dtype=np.float32), np.array([1.0, 0.2, 1.1], dtype=np.float32)]),
+            patch("models._autoencoder._compute_reconstruction_errors", side_effect=[np.array([0.1, 0.2], dtype=np.float32)]),
             patch("models._autoencoder._calibrate_threshold", return_value=0.5),
             patch("models._autoencoder._compute_degree_stats", return_value={"count": 1.0, "p50": 1.0, "p90": 1.0, "p95": 1.0, "p99": 1.0, "max": 1.0}),
             patch("models._autoencoder._load_iqr_dictionary", return_value=(pd.DataFrame(), pd.DataFrame())),
@@ -487,7 +501,10 @@ class TestModelsMainHappyPaths(unittest.TestCase):
         with ExitStack() as stack:
             for p in patchers:
                 stack.enter_context(p)
+            # treino apartado do score: o treino nao le painel_score; o score e coberto em tests/test_autoencoder.py
+            score_mock = stack.enter_context(patch("models._autoencoder.score_pipeline"))
             ae.main()
+            score_mock.assert_called_once_with()
 
     def test_tcn_main_happy_path(self):
         train, test, score = _base_df(4), _base_df(3), _base_df(3)
@@ -520,9 +537,9 @@ class TestModelsMainHappyPaths(unittest.TestCase):
                 return scalar
 
         spec = tcn.SlidingWindowSpec(
-            sorted_row_idx=np.array([0, 1], dtype=np.int64),
-            endpoint_sorted_pos=np.array([0], dtype=np.int64),
-            endpoint_row_idx=np.array([0], dtype=np.int64),
+            sorted_row_idx=np.array([0, 1, 2], dtype=np.int64),
+            endpoint_sorted_pos=np.array([1, 2], dtype=np.int64),
+            endpoint_row_idx=np.array([1, 2], dtype=np.int64),
             sequence_length=2,
         )
         dref = tcn.DenseMatrixRef(Path("dummy.npy"), (4, 2), "float32")
@@ -534,7 +551,7 @@ class TestModelsMainHappyPaths(unittest.TestCase):
             patch("models._tcnautoencoder._seed_everything"),
             patch("models._tcnautoencoder._prompt_checkpoint_resume", return_value=False),
             patch("models._tcnautoencoder._compute_data_fingerprint", return_value="fp_test"),
-            patch("models._tcnautoencoder._load_panels", return_value=(train, test, score)),
+            patch("models._tcnautoencoder._load_panels", return_value=(train, test)),
             patch("models._tcnautoencoder._validate_required_columns"),
             patch("models._tcnautoencoder._prepare_reference_keys", side_effect=lambda x: x),
             patch("models._tcnautoencoder._build_vocabs_from_train", return_value=({"OOV": 0, "12345": 1}, {"OOV": 0, "AUTO": 1, "ADM": 2})),
@@ -542,7 +559,6 @@ class TestModelsMainHappyPaths(unittest.TestCase):
                 "models._tcnautoencoder._prepare_scalar_matrix",
                 side_effect=[
                     (np.ones((4, 2), dtype=np.float32), ["f1", "f2"]),
-                    (np.ones((3, 2), dtype=np.float32), ["f1", "f2"]),
                     (np.ones((3, 2), dtype=np.float32), ["f1", "f2"]),
                 ],
             ),
@@ -555,7 +571,7 @@ class TestModelsMainHappyPaths(unittest.TestCase):
             patch("models._tcnautoencoder.SlidingWindowDataset", _DummyDataset),
             patch("models._tcnautoencoder.TcnAutoencoder", return_value=_Model()),
             patch("models._tcnautoencoder._train_model", return_value={"epochs_ran": 1, "best_epoch": 1, "best_val_loss": 0.1}),
-            patch("models._tcnautoencoder._compute_reconstruction_errors", side_effect=[np.array([0.1], dtype=np.float32), np.array([1.0], dtype=np.float32)]),
+            patch("models._tcnautoencoder._compute_row_errors", side_effect=[np.array([0.1, 0.2, 0.3], dtype=np.float32)]),
             patch("models._tcnautoencoder._calibrate_threshold", return_value=0.5),
             patch("models._tcnautoencoder._compute_degree_stats", return_value={"count": 1.0, "p50": 1.0, "p90": 1.0, "p95": 1.0, "p99": 1.0, "max": 1.0}),
             patch("models._tcnautoencoder._read_panel", return_value=score),
@@ -569,7 +585,10 @@ class TestModelsMainHappyPaths(unittest.TestCase):
         with ExitStack() as stack:
             for p in patchers:
                 stack.enter_context(p)
+            # treino apartado do score: o treino nao le painel_score; o score e coberto em tests/test_tcn_autoencoder.py
+            score_mock = stack.enter_context(patch("models._tcnautoencoder.score_pipeline"))
             tcn.main()
+            score_mock.assert_called_once_with()
 
 
 if __name__ == "__main__":

@@ -67,6 +67,7 @@ def _build_single_model_analysis(
 	model_data: dict[str, Any],
 	n_records_scored: int,
 	timestamp: str,
+	source_info: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
 	scores = np.asarray(model_data.get("scores", np.array([], dtype=np.float64)), dtype=np.float64)
 	elbow = ac.compute_elbow_candidates(scores)
@@ -74,12 +75,13 @@ def _build_single_model_analysis(
 	model_data["curve"] = elbow.get("curve")
 	threshold_current = model_data.get("threshold_current")
 
-	return {
+	analysis: dict[str, Any] = {
 		"generated_at": datetime.now().isoformat(timespec="seconds"),
 		"timestamp": timestamp,
 		"analysis_mode": "single_model",
 		"selected_model": model_name,
-		"painel_score_path": str(ac.PANEL_SCORE_PATH),
+		# Fonte = dados de ajuste (painel_train + painel_test), como no analyze_contamination completo.
+		**ac._source_fields(source_info, n_records_scored),
 		"n_records_scored": int(n_records_scored),
 		"method": ac.METHOD_NAME,
 		"method_description": ac.METHOD_DESCRIPTION,
@@ -110,6 +112,15 @@ def _build_single_model_analysis(
 			},
 		},
 	}
+	if model_data.get("kde_self_inclusion_note"):
+		analysis["models"][model_name]["kde_self_inclusion_note"] = model_data["kde_self_inclusion_note"]
+	if not model_data.get("aligned", False):
+		model_block = analysis["models"][model_name]
+		model_block["included_in_scores_parquet"] = False
+		model_block["n_scores_analyzed"] = int(scores.shape[0])
+		if model_data.get("copod_proxy_note"):
+			model_block["copod_proxy_note"] = model_data["copod_proxy_note"]
+	return analysis
 
 
 def _build_single_decisions_template(analysis: dict[str, Any], model_name: str, analysis_file_name: str) -> dict[str, Any]:
@@ -135,7 +146,7 @@ def _build_single_decisions_template(analysis: dict[str, Any], model_name: str, 
 	}
 	if fallback_used:
 		decision["note"] = (
-			"Sem salto robusto no elbow (fallback_used=true); contamination_new deixado vazio. "
+			"Sem pico robusto no elbow (fallback_used=true); contamination_new deixado vazio. "
 			f"Valor de fallback (maior delta): {new_val}."
 		)
 
@@ -153,7 +164,7 @@ def _build_single_decisions_template(analysis: dict[str, Any], model_name: str, 
 
 def _save_single_scores_parquet(score_df: pd.DataFrame, model_name: str, scores: np.ndarray, timestamp: str) -> Path:
 	output_path = OUTPUT_DIR / f"scores_raw_single_{model_name}_{timestamp}.parquet"
-	out = score_df[["id", "no_conta_5d", "area_depto"]].copy()
+	out = score_df[ac._scores_frame_key_columns(score_df)].copy()
 	out[f"score_{model_name}"] = np.asarray(scores, dtype=np.float32)
 	table = pa.Table.from_pandas(out, preserve_index=False)
 	pq.write_table(table, output_path, compression="snappy")
@@ -192,6 +203,9 @@ def _generate_single_html_report(analysis: dict[str, Any], model_name: str, mode
 	)
 	top_table = ac._build_top_percentiles_table(score_array, top_n=20, curve=curve)
 	threshold_text = "n/a" if threshold_current is None else f"{float(threshold_current):.6g}"
+	note_html = ""
+	if model_info.get("kde_self_inclusion_note"):
+		note_html = f"<p class=\"note\"><strong>Aproximacao:</strong> {ac.html_lib.escape(str(model_info['kde_self_inclusion_note']))}</p>"
 
 	cands = model_info.get("candidates", {})
 	def _fmt(label: str) -> str:
@@ -215,6 +229,8 @@ def _generate_single_html_report(analysis: dict[str, Any], model_name: str, mode
 	body {{ font-family: 'Segoe UI', Tahoma, sans-serif; margin: 20px; color: #222; background: #f8f9fb; }}
 	h1, h2, h3, h4 {{ margin: 0.2rem 0 0.6rem; }}
 	.meta {{ padding: 12px; background: #eef3fb; border: 1px solid #d5e1f3; border-radius: 8px; }}
+	.source {{ margin-top: 10px; padding: 10px; background: #fbfaf2; border: 1px solid #e6e0b8; border-radius: 8px; }}
+	.note {{ color: #7d4b12; background: #fff4e5; border: 1px solid #ffd7a6; padding: 8px; border-radius: 6px; }}
 	table {{ border-collapse: collapse; width: 100%; margin: 8px 0 18px; background: #fff; }}
 	th, td {{ border: 1px solid #d7dce5; padding: 6px 8px; text-align: left; font-size: 13px; }}
 	th {{ background: #f0f3f8; }}
@@ -231,7 +247,7 @@ def _generate_single_html_report(analysis: dict[str, Any], model_name: str, mode
   <div class=\"meta\">
 	<p><strong>Generated at:</strong> {analysis['generated_at']}</p>
 	<p><strong>Selected model:</strong> {model_name}</p>
-	<p><strong>Painel score path:</strong> {analysis['painel_score_path']}</p>
+	{ac._source_html(analysis)}
 	<p><strong>Records scored:</strong> {analysis['n_records_scored']}</p>
 	<p><strong>Prefilter enabled:</strong> False</p>
   </div>
@@ -263,6 +279,7 @@ def _generate_single_html_report(analysis: dict[str, Any], model_name: str, mode
 	<p><strong>Fonte:</strong> {model_info.get('score_source', 'n/a')}</p>
 	<p><strong>Sinal:</strong> {model_info.get('score_signal', 'n/a')}</p>
 	<p><strong>Threshold atual:</strong> {threshold_text} ({model_info.get('threshold_current_source', 'n/a')})</p>
+	{note_html}
 	<img alt=\"panel-{model_name}\" src=\"data:image/png;base64,{image_b64}\" />
 	<h4>Top-20 percentis</h4>
 	{top_table}
@@ -298,25 +315,31 @@ def main(logger: Any | None = None, model_name: str | None = None) -> None:
 		)
 
 		step_start = datetime.now()
-		score_df = ac._prepare_reference_keys(ac._load_panel(ac.PANEL_SCORE_PATH))
+		# Dados de ajuste do modelo final (painel_train + painel_test, amostrados por unidade); nunca o painel_score.
+		score_df, source_info = ac._load_fit_panel()
+		sampling = source_info["sampling"]
 		pbar.update(1)
 		log_execution_event(
 			active_logger,
 			executed_file=__file__,
-			process_step="2/8 - carregar e preparar painel_score",
+			process_step=f"2/8 - carregar, preparar e amostrar {ac.FIT_DATA_LABEL} (dados de ajuste)",
 			start_time=step_start,
 			end_time=datetime.now(),
-			result=f"rows={len(score_df)}",
+			result=(
+				f"rows_total={source_info['rows_total']}; rows_analyzed={source_info['rows_analyzed']}; "
+				f"sampling_applied={sampling['applied']}; max_rows={sampling['max_rows']}; seed={sampling['seed']}"
+			),
 		)
 
 		step_start = datetime.now()
-		account_dict = ac._load_embedding_dict(ac.DICT_ACCOUNT_AUTOENCODER_PATH)
-		unit_dict = ac._load_embedding_dict(ac.DICT_UNIT_AUTOENCODER_PATH)
+		# Mesmos dicionarios IK dos modelos com embeddings (isoforest/eif/knn/lof).
+		account_dict = ac._load_embedding_dict(ac.DICT_ACCOUNT_IK_PATH)
+		unit_dict = ac._load_embedding_dict(ac.DICT_UNIT_IK_PATH)
 		pbar.update(1)
 		log_execution_event(
 			active_logger,
 			executed_file=__file__,
-			process_step="3/8 - carregar dicionarios de embedding",
+			process_step="3/8 - carregar dicionarios de embedding IK",
 			start_time=step_start,
 			end_time=datetime.now(),
 			result=f"account_dim={account_dict['embedding_dim']}; unit_dim={unit_dict['embedding_dim']}",
@@ -354,7 +377,16 @@ def main(logger: Any | None = None, model_name: str | None = None) -> None:
 		)
 
 		step_start = datetime.now()
-		scores_path = _save_single_scores_parquet(score_df, selected_model, np.asarray(model_data["scores"], dtype=np.float64), timestamp)
+		scores_path: Path | None = None
+		if model_data.get("aligned", False):
+			scores_path = _save_single_scores_parquet(score_df, selected_model, np.asarray(model_data["scores"], dtype=np.float64), timestamp)
+			scores_result = f"path={scores_path.name}"
+		else:
+			# COPOD: decision_scores_ da amostra de ajuste do proprio modelo (tamanho do seu cap de treino, nao das
+			# linhas analisadas); nao ha coluna por registro alinhavel (mesmo criterio do analyze_contamination completo).
+			n_proxy = int(np.asarray(model_data.get("scores", [])).shape[0])
+			scores_result = f"sem parquet por registro: scores nao alinhados as linhas analisadas (amostra de ajuste do modelo, n={n_proxy})"
+			print(f"AVISO: {selected_model}: {scores_result}.")
 		pbar.update(1)
 		log_execution_event(
 			active_logger,
@@ -362,7 +394,7 @@ def main(logger: Any | None = None, model_name: str | None = None) -> None:
 			process_step="6/8 - persistir scores_raw",
 			start_time=step_start,
 			end_time=datetime.now(),
-			result=f"path={scores_path.name}",
+			result=scores_result,
 		)
 
 		step_start = datetime.now()
@@ -371,6 +403,7 @@ def main(logger: Any | None = None, model_name: str | None = None) -> None:
 			model_data=model_data,
 			n_records_scored=len(score_df),
 			timestamp=timestamp,
+			source_info=source_info,
 		)
 		analysis_path = _save_single_analysis_json(analysis, selected_model, timestamp)
 		decisions_path = _save_single_decisions_template(analysis, selected_model, timestamp)
@@ -397,7 +430,8 @@ def main(logger: Any | None = None, model_name: str | None = None) -> None:
 		)
 
 	print("\nArtifacts generated:")
-	print(f"  - {scores_path}")
+	if scores_path is not None:
+		print(f"  - {scores_path}")
 	print(f"  - {analysis_path}")
 	print(f"  - {decisions_path}")
 	print(f"  - {html_path}")

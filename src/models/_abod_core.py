@@ -12,7 +12,12 @@ Diferencas deliberadas em relacao ao PyOD:
 - linhas duplicadas do treino sao removidas antes do fit (``n_duplicates_removed_``);
 - quando restam menos de 2 pares validos o score e NaN (o PyOD devolve -0.0 com 1 par e NaN
   com 0 pares, sempre com warnings suprimidos);
-- calculo em lotes (``batch_size``) com ``einsum``, em float64.
+- calculo em lotes (``batch_size``) com ``einsum``, em float64;
+- minimos que garantem score finito no proprio treino: ``n_neighbors >= 4`` e ao menos
+  ``MIN_DISTINCT_TRAIN_ROWS = 5`` linhas distintas. No treino o proprio ponto ocupa uma vaga de
+  vizinho e e descartado, restando k - 1 vizinhos e (k - 1)(k - 2)/2 pares; sao precisos 3 vizinhos
+  validos (3 pares) para a variancia ter ao menos 2 pares. Com 4 linhas distintas (k efetivo = 3)
+  todos os scores de treino seriam NaN e o threshold tambem.
 
 A classe vive em modulo importavel (``models._abod_core``) porque vai para o pickle do
 artefato ``fastabod.joblib``; importar SEMPRE como ``from models._abod_core import AbodVectorized``.
@@ -25,6 +30,10 @@ import warnings
 import numpy as np
 from sklearn.neighbors import NearestNeighbors
 from threadpoolctl import threadpool_limits
+
+# ver docstring do modulo: abaixo disso nenhum ponto de treino tem 2 pares validos de vizinhos
+MIN_NEIGHBORS = 4
+MIN_DISTINCT_TRAIN_ROWS = MIN_NEIGHBORS + 1
 
 
 def abof_variance_from_neighbors(points: np.ndarray, neighbors: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
@@ -78,8 +87,11 @@ class AbodVectorized:
 		contamination = float(contamination)
 		if not (0.0 < contamination <= 0.5):
 			raise ValueError(f"contamination deve estar em (0, 0.5]; recebido {contamination}")
-		if int(n_neighbors) < 2:
-			raise ValueError(f"n_neighbors deve ser >= 2; recebido {n_neighbors}")
+		if int(n_neighbors) < MIN_NEIGHBORS:
+			raise ValueError(
+				f"n_neighbors deve ser >= {MIN_NEIGHBORS} (no treino o proprio ponto ocupa uma vaga e sao precisos "
+				f"3 vizinhos validos para 2+ pares); recebido {n_neighbors}"
+			)
 		if int(batch_size) < 1:
 			raise ValueError(f"batch_size deve ser >= 1; recebido {batch_size}")
 		self.contamination = contamination
@@ -110,8 +122,11 @@ class AbodVectorized:
 		X_train = np.ascontiguousarray(X[keep])
 		self.n_duplicates_removed_ = int(n_rows - keep.size)
 		self.n_train_ = int(X_train.shape[0])
-		if self.n_train_ < 3:
-			raise ValueError(f"treino com {self.n_train_} linhas distintas; FastABOD exige ao menos 3")
+		if self.n_train_ < MIN_DISTINCT_TRAIN_ROWS:
+			raise ValueError(
+				f"treino com {self.n_train_} linhas distintas; FastABOD exige ao menos {MIN_DISTINCT_TRAIN_ROWS} "
+				"(com menos, nenhum ponto de treino tem 2 pares validos de vizinhos e o threshold seria NaN)"
+			)
 
 		k = self.n_neighbors
 		if k >= self.n_train_:

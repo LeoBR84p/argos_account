@@ -1,6 +1,6 @@
 ﻿# doc_analyze_ia.md
 
-Última versão em: 29/03/2026
+Última versão em: 23/09/2026
 
 ## 1. Identificação
 
@@ -40,7 +40,8 @@ Características das saídas:
 - O script cruza o CSV alvo com o parquet de análise para obter features e sinais de modelos.
 - O vínculo com id utiliza painel_score e heurística por menor diferença de mont_mi quando há múltiplos candidatos.
 - A LLM só infere motivo/confiança; os campos analíticos seguem o cálculo determinístico em Python.
-- Se o CSV de entrada tiver `score_r_pct` (gerado por `outcome_reader.py`), o campo é propagado para HTML/CSV/Parquet de saída.
+- Se o CSV de entrada tiver `score_r_pct` (gerado por `outcome_reader.py`), o campo é propagado para HTML/CSV/Parquet de saída. O valor é lido como número com PONTO decimal em pontos percentuais (`18.75`, `0.25`), o formato gravado pelo outcome_reader; texto com vírgula (`18,75`) é aceito como decimal BRL. Não há reescala de [0, 1] para %; o valor é limitado a [0, 100]. (Antes o parse BRL removia o ponto: `0.25` virava 25% e `18.75` virava 100%.)
+- A chave de casamento com o painel é (emp, no_doc, data_lancto), a mesma do outcome_reader (documento = emp + no_doc).
 - `score_r_pct` **não** é enviado no payload para a LLM.
 
 ## 6. Execução

@@ -1,6 +1,8 @@
-from __future__ import annotations
+"""Metricas de confiabilidade por modelo (unicidade, excesso sobre C_medio, Wi, Peso em K) e k de votacao.
 
-"""Metricas de confiabilidade por modelo (unicidade, P(FP|Alerta), Wi, Peso em K) e k de votacao.
+"Excesso sobre C_medio" = max(0, 1 - C_medio / taxa_de_atipicos_do_modelo): razao entre a contamination
+media configurada e a taxa de alertas do modelo. Antes rotulada "P(FP|Alerta)", NAO e probabilidade de
+falso positivo (nao usa rotulos); so indica quanto o modelo alerta acima da contamination media.
 
 Hipoteses do modelo de k (NAO redefinidas nesta revisao; decisao pendente do usuario):
 
@@ -18,12 +20,15 @@ Hipoteses do modelo de k (NAO redefinidas nesta revisao; decisao pendente do usu
 
 Um aviso e impresso na execucao. Wi usa a intersecao com o consenso (funcao compartilhada com
 outcome_reader._compute_model_wi_scores). Valores de contamination vem de config.py (import);
-config.json e apenas verificado (sha256) para nao ficar obsoleto.
+config.json e apenas verificado (sha256) para nao ficar obsoleto. k_X sem meta atingivel com os
+modelos disponiveis e reportado como "inatingivel" (antes devolvia o numero de modelos).
 """
+from __future__ import annotations
 
 import argparse
 import json
 import math
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -32,7 +37,7 @@ import pandas as pd
 import config as project_config
 from convert_config2json import config_sha256
 from phi_estimator import resolve_phi
-from helpers import get_general_logger
+from helpers import get_general_logger, log_execution_event
 from outcome_reader import (
     ENSEMBLE_MODELS,
     OUTPUT_DIR,
@@ -79,7 +84,7 @@ def main() -> None:
     logger = get_general_logger(__file__)
     parser = argparse.ArgumentParser(
         description=(
-            "Calcula metricas de confiabilidade por modelo (unicidade, P(FP|Alerta), Wi_Score) "
+            "Calcula metricas de confiabilidade por modelo (unicidade, excesso sobre C_medio, Wi_Score) "
             "e salva output/probabilidades.csv."
         )
     )
@@ -119,7 +124,7 @@ def main() -> None:
     # Modelos com ensemble_eligible=false no meta (ex.: GMM com k=1 por BIC) saem da votacao e das estatisticas.
     models, excluded_models = _filter_ensemble_eligible(models)
     if excluded_models:
-        logger.warning("Modelos fora da votacao (ensemble_eligible=false): %s", ", ".join(excluded_models))
+        _log_note(logger, f"Modelos fora da votacao (ensemble_eligible=false): {', '.join(excluded_models)}")
     min_voters = _resolve_min_models(int(args.min_voters), len(models), label="--min-voters")
     ensembler_k = _resolve_min_models(int(project_config.ENSEMBLER_MIN_MODELS), len(models), label="ENSEMBLER_MIN_MODELS")
     coverage_by_model = pd.Series(0, index=no_doc_total_counts.index, dtype="int16")
@@ -175,7 +180,7 @@ def main() -> None:
     )
     c_real = sum(d["contamination"] for d in raw) / len(raw) if raw else 0.0
 
-    # ── 2ª passagem: unicidade / P(FP) / Wi / Peso ──────────────────────────────
+    # ── 2ª passagem: unicidade / excesso sobre C_medio / Wi / Peso ──────────────
     # Wi com intersecao: |FA_i e consenso(>=2)| / |FA_i| (mesma funcao do outcome_reader).
     model_wi = _compute_model_wi_scores(
         models=models,
@@ -189,7 +194,8 @@ def main() -> None:
         exclusive = int((fa & (coverage_by_model == 1)).sum())
 
         d["unicidade"] = exclusive / total_alerts if total_alerts > 0 else 0.0
-        d["pfp"] = max(0.0, 1.0 - c_real / d["atyp_pct"]) if d["atyp_pct"] > 1e-12 else 1.0
+        # Razao de contaminations (nao e P(FP|Alerta)): fracao dos alertas acima da contamination media.
+        d["excesso_c_medio"] = max(0.0, 1.0 - c_real / d["atyp_pct"]) if d["atyp_pct"] > 1e-12 else 1.0
         # Peso indefinido (None) quando o modelo nao tem nenhum doc totalmente atipico.
         if total_alerts > 0:
             d["wi_score"] = float(model_wi.get(d["model"], 0.0))
@@ -222,7 +228,7 @@ def main() -> None:
         "% no_docs":     10,
         "contamination": 14,
         "unicidade":     10,
-        "P(FP|Alerta)":  13,
+        "1-Cmed/taxa":   13,
         "Wi_Score":      10,
         "Peso em K":     10,
     }
@@ -240,7 +246,7 @@ def main() -> None:
                 "% no_docs":     f"{d['unique_no_doc_pct'] * 100:.2f}%",
                 "contamination": contam_str,
                 "unicidade":     f"{d['unicidade'] * 100:.2f}%",
-                "P(FP|Alerta)":  f"{d['pfp'] * 100:.2f}%",
+                "1-Cmed/taxa":   f"{d['excesso_c_medio'] * 100:.2f}%",
                 "Wi_Score":      _fmt_pct(d["wi_score"]),
                 "Peso em K":     _fmt_pct(d["peso_k"]),
             }
@@ -260,8 +266,9 @@ def main() -> None:
         print(f"Modelos excluidos da votacao (ensemble_eligible=false): {', '.join(excluded_models)}")
     print(f"k do ensemble (ENSEMBLER_MIN_MODELS) efetivo: {ensembler_k} de {len(models)} modelo(s) elegivel(is)")
     if missing_outputs:
-        logger.warning("Saidas ausentes (usados zeros): %s", ", ".join(sorted(missing_outputs)))
+        _log_note(logger, f"Saidas ausentes (usados zeros): {', '.join(sorted(missing_outputs))}")
     print("* Contamination nao configurado: valor assumido = % de atipicos do modelo")
+    print("* 1-Cmed/taxa = max(0, 1 - C_real / % atipicos do modelo): razao de contaminations, NAO e P(FP|Alerta)")
     print("* Wi_Score = fracao dos docs totalmente atipicos do modelo confirmados por >= 1 outro modelo; Peso em K = 1 - Wi")
     print("* n/a: modelo sem nenhum doc totalmente atipico (peso indefinido; fora de P_err_medio e de k)")
     print()
@@ -280,8 +287,9 @@ def main() -> None:
             f"[ceil(log(0.0001/phi)/log(P_err_medio))]"
         )
     else:
-        logger.warning("k cego nao aplicavel: nenhum modelo com Peso em K definido para calibragem dinamica")
-        print("k cego nao aplicavel: nenhum modelo com Peso em K definido")
+        _log_note(logger, "k cego nao aplicavel: nenhum modelo com Peso em K definido para calibragem dinamica")
+    print(f"k_X (melhores Wi primeiro) para 99%    = {_fmt_k(k_99)}")
+    print(f"k_X (melhores Wi primeiro) para 99.99% = {_fmt_k(k_9999)}")
 
     # ── Salvar CSV ───────────────────────────────────────────────────────────────
     if not args.only_prints:
@@ -307,6 +315,17 @@ def main() -> None:
 
 
 # ── Helpers ──────────────────────────────────────────────────────────────────
+
+
+def _log_note(logger: Any, message: str) -> None:
+    """Aviso ao usuario (stdout) e evento JSON no pipeline_log (nunca texto puro)."""
+    print(f"AVISO: {message}")
+    now = datetime.now()
+    log_execution_event(logger, executed_file=__file__, process_step="probability - aviso", start_time=now, end_time=now, result=f"aviso: {message}")
+
+
+def _fmt_k(value: int | None) -> str:
+    return "inatingivel" if value is None else f"{int(value)} modelo(s)"
 
 
 def _fmt_pct(value: float | None) -> str:
@@ -337,7 +356,7 @@ def _check_config_json_sync(logger: Any, config_py_path: Path = CONFIG_PY_PATH, 
     (ex.: gerado antes de set_contamination.py) seja tomado como fonte por outros consumidores.
     """
     if not config_json_path.exists():
-        logger.warning("config.json ausente em %s; valores lidos de config.py. Rode src/convert_config2json.py.", config_json_path)
+        _log_note(logger, f"config.json ausente em {config_json_path}; valores lidos de config.py. Rode src/convert_config2json.py.")
         return
     with open(config_json_path, encoding="utf-8-sig") as fh:
         payload = json.load(fh)
@@ -354,8 +373,8 @@ def _build_notes(
     *,
     c_real: float,
     pct_k2: float,
-    k_99: int,
-    k_9999: int,
+    k_99: int | None,
+    k_9999: int | None,
     has_defined_weight: bool,
     avg_p_err: float,
     phi: float,
@@ -368,8 +387,8 @@ def _build_notes(
 ) -> list[str]:
     notes = [
         f"C_real (media contaminacoes) = {c_real * 100:.4f}% | pct_k2 = {pct_k2 * 100:.4f}%",
-        f"k para confianca 99%    = {k_99} modelo(s)",
-        f"k para confianca 99.99% = {k_9999} modelo(s)",
+        f"k para confianca 99%    = {_fmt_k(k_99)}",
+        f"k para confianca 99.99% = {_fmt_k(k_9999)}",
     ]
     if has_defined_weight:
         notes.append(
@@ -385,6 +404,11 @@ def _build_notes(
         notes.append(f"Modelos elegiveis = {n_eligible} | k do ensemble efetivo = min(ENSEMBLER_MIN_MODELS, elegiveis) = {ensembler_k}")
     notes.append("contamination_from_config=False: contamination nao configurado; valor assumido = % atipicos do modelo (coluna contamination fica vazia)")
     notes.append("Wi_Score = fracao dos docs totalmente atipicos do modelo confirmados por >= 1 outro modelo; Peso em K = 1 - Wi; vazio = indefinido")
+    notes.append(
+        "excesso_c_medio_pct = max(0, 1 - C_real / pct_atipicos do modelo): razao de contaminations "
+        "(antes rotulada P(FP|Alerta); nao e probabilidade de falso positivo)"
+    )
+    notes.append("k inatingivel = nem todos os modelos com Wi definido levam prod(1 - Wi) abaixo da meta")
     notes.append(K_MODEL_WARNING)
     return notes
 
@@ -404,7 +428,7 @@ def _save_csv(raw: list[dict[str, Any]], notes: list[str]) -> tuple[Path, Path]:
                 "contamination":            float(d["contamination"]) if d["from_config"] else float("nan"),
                 "contamination_from_config": bool(d["from_config"]),
                 "unicidade":                round(d["unicidade"] * 100, 4),
-                "p_fp_alerta":              round(d["pfp"] * 100, 4),
+                "excesso_c_medio_pct":      round(d["excesso_c_medio"] * 100, 4),
                 "wi_score_pct":             _round_pct(d["wi_score"]),
                 "peso_em_k_pct":            _round_pct(d["peso_k"]),
             }
@@ -421,15 +445,19 @@ def _save_csv(raw: list[dict[str, Any]], notes: list[str]) -> tuple[Path, Path]:
     return out_path, notes_path
 
 
-def _compute_k_for_confidence(wi_scores: list[float], threshold: float) -> int:
-    """Menor k (usando os melhores modelos primeiro) tal que product(1-wi) < threshold."""
+def _compute_k_for_confidence(wi_scores: list[float], threshold: float) -> int | None:
+    """Menor k (usando os melhores modelos primeiro) tal que product(1-wi) < threshold.
+
+    None quando nem todos os modelos juntos atingem a meta (antes devolvia len(wi_scores), um k que
+    NAO atinge a confianca pedida).
+    """
     sorted_wi = sorted(wi_scores, reverse=True)
     product = 1.0
     for k, wi in enumerate(sorted_wi, 1):
         product *= max(0.0, 1.0 - wi)
         if product < threshold:
             return k
-    return len(sorted_wi)
+    return None
 
 
 def _clamp01(value: float) -> float:

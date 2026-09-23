@@ -1,5 +1,7 @@
-﻿import json
+﻿import io
+import json
 import sys
+from contextlib import redirect_stderr, redirect_stdout
 import tempfile
 import unittest
 from pathlib import Path
@@ -269,9 +271,6 @@ class TestApplyContamination(unittest.TestCase):
             self.assertEqual(target.read_text(encoding="utf-8"), "A=1\n")
 
 
-if __name__ == "__main__":
-    __import__("helpers").run_logged_unittest_main(module_name=__name__, module_file=__file__)
-
 
 class TestLoadJsonContamination(unittest.TestCase):
 	def test_raises_when_json_root_is_list(self):
@@ -412,7 +411,7 @@ class TestValidateAllMissingMetadata(unittest.TestCase):
 			decisions_doc=decisions,
 			config_values=self._config_values(),
 		)
-		self.assertTrue(any("must be numeric" in e for e in errs))
+		self.assertTrue(any("must be a finite number" in e for e in errs))
 
 	def test_contamination_new_out_of_range(self):
 		decisions = {
@@ -588,22 +587,35 @@ class TestInteractiveAndMainFlows(unittest.TestCase):
 
 class TestPrintSummaryContamination(unittest.TestCase):
 	def test_print_summary_all_empty(self):
-		app._print_summary(
-			changes_applied=[],
-			changes_skipped=[],
-			changes_omitted=[],
-			backup_path=None,
-			audit_path=None,
-		)
+		buf = io.StringIO()
+		with redirect_stdout(buf):
+			app._print_summary(
+				changes_applied=[],
+				changes_skipped=[],
+				changes_omitted=[],
+				backup_path=None,
+				audit_path=None,
+			)
+		out = buf.getvalue()
+		self.assertIn("APPLY CONTAMINATION SUMMARY", out)
+		self.assertEqual(out.count("(none)"), 3)
+		self.assertNotIn("Backup:", out)
 
 	def test_print_summary_with_values(self):
-		app._print_summary(
-			changes_applied=[{"model": "isoforest", "config_key": "ISOFOR_CONTAMINATION", "before": 0.0025, "after": 0.005}],
-			changes_skipped=["ecod"],
-			changes_omitted=[{"model": "lof", "reason": "model_omitted_from_decisions"}],
-			backup_path=Path("/tmp/backup"),
-			audit_path=Path("/tmp/audit"),
-		)
+		buf = io.StringIO()
+		with redirect_stdout(buf):
+			app._print_summary(
+				changes_applied=[{"model": "isoforest", "config_key": "ISOFOR_CONTAMINATION", "before": 0.0025, "after": 0.005}],
+				changes_skipped=["ecod"],
+				changes_omitted=[{"model": "lof", "reason": "model_omitted_from_decisions"}],
+				backup_path=Path("/tmp/backup"),
+				audit_path=Path("/tmp/audit"),
+			)
+		out = buf.getvalue()
+		self.assertIn("isoforest: ISOFOR_CONTAMINATION 0.002500 -> 0.005000", out)
+		self.assertIn("  ecod", out)
+		self.assertIn("lof: model_omitted_from_decisions", out)
+		self.assertIn("Backup: /tmp/backup", out)
 
 
 
@@ -743,3 +755,72 @@ class TestRevisao20260922(unittest.TestCase):
 			with patch.object(app, "ANALYSIS_DIR", tmp / "analyze"), patch.object(app, "PROJ_DIR", tmp):
 				code = app._run_interactive()
 			self.assertEqual(code, 1)
+
+
+class TestRodada4SetContamination(unittest.TestCase):
+    """NaN/inf rejeitados, erros em stderr + evento JSON, glob so de decisoes de contamination."""
+
+    def _doc(self, new_value):
+        return {
+            "_metadata": {"analysis_file": "x", "analyst": "a", "justification": "j", "approved": True},
+            "decisions": {"isoforest": {"contamination_current": 0.0054, "contamination_new": new_value, "justification": "j"}},
+        }
+
+    def test_nan_and_inf_contamination_new_rejected(self):
+        values = {key: 0.0054 for key in app.MODEL_TO_CONFIG_KEY.values()}
+        for raw in ("NaN", "Infinity", "-Infinity"):
+            doc = json.loads(json.dumps(self._doc(0.0)).replace('"contamination_new": 0.0', f'"contamination_new": {raw}'))
+            errors = app._validate_all(analysis={"models": {}}, analysis_file=None, decisions_doc=doc, config_values=values)
+            self.assertTrue(any("contamination_new must be a finite number" in e for e in errors), msg=raw)
+        doc = self._doc(float("nan"))
+        doc["decisions"]["isoforest"]["contamination_current"] = float("inf")
+        errors = app._validate_all(analysis={"models": {}}, analysis_file=None, decisions_doc=doc, config_values=values)
+        self.assertTrue(any("contamination_current must be a finite number" in e for e in errors))
+
+    def test_update_config_value_rejects_non_finite(self):
+        with self.assertRaises(ValueError):
+            app.update_config_value_in_string("ISOFOR_CONTAMINATION = 0.0025\n", "ISOFOR_CONTAMINATION", float("nan"))
+
+    def test_validation_errors_go_to_stderr_and_json_event(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            dec = Path(tmpdir) / "dec.json"
+            dec.write_text(json.dumps({"_metadata": {"analysis_file": "x", "analyst": "", "justification": "", "approved": False}, "decisions": {}}), encoding="utf-8")
+            out, err = io.StringIO(), io.StringIO()
+            with patch.object(app, "log_execution_event") as log_mock, redirect_stdout(out), redirect_stderr(err):
+                code = app.apply_contamination(analysis_file=None, decisions_file=dec, dry_run=True)
+        self.assertEqual(code, 1)
+        self.assertIn("ERRO: _metadata.analyst must be a non-empty string", err.getvalue())
+        self.assertIn("ERRO: _metadata.approved must be true", err.getvalue())
+        results = [c.kwargs["result"] for c in log_mock.call_args_list]
+        self.assertIn("erro: _metadata.analyst must be a non-empty string", results)
+        self.assertTrue(all(isinstance(r, str) for r in results))
+
+    def test_interactive_lists_only_contamination_decisions(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            analyze = Path(tmpdir) / "analyze"
+            analyze.mkdir()
+            (analyze / "embedding_decisions_20260101.json").write_text("{}", encoding="utf-8")
+            (analyze / "contamination_decisions_template_20260101.json").write_text("{}", encoding="utf-8")
+            (analyze / "contamination_elbow_analysis_20260101.json").write_text("{}", encoding="utf-8")
+            listed: list[list[Path]] = []
+
+            def choose(_prompt, files):
+                listed.append(list(files))
+                return files[0]
+
+            with (
+                patch.object(app, "ANALYSIS_DIR", analyze),
+                patch.object(app, "_choose_file", side_effect=choose),
+                patch.object(app, "_prompt_yes_no", return_value=False),
+            ):
+                app._run_interactive()
+        self.assertEqual([p.name for p in listed[1]], ["contamination_decisions_template_20260101.json"])
+
+    def test_canonical_path_keeps_case_on_case_sensitive_fs(self):
+        if os.name == "nt":
+            self.skipTest("Windows ignora maiusculas")
+        self.assertNotEqual(app._canonical_path(Path("/tmp/A.json")), app._canonical_path(Path("/tmp/a.json")))
+
+
+if __name__ == "__main__":
+    __import__("helpers").run_logged_unittest_main(module_name=__name__, module_file=__file__)

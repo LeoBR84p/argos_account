@@ -20,6 +20,16 @@ if str(SRC) not in sys.path:
 # _fastabod nao importa pyod: o score usa models._abod_core.AbodVectorized.
 from models import _fastabod as fastabod
 from models._abod_core import AbodVectorized
+from sklearn.neighbors import NearestNeighbors
+from sklearn.preprocessing import StandardScaler
+
+
+def _identity_scaler(n_features: int = 7) -> StandardScaler:
+    """StandardScaler ajustado de forma que transform(X) == X (media 0, escala 1)."""
+    scaler = StandardScaler().fit(np.array([[-1.0] * n_features, [1.0] * n_features]))
+    scaler.mean_ = np.zeros(n_features)
+    scaler.scale_ = np.ones(n_features)
+    return scaler
 
 
 def _holdout_panel(n: int, seed: int, start: str, days: int, z_shift: float = 0.0) -> pd.DataFrame:
@@ -47,6 +57,7 @@ def _holdout_panel(n: int, seed: int, start: str, days: int, z_shift: float = 0.
 
 
 _HOLDOUT_IQR_PAYLOAD = {
+    "feature": "mont_mi",
     "rows": [{"no_conta_5d": "11001", "area_depto": "ADM", "sign": "positive", "avg": 100.0, "median": 99.0}],
     "rows_no_conta_1d": [
         {"no_conta_1d": "1", "sign": "positive", "avg": 100.0, "median": 99.0},
@@ -73,8 +84,9 @@ class _FakeHoldoutModel:
         return np.asarray(X, dtype=np.float64).sum(axis=1)
 
 
-def _run_fastabod_train_pipeline(tmp: Path, holdout_enabled: bool) -> tuple[list[np.ndarray], pd.DataFrame, dict]:
-    """Executa o train_pipeline real em diretorio temporario; devolve (matrizes recebidas pelo fit, saida, meta)."""
+def _run_fastabod_train_pipeline(tmp: Path, holdout_enabled: bool, train_only: bool = False) -> tuple[list[np.ndarray], pd.DataFrame | None, dict]:
+    """Executa o main() real (treino + score; so treino com train_only, sem painel_score) em diretorio temporario;
+    devolve (matrizes recebidas pelo fit, saida ou None, meta)."""
     train_path, test_path, score_path = tmp / "train.parquet", tmp / "test.parquet", tmp / "score.parquet"
     iqr_path = tmp / "dict_iqr.json"
     _holdout_panel(_HOLDOUT_N_TRAIN, 1, "2024-01-01", 270).to_parquet(train_path, index=False)
@@ -96,7 +108,7 @@ def _run_fastabod_train_pipeline(tmp: Path, holdout_enabled: bool) -> tuple[list
     patchers = [
         patch.object(fastabod, "TRAIN_PATH", train_path),
         patch.object(fastabod, "TEST_PATH", test_path),
-        patch.object(fastabod, "SCORE_PATH", score_path),
+        patch.object(fastabod, "SCORE_PATH", tmp / "ausente.parquet" if train_only else score_path),
         patch.object(fastabod, "DICT_IQR_PATH", iqr_path),
         patch.object(fastabod, "MODEL_PATH", tmp / "model.joblib"),
         patch.object(fastabod, "MODEL_META_PATH", tmp / "meta.json"),
@@ -113,8 +125,8 @@ def _run_fastabod_train_pipeline(tmp: Path, holdout_enabled: bool) -> tuple[list
         for p in patchers:
             stack.enter_context(p)
         stack.enter_context(redirect_stdout(io.StringIO()))
-        fastabod.train_pipeline()
-    output = pd.read_parquet(tmp / "out.parquet")
+        fastabod.main(train_only=train_only)
+    output = None if train_only else pd.read_parquet(tmp / "out.parquet")
     meta = json.loads((tmp / "meta.json").read_text(encoding="utf-8"))
     return fit_inputs, output, meta
 
@@ -136,30 +148,23 @@ def _training_meta() -> dict:
         "training_period_end": "2025-09-30",
         "global_avg": 12.5,
         "global_median": 9.75,
-        "reference_base_column": "mont_mi",
     }
 
 
 def _persist_kwargs(model, **overrides) -> dict:
     kwargs = dict(
         model=model,
-        feature_names=list(fastabod.SCALAR_FEATURES),
+        scaler=_identity_scaler(),
+        feature_names=list(fastabod.FEATURE_NAMES),
         training_meta=_training_meta(),
-        threshold_train_model=-0.0007,
-        anomaly_rate_train=0.0025,
         holdout=fastabod._build_holdout_diagnostics(
             enabled=True,
             threshold_train_only=-0.0007,
             threshold_test_calibrated=-0.0006,
             anomaly_rate_test=0.003,
             n_test=400,
-            n_test_calibrated=400,
+            n_test_scored=400,
         ),
-        score_rows=500,
-        score_nan_rows=3,
-        anomaly_rows=12,
-        drift_stats_all={"count": 500.0, "p95": -0.0010},
-        drift_stats_anomalies={"count": 12.0, "p95": -0.0006},
     )
     kwargs.update(overrides)
     return kwargs
@@ -199,6 +204,7 @@ class TestFastABOD(unittest.TestCase):
 
         out = fastabod._predict_fabod(
             model=Model(),
+            scaler=_identity_scaler(),
             score_df=score_df,
             threshold_train_model=-0.0015,
         )
@@ -218,7 +224,7 @@ class TestFastABOD(unittest.TestCase):
             def decision_function(self, X):
                 return np.array([np.nan, -0.001, np.nan], dtype=np.float64)
 
-        out = fastabod._predict_fabod(model=Model(), score_df=score_df, threshold_train_model=-999.0)
+        out = fastabod._predict_fabod(model=Model(), scaler=_identity_scaler(), score_df=score_df, threshold_train_model=-999.0)
         self.assertEqual(out["atipico"].tolist(), [0, 1, 0])
         self.assertEqual(fastabod._count_nan_scores(out), 2)
 
@@ -259,7 +265,7 @@ class TestFastABOD(unittest.TestCase):
                 fastabod._fit_fabod(np.zeros((10, 7)))
 
     def test_calibrate_threshold_test_outputs(self):
-        """Verifica threshold calibrado (quantil 1 - contamination), n_test_calibrated e anomaly_rate_test vs threshold do auxiliar."""
+        """Verifica threshold calibrado (quantil 1 - contamination), n_test_scored e anomaly_rate_test vs threshold do auxiliar."""
         test_df = self._build_minimal_score_df()
         decisions = np.array([-0.004, np.nan, -0.001], dtype=np.float64)
 
@@ -268,13 +274,13 @@ class TestFastABOD(unittest.TestCase):
                 return decisions[: len(X)]
 
         with patch("models._fastabod.FABOD_CONTAMINATION", 0.25):
-            threshold, n_test, rate = fastabod._calibrate_threshold_test(Model(), test_df, -0.002)
+            threshold, n_test, rate = fastabod._calibrate_threshold_test(Model(), _identity_scaler(), test_df, -0.002)
         finite = decisions[np.isfinite(decisions)]
         self.assertEqual(n_test, int(finite.size))
         self.assertAlmostEqual(threshold, float(np.quantile(finite, 0.75)), places=10)
         # fracao sobre todo o painel_test; NaN nunca conta como atipico
         self.assertAlmostEqual(rate, float(np.sum(finite > -0.002)) / len(decisions), places=10)
-        self.assertEqual(fastabod._calibrate_threshold_test(Model(), test_df.iloc[0:0], -0.002), (None, 0, None))
+        self.assertEqual(fastabod._calibrate_threshold_test(Model(), _identity_scaler(), test_df.iloc[0:0], -0.002), (None, 0, None))
 
     def test_build_holdout_diagnostics_disabled_is_null(self):
         """HOLDOUT_DIAGNOSTICS=False: bloco com enabled=False e diagnosticos nulos."""
@@ -282,7 +288,7 @@ class TestFastABOD(unittest.TestCase):
         self.assertFalse(disabled["enabled"])
         self.assertEqual(disabled["holdout_months"], fastabod.TEST_HOLDOUT_MONTHS)
         for key in ["threshold_train_only", "threshold_test_calibrated", "anomaly_rate_test", "threshold_delta_abs",
-                    "threshold_delta_rel", "threshold_stability_warning", "n_test", "n_test_calibrated"]:
+                    "threshold_delta_rel", "threshold_stability_warning", "n_test", "n_test_scored"]:
             self.assertIsNone(disabled[key])
 
     def test_batch_scoring_matches_full_scoring(self):
@@ -296,6 +302,7 @@ class TestFastABOD(unittest.TestCase):
         with patch("models._fastabod.FABOD_SCORE_BATCH_SIZE", 50):
             out_batch = fastabod._predict_fabod(
                 model=Model(),
+                scaler=_identity_scaler(),
                 score_df=score_df,
                 threshold_train_model=-999.0,
             )
@@ -312,7 +319,55 @@ class TestFastABOD(unittest.TestCase):
         self.assertEqual(X.shape[1], 7)
         self.assertEqual(X.dtype, np.float64)
         self.assertEqual(len(feature_names), 7)
-        self.assertEqual(feature_names, list(fastabod.SCALAR_FEATURES))
+        self.assertEqual(feature_names, list(fastabod.FEATURE_NAMES))
+        with self.assertRaises(KeyError):
+            fastabod._prepare_scalar_matrix(df.drop(columns=["mont_mi_z"]).assign(mont_mi_wz=1.0))
+
+    def test_predict_applies_training_scaler_before_abod(self):
+        """O ABOD recebe as features padronizadas pelo scaler do treino (media/desvio do treino, nao do score);
+        mont_mi_z (coluna 0) passa sem reescala (ja na regua winsorizada do painel_train)."""
+        score_df = self._build_minimal_score_df()
+        X_raw, _ = fastabod._prepare_scalar_matrix(score_df)
+        rng = np.random.default_rng(3)
+        X_train = rng.normal(loc=5.0, scale=[1, 0.5, 0.7, 0.7, 40.0, 0.3, 0.2], size=(200, 7))
+        scaler = fastabod._fit_feature_scaler(X_train)
+        seen: list[np.ndarray] = []
+
+        class Model:
+            def decision_function(self, X):
+                seen.append(np.array(X, copy=True))
+                return np.zeros(len(X))
+
+        fastabod._predict_fabod(model=Model(), scaler=scaler, score_df=score_df, threshold_train_model=0.0)
+        expected = (X_raw - X_train.mean(axis=0)) / X_train.std(axis=0)
+        expected[:, fastabod.FEATURE_NAMES.index("mont_mi_z")] = X_raw[:, fastabod.FEATURE_NAMES.index("mont_mi_z")]
+        np.testing.assert_allclose(seen[0], expected, rtol=1e-12)
+
+    def test_feature_scaler_constant_column_gets_unit_scale(self):
+        X = np.column_stack([np.arange(10.0), np.full(10, 3.0)])
+        scaler = fastabod._fit_feature_scaler(X)
+        self.assertEqual(float(scaler.scale_[1]), 1.0)
+        np.testing.assert_allclose(fastabod._scale_features(scaler, X)[:, 1], 0.0)
+
+    def test_standardization_removes_dias_ultimo_dominance(self):
+        """Evidencia (audit_scalar/e5_abod.py): sem escala, dias_ultimo (dias) explica quase toda a distancia aos
+        vizinhos usados pelo ABOD; com o scaler do modulo, nenhuma feature domina."""
+        rng = np.random.default_rng(3)
+        n = 1500
+        X = np.column_stack([
+            rng.normal(size=n), (rng.random(n) < 0.7).astype(float), np.sin(rng.uniform(0, 2 * np.pi, n)),
+            np.cos(rng.uniform(0, 2 * np.pi, n)), rng.exponential(60, n).round(), (rng.random(n) < 0.05).astype(float),
+            rng.normal(size=n),
+        ])
+
+        def _dias_share(M: np.ndarray) -> float:
+            ind = NearestNeighbors(n_neighbors=11).fit(M).kneighbors(M, return_distance=False)[:, 1:]
+            diff2 = (M[ind] - M[:, None, :]) ** 2
+            return float(diff2[..., 4].sum() / diff2.sum())
+
+        self.assertGreater(_dias_share(X), 0.8)
+        scaled = fastabod._scale_features(fastabod._fit_feature_scaler(X), X)
+        self.assertLess(_dias_share(scaled), 0.4)
 
     def test_compute_threshold_delta_uses_abs_negative_denominator(self):
         """Verifica formula com threshold negativo: delta_rel = abs(delta)/abs(threshold_train_model)."""
@@ -330,7 +385,7 @@ class TestFastABOD(unittest.TestCase):
         self.assertIn("from models._abod_core import AbodVectorized", module_text)
 
     def test_persist_model_meta_required_fields(self):
-        """Verifica metadados obrigatorios incluindo anomaly_degree_definition, dedup, score_nan_rows e sem afirmacoes empiricas."""
+        """Verifica metadados obrigatorios incluindo anomaly_degree_definition, dedup, sem contagens do score e sem afirmacoes empiricas."""
         with tempfile.TemporaryDirectory() as tmpdir:
             tmp = Path(tmpdir)
             model_path = tmp / "fastabod.joblib"
@@ -338,6 +393,7 @@ class TestFastABOD(unittest.TestCase):
             model = _DummyABOD(threshold=-0.0007, decisions=[-0.004, -0.002, -0.0006], n_duplicates_removed=4)
             with patch("models._fastabod.MODEL_ARTIFACTS_DIR", tmp), patch("models._fastabod.MODEL_PATH", model_path), patch("models._fastabod.MODEL_META_PATH", meta_path):
                 fastabod._persist_model(**_persist_kwargs(model, feature_names=["f1", "f2", "f3", "f4", "f5", "f6", "f7"]))
+            payload = joblib.load(model_path)
             with open(meta_path, "r", encoding="utf-8-sig") as fp:
                 meta = json.load(fp)
             self.assertEqual(meta["model_type"], "FastABOD")
@@ -351,22 +407,30 @@ class TestFastABOD(unittest.TestCase):
             self.assertEqual(meta["embedding_dicts_required"], [])
             self.assertEqual(meta["n_duplicates_removed"], 4)
             self.assertEqual(meta["n_train_distinct"], 3)
-            self.assertEqual(meta["score_nan_rows"], 3)
+            # contagens do score (score_nan_rows etc.) vao para o log de drift do score, nao para o meta do treino
+            for key in ("score_nan_rows", "score_rows", "anomaly_rows", "drift_stats_all", "drift_stats_anomalies"):
+                self.assertNotIn(key, meta)
             self.assertEqual(meta["parameters"]["algorithm"], fastabod.FABOD_ALGORITHM)
             self.assertEqual(meta["parameters"]["matrix_dtype"], "float64")
-            self.assertLess(float(meta["threshold_train_model"]), 0.0)
             self.assertAlmostEqual(float(meta["threshold_degree"]), -0.0007)
+            for removed in ("anomaly_rate_train", "threshold_train_model", "threshold_test_calibrated", "n_test_calibrated",
+                            "anomaly_rate_test", "threshold_delta_abs", "threshold_delta_rel", "threshold_stability_warning",
+                            "reference_base_column"):
+                self.assertNotIn(removed, meta)
             holdout = meta["holdout_diagnostics"]
             self.assertTrue(holdout["enabled"])
             self.assertEqual(holdout["method"], fastabod.HOLDOUT_METHOD_NOTE)
             self.assertAlmostEqual(float(holdout["threshold_train_only"]), -0.0007)
-            self.assertAlmostEqual(float(meta["threshold_test_calibrated"]), -0.0006)
-            self.assertAlmostEqual(float(meta["threshold_delta_abs"]), abs(-0.0007 - (-0.0006)))
-            self.assertAlmostEqual(float(meta["threshold_delta_rel"]), abs(-0.0007 - (-0.0006)) / abs(-0.0007))
-            self.assertAlmostEqual(float(meta["anomaly_rate_test"]), 0.0030)
-            self.assertEqual(meta["n_test_calibrated"], 400)
+            self.assertAlmostEqual(float(holdout["threshold_test_calibrated"]), -0.0006)
+            self.assertAlmostEqual(float(holdout["threshold_delta_abs"]), abs(-0.0007 - (-0.0006)))
+            self.assertAlmostEqual(float(holdout["threshold_delta_rel"]), abs(-0.0007 - (-0.0006)) / abs(-0.0007))
+            self.assertAlmostEqual(float(holdout["anomaly_rate_test"]), 0.0030)
+            self.assertEqual(holdout["n_test_scored"], 400)
             self.assertEqual(holdout["n_test"], 400)
-            self.assertEqual(meta["threshold_stability_warning"], holdout["threshold_stability_warning"])
+            # scaler persistido (lido tambem pelo analyze_contamination)
+            self.assertIsInstance(payload["feature_scaler"], StandardScaler)
+            self.assertEqual(payload["scaled_feature_names"], ["f1", "f2", "f3", "f4", "f5", "f6", "f7"])
+            self.assertEqual(sorted(meta["feature_scaling"]["scale"]), sorted(["f1", "f2", "f3", "f4", "f5", "f6", "f7"]))
 
     def test_persist_model_rejects_non_finite_threshold(self):
         """Verifica que threshold NaN aborta a persistencia (nunca grava NaN no meta)."""
@@ -421,14 +485,37 @@ class TestFastabodScoreOnly(unittest.TestCase):
             with open(meta_path, "r", encoding="utf-8-sig") as fp:
                 meta = json.load(fp)
         for container in (payload, meta):
-            self.assertEqual(container["score_only_schema_version"], 1)
+            self.assertEqual(container["score_only_schema_version"], fastabod.SCORE_ONLY_SCHEMA_VERSION)
             self.assertAlmostEqual(float(container["global_avg"]), 12.5)
             self.assertAlmostEqual(float(container["global_median"]), 9.75)
-            self.assertEqual(container["reference_base_column"], "mont_mi")
             self.assertAlmostEqual(float(container["threshold_degree"]), -0.0007)
+            self.assertNotIn("reference_base_column", container)
+        self.assertEqual(fastabod.SCORE_ONLY_SCHEMA_VERSION, 2)
         self.assertEqual(meta["training_period"], {"start": "2024-01-01", "end": "2025-09-30"})
-        self.assertEqual(payload["feature_names"], list(fastabod.SCALAR_FEATURES))
-        self.assertEqual(payload["scalar_features"], list(fastabod.SCALAR_FEATURES))
+        self.assertEqual(payload["feature_names"], list(fastabod.FEATURE_NAMES))
+        self.assertEqual(payload["scaled_feature_names"], list(fastabod.FEATURE_NAMES))
+        self.assertIsInstance(payload["feature_scaler"], StandardScaler)
+        self.assertNotIn("scalar_features", payload)
+        self.assertNotIn("fill_values", payload)
+
+    def test_load_score_artifact_requires_feature_scaler(self):
+        """Artefato sem feature_scaler (treinado antes da padronizacao) exige retreino."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            model_path, meta_path = self._persist_dummy(tmp, _DummyABOD(threshold=-0.0007, decisions=[-0.004, -0.002, -0.0006]))
+            iqr_path = tmp / "dict_iqr.json"
+            score_path = tmp / "painel_score.parquet"
+            iqr_path.write_text("{}", encoding="utf-8")
+            score_path.touch()
+            with patch("models._fastabod.MODEL_PATH", model_path), patch("models._fastabod.MODEL_META_PATH", meta_path), \
+                patch("models._fastabod.DICT_IQR_PATH", iqr_path), patch("models._fastabod.SCORE_PATH", score_path):
+                _, payload = fastabod._load_score_artifact()
+                self.assertIsInstance(payload["feature_scaler"], StandardScaler)
+                del payload["feature_scaler"]
+                joblib.dump(payload, model_path)
+                with self.assertRaises(RuntimeError) as ctx:
+                    fastabod._load_score_artifact()
+        self.assertIn("feature_scaler", str(ctx.exception))
 
     def test_score_pipeline_raises_without_schema_version(self):
         """Verifica que score_pipeline falha pedindo retreino quando o meta nao tem score_only_schema_version."""
@@ -458,16 +545,30 @@ class TestFastabodScoreOnly(unittest.TestCase):
                 fastabod.score_pipeline()
 
     def test_main_dispatches_train_or_score_pipeline(self):
-        """Verifica que main() delega a train_pipeline e main(score_only=True) a score_pipeline."""
-        with patch("models._fastabod.train_pipeline") as train_mock, patch("models._fastabod.score_pipeline") as score_mock:
+        """main(): treino e depois score; score_only so score; train_only so treino; ambos juntos e erro."""
+        calls: list[str] = []
+        with patch("models._fastabod.train_pipeline", side_effect=lambda: calls.append("train")), patch("models._fastabod.score_pipeline", side_effect=lambda: calls.append("score")):
             fastabod.main()
-        train_mock.assert_called_once_with()
-        score_mock.assert_not_called()
-
-        with patch("models._fastabod.train_pipeline") as train_mock, patch("models._fastabod.score_pipeline") as score_mock:
+            self.assertEqual(calls, ["train", "score"])
+            calls.clear()
             fastabod.main(score_only=True)
-        score_mock.assert_called_once_with()
-        train_mock.assert_not_called()
+            self.assertEqual(calls, ["score"])
+            calls.clear()
+            fastabod.main(train_only=True)
+            self.assertEqual(calls, ["train"])
+            with self.assertRaises(ValueError):
+                fastabod.main(score_only=True, train_only=True)
+
+    def test_train_only_does_not_read_score_panel(self):
+        """--train-only: treina sem painel_score (SCORE_PATH inexistente), nao grava saida e o meta nao guarda nada do score."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            fit_inputs, output, meta = _run_fastabod_train_pipeline(Path(tmpdir), holdout_enabled=False, train_only=True)
+            self.assertFalse((Path(tmpdir) / "out.parquet").exists())
+        self.assertIsNone(output)
+        self.assertEqual(len(fit_inputs), 1)
+        self.assertNotIn("score", meta["input_files"])
+        for key in ("score_rows", "anomaly_rows", "drift_stats_all", "drift_stats_anomalies"):
+            self.assertNotIn(key, meta)
 
 
 class TestFastABODHoldoutDiagnostics(unittest.TestCase):
@@ -479,9 +580,13 @@ class TestFastABODHoldoutDiagnostics(unittest.TestCase):
         final_X, aux_X = fit_inputs
         self.assertEqual(final_X.shape[0], _HOLDOUT_N_TRAIN + _HOLDOUT_N_TEST)
         self.assertEqual(aux_X.shape[0], _HOLDOUT_N_TRAIN)
-        # coluna 0 = mont_mi_z; o painel_test esta deslocado em +_HOLDOUT_TEST_SHIFT
-        self.assertLess(float(aux_X[:, 0].max()), _HOLDOUT_TEST_SHIFT / 2)
-        self.assertGreater(float(final_X[:, 0].max()), _HOLDOUT_TEST_SHIFT / 2)
+        # o ABOD recebe matrizes padronizadas: o auxiliar tem scaler proprio ajustado so no painel_train
+        np.testing.assert_allclose(aux_X.mean(axis=0)[[2, 3, 4, 6]], 0.0, atol=1e-9)
+        np.testing.assert_allclose(final_X.mean(axis=0)[[2, 3, 4, 6]], 0.0, atol=1e-9)
+        # coluna 0 = mont_mi_z em passthrough (identidade no scaler); so o final ve o painel_test deslocado
+        # (+_HOLDOUT_TEST_SHIFT): cauda de 40 linhas separada
+        self.assertLess(float(aux_X[:, 0].max()), 5.0)
+        self.assertEqual(int((final_X[:, 0] > _HOLDOUT_TEST_SHIFT / 2).sum()), _HOLDOUT_N_TEST)
         holdout = meta["holdout_diagnostics"]
         self.assertTrue(holdout["enabled"])
         self.assertEqual(holdout["n_test"], _HOLDOUT_N_TEST)
@@ -491,9 +596,7 @@ class TestFastABODHoldoutDiagnostics(unittest.TestCase):
         # painel_test deslocado (deriva): taxa fora da amostra acima da contamination configurada
         self.assertGreater(float(holdout["anomaly_rate_test"]), float(holdout["contamination"]))
         self.assertLessEqual(float(holdout["anomaly_rate_test"]), 1.0)
-        self.assertEqual(meta["threshold_test_calibrated"], holdout["threshold_test_calibrated"])
-        self.assertEqual(meta["threshold_delta_rel"], holdout["threshold_delta_rel"])
-        self.assertEqual(meta["threshold_stability_warning"], holdout["threshold_stability_warning"])
+        self.assertEqual(holdout["n_test_scored"], _HOLDOUT_N_TEST)
         self.assertAlmostEqual(
             float(holdout["threshold_delta_abs"]),
             abs(float(holdout["threshold_train_only"]) - float(holdout["threshold_test_calibrated"])),
@@ -511,7 +614,6 @@ class TestFastABODHoldoutDiagnostics(unittest.TestCase):
         for key in ["threshold_train_only", "threshold_test_calibrated", "anomaly_rate_test", "threshold_delta_abs",
                     "threshold_delta_rel", "threshold_stability_warning"]:
             self.assertIsNone(holdout[key])
-        self.assertIsNone(meta["threshold_test_calibrated"])
 
     def test_score_identical_with_or_without_diagnostics(self):
         """O score (atipico e threshold de decisao) nao depende de HOLDOUT_DIAGNOSTICS."""
@@ -519,9 +621,37 @@ class TestFastABODHoldoutDiagnostics(unittest.TestCase):
             _, out_on, meta_on = _run_fastabod_train_pipeline(Path(tmp_on), holdout_enabled=True)
             _, out_off, meta_off = _run_fastabod_train_pipeline(Path(tmp_off), holdout_enabled=False)
         self.assertEqual(meta_on["threshold_degree"], meta_off["threshold_degree"])
-        self.assertEqual(meta_on["threshold_train_model"], meta_off["threshold_train_model"])
         self.assertGreater(len(out_on), 0)
         pd.testing.assert_frame_equal(out_on, out_off)
+
+
+class TestFastABODMontMiZPassthrough(unittest.TestCase):
+    """mont_mi_z ja vem padronizado pela regua winsorizada do painel_train: fica fora da reescala (identidade)."""
+
+    def test_scaler_identity_on_mont_mi_z_and_score_only_roundtrip(self):
+        import analyze_contamination as ac
+
+        rng = np.random.default_rng(5)
+        df = _holdout_panel(600, 5, "2024-01-01", 365)
+        tail = rng.random(len(df)) < 0.01
+        df.loc[tail, "mont_mi_z"] = rng.choice([-1.0, 1.0], int(tail.sum())) * rng.uniform(200.0, 5000.0, int(tail.sum()))
+        X_raw, names = fastabod._prepare_scalar_matrix(df)
+        scaler = fastabod._fit_feature_scaler(X_raw)
+        z_idx = fastabod.FEATURE_NAMES.index("mont_mi_z")
+        self.assertEqual(fastabod.PASSTHROUGH_FEATURES, ["mont_mi_z"])
+        self.assertEqual(int(scaler.n_features_in_), len(fastabod.FEATURE_NAMES))
+        self.assertEqual((float(scaler.mean_[z_idx]), float(scaler.scale_[z_idx]), float(scaler.var_[z_idx])), (0.0, 1.0, 1.0))
+        with tempfile.TemporaryDirectory() as tmpdir:
+            path = Path(tmpdir) / "payload.joblib"
+            joblib.dump({"feature_scaler": scaler, "scaled_feature_names": list(names), "feature_names": list(names)}, path)
+            payload = joblib.load(path)
+        X_module = fastabod._scale_features(payload["feature_scaler"], X_raw)
+        np.testing.assert_array_equal(X_module[:, z_idx], X_raw[:, z_idx])
+        others = [i for i in range(len(names)) if i != z_idx]
+        np.testing.assert_allclose(X_module[:, others].mean(axis=0), 0.0, atol=1e-9)
+        # analyze_contamination (grupo A) aplica o mesmo scaler persistido (contrato de 7 colunas inalterado)
+        X_ac = ac._apply_feature_scaler("fastabod", payload, ac._prepare_scalar_matrix(df), list(ac.SCALAR_FEATURES))
+        np.testing.assert_allclose(X_ac, X_module, rtol=1e-5, atol=1e-5)
 
 
 if __name__ == "__main__":
