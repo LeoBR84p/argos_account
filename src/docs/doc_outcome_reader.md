@@ -31,7 +31,7 @@ Antes de ler os outputs, `_filter_ensemble_eligible` abre `model_artifacts/<mode
 - meta ausente, ilegivel (aviso impresso) ou sem a chave -> o modelo continua elegivel (comportamento anterior).
 - Hoje so o GMM grava a chave: `ensemble_eligible = (k* > 1)`, com k* escolhido por BIC em `_gmm.py`; com k* = 1 o GMM equivale a Mahalanobis classica (redundante com o MCD).
 
-k efetivo: `_resolve_min_models(--k, n_elegiveis)`. Se houver menos modelos elegiveis que `--k` (padrao `ENSEMBLER_MIN_MODELS`), usa `min(k, n_elegiveis)` (minimo 1) e imprime `AVISO: apenas N modelo(s) elegivel(is) para a votacao, menos que --k=K; usando k efetivo = min(K, N) = E.` O script nao falha. A funcao e compartilhada com probability.py.
+k efetivo: `_resolve_min_models(--k, n_elegiveis)`. Se houver menos modelos elegiveis que `--k` (padrao `ENSEMBLER_MIN_MODELS`), usa `min(k, n_elegiveis)` (minimo 1) e imprime `AVISO: apenas N modelo(s) elegivel(is) para a votacao, menos que --k=K; usando k efetivo = max(1, min(K, N)) = E.` O script nao falha. A funcao e compartilhada com probability.py.
 
 ## 4. Regras de contagem
 

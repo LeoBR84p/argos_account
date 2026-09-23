@@ -119,6 +119,26 @@ def check_hbos_vectorized_matches_pyod(n_bins: int | str) -> None:
     np.testing.assert_array_equal(restored.decision_function(X_out), vectorized.decision_function(X_out))
 
 
+def check_constant_column_matches_pyod(mode: str) -> None:
+    """Coluna constante: skew() = NaN; o pyod produz scores finitos e o scorer deve reproduzi-los."""
+    from pyod.models.copod import COPOD
+    from pyod.models.ecod import ECOD
+
+    from models._scoring_core import EcdfOutlierScorer
+
+    rng = np.random.default_rng(0)
+    X = np.column_stack([rng.normal(size=500), np.full(500, 3.0), rng.exponential(size=500)]).astype(np.float32)
+    reference = (ECOD if mode == "ecod" else COPOD)(contamination=0.05, n_jobs=1).fit(X)
+    scorer = EcdfOutlierScorer(mode=mode, contamination=0.05).fit(X)
+    assert np.isfinite(scorer.skew_sign_).all()
+    assert np.isfinite(scorer.decision_scores_).all()
+    np.testing.assert_allclose(scorer.decision_scores_, reference.decision_scores_, rtol=1e-12, atol=1e-12)
+    assert float(scorer.threshold_) == float(reference.threshold_)
+    # artefato antigo com NaN gravado em skew_sign_ continua pontuando finito
+    scorer.skew_sign_ = np.array([scorer.skew_sign_[0], np.nan, scorer.skew_sign_[2]])
+    np.testing.assert_allclose(scorer.decision_function(X), reference.decision_scores_, rtol=1e-12, atol=1e-12)
+
+
 def _run_isolated(call: str) -> None:
     code = (
         f"import sys; sys.path.insert(0, {str(SRC)!r}); sys.path.insert(0, {str(TESTS)!r}); "
@@ -153,6 +173,12 @@ class TestScoringCoreAgainstPyod(unittest.TestCase):
 
     def test_hbos_vectorized_matches_pyod_int_bins(self):
         self._run("check_hbos_vectorized_matches_pyod(10)")
+
+    def test_ecod_constant_column_matches_pyod(self):
+        self._run("check_constant_column_matches_pyod('ecod')")
+
+    def test_copod_constant_column_matches_pyod(self):
+        self._run("check_constant_column_matches_pyod('copod')")
 
     def test_ecdf_scorer_rejects_invalid_mode(self):
         from models._scoring_core import EcdfOutlierScorer
