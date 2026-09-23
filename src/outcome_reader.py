@@ -372,7 +372,7 @@ def _resolve_min_models(requested: int, n_eligible: int, *, label: str) -> int:
     effective = max(1, min(requested, n_eligible))
     print(
         f"AVISO: apenas {n_eligible} modelo(s) elegivel(is) para a votacao, menos que {label}={requested}; "
-        f"usando k efetivo = min({requested}, {n_eligible}) = {effective}."
+        f"usando k efetivo = max(1, min({requested}, {n_eligible})) = {effective}."
     )
     return effective
 

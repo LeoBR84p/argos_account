@@ -2,9 +2,9 @@
   "_meta": {
     "generator": "convert_config2json.py",
     "source": "config.py",
-    "generated_at": "2026-09-23T01:13:03",
+    "generated_at": "2026-09-23T01:31:05",
     "description": "Parametros globais e por modelo extraidos de config.py",
-    "config_sha256": "6be2c5236f94dd61fa4a0668ff18975ebd07c41ccc183efabe7d3658ea742348"
+    "config_sha256": "0d5954a3084eb04cfbd01102b7da6d06f5c0eda7dd59420963b9a90f1a1939df"
   },
   "globals": {
     "auto_token": "AUTO",

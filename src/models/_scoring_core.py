@@ -50,7 +50,9 @@ class EcdfOutlierScorer:
 		self.n_features_in_ = int(n_features)
 		self.sorted_columns_ = np.sort(X, axis=0)
 		# mesma regra do pyod: sinal da assimetria calculado no proprio X (float32)
-		self.skew_sign_ = np.sign(skew(X, axis=0)).astype(np.float64)
+		# skew() devolve NaN em coluna constante; tratar como assimetria 0 (U_skew = U_l + U_r),
+		# o que reproduz os scores finitos do pyod nesse caso
+		self.skew_sign_ = np.sign(np.nan_to_num(skew(X, axis=0), nan=0.0)).astype(np.float64)
 		self.decision_scores_ = self.decision_function(X)
 		self.threshold_ = float(np.percentile(self.decision_scores_, 100.0 * (1.0 - self.contamination)))
 		self.labels_ = (self.decision_scores_ > self.threshold_).astype(int).ravel()
@@ -79,7 +81,9 @@ class EcdfOutlierScorer:
 			np.maximum(count_right, 1, out=count_right)
 			u_l = -np.log(grid[count_left - 1])
 			u_r = -np.log(grid[count_right - 1])
-			sk = self.skew_sign_[j]
+			sk = float(self.skew_sign_[j])
+			if not np.isfinite(sk):  # artefatos gravados antes da correcao do NaN de skew
+				sk = 0.0
 			u_skew = u_l * (-1.0 * np.sign(sk - 1.0)) + u_r * np.sign(sk + 1.0)
 			if self.mode == "ecod":
 				o = np.maximum(u_l, u_r)

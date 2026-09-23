@@ -427,8 +427,8 @@ class TestProbabilityEnsembleEligibility(unittest.TestCase):
             (tmp / "gmm_meta.json").write_text(json.dumps({"ensemble_eligible": False}), encoding="utf-8")
             _read, out = self._run_main(tmp, tmp, min_voters=5, ensembler_min=14)
             notes = (tmp / "probabilidades_notas.txt").read_text(encoding="utf-8")
-        self.assertIn("menos que --min-voters=5; usando k efetivo = min(5, 2) = 2", out)
-        self.assertIn("menos que ENSEMBLER_MIN_MODELS=14; usando k efetivo = min(14, 2) = 2", out)
+        self.assertIn("menos que --min-voters=5; usando k efetivo = max(1, min(5, 2)) = 2", out)
+        self.assertIn("menos que ENSEMBLER_MIN_MODELS=14; usando k efetivo = max(1, min(14, 2)) = 2", out)
         self.assertIn("min_voters = 2", notes)
         self.assertIn("k do ensemble efetivo = min(ENSEMBLER_MIN_MODELS, elegiveis) = 2", notes)
 

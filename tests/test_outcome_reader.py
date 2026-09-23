@@ -411,7 +411,7 @@ class TestEnsembleEligibility(unittest.TestCase):
             self.assertEqual(ordr._resolve_min_models(14, 0, label="--k"), 1)
         out = buf.getvalue()
         self.assertIn("AVISO: apenas 13 modelo(s) elegivel(is)", out)
-        self.assertIn("min(14, 13) = 13", out)
+        self.assertIn("max(1, min(14, 13)) = 13", out)
 
     def _run_main(self, k: int, artifacts_dir: Path) -> tuple[list[str], MagicMock, str]:
         total_rows, no_doc_total_counts, score_df = TestMainOutcomeReader()._base_inputs()
@@ -457,7 +457,16 @@ class TestEnsembleEligibility(unittest.TestCase):
             self._write_meta(art, "gmm", {"ensemble_eligible": False})
             _read_paths, export_mock, out = self._run_main(3, art)
         self.assertEqual(export_mock.call_args.kwargs["min_models"], 2)
-        self.assertIn("usando k efetivo = min(3, 2) = 2", out)
+        self.assertIn("usando k efetivo = max(1, min(3, 2)) = 2", out)
+
+    def test_resolve_min_models_zero_eligible_message(self):
+        import io
+        from contextlib import redirect_stdout
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            effective = ordr._resolve_min_models(3, 0, label="--k")
+        self.assertEqual(effective, 1)
+        self.assertIn("usando k efetivo = max(1, min(3, 0)) = 1", buf.getvalue())
 
     def test_main_keeps_model_without_meta(self):
         with tempfile.TemporaryDirectory() as tmpdir:

@@ -11,6 +11,18 @@ import config
 
 
 class TestConfig(unittest.TestCase):
+    def test_resolve_n_jobs_env_values(self):
+        from unittest.mock import patch
+        cases = {"": 4, "auto": 4, "AUTO": 4, "2": 2, " 3 ": 3, "0": 1}
+        for raw, expected in cases.items():
+            with self.subTest(raw=raw), patch.dict("os.environ", {"CONTABIL_N_JOBS": raw}):
+                self.assertEqual(config._resolve_n_jobs(), expected)
+        for raw in ("4.0", "muitos"):
+            with self.subTest(raw=raw), patch.dict("os.environ", {"CONTABIL_N_JOBS": raw}):
+                with self.assertRaises(ValueError) as ctx:
+                    config._resolve_n_jobs()
+                self.assertIn("CONTABIL_N_JOBS invalido", str(ctx.exception))
+
     def test_autoencoder_config(self):
         """Verifica defaults de treinamento do autoencoder para reproducibilidade regulatoria."""
         cfg = config.AUTOENCODER_CONFIG

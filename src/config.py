@@ -9,9 +9,14 @@ import os
 # oversubscription em BLAS/joblib e SMT rende pouco em GEMM, argsort e convolucoes.
 def _resolve_n_jobs() -> int:
     raw = os.getenv("CONTABIL_N_JOBS", "").strip()
-    if raw:
+    if raw.lower() in {"", "auto"}:
+        return 4
+    try:
         return max(1, int(raw))
-    return 4
+    except ValueError:
+        raise ValueError(
+            f"CONTABIL_N_JOBS invalido: {raw!r}. Use um inteiro >= 1 (ex.: 2) ou 'auto' (padrao: 4)."
+        ) from None
 
 
 N_JOBS = _resolve_n_jobs()
