@@ -47,7 +47,7 @@ Intuição: dois pontos podem ter distância parecida ao centro, mas geometria a
 
 ## 4. Adaptações para o contexto BNDES
 
-1. Usa apenas 7 features escalares (sem embeddings) para reduzir custo angular, PADRONIZADAS por `StandardScaler` ajustado na matriz de ajuste do treino (desvio 0 -> escala 1) e aplicado no score, no score-only e no auxiliar do holdout (que tem scaler proprio, ajustado so no painel_train). Sem escala, `dias_ultimo` (em dias) explicava quase toda a distancia aos vizinhos e os angulos (evidencia sintetica com dias_ultimo exponencial de media 60 dias: ~78% da distancia quadrada aos 10 vizinhos vinha de dias_ultimo e so 24 dos 43 alertas do top-0,85% coincidem entre a matriz crua e a padronizada). O scaler e persistido no payload como `feature_scaler` com `scaled_feature_names` (lido tambem por analyze_contamination) e resumido no meta em `feature_scaling` (media/escala por feature).
+1. Usa apenas 7 features escalares (sem embeddings) para reduzir custo angular, PADRONIZADAS por `StandardScaler` ajustado na matriz de ajuste do treino (desvio 0 -> escala 1) e aplicado no score, no score-only e no auxiliar do holdout (que tem scaler proprio, ajustado so no painel_train). Sem escala, `dias_ultimo` (em dias) explicava quase toda a distancia aos vizinhos e os angulos (evidencia sintetica com dias_ultimo exponencial de media 60 dias: ~78% da distancia quadrada aos 10 vizinhos vinha de dias_ultimo e so 24 dos 43 alertas do top-0,85% coincidem entre a matriz crua e a padronizada). O scaler e persistido no payload como `feature_scaler` com `scaled_feature_names` (lido tambem por analyze_contamination) e resumido no meta em `feature_scaling` (media/escala por feature). Excecao: `mont_mi_z` fica FORA da reescala (passthrough): ja chega padronizado pela regua robusta do painel_train (media/desvio do winsorizado, src/features.py), e o desvio bruto dele, inflado pela cauda contabil (|z| em milhares), comprimiria os desvios moderados do montante. Apos o `fit`, a coluna de `mont_mi_z` do scaler e forcada a identidade (`mean_ = 0`, `scale_ = 1`, `var_ = 1`), inclusive no scaler proprio do auxiliar do holdout (`_fit_feature_scaler` com as 7 colunas de FEATURE_NAMES); o contrato do payload (scaler com as 7 colunas em `scaled_feature_names`) nao muda, entao analyze_contamination aplica o mesmo transform e reproduz os graus do modulo. O meta registra `feature_scaling.passthrough_features = ["mont_mi_z"]` e `passthrough_note`.
 2. Cap de treino agressivo (20k) para viabilidade computacional; o custo do score e proporcional ao painel pontuado.
 3. Diagnosticos fora da amostra: FastABOD auxiliar ajustado so no painel_train e avaliado no painel_test (ultimos `TEST_HOLDOUT_MONTHS` meses), com threshold_delta_rel (denominador `|threshold_train_only|`), warning e anomaly_rate_test (secao 9.4); o modelo final usa train + test.
 4. Filtro de atipicos e depois enriquecimento por dict_iqr.
@@ -110,7 +110,7 @@ As secoes 8.1+ deste arquivo registram os deltas as-is do modelo sobre esse cont
 | --- | --- | --- |
 | output/fastabod.parquet | Parquet snappy | Registros atipicos com degree |
 | output/fastabod.csv | CSV BRL | Saída operacional |
-| model_artifacts/fastabod.joblib | joblib lz4 | `AbodVectorized` (X_train_ padronizado e deduplicado + NearestNeighbors) + `feature_scaler` (StandardScaler) + `scaled_feature_names` + features + `threshold_degree` |
+| model_artifacts/fastabod.joblib | joblib lz4 | `AbodVectorized` (X_train_ padronizado e deduplicado + NearestNeighbors) + `feature_scaler` (StandardScaler; identidade em mont_mi_z) + `scaled_feature_names` + features + `threshold_degree` |
 | model_artifacts/fastabod_meta.json | JSON | `threshold_degree`, bloco `holdout_diagnostics` (deltas e anomaly_rate_test fora da amostra), `feature_scaling`, `amount_contract`, `feature_fill_values`, `n_duplicates_removed`, `score_nan_rows`, `global_avg`/`global_median`, `score_only_schema_version` e drift |
 
 ### 8.2 Campos de output
@@ -143,7 +143,7 @@ As secoes 8.1+ deste arquivo registram os deltas as-is do modelo sobre esse cont
 
 1. Carrega paineis e valida colunas (exige `mont_mi` bruto e as 7 features, com `mont_mi_z`).
 2. Prepara treino (train + test), aplica cap estratificado (sem copiar o painel).
-3. Ajusta o `StandardScaler` na matriz de ajuste e treina `AbodVectorized` na matriz padronizada (float64; dedup, k vizinhos, threshold por percentil).
+3. Ajusta o `StandardScaler` na matriz de ajuste (mont_mi_z forcado a identidade) e treina `AbodVectorized` na matriz padronizada (float64; dedup, k vizinhos, threshold por percentil).
 4. Diagnosticos fora da amostra (se `HOLDOUT_DIAGNOSTICS`): ajusta FastABOD auxiliar so no painel_train e calcula threshold_train_only, threshold_test_calibrated e anomaly_rate_test no painel_test (secao 9.4).
 5. Padroniza o painel_score com o scaler do treino e pontua em lotes; conta `score_nan_rows` (aviso impresso e evento JSON quando > 0).
 6. Loga drift stats.
@@ -157,7 +157,7 @@ As secoes 8.1+ deste arquivo registram os deltas as-is do modelo sobre esse cont
 
 ### 9.3 Features utilizadas
 
-- mont_mi_z, tipo_doc_hot, sin_data, cos_data, dias_ultimo, e_primeiro, log1p_var_median_3m (NaN/inf -> 0.0, ou -1.0 em dias_ultimo; `feature_fill_values` do meta), padronizadas pelo `feature_scaler` do treino.
+- mont_mi_z, tipo_doc_hot, sin_data, cos_data, dias_ultimo, e_primeiro, log1p_var_median_3m (NaN/inf -> 0.0, ou -1.0 em dias_ultimo; `feature_fill_values` do meta), padronizadas pelo `feature_scaler` do treino (mont_mi_z em passthrough: identidade no scaler).
 - Sem embeddings.
 
 ### 9.4 Diagnosticos fora da amostra (HOLDOUT_DIAGNOSTICS)
@@ -183,7 +183,7 @@ As secoes 8.1+ deste arquivo registram os deltas as-is do modelo sobre esse cont
 
 | Arquivo de teste | Número de testes | O que cobre |
 | --- | --- | --- |
-| tests/test_fastabod.py | 25 | padronizacao (scaler do treino aplicado antes do ABOD, coluna constante com escala 1, dias_ultimo deixa de dominar a vizinhanca, artefato sem scaler exige retreino), regra de score, NaN -> atipico 0 e contagem, `_fit_fabod` (AbodVectorized, dedup, pickle, threshold nao finito), diagnosticos fora da amostra (quantil/taxa do painel_test, bloco nulo com a flag desligada, auxiliar ajustado so no painel_train, flag desligada sem ajuste extra, score identico com a flag ligada ou desligada), batch scoring, matriz float64, delta relativo, contrato sem pyod/warnings, metadados, score-only (chaves persistidas, erro sem schema, dispatch de main) |
+| tests/test_fastabod.py | 26 | mont_mi_z passthrough (identidade no scaler, roundtrip joblib, analyze_contamination aplica o mesmo transform), padronizacao (scaler do treino aplicado antes do ABOD, coluna constante com escala 1, dias_ultimo deixa de dominar a vizinhanca, artefato sem scaler exige retreino), regra de score, NaN -> atipico 0 e contagem, `_fit_fabod` (AbodVectorized, dedup, pickle, threshold nao finito), diagnosticos fora da amostra (quantil/taxa do painel_test, bloco nulo com a flag desligada, auxiliar ajustado so no painel_train, flag desligada sem ajuste extra, score identico com a flag ligada ou desligada), batch scoring, matriz float64, delta relativo, contrato sem pyod/warnings, metadados, score-only (chaves persistidas, erro sem schema, dispatch de main) |
 | tests/test_abod_core.py | 8 | igualdade numerica de `AbodVectorized` com `pyod.models.abod.ABOD(method="fast")` (`decision_scores_`, `threshold_`, `labels_`, `decision_function`, clamp de k), invariancia ao lote, dedup, regra NaN, variancia = np.var dos pares validos, pickle e validacao de entrada |
 
 ### 11.1 Como monitorar o desempenho do modelo

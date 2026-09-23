@@ -173,7 +173,8 @@ class TestLof(unittest.TestCase):
         assert_array_almost_equal(out[2], np.array([0.0, 0.0, 0.0], dtype=np.float32), decimal=4)
 
     def test_fit_feature_scaler_standardizes_all_scalars(self):
-        """StandardScaler nas 7 escalares (nao so em log1p_var_median_3m); desvio 0 -> escala 1; embeddings intactos."""
+        """StandardScaler nas escalares (nao so em log1p_var_median_3m), com mont_mi_z em passthrough (identidade);
+        desvio 0 -> escala 1; embeddings intactos."""
         df = TestLofAdditionalBranches()._base_df().loc[[0, 0, 0]].reset_index(drop=True)
         df["mont_mi_z"] = [0.0, 1.0, 2.0]
         df["dias_ultimo"] = [1.0, 30.0, 300.0]
@@ -183,7 +184,10 @@ class TestLof(unittest.TestCase):
         acc, unit = _embedding_dicts(2)
         X, _, _ = lof._prepare_model_matrix(df, acc, unit, scaler)
         n_scalar = len(lof.SCALAR_FEATURES)
-        assert_array_almost_equal(X[:, :n_scalar].mean(axis=0), np.zeros(n_scalar), decimal=5)
+        z_idx = lof.SCALAR_FEATURES.index("mont_mi_z")
+        scaled_cols = [i for i in range(n_scalar) if i != z_idx]
+        assert_array_almost_equal(X[:, scaled_cols].mean(axis=0), np.zeros(n_scalar - 1), decimal=5)
+        assert_array_almost_equal(X[:, z_idx], np.array([0.0, 1.0, 2.0]), decimal=6)
         assert_array_almost_equal(X[:, lof.SCALAR_FEATURES.index("dias_ultimo")].std(), 1.0, decimal=5)
         assert_array_almost_equal(X[:, n_scalar : n_scalar + 2], np.full((3, 2), 0.1, dtype=np.float32), decimal=6)
         self.assertFalse(hasattr(lof, "ROBUST_SCALE_FEATURE"))
@@ -566,7 +570,8 @@ class TestLofScoreOnly(unittest.TestCase):
         self.assertNotIn("scaler", payload)
         self.assertNotIn("fill_values", payload)
         self.assertEqual(meta["feature_scaling"]["method"], "StandardScaler")
-        self.assertEqual(meta["feature_scaling"]["features_scaled"], lof.SCALAR_FEATURES)
+        self.assertEqual(meta["feature_scaling"]["features_scaled"], [f for f in lof.SCALAR_FEATURES if f != "mont_mi_z"])
+        self.assertEqual(meta["feature_scaling"]["passthrough_features"], ["mont_mi_z"])
         self.assertTrue(meta["holdout_diagnostics"]["enabled"])
         self.assertAlmostEqual(meta["holdout_diagnostics"]["threshold_delta_rel"], 0.2)
         self.assertEqual(lof._resolve_algorithm_name(), "brute")
@@ -840,6 +845,87 @@ class TestLofRuntimeScoreOnly(unittest.TestCase):
         self._score_only(root)
         self.assertEqual(len(pd.read_parquet(out_parquet)), 0)
         self.assertEqual(len(pd.read_csv(out_csv, sep=";")), 0)
+
+
+def _heavy_tail_panel(n: int, seed: int, n_plant: int = 0) -> tuple[pd.DataFrame, np.ndarray]:
+    """Painel sintetico: mont_mi_z ~ N(0,1) (regua robusta), 0.5% de cauda com |z| em [200, 5000] e, opcionalmente,
+    n_plant desvios moderados plantados (|z| ~ U(4, 6), demais features tipicas)."""
+    rng = np.random.default_rng(seed)
+    z = rng.normal(size=n)
+    tail = rng.random(n) < 0.005
+    z[tail] = rng.choice([-1.0, 1.0], int(tail.sum())) * np.exp(rng.uniform(np.log(200.0), np.log(5000.0), int(tail.sum())))
+    planted = rng.choice(np.flatnonzero(~tail), n_plant, replace=False) if n_plant else np.array([], dtype=int)
+    z[planted] = rng.choice([-1.0, 1.0], n_plant) * rng.uniform(4.0, 6.0, n_plant)
+    df = pd.DataFrame(
+        {
+            "no_conta_5d": ["10000"] * n,
+            "area_depto": ["ADM"] * n,
+            "mont_mi": 100.0 + 10.0 * z,
+            "mont_mi_z": z,
+            "tipo_doc_hot": (rng.random(n) < 0.7).astype(float),
+            "sin_data": np.sin(rng.uniform(0, 2 * np.pi, n)),
+            "cos_data": np.cos(rng.uniform(0, 2 * np.pi, n)),
+            "dias_ultimo": rng.exponential(30.0, n).round(),
+            "e_primeiro": (rng.random(n) < 0.05).astype(float),
+            "log1p_var_median_3m": rng.normal(0.0, 0.3, n),
+        }
+    )
+    return df, planted
+
+
+class TestLofMontMiZPassthrough(unittest.TestCase):
+    """mont_mi_z ja vem padronizado pela regua winsorizada do painel_train: fica fora da reescala (identidade)."""
+
+    def test_scaler_identity_on_mont_mi_z_and_score_only_roundtrip(self):
+        import analyze_contamination as ac
+
+        df, _ = _heavy_tail_panel(600, seed=5)
+        df = lof._prepare_reference_keys(df)
+        scaler = lof._fit_feature_scaler(df)
+        z_idx = lof.SCALAR_FEATURES.index("mont_mi_z")
+        self.assertEqual(lof.PASSTHROUGH_FEATURES, ["mont_mi_z"])
+        self.assertEqual(int(scaler.n_features_in_), len(lof.SCALAR_FEATURES))
+        self.assertEqual((float(scaler.mean_[z_idx]), float(scaler.scale_[z_idx]), float(scaler.var_[z_idx])), (0.0, 1.0, 1.0))
+        dias_idx = lof.SCALAR_FEATURES.index("dias_ultimo")
+        self.assertGreater(float(scaler.scale_[dias_idx]), 10.0)  # demais escalares continuam padronizadas
+        acc, unit = _embedding_dicts(2)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            path = Path(tmpdir) / "payload.joblib"
+            joblib.dump({"feature_scaler": scaler, "scaled_feature_names": list(lof.SCALAR_FEATURES)}, path)
+            payload = joblib.load(path)
+        loaded = payload["feature_scaler"]
+        self.assertEqual((float(loaded.mean_[z_idx]), float(loaded.scale_[z_idx])), (0.0, 1.0))
+        X_module, _, _ = lof._prepare_model_matrix(df, acc, unit, loaded)
+        raw, _, _ = lof._prepare_model_matrix(df, acc, unit, None)
+        np.testing.assert_array_equal(X_module[:, z_idx], raw[:, z_idx])
+        # analyze_contamination aplica o mesmo scaler persistido (contrato de 7 colunas inalterado)
+        X_raw_ac = ac._prepare_model_matrix(ac._prepare_reference_keys(df.copy()), acc, unit)
+        n_scalar = len(lof.SCALAR_FEATURES)
+        column_names = list(ac.SCALAR_FEATURES) + [f"_emb_{i}" for i in range(X_raw_ac.shape[1] - n_scalar)]
+        X_ac = ac._apply_feature_scaler("lof", payload, X_raw_ac, column_names)
+        np.testing.assert_allclose(X_ac[:, :n_scalar], X_module[:, :n_scalar], rtol=0, atol=1e-6)
+
+    def test_passthrough_recovers_moderate_amount_deviations(self):
+        """Evidencia (scratchpad passthrough/evidence_knn_lof.py): com cauda pesada (|z| em milhares) o desvio bruto
+        de mont_mi_z (~140) comprime |z| ~ 4-6 para ~0.04 e os desvios moderados plantados somem do topo; com
+        mont_mi_z em passthrough eles entram no topo (top-K, K = contamination * n_score)."""
+        train, _ = _heavy_tail_panel(3000, seed=21)
+        score, planted = _heavy_tail_panel(1500, seed=22, n_plant=20)
+        train = lof._prepare_reference_keys(train)
+        acc, unit = _embedding_dicts(2)
+        k = int(np.ceil(float(lof.LOF_CONTAMINATION) * len(score)))
+        hits = {}
+        for label in ("antes", "depois"):
+            scaler = lof.StandardScaler().fit(lof._scalar_matrix(train)) if label == "antes" else lof._fit_feature_scaler(train)
+            X_fit, _, _ = lof._prepare_model_matrix(train, acc, unit, scaler)
+            model = lof._fit_lof(X_fit)
+            X_score, _, _ = lof._prepare_model_matrix(lof._prepare_reference_keys(score.copy()), acc, unit, scaler)
+            degree = -np.asarray(model.score_samples(X_score), dtype=np.float64)
+            top = np.argsort(-degree, kind="stable")[:k]
+            hits[label] = len(set(top.tolist()) & set(planted.tolist()))
+        self.assertLessEqual(hits["antes"], 4, msg=hits)
+        self.assertGreaterEqual(hits["depois"], 12, msg=hits)
+        self.assertGreaterEqual(hits["depois"] - hits["antes"], 10, msg=hits)
 
 
 if __name__ == "__main__":

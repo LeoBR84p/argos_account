@@ -83,6 +83,11 @@ FEATURE_FILL_VALUES = {
 	"e_primeiro": 0.0,
 	"log1p_var_median_3m": 0.0,
 }
+# mont_mi_z ja chega padronizado pela regua robusta (media/desvio do painel_train winsorizado, src/features.py);
+# reescala-lo pelo desvio bruto (inflado pelas caudas contabeis) comprimiria os desvios moderados do montante.
+# No StandardScaler persistido essas colunas ficam como identidade (mean_=0, scale_=1, var_=1).
+PASSTHROUGH_FEATURES = ["mont_mi_z"]
+PASSTHROUGH_NOTE = "mont_mi_z ja padronizado pela regua winsorizada do painel_train; fora da reescala (identidade no feature_scaler)"
 AMOUNT_CONTRACT_NOTE = (
 	"mont_mi_z = (mont_mi bruto - media) / desvio da regua (winsorizado do painel_train), mesma coluna no treino e "
 	"no score: o modelo ve as caudas naturais no treino e contamination fica calibrada na escala do score. "
@@ -648,9 +653,19 @@ def _prepare_scalar_matrix(df: pd.DataFrame, dtype: Any = np.float64) -> tuple[n
 def _fit_feature_scaler(X_train: np.ndarray) -> StandardScaler:
 	"""StandardScaler (media 0, desvio 1 por coluna) ajustado na matriz de ajuste do treino.
 
-	Coluna de desvio 0 recebe escala 1 (regra do sklearn), ficando apenas centrada.
+	Coluna de desvio 0 recebe escala 1 (regra do sklearn), ficando apenas centrada. Com as 7 colunas de
+	FEATURE_NAMES, PASSTHROUGH_FEATURES (mont_mi_z) vira identidade (mean_=0, scale_=1, var_=1): o contrato do
+	payload (scaler com 7 colunas) e mantido e analyze_contamination aplica o mesmo transform.
 	"""
-	return StandardScaler().fit(np.asarray(X_train, dtype=np.float64))
+	X_arr = np.asarray(X_train, dtype=np.float64)
+	scaler = StandardScaler().fit(X_arr)
+	if X_arr.ndim == 2 and X_arr.shape[1] == len(FEATURE_NAMES):
+		for name in PASSTHROUGH_FEATURES:
+			idx = FEATURE_NAMES.index(name)
+			scaler.mean_[idx] = 0.0
+			scaler.scale_[idx] = 1.0
+			scaler.var_[idx] = 1.0
+	return scaler
 
 
 def _scale_features(scaler: StandardScaler, X: np.ndarray) -> np.ndarray:
@@ -1024,6 +1039,8 @@ def _persist_model(
 			"method": "StandardScaler ajustado na matriz de ajuste do treino (desvio 0 -> escala 1), aplicado no score e no score-only",
 			"mean": {name: float(v) for name, v in zip(feature_names, np.asarray(scaler.mean_, dtype=np.float64).tolist())},
 			"scale": {name: float(v) for name, v in zip(feature_names, np.asarray(scaler.scale_, dtype=np.float64).tolist())},
+			"passthrough_features": list(PASSTHROUGH_FEATURES),
+			"passthrough_note": PASSTHROUGH_NOTE,
 		},
 		"score_only_schema_version": SCORE_ONLY_SCHEMA_VERSION,
 		"global_avg": global_avg,

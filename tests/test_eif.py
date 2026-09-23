@@ -227,11 +227,13 @@ class TestEIF(unittest.TestCase):
             self.assertAlmostEqual(float(meta["anomaly_rate_test"]), 0.0030, places=6)
             self.assertEqual(int(meta["n_test_calibrated"]), 400)
             self.assertEqual(meta["feature_scaling"]["method"], "StandardScaler")
-            self.assertEqual(meta["feature_scaling"]["features_scaled"], eif.SCALAR_FEATURES)
+            self.assertEqual(meta["feature_scaling"]["features_scaled"], [f for f in eif.SCALAR_FEATURES if f != "mont_mi_z"])
+            self.assertEqual(meta["feature_scaling"]["passthrough_features"], ["mont_mi_z"])
             self.assertNotIn("contamination", vars(model))  # atributo morto removido do ExtendedIsolationForest
 
     def test_fit_feature_scaler_standardizes_scalars_only(self):
-        """EIF corta por hiperplanos obliquos: as 7 escalares sao padronizadas (desvio 0 -> 1); embeddings nao."""
+        """EIF corta por hiperplanos obliquos: as escalares sao padronizadas (desvio 0 -> 1), exceto mont_mi_z
+        (passthrough, ja na regua winsorizada); embeddings nao."""
         df = _synthetic_panel(50, seed=4)
         df["e_primeiro"] = 0
         scaler = eif._fit_feature_scaler(df)
@@ -240,9 +242,12 @@ class TestEIF(unittest.TestCase):
         prepared = eif._prepare_reference_keys(df)
         X, _, _ = eif._prepare_model_matrix(prepared, acc, acc, scaler)
         n_scalar = len(eif.SCALAR_FEATURES)
-        np.testing.assert_allclose(X[:, :n_scalar].mean(axis=0), 0.0, atol=1e-5)
+        z_idx = eif.SCALAR_FEATURES.index("mont_mi_z")
+        scaled_cols = [i for i in range(n_scalar) if i != z_idx]
+        np.testing.assert_allclose(X[:, scaled_cols].mean(axis=0), 0.0, atol=1e-5)
         np.testing.assert_allclose(X[:, n_scalar:], 0.5)
         raw, _, _ = eif._prepare_model_matrix(prepared, acc, acc, None)
+        np.testing.assert_allclose(X[:, z_idx], raw[:, z_idx], rtol=0, atol=0)
         np.testing.assert_allclose(X[:, :n_scalar], scaler.transform(raw[:, :n_scalar]), rtol=1e-6, atol=1e-6)
         empty, _, _ = eif._prepare_model_matrix(prepared.iloc[0:0], acc, acc, scaler)
         self.assertEqual(empty.shape, (0, n_scalar + 4))
@@ -1078,6 +1083,71 @@ class TestEifRuntimeScoreOnly(unittest.TestCase):
         pd.read_parquet(score_path).iloc[0:0].to_parquet(score_path, index=False)
         self._score_only(root)
         self.assertEqual(len(pd.read_parquet(root / "output" / "eif.parquet")), 0)
+
+
+def _passthrough_embedding_dicts() -> tuple[dict, dict]:
+    acc = {"embedding_dim": 2, "category_to_vector": {"OOV": [0.0, 0.0], "AUTO": [0.0, 0.0], "10000": [0.1, 0.2]}}
+    unit = {"embedding_dim": 2, "category_to_vector": {"OOV": [0.0, 0.0], "AUTO": [0.0, 0.0], "ADM": [0.3, 0.4]}}
+    return acc, unit
+
+
+def _heavy_tail_panel(n: int, seed: int, n_plant: int = 0) -> tuple[pd.DataFrame, np.ndarray]:
+    """Painel sintetico: mont_mi_z ~ N(0,1) (regua robusta), 0.5% de cauda com |z| em [200, 5000] e, opcionalmente,
+    n_plant desvios moderados plantados (|z| ~ U(4, 6), demais features tipicas)."""
+    rng = np.random.default_rng(seed)
+    z = rng.normal(size=n)
+    tail = rng.random(n) < 0.005
+    z[tail] = rng.choice([-1.0, 1.0], int(tail.sum())) * np.exp(rng.uniform(np.log(200.0), np.log(5000.0), int(tail.sum())))
+    planted = rng.choice(np.flatnonzero(~tail), n_plant, replace=False) if n_plant else np.array([], dtype=int)
+    z[planted] = rng.choice([-1.0, 1.0], n_plant) * rng.uniform(4.0, 6.0, n_plant)
+    df = pd.DataFrame(
+        {
+            "no_conta_5d": ["10000"] * n,
+            "area_depto": ["ADM"] * n,
+            "mont_mi": 100.0 + 10.0 * z,
+            "mont_mi_z": z,
+            "tipo_doc_hot": (rng.random(n) < 0.7).astype(float),
+            "sin_data": np.sin(rng.uniform(0, 2 * np.pi, n)),
+            "cos_data": np.cos(rng.uniform(0, 2 * np.pi, n)),
+            "dias_ultimo": rng.exponential(30.0, n).round(),
+            "e_primeiro": (rng.random(n) < 0.05).astype(float),
+            "log1p_var_median_3m": rng.normal(0.0, 0.3, n),
+        }
+    )
+    return df, planted
+
+
+class TestEifMontMiZPassthrough(unittest.TestCase):
+    """mont_mi_z ja vem padronizado pela regua winsorizada do painel_train: fica fora da reescala (identidade)."""
+
+    def test_scaler_identity_on_mont_mi_z_and_score_only_roundtrip(self):
+        import analyze_contamination as ac
+
+        df, _ = _heavy_tail_panel(600, seed=5)
+        df = eif._prepare_reference_keys(df)
+        scaler = eif._fit_feature_scaler(df)
+        z_idx = eif.SCALAR_FEATURES.index("mont_mi_z")
+        self.assertEqual(eif.PASSTHROUGH_FEATURES, ["mont_mi_z"])
+        self.assertEqual(int(scaler.n_features_in_), len(eif.SCALAR_FEATURES))
+        self.assertEqual((float(scaler.mean_[z_idx]), float(scaler.scale_[z_idx]), float(scaler.var_[z_idx])), (0.0, 1.0, 1.0))
+        dias_idx = eif.SCALAR_FEATURES.index("dias_ultimo")
+        self.assertGreater(float(scaler.scale_[dias_idx]), 10.0)  # demais escalares continuam padronizadas
+        acc, unit = _passthrough_embedding_dicts()
+        with tempfile.TemporaryDirectory() as tmpdir:
+            path = Path(tmpdir) / "payload.joblib"
+            joblib.dump({"feature_scaler": scaler, "scaled_feature_names": list(eif.SCALAR_FEATURES)}, path)
+            payload = joblib.load(path)
+        loaded = payload["feature_scaler"]
+        self.assertEqual((float(loaded.mean_[z_idx]), float(loaded.scale_[z_idx])), (0.0, 1.0))
+        X_module, _, _ = eif._prepare_model_matrix(df, acc, unit, loaded)
+        raw, _, _ = eif._prepare_model_matrix(df, acc, unit, None)
+        np.testing.assert_array_equal(X_module[:, z_idx], raw[:, z_idx])
+        # analyze_contamination aplica o mesmo scaler persistido (contrato de 7 colunas inalterado)
+        X_raw_ac = ac._prepare_model_matrix(ac._prepare_reference_keys(df.copy()), acc, unit)
+        n_scalar = len(eif.SCALAR_FEATURES)
+        column_names = list(ac.SCALAR_FEATURES) + [f"_emb_{i}" for i in range(X_raw_ac.shape[1] - n_scalar)]
+        X_ac = ac._apply_feature_scaler("eif", payload, X_raw_ac, column_names)
+        np.testing.assert_allclose(X_ac[:, :n_scalar], X_module[:, :n_scalar], rtol=0, atol=1e-6)
 
 
 if __name__ == "__main__":

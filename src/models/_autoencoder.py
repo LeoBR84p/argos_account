@@ -64,8 +64,10 @@ CHECKPOINT_PATH = MODEL_PATH.with_name(f"{MODEL_PATH.stem}_checkpoint.pt")
 # Versao do esquema do artefato para o modo score-only (o score-only exige versao >= a atual):
 #   2 = alem das chaves do schema 1, o artefato carrega feature_mean/feature_std (padronizacao por feature);
 #   3 = montante sempre de mont_mi_z (valor bruto na regua do treino) nos tres paineis, embedding OOV treinado
-#       e referencias (sign, avg/median globais) em mont_mi bruto.
-SCORE_ONLY_SCHEMA_VERSION = 3
+#       e referencias (sign, avg/median globais) em mont_mi bruto;
+#   4 = mont_mi_z entra como sign(z)*log1p(|z|) (amount_transform="signed_log1p") e fica fora da padronizacao
+#       (feature_mean=0, feature_std=1 nessa coluna).
+SCORE_ONLY_SCHEMA_VERSION = 4
 # Versao do checkpoint de treino: 3 = com fingerprint (dados + config de treino + esquema); checkpoints sem
 # fingerprint ou com fingerprint diferente sao ignorados (treino do zero).
 CHECKPOINT_SCHEMA_VERSION = 3
@@ -78,10 +80,16 @@ OOV_INDEX = 0
 # regua do painel_train (media/desvio do winsorizado). O modelo ve as caudas naturais no treino e o threshold
 # (quantil da validacao) fica na mesma escala do score.
 AMOUNT_FEATURE_COLUMN = "mont_mi_z"
+# mont_mi_z ja vem padronizado pela regua robusta (winsorizada) do painel_train; caudas contabeis (|z| em milhares)
+# dominariam o MSE e inflariam o desvio bruto. Na entrada vira sign(z)*log1p(|z|) (monotona, preserva o sinal e
+# comprime so a cauda) e fica fora de feature_mean/feature_std (identidade). Mesma transformacao no treino,
+# validacao, score, score-only, background/explicacao SHAP e alvo do denoising (tudo sai de _prepare_scalar_matrix).
+AMOUNT_TRANSFORM = "signed_log1p"
 # Base das referencias de saida (sign, avg/median globais), a mesma do dict_iqr: montante bruto.
 REFERENCE_BASE_COLUMN = "mont_mi"
 SHAP_SCOPE_NOTE = (
-    "shap_* cobrem apenas as 7 features escalares, no espaco padronizado (feature_mean/feature_std); "
+    "shap_* cobrem apenas as 7 features escalares, no espaco de entrada do modelo: mont_mi_z como sign(z)*log1p(|z|) "
+    "(fora da padronizacao), demais no espaco padronizado (feature_mean/feature_std); "
     "as contribuicoes dos embeddings de conta/area sao omitidas, logo os valores nao sao aditivos por construcao."
 )
 
@@ -641,6 +649,11 @@ def _load_score_only_meta(meta_path: Path) -> dict[str, Any]:
             f"{'; chaves ausentes: ' + str(missing) if missing else ''}). "
             "Reexecute o treino: python src/models/_autoencoder.py"
         )
+    if meta.get("amount_transform") != AMOUNT_TRANSFORM:
+        raise RuntimeError(
+            f"Artefato {meta_path} com amount_transform={meta.get('amount_transform')!r}, exigido {AMOUNT_TRANSFORM!r}. "
+            "Reexecute o treino: python src/models/_autoencoder.py"
+        )
     return meta
 
 
@@ -665,6 +678,11 @@ def _restore_model_from_payload(
     if payload_version < SCORE_ONLY_SCHEMA_VERSION:
         raise RuntimeError(
             f"Artefato {MODEL_PATH} com score_only_schema_version {payload_version}, exigido >= {SCORE_ONLY_SCHEMA_VERSION}. "
+            "Reexecute o treino: python src/models/_autoencoder.py"
+        )
+    if payload.get("amount_transform") != AMOUNT_TRANSFORM:
+        raise RuntimeError(
+            f"Artefato {MODEL_PATH} com amount_transform={payload.get('amount_transform')!r}, exigido {AMOUNT_TRANSFORM!r}. "
             "Reexecute o treino: python src/models/_autoencoder.py"
         )
     state_dict = payload["state_dict"]
@@ -710,6 +728,12 @@ def _restore_model_from_payload(
         )
     if not (np.isfinite(feature_mean).all() and np.isfinite(feature_std).all() and (feature_std > 0).all()):
         raise ValueError(f"feature_mean/feature_std invalidos no artefato {MODEL_PATH}. Reexecute o treino: python src/models/_autoencoder.py")
+    amount_idx = SCALAR_FEATURES.index(AMOUNT_FEATURE_COLUMN)
+    if float(feature_mean[amount_idx]) != 0.0 or float(feature_std[amount_idx]) != 1.0:
+        raise ValueError(
+            f"feature_mean/feature_std do artefato {MODEL_PATH} padronizam {AMOUNT_FEATURE_COLUMN} (esperado 0/1: coluna fora "
+            "da padronizacao). Reexecute o treino: python src/models/_autoencoder.py"
+        )
     return model, threshold, feature_names, feature_mean, feature_std
 
 
@@ -826,7 +850,8 @@ def _to_float32_feature(series: pd.Series, fill_value: float) -> np.ndarray:
 
 
 def _prepare_scalar_matrix(df: pd.DataFrame) -> tuple[np.ndarray, list[str]]:
-    """Matriz (N x 7) float32 das features escalares com fill e clip (sem padronizacao); montante sempre de mont_mi_z."""
+    """Matriz (N x 7) float32 das features escalares com fill e clip (sem padronizacao); montante sempre de mont_mi_z,
+    ja na escala de entrada sign(z)*log1p(|z|) (AMOUNT_TRANSFORM)."""
     if AMOUNT_FEATURE_COLUMN not in df.columns:
         raise KeyError(f"Coluna '{AMOUNT_FEATURE_COLUMN}' ausente: o autoencoder nao usa outra coluna de montante como feature.")
     matrix = np.column_stack(
@@ -842,11 +867,24 @@ def _prepare_scalar_matrix(df: pd.DataFrame) -> tuple[np.ndarray, list[str]]:
     ).astype(np.float32, copy=False)
     # Colunas ja sao finitas (fill em _to_float32_feature); resta apenas o clip in place.
     np.clip(matrix, -FEATURE_ABS_CLIP, FEATURE_ABS_CLIP, out=matrix)
+    _apply_amount_transform(matrix)
     return matrix, list(SCALAR_FEATURES)
 
 
+def _apply_amount_transform(matrix: np.ndarray) -> np.ndarray:
+    """mont_mi_z (coluna 0) -> sign(z)*log1p(|z|) in place; devolve a propria matriz."""
+    if matrix.size:
+        idx = SCALAR_FEATURES.index(AMOUNT_FEATURE_COLUMN)
+        matrix[:, idx] = np.sign(matrix[:, idx]) * np.log1p(np.abs(matrix[:, idx]))
+    return matrix
+
+
 def _fit_feature_scaler(x_train: np.ndarray, standardize: bool) -> tuple[np.ndarray, np.ndarray]:
-    """Media e desvio (ddof=0) por feature no treino apos fill/clip; desvio zero ou nao finito -> 1."""
+    """Media e desvio (ddof=0) por feature no treino apos fill/clip; desvio zero ou nao finito -> 1.
+
+    A coluna de montante (mont_mi_z ja padronizado pela regua winsorizada e depois signed_log1p) fica fora da
+    padronizacao: mean=0, std=1.
+    """
     n_features = int(x_train.shape[1]) if x_train.ndim == 2 else 0
     if not standardize or len(x_train) == 0:
         return np.zeros(n_features, dtype=np.float32), np.ones(n_features, dtype=np.float32)
@@ -854,6 +892,10 @@ def _fit_feature_scaler(x_train: np.ndarray, standardize: bool) -> tuple[np.ndar
     std = np.asarray(x_train, dtype=np.float64).std(axis=0, ddof=0)
     std = np.where(np.isfinite(std) & (std > 0.0), std, 1.0)
     mean = np.where(np.isfinite(mean), mean, 0.0)
+    if n_features == len(SCALAR_FEATURES):
+        amount_idx = SCALAR_FEATURES.index(AMOUNT_FEATURE_COLUMN)
+        mean[amount_idx] = 0.0
+        std[amount_idx] = 1.0
     return mean.astype(np.float32), std.astype(np.float32)
 
 
@@ -1320,12 +1362,13 @@ _CHECKPOINT_RUNTIME_KEYS = frozenset(
 def _checkpoint_fingerprint(model: nn.Module, arrays: tuple[np.ndarray, ...], cfg: Any) -> str:
     """SHA-256 que identifica um treino: conteudo das matrizes/indices de treino e validacao (derivados dos paineis,
     com vocabulario e padronizacao), config de treino (sem campos de execucao), formas dos parametros do modelo,
-    ``CHECKPOINT_SCHEMA_VERSION`` e ``SCORE_ONLY_SCHEMA_VERSION``."""
+    ``CHECKPOINT_SCHEMA_VERSION``, ``SCORE_ONLY_SCHEMA_VERSION`` e ``AMOUNT_TRANSFORM``."""
     hasher = hashlib.sha256()
     hasher.update(f"checkpoint_schema:{CHECKPOINT_SCHEMA_VERSION}|score_only_schema:{SCORE_ONLY_SCHEMA_VERSION}|".encode())
     train_cfg = {key: value for key, value in asdict(cfg).items() if key not in _CHECKPOINT_RUNTIME_KEYS}
     hasher.update(json.dumps(train_cfg, sort_keys=True, default=str).encode())
     hasher.update(f"|oov_train_rate:{OOV_TRAIN_RATE!r}|scalar_features:{','.join(SCALAR_FEATURES)}|".encode())
+    hasher.update(f"amount_transform:{AMOUNT_FEATURE_COLUMN}={AMOUNT_TRANSFORM}|".encode())
     hasher.update(";".join(f"{name}:{tuple(t.shape)}" for name, t in model.state_dict().items()).encode())
     for array in arrays:
         contiguous = np.ascontiguousarray(array)
@@ -1619,6 +1662,8 @@ def _persist_model(
             "global_median": global_median,
             "reference_base_column": REFERENCE_BASE_COLUMN,
             "amount_feature_column": AMOUNT_FEATURE_COLUMN,
+            "amount_transform": AMOUNT_TRANSFORM,
+            "standardize_exempt_features": [AMOUNT_FEATURE_COLUMN],
             "training_period": training_meta.get("training_period", {"start": None, "end": None}),
             "standardize_features": bool(training_meta.get("standardize_features", True)),
         }
@@ -1657,7 +1702,10 @@ def _persist_model(
         "feature_names": feature_names,
         "threshold": float(threshold),
         "threshold_source": "quantil de reconstruction error em painel_test",
-        "loss": "MSE(recon, entrada limpa) nas features escalares padronizadas; ruido aditivo so na entrada (denoising)",
+        "loss": (
+            "MSE(recon, entrada limpa) nas features escalares de entrada (mont_mi_z como sign(z)*log1p(|z|), demais "
+            "padronizadas); ruido aditivo so na entrada (denoising)"
+        ),
         "oov_train_rate": float(OOV_TRAIN_RATE),
         "train": train_history,
         "warm_start": warm_start_info,

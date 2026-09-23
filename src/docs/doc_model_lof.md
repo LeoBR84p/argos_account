@@ -50,7 +50,7 @@ Se $LOF\_k(p)\gg 1$, o ponto e localmente anomalo. No projeto, esse conceito e c
 ## 4. Adaptações para o contexto BNDES
 
 1. Montante: mont_mi_z = (mont_mi bruto - media) / desvio da regua do painel_train (mesma coluna no treino e no score; sem fallback para mont_mi_wz). O modelo ve as caudas naturais do montante no treino e a contamination fica calibrada na mesma escala do score.
-2. Padronizacao: StandardScaler nas 7 features escalares, ajustado nas linhas de ajuste do modelo (train+test apos o cap; coluna constante fica com escala 1) e persistido no artefato (`feature_scaler`, `scaled_feature_names`); o score-only aplica o mesmo scaler. Substitui o RobustScaler que so padronizava log1p_var_median_3m: sem padronizar as escalares, a distancia era dominada por dias_ultimo (em dias). Embeddings IK nao sao padronizados.
+2. Padronizacao: StandardScaler nas 7 features escalares, ajustado nas linhas de ajuste do modelo (train+test apos o cap; coluna constante fica com escala 1) e persistido no artefato (`feature_scaler`, `scaled_feature_names`); o score-only aplica o mesmo scaler. Substitui o RobustScaler que so padronizava log1p_var_median_3m: sem padronizar as escalares, a distancia era dominada por dias_ultimo (em dias). Embeddings IK nao sao padronizados. Excecao: `mont_mi_z` fica FORA da reescala (passthrough): ja chega padronizado pela regua robusta do painel_train (media/desvio do winsorizado, src/features.py), e o desvio bruto dele, inflado pela cauda contabil (|z| em milhares), comprimiria os desvios moderados do montante. Apos o `fit`, a coluna de `mont_mi_z` do scaler e forcada a identidade (`mean_ = 0`, `scale_ = 1`, `var_ = 1`), inclusive no scaler proprio do auxiliar do holdout; o contrato do payload (scaler com as 7 colunas em `scaled_feature_names`) nao muda, entao analyze_contamination aplica o mesmo transform e reproduz os graus do modulo. O meta registra `feature_scaling.passthrough_features = ["mont_mi_z"]` e `passthrough_note`. Evidencia (mesmo painel sintetico do kNN, 5 seeds; 50 plantados com |z| ~ U(4, 6), cauda de 0,5% com |z| em [200, 5000]): antes 1,6 dos 50 plantados no top-K (K = 352; 1,8 acima do threshold), depois 50 no top-K e acima do threshold. Efeito colateral: por ser uma razao de densidades locais, o LOF passa a ver a cauda extrema do treino como vizinhanca propria e sinaliza menos extremos da cauda do score (38,8 -> 31,2 de ~49 acima do threshold; 38,8 -> 29,8 no top-K).
 3. Embeddings IK de conta/area combinados as features escalares; o sha256 de dict_account_ik.json e dict_unit_ik.json e gravado no artefato e conferido no score-only.
 4. Cap de treino com amostragem estratificada por período e no_conta_1d (data invalida -> estrato "unknown", conta nula -> "?").
 5. Diagnostico fora da amostra (HOLDOUT_DIAGNOSTICS = True): LOF auxiliar com os mesmos parametros, cap, padronizacao e preparo, ajustado SO no painel_train (painel_test = ultimos TEST_HOLDOUT_MONTHS meses). threshold_train_only = -offset_ do auxiliar; threshold_test_calibrated = quantil 1-contamination dos graus do painel_test pelo auxiliar; anomaly_rate_test = fracao do painel_test com grau > threshold_train_only; delta relativo e alerta de estabilidade (limite LOF_THRESHOLD_STABILITY_ALERT = 0.10 em config.py). painel_train com menos de n_neighbors + 1 linhas: diagnostico pulado com aviso (`skipped_reason`), sem abortar o treino. O auxiliar e descartado; o modelo final (train+test) e a decisao nao dependem dele.
@@ -109,7 +109,7 @@ As secoes 8.1+ deste arquivo registram os deltas as-is do modelo sobre esse cont
 | --- | --- | --- |
 | output/lof.parquet | Parquet snappy | Registros atipicos e degree |
 | output/lof.csv | CSV BRL | Saída operacional |
-| model_artifacts/lof.joblib | joblib lz4 | Modelo + feature_scaler (StandardScaler das 7 escalares) + scaled_feature_names + contamination + sha256 dos dicionarios IK + metadados |
+| model_artifacts/lof.joblib | joblib lz4 | Modelo + feature_scaler (StandardScaler das 7 escalares; identidade em mont_mi_z) + scaled_feature_names + contamination + sha256 dos dicionarios IK + metadados |
 | model_artifacts/lof_meta.json | JSON | Parametros, feature_scaling (media/escala por feature), holdout_diagnostics e rastreabilidade |
 
 **Padroes de serializacao aplicados:**
@@ -151,7 +151,7 @@ As secoes 8.1+ deste arquivo registram os deltas as-is do modelo sobre esse cont
 3. Carrega dicionarios IK (com sha256 do arquivo lido).
 4. Prepara treino (train+test) e aplica cap estratificado.
 5. Diagnostico fora da amostra (LOF auxiliar so no painel_train, pontuando o painel_test por `_predict_lof`); pulado com aviso se o painel_train tiver menos de n_neighbors + 1 linhas.
-6. Ajusta o StandardScaler das 7 escalares nas linhas de ajuste e monta a matriz [escalares padronizadas | embedding conta | embedding area].
+6. Ajusta o StandardScaler das 7 escalares nas linhas de ajuste (mont_mi_z forcado a identidade) e monta a matriz [escalares (mont_mi_z passthrough) | embedding conta | embedding area].
 7. Treina o LOF final.
 8. Aplica score em lotes no painel_score e registra drift stats e threshold_degree.
 9. Filtra atipicos e enriquece com referências (dict_iqr; fallback final = media/mediana globais do treino, em mont_mi bruto).
@@ -185,7 +185,7 @@ As secoes 8.1+ deste arquivo registram os deltas as-is do modelo sobre esse cont
 
 | Feature | Tipo | Origem no painel | Transformacao no modelo | Fill value |
 | --- | --- | --- | --- | --- |
-| mont_mi_z | float | features.py (montante bruto padronizado pela regua do painel_train; train, test e score) | float32, clip FEATURE_ABS_CLIP, StandardScaler | 0.0 |
+| mont_mi_z | float | features.py (montante bruto padronizado pela regua do painel_train; train, test e score) | float32, clip FEATURE_ABS_CLIP; passthrough (identidade no StandardScaler) | 0.0 |
 | tipo_doc_hot | int/float | features.py | float32, StandardScaler | 0.0 |
 | sin_data | float | features.py | float32, StandardScaler | 0.0 |
 | cos_data | float | features.py | float32, StandardScaler | 0.0 |
@@ -225,7 +225,7 @@ Notas operacionais:
 
 | Arquivo de teste | Número de testes | O que cobre |
 | --- | --- | --- |
-| tests/test_lof.py | 43 | normalização vetorizada, embeddings (lookup vetorizado vs implementacao anterior; sha256), StandardScaler das 7 escalares (constante -> escala 1, embeddings intactos) e experimento "dias_ultimo nao domina" (montantes extremos plantados voltam ao topo), sign nulo para mont_mi NaN e conta nula, estratos com data invalida/conta nula, contrato mont_mi_z sem fallback, algoritmo e leaf_size, downsample (identico a implementacao anterior), score em lotes, threshold do artefato no score, painel vazio sem chamar o scaler, diagnostico fora da amostra (auxiliar so no painel_train, flag False sem ajuste extra, painel_train pequeno pulado com aviso, score identico com a flag), persistencia (schema 2, scaler, hashes, rejeicao de NaN), treino real + score-only em runtime sintetico (aviso e drift log de contamination, troca de dict IK -> RuntimeError, score vazio sobrescreve a saida), score_pipeline e despacho de main |
+| tests/test_lof.py | 45 | mont_mi_z passthrough (identidade no scaler, roundtrip joblib, analyze_contamination aplica o mesmo transform; desvios moderados plantados entram no top-K so com passthrough), normalização vetorizada, embeddings (lookup vetorizado vs implementacao anterior; sha256), StandardScaler das 7 escalares (constante -> escala 1, embeddings intactos) e experimento "dias_ultimo nao domina" (montantes extremos plantados voltam ao topo), sign nulo para mont_mi NaN e conta nula, estratos com data invalida/conta nula, contrato mont_mi_z sem fallback, algoritmo e leaf_size, downsample (identico a implementacao anterior), score em lotes, threshold do artefato no score, painel vazio sem chamar o scaler, diagnostico fora da amostra (auxiliar so no painel_train, flag False sem ajuste extra, painel_train pequeno pulado com aviso, score identico com a flag), persistencia (schema 2, scaler, hashes, rejeicao de NaN), treino real + score-only em runtime sintetico (aviso e drift log de contamination, troca de dict IK -> RuntimeError, score vazio sobrescreve a saida), score_pipeline e despacho de main |
 
 ### 11.1 Como monitorar o desempenho do modelo
 

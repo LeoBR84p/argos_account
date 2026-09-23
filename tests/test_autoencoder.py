@@ -774,8 +774,9 @@ class TestAutoencoderScoreOnly(unittest.TestCase):
                     training_meta={
                         "global_avg": 3.0,
                         "global_median": 2.0,
-                        "feature_mean": np.full(len(autoencoder.SCALAR_FEATURES), 0.25, dtype=np.float32),
-                        "feature_std": np.full(len(autoencoder.SCALAR_FEATURES), 4.0, dtype=np.float32),
+                        # mont_mi_z (coluna 0) fica fora da padronizacao: 0/1
+                        "feature_mean": np.array([0.0] + [0.25] * (len(autoencoder.SCALAR_FEATURES) - 1), dtype=np.float32),
+                        "feature_std": np.array([1.0] + [4.0] * (len(autoencoder.SCALAR_FEATURES) - 1), dtype=np.float32),
                     },
                 )
             # Sem background persistido: exercita o caminho sem SHAP.
@@ -823,6 +824,7 @@ class TestAutoencoderScoreOnly(unittest.TestCase):
         n_feat = len(autoencoder.SCALAR_FEATURES)
         feature_mean = np.linspace(-1.0, 1.0, n_feat).astype(np.float32)
         feature_std = np.linspace(0.5, 3.0, n_feat).astype(np.float32)
+        feature_mean[0], feature_std[0] = 0.0, 1.0  # mont_mi_z fora da padronizacao
         account_vocab = {"OOV": 0, "12345": 1, "54321": 2}
         unit_vocab = {"OOV": 0, "AUTO": 1, "ADM": 2}
         iqr_payload = {"rows": [], "rows_no_conta_1d": []}
@@ -967,7 +969,8 @@ class TestAutoencoderFixes(unittest.TestCase):
         """Contrato de features: montante sempre de mont_mi_z (mesmo com mont_mi_wz presente); sem ela, KeyError."""
         base = {"tipo_doc_hot": [1, 0], "sin_data": [0.1, 0.2], "cos_data": [0.3, 0.4], "dias_ultimo": [1, 2], "e_primeiro": [1, 0], "log1p_var_median_3m": [0.5, 0.6]}
         both = pd.DataFrame({**base, "mont_mi_z": [100.0, 200.0], "mont_mi_wz": [1.0, 2.0]})
-        assert_array_almost_equal(autoencoder._prepare_scalar_matrix(both)[0][:, 0], np.array([100.0, 200.0], dtype=np.float32), decimal=5)
+        # mont_mi_z entra como sign(z)*log1p(|z|) (amount_transform="signed_log1p")
+        assert_array_almost_equal(autoencoder._prepare_scalar_matrix(both)[0][:, 0], np.log1p(np.array([100.0, 200.0], dtype=np.float32)), decimal=5)
         with self.assertRaises(KeyError):
             autoencoder._prepare_scalar_matrix(pd.DataFrame({**base, "mont_mi_wz": [1.0, 2.0]}))
 
@@ -1185,6 +1188,184 @@ class TestAutoencoderMainRaisesWhenMissing(unittest.TestCase):
                 with patch("models._autoencoder.TEST_PATH", Path("/nonexistent/test.parquet")):
                     with self.assertRaises(FileNotFoundError):
                         autoencoder.main()
+
+
+class TestAutoencoderAmountTransform(unittest.TestCase):
+    """mont_mi_z -> sign(z)*log1p(|z|) na entrada e fora da padronizacao (feature_mean=0, feature_std=1)."""
+
+    @staticmethod
+    def _panel(n: int, seed: int, tail_frac: float = 0.05) -> pd.DataFrame:
+        rng = np.random.default_rng(seed)
+        z = rng.normal(size=n)
+        tail = rng.random(n) < tail_frac
+        z[tail] = rng.choice([-1.0, 1.0], int(tail.sum())) * rng.uniform(1000.0, 5000.0, int(tail.sum()))
+        return pd.DataFrame(
+            {
+                "mont_mi_z": z,
+                "tipo_doc_hot": (rng.random(n) < 0.7).astype(float),
+                "sin_data": rng.uniform(-1, 1, n),
+                "cos_data": rng.uniform(-1, 1, n),
+                "dias_ultimo": rng.exponential(30.0, n).round(),
+                "e_primeiro": (rng.random(n) < 0.05).astype(float),
+                "log1p_var_median_3m": rng.normal(0.0, 0.3, n),
+            }
+        )
+
+    def test_signed_log1p_and_amount_outside_standardization(self):
+        z = np.array([-3000.0, -5.0, 0.0, 5.0, 3000.0])
+        df = self._panel(5, seed=1).assign(mont_mi_z=z)
+        x, _ = autoencoder._prepare_scalar_matrix(df)
+        self.assertEqual(autoencoder.AMOUNT_TRANSFORM, "signed_log1p")
+        assert_array_almost_equal(x[:, 0], (np.sign(z) * np.log1p(np.abs(z))).astype(np.float32), decimal=5)
+        big = self._panel(400, seed=2)
+        mean, std = autoencoder._fit_feature_scaler(autoencoder._prepare_scalar_matrix(big)[0], standardize=True)
+        self.assertEqual((float(mean[0]), float(std[0])), (0.0, 1.0))
+        self.assertGreater(float(std[autoencoder.SCALAR_FEATURES.index("dias_ultimo")]), 5.0)
+
+    def test_training_with_thousand_z_outliers_is_finite(self):
+        """Cauda de |z| em milhares (5% das linhas): treino termina com loss finita e pesos finitos."""
+        train = self._panel(256, seed=3)
+        val = self._panel(64, seed=4)
+        x_train, _ = autoencoder._prepare_scalar_matrix(train)
+        x_val, _ = autoencoder._prepare_scalar_matrix(val)
+        self.assertLess(float(np.abs(x_train[:, 0]).max()), 10.0)  # log1p(5000) ~ 8.5
+        mean, std = autoencoder._fit_feature_scaler(x_train, standardize=True)
+        x_train = autoencoder._apply_feature_scaler(x_train, mean, std)
+        x_val = autoencoder._apply_feature_scaler(x_val, mean, std)
+        cfg = replace(
+            autoencoder.AUTOENCODER_CONFIG,
+            epochs=3, batch_size=32, train_num_workers=0, batch_progress=False, log_epoch_metrics=False,
+            early_stopping_patience=5,
+        )
+        torch.manual_seed(0)
+        model = autoencoder.Autoencoder(scalar_dim=7, account_vocab_size=3, unit_vocab_size=3, layer_dims=[16, 8], bottleneck_dim=4, dropout_rate=0.0)
+        idx_train = np.ones(len(x_train), dtype=np.int64)
+        idx_val = np.ones(len(x_val), dtype=np.int64)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            with (
+                patch("models._autoencoder.CHECKPOINT_PATH", Path(tmpdir) / "ckpt.pt"),
+                patch("models._autoencoder.log_execution_event"),
+            ):
+                history = autoencoder._train_autoencoder(
+                    model, x_train, idx_train, idx_train, x_val, idx_val, idx_val, cfg, torch.device("cpu"), logger=object()
+                )
+        self.assertEqual(history["epochs_ran"], 3)
+        self.assertEqual(history["nonfinite_train_batches"], 0)
+        self.assertEqual(history["nonfinite_val_batches"], 0)
+        self.assertTrue(np.isfinite(history["best_val_loss"]))
+        self.assertTrue(all(np.isfinite(h["train_loss"]) and np.isfinite(h["val_loss"]) for h in history["history"]))
+        self.assertTrue(all(torch.isfinite(t).all() for t in model.state_dict().values()))
+
+    def _persist(self, tmp: Path, model: Any) -> dict[str, Path]:
+        helper = TestAutoencoderScoreOnly()
+        n_feat = len(autoencoder.SCALAR_FEATURES)
+        feature_mean = np.linspace(-1.0, 1.0, n_feat).astype(np.float32)
+        feature_std = np.linspace(0.5, 3.0, n_feat).astype(np.float32)
+        feature_mean[0], feature_std[0] = 0.0, 1.0
+        account_vocab = {"OOV": 0, "12345": 1, "54321": 2}
+        unit_vocab = {"OOV": 0, "AUTO": 1, "ADM": 2}
+        paths = {
+            "model": tmp / "autoencoder.pt", "meta": tmp / "meta.json", "iqr": tmp / "iqr.json",
+            "score": tmp / "score.parquet", "acc": tmp / "acc.json", "unit": tmp / "unit.json",
+            "csv": tmp / "out.csv", "parquet": tmp / "out.parquet",
+        }
+        paths["iqr"].write_text(json.dumps({
+            "rows": [{"no_conta_5d": "x", "area_depto": "x", "sign": "positive", "avg": 1.0, "median": 1.0}],
+            "rows_no_conta_1d": [{"no_conta_1d": "x", "sign": "positive", "avg": 1.0, "median": 1.0}],
+        }), encoding="utf-8")
+        score_df = helper._score_df(4).assign(mont_mi_z=[-3000.0, 0.1, 4500.0, 5.0])
+        score_df.to_parquet(paths["score"], index=False)
+        with (
+            patch("models._autoencoder.MODEL_ARTIFACTS_DIR", tmp),
+            patch("models._autoencoder.MODEL_PATH", paths["model"]),
+            patch("models._autoencoder.MODEL_META_PATH", paths["meta"]),
+        ):
+            autoencoder._save_embedding_dict(paths["acc"], "no_conta_5d", account_vocab, model.account_embedding.weight.detach().numpy())
+            autoencoder._save_embedding_dict(paths["unit"], "area_depto", unit_vocab, model.unit_embedding.weight.detach().numpy())
+            autoencoder._persist_model(
+                model, list(autoencoder.SCALAR_FEATURES), 0.0,
+                replace(autoencoder.AUTOENCODER_CONFIG, layer_dims=[4], bottleneck_dim=2, dropout_rate=0.0),
+                {"epochs_ran": 1}, {"warm_start_used": False},
+                training_meta={"global_avg": 0.0, "global_median": 0.0, "feature_mean": feature_mean, "feature_std": feature_std},
+            )
+        paths["_mean"], paths["_std"], paths["_vocab"] = feature_mean, feature_std, (account_vocab, unit_vocab)  # type: ignore[assignment]
+        return paths
+
+    def _score_patches(self, paths: dict[str, Any]) -> list[Any]:
+        return [
+            patch("models._autoencoder.MODEL_PATH", paths["model"]),
+            patch("models._autoencoder.MODEL_META_PATH", paths["meta"]),
+            patch("models._autoencoder.DICT_IQR_PATH", paths["iqr"]),
+            patch("models._autoencoder.SCORE_PATH", paths["score"]),
+            patch("models._autoencoder.TRAIN_PATH", paths["score"].with_name("nao_existe.parquet")),
+            patch("models._autoencoder.DICT_ACCOUNT_AUTOENCODER_PATH", paths["acc"]),
+            patch("models._autoencoder.DICT_UNIT_AUTOENCODER_PATH", paths["unit"]),
+            patch("models._autoencoder.OUTPUT_DIR", paths["score"].parent),
+            patch("models._autoencoder.OUTPUT_CSV_PATH", paths["csv"]),
+            patch("models._autoencoder.OUTPUT_PARQUET_PATH", paths["parquet"]),
+            patch("models._autoencoder.log_execution_event"),
+            patch("models._autoencoder.log_drift_event"),
+        ]
+
+    def test_score_only_applies_amount_transform_like_training(self):
+        """Score-only: mont_mi_z entra como sign(z)*log1p(|z|) sem padronizacao; demais com feature_mean/feature_std."""
+        from contextlib import ExitStack
+
+        torch.manual_seed(2)
+        model = TestAutoencoderScoreOnly()._small_model()
+        with tempfile.TemporaryDirectory() as tmpdir:
+            paths = self._persist(Path(tmpdir), model)
+            payload = torch.load(paths["model"], map_location="cpu", weights_only=False)
+            meta = json.loads(paths["meta"].read_text(encoding="utf-8"))
+            for obj in (payload, meta):
+                self.assertEqual(obj["amount_transform"], "signed_log1p")
+                self.assertEqual(obj["score_only_schema_version"], autoencoder.SCORE_ONLY_SCHEMA_VERSION)
+            self.assertGreaterEqual(autoencoder.SCORE_ONLY_SCHEMA_VERSION, 4)
+            with ExitStack() as stack:
+                for ctx in self._score_patches(paths):
+                    stack.enter_context(ctx)
+                autoencoder.score_pipeline()
+            out_df = pd.read_parquet(paths["parquet"]).sort_values("id").reset_index(drop=True)
+            score_df = pd.read_parquet(paths["score"])
+        prepared = autoencoder._prepare_reference_keys(score_df)
+        x, _ = autoencoder._prepare_scalar_matrix(prepared)
+        z = prepared["mont_mi_z"].to_numpy(dtype=np.float64)
+        assert_array_almost_equal(x[:, 0], (np.sign(z) * np.log1p(np.abs(z))).astype(np.float32), decimal=5)
+        x = (x - paths["_mean"]) / paths["_std"]
+        account_vocab, unit_vocab = paths["_vocab"]
+        acc = autoencoder._map_category_to_index(prepared["no_conta_5d"], account_vocab, fill_auto=False)
+        unit = autoencoder._map_category_to_index(prepared["area_depto"], unit_vocab, fill_auto=True)
+        expected = autoencoder._compute_reconstruction_errors(model, x, acc, unit, 2, torch.device("cpu"), "ref")
+        assert_array_almost_equal(out_df["atipico_degree"].to_numpy(dtype=np.float32), expected, decimal=5)
+
+    def test_score_only_rejects_artifact_without_amount_transform(self):
+        """Artefato sem amount_transform (anterior ao schema 4) ou com mont_mi_z padronizado exige retreino."""
+        from contextlib import ExitStack
+
+        model = TestAutoencoderScoreOnly()._small_model()
+        for case in ("meta", "payload", "schema", "std"):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as tmpdir:
+                paths = self._persist(Path(tmpdir), model)
+                meta = json.loads(paths["meta"].read_text(encoding="utf-8"))
+                payload = torch.load(paths["model"], map_location="cpu", weights_only=False)
+                if case == "meta":
+                    meta.pop("amount_transform")
+                elif case == "payload":
+                    payload.pop("amount_transform")
+                elif case == "schema":
+                    meta["score_only_schema_version"] = payload["score_only_schema_version"] = 3
+                else:
+                    payload["feature_std"] = np.full(len(autoencoder.SCALAR_FEATURES), 2.0, dtype=np.float32)
+                paths["meta"].write_text(json.dumps(meta), encoding="utf-8")
+                torch.save(payload, paths["model"])
+                with ExitStack() as stack:
+                    for ctx in self._score_patches(paths):
+                        stack.enter_context(ctx)
+                    with self.assertRaises((RuntimeError, ValueError)) as err:
+                        autoencoder.score_pipeline()
+                self.assertIn("Reexecute o treino", str(err.exception))
+                if case != "std":
+                    self.assertIsInstance(err.exception, RuntimeError)
 
 
 if __name__ == "__main__":

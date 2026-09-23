@@ -328,7 +328,8 @@ class TestFastABOD(unittest.TestCase):
             fastabod._prepare_scalar_matrix(df.drop(columns=["mont_mi_z"]).assign(mont_mi_wz=1.0))
 
     def test_predict_applies_training_scaler_before_abod(self):
-        """O ABOD recebe as 7 features padronizadas pelo scaler do treino (media/desvio do treino, nao do score)."""
+        """O ABOD recebe as features padronizadas pelo scaler do treino (media/desvio do treino, nao do score);
+        mont_mi_z (coluna 0) passa sem reescala (ja na regua winsorizada do painel_train)."""
         score_df = self._build_minimal_score_df()
         X_raw, _ = fastabod._prepare_scalar_matrix(score_df)
         rng = np.random.default_rng(3)
@@ -342,7 +343,9 @@ class TestFastABOD(unittest.TestCase):
                 return np.zeros(len(X))
 
         fastabod._predict_fabod(model=Model(), scaler=scaler, score_df=score_df, threshold_train_model=0.0)
-        np.testing.assert_allclose(seen[0], (X_raw - X_train.mean(axis=0)) / X_train.std(axis=0), rtol=1e-12)
+        expected = (X_raw - X_train.mean(axis=0)) / X_train.std(axis=0)
+        expected[:, fastabod.FEATURE_NAMES.index("mont_mi_z")] = X_raw[:, fastabod.FEATURE_NAMES.index("mont_mi_z")]
+        np.testing.assert_allclose(seen[0], expected, rtol=1e-12)
 
     def test_feature_scaler_constant_column_gets_unit_scale(self):
         X = np.column_stack([np.arange(10.0), np.full(10, 3.0)])
@@ -566,11 +569,12 @@ class TestFastABODHoldoutDiagnostics(unittest.TestCase):
         self.assertEqual(final_X.shape[0], _HOLDOUT_N_TRAIN + _HOLDOUT_N_TEST)
         self.assertEqual(aux_X.shape[0], _HOLDOUT_N_TRAIN)
         # o ABOD recebe matrizes padronizadas: o auxiliar tem scaler proprio ajustado so no painel_train
-        np.testing.assert_allclose(aux_X.mean(axis=0)[[0, 2, 3, 4, 6]], 0.0, atol=1e-9)
-        np.testing.assert_allclose(final_X.mean(axis=0)[[0, 2, 3, 4, 6]], 0.0, atol=1e-9)
-        # coluna 0 = mont_mi_z; so o final ve o painel_test deslocado (+_HOLDOUT_TEST_SHIFT): cauda de 40 linhas separada
+        np.testing.assert_allclose(aux_X.mean(axis=0)[[2, 3, 4, 6]], 0.0, atol=1e-9)
+        np.testing.assert_allclose(final_X.mean(axis=0)[[2, 3, 4, 6]], 0.0, atol=1e-9)
+        # coluna 0 = mont_mi_z em passthrough (identidade no scaler); so o final ve o painel_test deslocado
+        # (+_HOLDOUT_TEST_SHIFT): cauda de 40 linhas separada
         self.assertLess(float(aux_X[:, 0].max()), 5.0)
-        self.assertEqual(int((final_X[:, 0] > 1.0).sum()), _HOLDOUT_N_TEST)
+        self.assertEqual(int((final_X[:, 0] > _HOLDOUT_TEST_SHIFT / 2).sum()), _HOLDOUT_N_TEST)
         holdout = meta["holdout_diagnostics"]
         self.assertTrue(holdout["enabled"])
         self.assertEqual(holdout["n_test"], _HOLDOUT_N_TEST)
@@ -607,6 +611,35 @@ class TestFastABODHoldoutDiagnostics(unittest.TestCase):
         self.assertEqual(meta_on["threshold_degree"], meta_off["threshold_degree"])
         self.assertGreater(len(out_on), 0)
         pd.testing.assert_frame_equal(out_on, out_off)
+
+
+class TestFastABODMontMiZPassthrough(unittest.TestCase):
+    """mont_mi_z ja vem padronizado pela regua winsorizada do painel_train: fica fora da reescala (identidade)."""
+
+    def test_scaler_identity_on_mont_mi_z_and_score_only_roundtrip(self):
+        import analyze_contamination as ac
+
+        rng = np.random.default_rng(5)
+        df = _holdout_panel(600, 5, "2024-01-01", 365)
+        tail = rng.random(len(df)) < 0.01
+        df.loc[tail, "mont_mi_z"] = rng.choice([-1.0, 1.0], int(tail.sum())) * rng.uniform(200.0, 5000.0, int(tail.sum()))
+        X_raw, names = fastabod._prepare_scalar_matrix(df)
+        scaler = fastabod._fit_feature_scaler(X_raw)
+        z_idx = fastabod.FEATURE_NAMES.index("mont_mi_z")
+        self.assertEqual(fastabod.PASSTHROUGH_FEATURES, ["mont_mi_z"])
+        self.assertEqual(int(scaler.n_features_in_), len(fastabod.FEATURE_NAMES))
+        self.assertEqual((float(scaler.mean_[z_idx]), float(scaler.scale_[z_idx]), float(scaler.var_[z_idx])), (0.0, 1.0, 1.0))
+        with tempfile.TemporaryDirectory() as tmpdir:
+            path = Path(tmpdir) / "payload.joblib"
+            joblib.dump({"feature_scaler": scaler, "scaled_feature_names": list(names), "feature_names": list(names)}, path)
+            payload = joblib.load(path)
+        X_module = fastabod._scale_features(payload["feature_scaler"], X_raw)
+        np.testing.assert_array_equal(X_module[:, z_idx], X_raw[:, z_idx])
+        others = [i for i in range(len(names)) if i != z_idx]
+        np.testing.assert_allclose(X_module[:, others].mean(axis=0), 0.0, atol=1e-9)
+        # analyze_contamination (grupo A) aplica o mesmo scaler persistido (contrato de 7 colunas inalterado)
+        X_ac = ac._apply_feature_scaler("fastabod", payload, ac._prepare_scalar_matrix(df), list(ac.SCALAR_FEATURES))
+        np.testing.assert_allclose(X_ac, X_module, rtol=1e-5, atol=1e-5)
 
 
 if __name__ == "__main__":

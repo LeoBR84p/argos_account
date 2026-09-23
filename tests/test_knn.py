@@ -306,7 +306,9 @@ class TestKNN(unittest.TestCase):
             self.assertTrue(bool(meta["threshold_stability_warning"]))
             self.assertNotIn("leaf_size", meta["parameters"])  # brute: leaf_size nao se aplica
             self.assertEqual(meta["feature_scaling"]["method"], "StandardScaler")
-            self.assertEqual(meta["feature_scaling"]["features_scaled"], knn.SCALAR_FEATURES)
+            self.assertEqual(meta["feature_scaling"]["features_scaled"], [f for f in knn.SCALAR_FEATURES if f != "mont_mi_z"])
+            self.assertEqual(meta["feature_scaling"]["passthrough_features"], ["mont_mi_z"])
+            self.assertIn("winsorizada", meta["feature_scaling"]["passthrough_note"])
             self.assertEqual(meta["embedding_dict_sha256"], {"dict_account_ik": "a" * 64, "dict_unit_ik": "b" * 64})
 
     def test_persist_model_rejects_non_finite_threshold(self):
@@ -463,7 +465,11 @@ class TestKnnScaling(unittest.TestCase):
         self.assertEqual(float(scaler.scale_[idx]), 1.0)
         acc, unit = TestKNN()._build_embedding_dicts()
         X, _, _ = knn._prepare_model_matrix(df, acc, unit, scaler)
-        np.testing.assert_allclose(X[:, : len(knn.SCALAR_FEATURES)].mean(axis=0), 0.0, atol=1e-6)
+        z_idx = knn.SCALAR_FEATURES.index("mont_mi_z")
+        scaled_cols = [i for i in range(len(knn.SCALAR_FEATURES)) if i != z_idx]
+        np.testing.assert_allclose(X[:, scaled_cols].mean(axis=0), 0.0, atol=1e-6)
+        # mont_mi_z passthrough: ja padronizado pela regua winsorizada do painel_train
+        np.testing.assert_allclose(X[:, z_idx], df["mont_mi_z"].to_numpy(dtype=np.float32), atol=1e-6)
         # embeddings nao sao padronizados
         np.testing.assert_allclose(X[:, len(knn.SCALAR_FEATURES) : len(knn.SCALAR_FEATURES) + 10], 0.1, atol=1e-7)
         with self.assertRaises(ValueError):
@@ -1018,6 +1024,87 @@ class TestKnnRuntimeScoreOnly(unittest.TestCase):
         meta = json.loads((root / "model_artifacts" / "knn_meta.json").read_text(encoding="utf-8"))
         self.assertIn("n_neighbors + 1", meta["holdout_diagnostics"]["skipped_reason"])
         self.assertIsNone(meta["holdout_diagnostics"]["threshold_train_only"])
+
+
+def _heavy_tail_panel(n: int, seed: int, n_plant: int = 0) -> tuple[pd.DataFrame, np.ndarray]:
+    """Painel sintetico: mont_mi_z ~ N(0,1) (regua robusta), 0.5% de cauda com |z| em [200, 5000] e, opcionalmente,
+    n_plant desvios moderados plantados (|z| ~ U(4, 6), demais features tipicas)."""
+    rng = np.random.default_rng(seed)
+    z = rng.normal(size=n)
+    tail = rng.random(n) < 0.005
+    z[tail] = rng.choice([-1.0, 1.0], int(tail.sum())) * np.exp(rng.uniform(np.log(200.0), np.log(5000.0), int(tail.sum())))
+    planted = rng.choice(np.flatnonzero(~tail), n_plant, replace=False) if n_plant else np.array([], dtype=int)
+    z[planted] = rng.choice([-1.0, 1.0], n_plant) * rng.uniform(4.0, 6.0, n_plant)
+    df = pd.DataFrame(
+        {
+            "no_conta_5d": ["10000"] * n,
+            "area_depto": ["ADM"] * n,
+            "mont_mi": 100.0 + 10.0 * z,
+            "mont_mi_z": z,
+            "tipo_doc_hot": (rng.random(n) < 0.7).astype(float),
+            "sin_data": np.sin(rng.uniform(0, 2 * np.pi, n)),
+            "cos_data": np.cos(rng.uniform(0, 2 * np.pi, n)),
+            "dias_ultimo": rng.exponential(30.0, n).round(),
+            "e_primeiro": (rng.random(n) < 0.05).astype(float),
+            "log1p_var_median_3m": rng.normal(0.0, 0.3, n),
+        }
+    )
+    return df, planted
+
+
+class TestKnnMontMiZPassthrough(unittest.TestCase):
+    """mont_mi_z ja vem padronizado pela regua winsorizada do painel_train: fica fora da reescala (identidade)."""
+
+    def test_scaler_identity_on_mont_mi_z_and_score_only_roundtrip(self):
+        import analyze_contamination as ac
+
+        df, _ = _heavy_tail_panel(600, seed=5)
+        df = knn._prepare_reference_keys(df)
+        scaler = knn._fit_feature_scaler(df)
+        z_idx = knn.SCALAR_FEATURES.index("mont_mi_z")
+        self.assertEqual(knn.PASSTHROUGH_FEATURES, ["mont_mi_z"])
+        self.assertEqual(int(scaler.n_features_in_), len(knn.SCALAR_FEATURES))
+        self.assertEqual((float(scaler.mean_[z_idx]), float(scaler.scale_[z_idx]), float(scaler.var_[z_idx])), (0.0, 1.0, 1.0))
+        dias_idx = knn.SCALAR_FEATURES.index("dias_ultimo")
+        self.assertGreater(float(scaler.scale_[dias_idx]), 10.0)  # demais escalares continuam padronizadas
+        acc, unit = TestKNN()._build_embedding_dicts()
+        with tempfile.TemporaryDirectory() as tmpdir:
+            path = Path(tmpdir) / "payload.joblib"
+            joblib.dump({"feature_scaler": scaler, "scaled_feature_names": list(knn.SCALAR_FEATURES)}, path)
+            payload = joblib.load(path)
+        loaded = payload["feature_scaler"]
+        self.assertEqual((float(loaded.mean_[z_idx]), float(loaded.scale_[z_idx])), (0.0, 1.0))
+        X_module, _, _ = knn._prepare_model_matrix(df, acc, unit, loaded)
+        raw, _, _ = knn._prepare_model_matrix(df, acc, unit, None)
+        np.testing.assert_array_equal(X_module[:, z_idx], raw[:, z_idx])
+        # analyze_contamination aplica o mesmo scaler persistido (contrato de 7 colunas inalterado)
+        X_raw_ac = ac._prepare_model_matrix(ac._prepare_reference_keys(df.copy()), acc, unit)
+        n_scalar = len(knn.SCALAR_FEATURES)
+        column_names = list(ac.SCALAR_FEATURES) + [f"_emb_{i}" for i in range(X_raw_ac.shape[1] - n_scalar)]
+        X_ac = ac._apply_feature_scaler("knn", payload, X_raw_ac, column_names)
+        np.testing.assert_allclose(X_ac[:, :n_scalar], X_module[:, :n_scalar], rtol=0, atol=1e-6)
+
+    def test_passthrough_recovers_moderate_amount_deviations(self):
+        """Evidencia (scratchpad passthrough/evidence_knn_lof.py): com cauda pesada (|z| em milhares) o desvio bruto
+        de mont_mi_z (~140) comprime |z| ~ 4-6 para ~0.04 e os desvios moderados plantados somem do topo; com
+        mont_mi_z em passthrough eles entram no topo (top-K, K = contamination * n_score)."""
+        train, _ = _heavy_tail_panel(3000, seed=21)
+        score, planted = _heavy_tail_panel(1500, seed=22, n_plant=20)
+        train = knn._prepare_reference_keys(train)
+        acc, unit = TestKNN()._build_embedding_dicts()
+        k = int(np.ceil(float(knn.KNN_CONTAMINATION) * len(score)))
+        hits = {}
+        for label in ("antes", "depois"):
+            scaler = knn.StandardScaler().fit(knn._scalar_matrix(train)) if label == "antes" else knn._fit_feature_scaler(train)
+            X_fit, _, _ = knn._prepare_model_matrix(train, acc, unit, scaler)
+            model = knn._fit_knn(X_fit)
+            X_score, _, _ = knn._prepare_model_matrix(knn._prepare_reference_keys(score.copy()), acc, unit, scaler)
+            degree = np.asarray(model.decision_function(X_score), dtype=np.float64)
+            top = np.argsort(-degree, kind="stable")[:k]
+            hits[label] = len(set(top.tolist()) & set(planted.tolist()))
+        self.assertLessEqual(hits["antes"], 4, msg=hits)
+        self.assertGreaterEqual(hits["depois"], 12, msg=hits)
+        self.assertGreaterEqual(hits["depois"] - hits["antes"], 10, msg=hits)
 
 
 if __name__ == "__main__":

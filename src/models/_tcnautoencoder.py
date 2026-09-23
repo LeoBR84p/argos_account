@@ -54,13 +54,16 @@ from paths import (
 #   1 = global_avg/global_median/threshold/shap_background persistidos;
 #   2 = alem do esquema 1, feature_mean/feature_std (padronizacao por feature);
 #   3 = montante sempre de mont_mi_z (valor bruto na regua do treino) nos tres paineis, erro por linha
-#       (posicao da linha na janela) no threshold e no score, embedding OOV treinado e referencias em mont_mi bruto.
-SCORE_ONLY_SCHEMA_VERSION = 3
+#       (posicao da linha na janela) no threshold e no score, embedding OOV treinado e referencias em mont_mi bruto;
+#   4 = mont_mi_z entra como sign(z)*log1p(|z|) (amount_transform="signed_log1p") e fica fora da padronizacao
+#       (feature_mean=0, feature_std=1 nessa coluna).
+SCORE_ONLY_SCHEMA_VERSION = 4
 # Versao do checkpoint de treino: 2 = com fingerprint (dados + config de treino + esquema); checkpoints sem
 # fingerprint ou com fingerprint diferente sao ignorados (treino do zero).
 CHECKPOINT_SCHEMA_VERSION = 2
-# Versao do cache de pre-processamento (2 = sem scalar_source_columns, com contagens de grupos curtos por painel).
-PREPROC_CACHE_VERSION = 2
+# Versao do cache de pre-processamento (2 = sem scalar_source_columns, com contagens de grupos curtos por painel;
+# 3 = matrizes .npy com mont_mi_z em signed_log1p e fora da padronizacao).
+PREPROC_CACHE_VERSION = 3
 # Fracao de janelas de treino cujos indices de conta e de area (independentemente) sao trocados pelo indice OOV
 # a cada lote, para o embedding OOV aprender "conta/area desconhecida" (no score, contas novas caem em OOV).
 # A troca vale para a janela inteira, pois conta e area sao constantes dentro de um grupo. Gerador com semente
@@ -71,6 +74,11 @@ OOV_INDEX = 0
 # padronizado pela regua do painel_train (media/desvio do winsorizado). O modelo ve as caudas naturais no treino
 # e o threshold (quantil da validacao) fica na mesma escala do score.
 AMOUNT_FEATURE_COLUMN = "mont_mi_z"
+# mont_mi_z ja vem padronizado pela regua robusta (winsorizada) do painel_train; caudas contabeis (|z| em milhares)
+# dominariam o MSE e inflariam o desvio bruto. Na entrada vira sign(z)*log1p(|z|) (monotona, preserva o sinal e
+# comprime so a cauda) e fica fora de feature_mean/feature_std (identidade). Mesma transformacao no treino,
+# validacao, score, score-only, background/explicacao SHAP e alvo do denoising (tudo sai de _prepare_scalar_matrix).
+AMOUNT_TRANSFORM = "signed_log1p"
 # Base das referencias de saida (sign, avg/median globais), a mesma do dict_iqr: montante bruto.
 REFERENCE_BASE_COLUMN = "mont_mi"
 
@@ -497,7 +505,7 @@ class SlidingWindowDataset(Dataset):
 
 
 def _compute_data_fingerprint(cfg: Any) -> str:
-	"""Calcula um hash SHA-1 sobre estatísticas dos arquivos de painel e parâmetros que alteram as matrizes/janelas (versao do cache, sequence_length, FEATURE_ABS_CLIP, SCALAR_FEATURES, standardize_features). Usado para validar o cache de pré-processamento."""
+	"""Calcula um hash SHA-1 sobre estatísticas dos arquivos de painel e parâmetros que alteram as matrizes/janelas (versao do cache, sequence_length, FEATURE_ABS_CLIP, SCALAR_FEATURES, standardize_features, AMOUNT_TRANSFORM). Usado para validar o cache de pré-processamento."""
 	parts: list[str] = [f"preproc_cache_version:{PREPROC_CACHE_VERSION}"]
 	for path in (TRAIN_PATH, TEST_PATH, SCORE_PATH):
 		stat = path.stat()
@@ -506,6 +514,7 @@ def _compute_data_fingerprint(cfg: Any) -> str:
 	parts.append(f"feature_abs_clip:{float(FEATURE_ABS_CLIP)!r}")
 	parts.append("scalar_features:" + ",".join(SCALAR_FEATURES))
 	parts.append(f"standardize_features:{bool(getattr(cfg, 'standardize_features', False))}")
+	parts.append(f"amount_transform:{AMOUNT_FEATURE_COLUMN}={AMOUNT_TRANSFORM}")
 	return hashlib.sha1("|".join(parts).encode()).hexdigest()
 
 
@@ -533,7 +542,7 @@ def _checkpoint_fingerprint(
 ) -> str:
 	"""SHA-256 que identifica um treino: conteudo das matrizes/indices .npy de treino e validacao (derivados dos
 	paineis, com vocabulario e padronizacao), janelas, config de treino (sem campos de execucao), formas dos
-	parametros do modelo, ``CHECKPOINT_SCHEMA_VERSION`` e ``SCORE_ONLY_SCHEMA_VERSION``.
+	parametros do modelo, ``CHECKPOINT_SCHEMA_VERSION``, ``SCORE_ONLY_SCHEMA_VERSION`` e ``AMOUNT_TRANSFORM``.
 
 	Um checkpoint so e retomado se o fingerprint gravado nele for igual ao da execucao corrente."""
 	hasher = hashlib.sha256()
@@ -541,6 +550,7 @@ def _checkpoint_fingerprint(
 	train_cfg = {key: value for key, value in asdict(cfg).items() if key not in _CHECKPOINT_RUNTIME_KEYS}
 	hasher.update(json.dumps(train_cfg, sort_keys=True, default=str).encode())
 	hasher.update(f"|oov_train_rate:{OOV_TRAIN_RATE!r}|scalar_features:{','.join(SCALAR_FEATURES)}|".encode())
+	hasher.update(f"amount_transform:{AMOUNT_FEATURE_COLUMN}={AMOUNT_TRANSFORM}|".encode())
 	shapes = [f"{name}:{tuple(tensor.shape)}" for name, tensor in model.state_dict().items()]
 	hasher.update(";".join(shapes).encode())
 	for dataset in (train_dataset, val_dataset):
@@ -1361,6 +1371,12 @@ def _load_score_artifact() -> tuple[dict[str, Any], dict[str, Any]]:
 			f">= {SCORE_ONLY_SCHEMA_VERSION}; chaves ausentes: {missing_payload}). "
 			"Reexecute o treino: python src/models/_tcnautoencoder.py"
 		)
+	for label, found in ((str(MODEL_META_PATH), meta.get("amount_transform")), (str(MODEL_PATH), payload.get("amount_transform"))):
+		if found != AMOUNT_TRANSFORM:
+			raise RuntimeError(
+				f"Artefato {label} com amount_transform={found!r}, exigido {AMOUNT_TRANSFORM!r}. "
+				"Reexecute o treino: python src/models/_tcnautoencoder.py"
+			)
 	return payload, meta
 
 
@@ -1488,6 +1504,12 @@ def _payload_feature_standardization(payload: dict[str, Any], scalar_dim: int) -
 		raise ValueError(
 			f"feature_mean/feature_std do artefato {MODEL_PATH} com dimensao {feature_mean.shape[0]}/{feature_std.shape[0]} "
 			f"difere de scalar_dim={scalar_dim}. Reexecute o treino: python src/models/_tcnautoencoder.py"
+		)
+	amount_idx = SCALAR_FEATURES.index(AMOUNT_FEATURE_COLUMN)
+	if float(feature_mean[amount_idx]) != 0.0 or float(feature_std[amount_idx]) != 1.0:
+		raise ValueError(
+			f"feature_mean/feature_std do artefato {MODEL_PATH} padronizam {AMOUNT_FEATURE_COLUMN} (esperado 0/1: coluna fora "
+			"da padronizacao). Reexecute o treino: python src/models/_tcnautoencoder.py"
 		)
 	return feature_mean, feature_std
 
@@ -1695,8 +1717,9 @@ def _to_float32_feature(series: pd.Series, fill_value: float) -> np.ndarray:
 def _prepare_scalar_matrix(df: pd.DataFrame) -> tuple[np.ndarray, list[str]]:
 	"""Monta a matriz de features escalares (N × F) em float32, com clipping e tratamento de NaN; retorna a matriz e os nomes das features (sem padronizacao; ver ``_standardize_matrix``).
 
-	O montante vem sempre de ``mont_mi_z`` (contrato de features); valores nao finitos ja sao preenchidos em
-	``_to_float32_feature`` (``log1p_var_median_3m`` sem historico -> 0, ``dias_ultimo`` -> -1).
+	O montante vem sempre de ``mont_mi_z`` (contrato de features), ja na escala de entrada sign(z)*log1p(|z|)
+	(``AMOUNT_TRANSFORM``); valores nao finitos ja sao preenchidos em ``_to_float32_feature``
+	(``log1p_var_median_3m`` sem historico -> 0, ``dias_ultimo`` -> -1).
 	"""
 	if AMOUNT_FEATURE_COLUMN not in df.columns:
 		raise KeyError(f"Coluna '{AMOUNT_FEATURE_COLUMN}' ausente: o TCN nao usa outra coluna de montante como feature.")
@@ -1712,17 +1735,34 @@ def _prepare_scalar_matrix(df: pd.DataFrame) -> tuple[np.ndarray, list[str]]:
 		]
 	).astype(np.float32, copy=False)
 	np.clip(matrix, -FEATURE_ABS_CLIP, FEATURE_ABS_CLIP, out=matrix)
+	_apply_amount_transform(matrix)
 	return matrix, list(SCALAR_FEATURES)
 
 
+def _apply_amount_transform(matrix: np.ndarray) -> np.ndarray:
+	"""mont_mi_z (coluna 0) -> sign(z)*log1p(|z|) in place; devolve a propria matriz."""
+	if matrix.size:
+		idx = SCALAR_FEATURES.index(AMOUNT_FEATURE_COLUMN)
+		matrix[:, idx] = np.sign(matrix[:, idx]) * np.log1p(np.abs(matrix[:, idx]))
+	return matrix
+
+
 def _fit_feature_standardization(train_matrix: np.ndarray, enabled: bool) -> tuple[np.ndarray, np.ndarray]:
-	"""Media e desvio padrao (ddof=0; desvio 0 -> 1) por feature, calculados na matriz de treino ja com fill/clip; identidade (0, 1) quando desabilitado."""
+	"""Media e desvio padrao (ddof=0; desvio 0 -> 1) por feature, calculados na matriz de treino ja com fill/clip; identidade (0, 1) quando desabilitado.
+
+	A coluna de montante (mont_mi_z ja padronizado pela regua winsorizada e depois signed_log1p) fica fora da
+	padronizacao: mean=0, std=1.
+	"""
 	n_features = int(train_matrix.shape[1])
 	if not enabled or train_matrix.shape[0] == 0:
 		return np.zeros(n_features, dtype=np.float32), np.ones(n_features, dtype=np.float32)
 	mean = train_matrix.mean(axis=0, dtype=np.float64)
 	std = train_matrix.std(axis=0, dtype=np.float64)
 	std = np.where(std > 0.0, std, 1.0)
+	if n_features == len(SCALAR_FEATURES):
+		amount_idx = SCALAR_FEATURES.index(AMOUNT_FEATURE_COLUMN)
+		mean[amount_idx] = 0.0
+		std[amount_idx] = 1.0
 	return mean.astype(np.float32), std.astype(np.float32)
 
 
@@ -2573,6 +2613,8 @@ def _persist_model(
 		"global_median": global_median,
 		"reference_base_column": REFERENCE_BASE_COLUMN,
 		"amount_feature_column": AMOUNT_FEATURE_COLUMN,
+		"amount_transform": AMOUNT_TRANSFORM,
+		"standardize_exempt_features": [AMOUNT_FEATURE_COLUMN],
 		"training_period": training_period,
 		"feature_mean": feature_mean_np,
 		"feature_std": feature_std_np,
@@ -2607,7 +2649,7 @@ def _persist_model(
 			"mesma definicao do score"
 		),
 		"row_error_definition": (
-			"media sobre as features escalares padronizadas de (recon - x)^2 no passo da linha: janela em que a linha e o "
+			"media sobre as features escalares de entrada (mont_mi_z em signed_log1p, demais padronizadas) de (recon - x)^2 no passo da linha: janela em que a linha e o "
 			"ultimo passo; as primeiras sequence_length - 1 linhas do grupo usam a primeira janela do grupo, na posicao "
 			"correspondente; grupos com menos de sequence_length linhas nao sao pontuados"
 		),
@@ -2620,6 +2662,8 @@ def _persist_model(
 		"global_median": global_median,
 		"reference_base_column": REFERENCE_BASE_COLUMN,
 		"amount_feature_column": AMOUNT_FEATURE_COLUMN,
+		"amount_transform": AMOUNT_TRANSFORM,
+		"standardize_exempt_features": [AMOUNT_FEATURE_COLUMN],
 		"training_period": training_period,
 		"feature_mean": [float(v) for v in feature_mean_np.tolist()],
 		"feature_std": [float(v) for v in feature_std_np.tolist()],
@@ -2628,7 +2672,8 @@ def _persist_model(
 		"shap_background_rows": 0 if shap_background_np is None else int(shap_background_np.shape[0]),
 		"shap_note": (
 			"shap_* explicam o erro do passo da linha na sua janela de pontuacao; cobrem apenas as features escalares "
-			"(embeddings de conta/unidade omitidos), no espaco padronizado (feature_mean/feature_std); valores agregados "
+			"(embeddings de conta/unidade omitidos), no espaco de entrada do modelo (mont_mi_z em signed_log1p; demais no "
+			"espaco padronizado feature_mean/feature_std); valores agregados "
 			"por |SHAP| medio no tempo, nao aditivos por construcao."
 		),
 	}

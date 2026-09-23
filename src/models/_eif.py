@@ -86,6 +86,11 @@ SCALAR_FILL_VALUES = {
 	"e_primeiro": 0.0,
 	"log1p_var_median_3m": 0.0,
 }
+# mont_mi_z ja chega padronizado pela regua robusta (media/desvio do painel_train winsorizado, src/features.py);
+# reescala-lo pelo desvio bruto (inflado pelas caudas contabeis) comprimiria os desvios moderados do montante.
+# No StandardScaler persistido essas colunas ficam como identidade (mean_=0, scale_=1, var_=1).
+PASSTHROUGH_FEATURES = ["mont_mi_z"]
+PASSTHROUGH_NOTE = "mont_mi_z ja padronizado pela regua winsorizada do painel_train; fora da reescala (identidade no feature_scaler)"
 CATEGORY_FEATURES = ["no_conta_5d", "area_depto"]
 EIF_FEATURE_COLUMNS = SCALAR_FEATURES + CATEGORY_FEATURES
 REFERENCE_BASE_COLUMN = "mont_mi"
@@ -772,6 +777,19 @@ def _scalar_matrix(df: pd.DataFrame) -> np.ndarray:
 	return matrix
 
 
+def _passthrough_identity(scaler: StandardScaler) -> StandardScaler:
+	"""Forca identidade (mean_=0, scale_=1, var_=1) nas colunas PASSTHROUGH_FEATURES do scaler ajustado.
+
+	Mantem o contrato do payload (scaler com as 7 escalares), entao analyze_contamination aplica o mesmo transform.
+	"""
+	for name in PASSTHROUGH_FEATURES:
+		idx = SCALAR_FEATURES.index(name)
+		scaler.mean_[idx] = 0.0
+		scaler.scale_[idx] = 1.0
+		scaler.var_[idx] = 1.0
+	return scaler
+
+
 def _fit_feature_scaler(df: pd.DataFrame) -> StandardScaler:
 	"""StandardScaler das 7 escalares ajustado nas linhas de ajuste; coluna constante fica com escala 1 (sklearn).
 
@@ -781,7 +799,7 @@ def _fit_feature_scaler(df: pd.DataFrame) -> StandardScaler:
 	block = _scalar_matrix(df)
 	if block.shape[0] == 0:
 		raise ValueError("Nenhuma linha para ajustar a padronizacao das features escalares do EIF.")
-	return StandardScaler().fit(block)
+	return _passthrough_identity(StandardScaler().fit(block))
 
 
 def _prepare_model_matrix(
@@ -1112,7 +1130,9 @@ def _require_finite(name: str, value: float) -> float:
 def _feature_scaling_meta(feature_scaler: StandardScaler) -> dict[str, Any]:
 	return {
 		"method": "StandardScaler",
-		"features_scaled": list(SCALAR_FEATURES),
+		"features_scaled": [name for name in SCALAR_FEATURES if name not in PASSTHROUGH_FEATURES],
+		"passthrough_features": list(PASSTHROUGH_FEATURES),
+		"passthrough_note": PASSTHROUGH_NOTE,
 		"fit_on": "linhas de ajuste do modelo (train+test apos o cap); embeddings IK nao padronizados",
 		"mean": {name: float(value) for name, value in zip(SCALAR_FEATURES, feature_scaler.mean_)},
 		"scale": {name: float(value) for name, value in zip(SCALAR_FEATURES, feature_scaler.scale_)},

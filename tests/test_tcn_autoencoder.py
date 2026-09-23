@@ -1117,7 +1117,8 @@ class TestTcnAutoencoder(unittest.TestCase):
             "log1p_var_median_3m": [0.5, 0.6],
         }
         both = pd.DataFrame({**base, "mont_mi_z": [100.0, 200.0], "mont_mi_wz": [1.0, 2.0]})
-        assert_array_almost_equal(tcn._prepare_scalar_matrix(both)[0][:, 0], np.array([100.0, 200.0], dtype=np.float32), decimal=5)
+        # mont_mi_z entra como sign(z)*log1p(|z|) (amount_transform="signed_log1p")
+        assert_array_almost_equal(tcn._prepare_scalar_matrix(both)[0][:, 0], np.log1p(np.array([100.0, 200.0], dtype=np.float32)), decimal=5)
         with self.assertRaises(KeyError):
             tcn._prepare_scalar_matrix(pd.DataFrame({**base, "mont_mi_wz": [1.0, 2.0]}))
         self.assertFalse(hasattr(tcn, "_scalar_source_column"))
@@ -1377,6 +1378,154 @@ class TestTcnAutoencoder(unittest.TestCase):
             parquet = pd.read_parquet(tmp / "o.parquet")
         self.assertEqual(text, "1;1.234,50;05/03/2026;1;12,35;;-9.876.543,21;0,125")
         self.assertAlmostEqual(float(parquet["atipico_degree"].iloc[0]), 12.3456)
+
+
+class TestTcnAmountTransform(unittest.TestCase):
+    """mont_mi_z -> sign(z)*log1p(|z|) na entrada e fora da padronizacao (feature_mean=0, feature_std=1)."""
+
+    @staticmethod
+    def _panel(n: int, seed: int, tail_frac: float = 0.05) -> pd.DataFrame:
+        rng = np.random.default_rng(seed)
+        z = rng.normal(size=n)
+        tail = rng.random(n) < tail_frac
+        z[tail] = rng.choice([-1.0, 1.0], int(tail.sum())) * rng.uniform(1000.0, 5000.0, int(tail.sum()))
+        return pd.DataFrame(
+            {
+                "mont_mi_z": z,
+                "tipo_doc_hot": (rng.random(n) < 0.7).astype(float),
+                "sin_data": rng.uniform(-1, 1, n),
+                "cos_data": rng.uniform(-1, 1, n),
+                "dias_ultimo": rng.exponential(30.0, n).round(),
+                "e_primeiro": (rng.random(n) < 0.05).astype(float),
+                "log1p_var_median_3m": rng.normal(0.0, 0.3, n),
+            }
+        )
+
+    def test_signed_log1p_and_amount_outside_standardization(self):
+        z = np.array([-3000.0, -5.0, 0.0, 5.0, 3000.0])
+        x, _ = tcn._prepare_scalar_matrix(self._panel(5, seed=1).assign(mont_mi_z=z))
+        self.assertEqual(tcn.AMOUNT_TRANSFORM, "signed_log1p")
+        assert_array_almost_equal(x[:, 0], (np.sign(z) * np.log1p(np.abs(z))).astype(np.float32), decimal=5)
+        mean, std = tcn._fit_feature_standardization(tcn._prepare_scalar_matrix(self._panel(400, seed=2))[0], True)
+        self.assertEqual((float(mean[0]), float(std[0])), (0.0, 1.0))
+        self.assertGreater(float(std[tcn.SCALAR_FEATURES.index("dias_ultimo")]), 5.0)
+
+    def test_score_matrix_matches_training_matrix(self):
+        """O score-only (feature_mean/feature_std do payload) reproduz a matriz de entrada do treino."""
+        panel = self._panel(300, seed=6)
+        x_train, _ = tcn._prepare_scalar_matrix(panel)
+        mean, std = tcn._fit_feature_standardization(x_train, True)
+        train_matrix = tcn._standardize_matrix(x_train.copy(), mean, std)
+        payload = {"feature_mean": mean, "feature_std": std}
+        mean_p, std_p = tcn._payload_feature_standardization(payload, len(tcn.SCALAR_FEATURES))
+        score_matrix = tcn._standardize_matrix(tcn._prepare_scalar_matrix(panel)[0], mean_p, std_p)
+        np.testing.assert_array_equal(score_matrix, train_matrix)
+        z = panel["mont_mi_z"].to_numpy(dtype=np.float64)
+        assert_array_almost_equal(score_matrix[:, 0], (np.sign(z) * np.log1p(np.abs(z))).astype(np.float32), decimal=5)
+        with self.assertRaises(ValueError):
+            tcn._payload_feature_standardization({"feature_mean": mean, "feature_std": np.full_like(std, 2.0)}, len(tcn.SCALAR_FEATURES))
+
+    def test_training_with_thousand_z_outliers_is_finite(self):
+        """Cauda de |z| em milhares (5% das linhas): treino termina com loss finita e pesos finitos."""
+        x, _ = tcn._prepare_scalar_matrix(self._panel(64, seed=3))
+        self.assertLess(float(np.abs(x[:, 0]).max()), 10.0)  # log1p(5000) ~ 8.5
+        mean, std = tcn._fit_feature_standardization(x, True)
+        x = tcn._standardize_matrix(x, mean, std)
+        n_rows, seq = len(x), 4
+        ones = np.ones(n_rows, dtype=np.int64)
+        spec = tcn.SlidingWindowSpec(
+            sorted_row_idx=np.arange(n_rows, dtype=np.int64),
+            endpoint_sorted_pos=np.arange(seq - 1, n_rows, dtype=np.int64),
+            endpoint_row_idx=np.arange(seq - 1, n_rows, dtype=np.int64),
+            sequence_length=seq,
+        )
+        cfg = TestTcnAutoencoder._tiny_cfg(epochs=3, batch_size=8)
+        tcn.torch.manual_seed(0)
+        model = tcn.TcnAutoencoder(
+            scalar_dim=len(tcn.SCALAR_FEATURES), account_vocab_size=3, unit_vocab_size=3, sequence_length=seq,
+            bottleneck_channels=2, bottleneck_time=1, kernel_size=3, dropout=0.0,
+        )
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            ds = _write_dataset(tmp, x, ones, ones, spec)
+            with (
+                patch("models._tcnautoencoder.CHECKPOINT_PATH", tmp / "ckpt.pt"),
+                patch("models._tcnautoencoder.tqdm", _tqdm_passthrough),
+                patch("models._tcnautoencoder.log_execution_event"),
+            ):
+                history = tcn._train_model(model, ds, ds, cfg, tcn.torch.device("cpu"), logger=MagicMock(), total_steps=13, resume_from_checkpoint=False)
+            _release(ds)
+        self.assertEqual(history["nonfinite_train_batches"], 0)
+        self.assertEqual(history["nonfinite_val_batches"], 0)
+        self.assertTrue(np.isfinite(history["best_val_loss"]))
+        self.assertTrue(all(np.isfinite(h["train_loss"]) and np.isfinite(h["val_loss"]) for h in history["history"]))
+        self.assertTrue(all(tcn.torch.isfinite(t).all() for t in model.state_dict().values()))
+
+    def test_fingerprints_and_cache_version_include_amount_transform(self):
+        cfg = TestTcnAutoencoder._tiny_cfg()
+        self.assertGreaterEqual(tcn.PREPROC_CACHE_VERSION, 3)
+        self.assertGreaterEqual(tcn.SCORE_ONLY_SCHEMA_VERSION, 4)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            paths = {name: tmp / f"{name}.parquet" for name in ("train", "test", "score")}
+            for path in paths.values():
+                path.write_bytes(b"x")
+            with (
+                patch("models._tcnautoencoder.TRAIN_PATH", paths["train"]),
+                patch("models._tcnautoencoder.TEST_PATH", paths["test"]),
+                patch("models._tcnautoencoder.SCORE_PATH", paths["score"]),
+            ):
+                data_fp = tcn._compute_data_fingerprint(cfg)
+                with patch("models._tcnautoencoder.AMOUNT_TRANSFORM", "identity"):
+                    self.assertNotEqual(tcn._compute_data_fingerprint(cfg), data_fp)
+            ds = _single_group_dataset(tmp, n_rows=6, seq=3)
+            model = TestTcnAutoencoder._tiny_model()
+            ckpt_fp = tcn._checkpoint_fingerprint(model, ds, ds, cfg)
+            with patch("models._tcnautoencoder.AMOUNT_TRANSFORM", "identity"):
+                self.assertNotEqual(tcn._checkpoint_fingerprint(model, ds, ds, cfg), ckpt_fp)
+            _release(ds)
+
+    def test_load_score_artifact_requires_amount_transform(self):
+        """Artefato sem amount_transform (meta ou payload) exige retreino."""
+        payload_ok = {
+            "state_dict": {}, "feature_names": list(tcn.SCALAR_FEATURES), "threshold": 0.5, "scalar_dim": 7,
+            "sequence_length": 3, "bottleneck_channels": 2, "bottleneck_time": 1, "feature_mean": [0.0] * 7,
+            "feature_std": [1.0] * 7, "score_only_schema_version": tcn.SCORE_ONLY_SCHEMA_VERSION, "amount_transform": "signed_log1p",
+        }
+        meta_ok = {
+            "score_only_schema_version": tcn.SCORE_ONLY_SCHEMA_VERSION, "threshold": 0.5, "global_avg": 1.0, "global_median": 1.0,
+            "feature_mean": [0.0] * 7, "feature_std": [1.0] * 7, "amount_transform": "signed_log1p",
+        }
+        for case in ("ok", "meta", "payload"):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as tmpdir:
+                tmp = Path(tmpdir)
+                files = {k: tmp / f"{k}.bin" for k in ("iqr", "score", "acc", "unit")}
+                for path in files.values():
+                    path.write_bytes(b"x")
+                meta = dict(meta_ok)
+                payload = dict(payload_ok)
+                if case == "meta":
+                    meta.pop("amount_transform")
+                elif case == "payload":
+                    payload.pop("amount_transform")
+                (tmp / "meta.json").write_text(json.dumps(meta), encoding="utf-8")
+                tcn.torch.save(payload, tmp / "model.pt")
+                with (
+                    patch("models._tcnautoencoder.MODEL_PATH", tmp / "model.pt"),
+                    patch("models._tcnautoencoder.MODEL_META_PATH", tmp / "meta.json"),
+                    patch("models._tcnautoencoder.DICT_IQR_PATH", files["iqr"]),
+                    patch("models._tcnautoencoder.SCORE_PATH", files["score"]),
+                    patch("models._tcnautoencoder.DICT_ACCOUNT_TCN_AUTOENCODER_PATH", files["acc"]),
+                    patch("models._tcnautoencoder.DICT_UNIT_TCN_AUTOENCODER_PATH", files["unit"]),
+                ):
+                    if case == "ok":
+                        loaded, _ = tcn._load_score_artifact()
+                        self.assertEqual(loaded["amount_transform"], "signed_log1p")
+                    else:
+                        with self.assertRaises(RuntimeError) as ctx:
+                            tcn._load_score_artifact()
+                        self.assertIn("amount_transform", str(ctx.exception))
+                        self.assertIn("Reexecute o treino", str(ctx.exception))
 
 
 if __name__ == "__main__":
