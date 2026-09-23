@@ -154,7 +154,9 @@ class TestBenfordGroupStatistics(unittest.TestCase):
 
 		self.assertEqual(benford._evaluate_mad(0.5, 1, n=BENFORD_MIN_N["tipo_teste_1"] - 1), "insuficiente")
 		self.assertEqual(benford._evaluate_mad(0.5, 1, n=BENFORD_MIN_N["tipo_teste_1"]), "At\u00edpico")
-		self.assertEqual(benford._evaluate_mad(0.005, 12, n=BENFORD_MIN_N["tipo_teste_12"]), "OK")
+		# limites de Nigrini (2012) para os dois primeiros digitos: 0.0012 / 0.0018 / 0.0022
+		self.assertEqual(benford._evaluate_mad(0.001, 12, n=BENFORD_MIN_N["tipo_teste_12"]), "OK")
+		self.assertEqual(benford._evaluate_mad(0.005, 12, n=BENFORD_MIN_N["tipo_teste_12"]), "At\u00edpico")
 		self.assertEqual(benford._evaluate_mad(0.005, 1), "OK")
 
 

@@ -30,7 +30,7 @@ EMPS = ["E1", "E2"]
 
 TRAIN_COLS = [
     "id", "emp", "data_lancto", "no_doc", "no_conta_5d",
-    "mont_mi_w", "mont_mi_wz", "tipo_doc", "tipo_doc_hot", "conta_contr_5d", "area_depto",
+    "mont_mi", "mont_mi_z", "mont_mi_w", "mont_mi_wz", "tipo_doc", "tipo_doc_hot", "conta_contr_5d", "area_depto",
     "sin_data", "cos_data", "dias_ultimo", "e_primeiro", "log1p_var_median_3m",
 ]
 SCORE_COLS = [
@@ -90,6 +90,9 @@ def _iqr_stats(ref: pd.DataFrame, keys: list[str]) -> list[dict]:
         entry = dict(zip(keys, [str(v) for v in (key_vals if isinstance(key_vals, tuple) else (key_vals,))]))
         entry.update(
             {
+                "n": int(s.size),
+                "q1": q1,
+                "q3": q3,
                 "iqr": iqr,
                 "lower_bound": q1 - IQR_MULTIPLIER * iqr,
                 "upper_bound": q3 + IQR_MULTIPLIER * iqr,
@@ -102,13 +105,13 @@ def _iqr_stats(ref: pd.DataFrame, keys: list[str]) -> list[dict]:
 
 
 def _write_dict_iqr(path: Path, train: pd.DataFrame) -> None:
-    ref = train[["no_conta_5d", "area_depto", "mont_mi_w"]].copy()
+    ref = train[["no_conta_5d", "area_depto", "mont_mi"]].rename(columns={"mont_mi": "mont_mi_w"}).copy()
     ref["no_conta_5d"] = ref["no_conta_5d"].astype(str)
     ref["no_conta_1d"] = ref["no_conta_5d"].str[0]
     ref["area_depto"] = ref["area_depto"].astype(str).str.strip().replace({"": "AUTO"})
     ref["sign"] = np.where(ref["mont_mi_w"] >= 0, "positive", "negative")
     payload = {
-        "feature": "mont_mi_w",
+        "feature": "mont_mi",
         "period": {"start_train": "2024-01-01", "end_train": "2025-12-31"},
         "iqr_multiplier": IQR_MULTIPLIER,
         "rows": _iqr_stats(ref, ["no_conta_5d", "area_depto", "sign"]),
@@ -126,7 +129,7 @@ def _write_ik_dict(path: Path, tokens: list[str], rng: np.random.Generator) -> N
         "embedding_dim": EMBEDDING_DIM,
         "embedding_type": "isolation_kernel",
         "category_to_vector": vectors,
-        "ik_meta": {"n_estimators": 200, "psi": 4, "svd_components": EMBEDDING_DIM, "n_train_entities": len(tokens)},
+        "ik_meta": {"n_estimators": 200, "psi_config": 4, "psi_effective": 4, "svd_components": EMBEDDING_DIM, "n_train_entities": len(tokens)},
     }
     path.write_text(json.dumps(payload, ensure_ascii=True, indent=2), encoding="utf-8")
 
@@ -147,9 +150,11 @@ def build_runtime_root(root: Path, *, n_train: int = 12_000, n_test: int = 3_000
         df["mont_mi_w"] = _winsorize(df["mont_mi"])
     mean = float(train["mont_mi_w"].mean())
     std = float(train["mont_mi_w"].std(ddof=0)) or 1.0
+    # mesma regua (media/desvio do valor winsorizado) e mesma coluna bruta mont_mi_z em treino, teste e score
     for df in (train, test):
         df["mont_mi_wz"] = (df["mont_mi_w"] - mean) / std
-    score["mont_mi_z"] = (score["mont_mi"] - mean) / std
+    for df in (train, test, score):
+        df["mont_mi_z"] = (df["mont_mi"] - mean) / std
 
     train[TRAIN_COLS].to_parquet(processed / "painel_train.parquet", index=False)
     test[TRAIN_COLS].to_parquet(processed / "painel_test.parquet", index=False)
