@@ -86,6 +86,15 @@ BENFORD_CRITERIA = {
 # amostras grandes; abaixo disso o grupo e marcado como 'insuficiente' em vez de classificado)
 BENFORD_MIN_N = {"tipo_teste_1": 300, "tipo_teste_2": 300, "tipo_teste_12": 1000}
 
+# phi = fracao dos documentos (no_doc) enviados a revisao que se confirmam como erro real.
+# Estimado do registro de revisoes (paths.REVIEWS_PATH) com prior Beta(PHI_PRIOR_ERRORS, PHI_PRIOR_NON_ERRORS):
+#   phi = (erros + PHI_PRIOR_ERRORS) / (revisados + PHI_PRIOR_ERRORS + PHI_PRIOR_NON_ERRORS)
+# O prior Beta(1, 3) tem media 0.25 (resultado inicial do piloto) e peso de 4 revisoes: domina com poucas
+# revisoes e perde influencia a medida que o registro cresce.
+PHI_PRIOR_ERRORS = 1.0
+PHI_PRIOR_NON_ERRORS = 3.0
+PHI_CREDIBLE_LEVEL = 0.90
+
 # distancia interquartil
 IQR_MULTIPLIER = 3.0 # regra de negócio definida para identificar outliers extremos - Teste de Tukey padrão é 1,5
 

@@ -21,6 +21,9 @@ AWS_KEY_PATH = PROJ_DIR / "aws.key"
 
 # Shared input files
 RAW_LEDGER_PATH = INPUT_DIR / "lanc_contabeis_sap.parquet"
+# Registro das revisoes humanas (uma linha por no_doc revisado); base da estimativa de phi
+REVIEWS_DIR = INPUT_DIR / "revisoes"
+REVIEWS_PATH = REVIEWS_DIR / "revisoes_piloto.csv"
 GENERAL_LEDGER_PATH = PREPROCESSED_DIR / "general_ledger.parquet"
 PANEL_TRAIN_PATH = PROCESSED_DIR / "painel_train.parquet"
 PANEL_TEST_PATH = PROCESSED_DIR / "painel_test.parquet"

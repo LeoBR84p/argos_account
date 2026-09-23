@@ -31,6 +31,7 @@ import pandas as pd
 
 import config as project_config
 from convert_config2json import config_sha256
+from phi_estimator import resolve_phi
 from helpers import get_general_logger
 from outcome_reader import (
     ENSEMBLE_MODELS,
@@ -91,8 +92,12 @@ def main() -> None:
     parser.add_argument(
         "--phi",
         type=float,
-        default=0.25,
-        help="Fator de conversao P(E|A) para calibragem cega do k (padrao: 0.25).",
+        default=None,
+        help=(
+            "phi = fracao dos no_doc revisados que se confirmam como erro (calibragem cega do k). "
+            "Padrao: estimado do registro de revisoes (input/revisoes/revisoes_piloto.csv) com prior Beta(1, 3), "
+            "que vale 0.25 sem revisoes. Informe um valor para sobrescrever."
+        ),
     )
     parser.add_argument(
         "--min-voters",
@@ -198,7 +203,9 @@ def main() -> None:
     k_99   = _compute_k_for_confidence(wi_list, 0.01)
     k_9999 = _compute_k_for_confidence(wi_list, 0.0001)
 
-    phi = _clamp01(float(args.phi))
+    phi_estimate = resolve_phi(args.phi)
+    phi = _clamp01(phi_estimate.phi)
+    print(phi_estimate.describe())
     # P_err_medio inclui todos os modelos com peso definido (inclusive peso 0).
     defined_p_err = [d["peso_k"] for d in raw if d["peso_k"] is not None]
     has_defined_weight = len(defined_p_err) > 0

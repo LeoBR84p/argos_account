@@ -11,6 +11,7 @@ import re
 import numpy as np
 import pandas as pd
 import pyarrow.parquet as pq
+from phi_estimator import resolve_phi
 from config import ENSEMBLER_MIN_MODELS
 
 
@@ -52,7 +53,9 @@ ENSEMBLE_MODELS: list[ModelSpec] = [
 
 def main() -> None:
     args = _parse_args()
-    phi = _clamp01(float(args.phi))
+    phi_estimate = resolve_phi(args.phi)
+    phi = _clamp01(phi_estimate.phi)
+    print(phi_estimate.describe())
 
     models = _sorted_models_by_source_file(ENSEMBLE_MODELS)
     # Modelos com ensemble_eligible=false no meta (ex.: GMM com k=1 por BIC) saem da votacao.
@@ -396,8 +399,12 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--phi",
         type=float,
-        default=0.25,
-        help="Fator de conversao P(E|A) para ScoreR por no_doc (padrao: 0.25).",
+        default=None,
+        help=(
+            "phi = fracao dos no_doc revisados que se confirmam como erro (ScoreR por no_doc). "
+            "Padrao: estimado do registro de revisoes (input/revisoes/revisoes_piloto.csv) com prior Beta(1, 3), "
+            "que vale 0.25 sem revisoes. Informe um valor para sobrescrever."
+        ),
     )
     return parser.parse_args()
 

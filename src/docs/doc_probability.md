@@ -300,3 +300,11 @@ python src/probability.py --only-prints
 - **Wi_Score = 1.0**: todo o universo de alertas do modelo esta contido no consenso de $k \ge 2$; alta precisão relativa.
 - **k_99 = 1**: existe pelo menos um modelo tao preciso que sua concordancia isolada ja e suficiente para 99% de confiança.
 - **C_real**: e uma estimativa de primeira ordem. Modelos com fallback (`*`) inflam a media; em producao, os valores calibrados por `analyze_contamination.py` devem substituir os defaults.
+
+## Estimativa de phi (piloto)
+
+- Definicao: phi = P(erro | documento sinalizado), a fracao dos `no_doc` enviados a revisao que se confirmam como erro real.
+- Fonte: `input/revisoes/revisoes_piloto.csv` (`no_doc;erro;data_revisao;analista;observacao`), lido por `src/phi_estimator.py`.
+- Formula: phi = (erros + a) / (revisados + a + b), com prior Beta(a, b) = Beta(`PHI_PRIOR_ERRORS`, `PHI_PRIOR_NON_ERRORS`) = Beta(1, 3), media 0,25 e peso de 4 revisoes. Intervalo de credibilidade de `PHI_CREDIBLE_LEVEL` (90%) pelos quantis da posterior.
+- Sem registro ou sem revisoes decididas, phi = 0,25. `--phi` sobrescreve a estimativa.
+- O valor e impresso em cada execucao de `probability.py` e `outcome_reader.py`, com a fonte, o numero de revisoes e o intervalo.
