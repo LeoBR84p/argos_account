@@ -187,14 +187,14 @@ As secoes 8.1+ deste arquivo registram os deltas as-is do modelo sobre esse cont
 
 ## 10. Logging e drift
 
-- execution log em 7 etapas (treino) ou 5 etapas prefixadas `score-only` (modo score-only).
-- drift log (`stage = "score"` no treino, `"score_only"` no score-only) com threshold_train_model (= threshold_degree), n_components_selected, ensemble_eligible, holdout_diagnostics_enabled, threshold_train_only, threshold_test_calibrated, anomaly_rate_test, n_test, n_test_scored, threshold_delta_rel, threshold_stability_warning (`null` com diagnosticos desativados), score_rows e anomaly_rows.
+- execution log em 6 etapas (treino) e 5 etapas prefixadas `score-only` (score, na execucao padrao e no modo score-only).
+- drift log so no score (`stage = "score_only"`) com threshold_degree, score_rows e anomaly_rows. n_components_selected, ensemble_eligible e os diagnosticos fora da amostra (threshold_train_only, threshold_test_calibrated, anomaly_rate_test, n_test, n_test_scored, threshold_delta_rel, threshold_stability_warning) ficam no meta (bloco `holdout_diagnostics`) e no execution log do treino.
 
 ## 11. Testes disponiveis
 
 | Arquivo de teste | Número de testes | O que cobre |
 | --- | --- | --- |
-| tests/test_gmm.py | 30 | exclusao das binarias (BIC k=1 so com continuas vs k>1 com binarias), reuso do ajuste da selecao (um EM por candidato, identico ao pyod `GMM.fit`), validacao do painel real no score-only, n_test vs n_test_scored, regra de score (threshold negativo, NaN), escala, calibração (taxa contra o threshold do auxiliar), batch scoring, matriz float64, delta relativo com abs, convergencia, BIC/AIC, selecao de k por BIC (unimodal -> 1, bimodal -> >= 2, mesmos hiperparametros, desempate pelo menor k, k > n ignorado), diagnosticos fora da amostra via `train_pipeline` real (auxiliar so com painel_train e final com train+test; flag False sem ajuste extra e diagnosticos `null`; score identico com a flag True/False), metadados (`ensemble_eligible`, `bic_by_k`, bloco `holdout_diagnostics`, `null` para diagnosticos nao finitos, `allow_nan=False`), score-only (chaves persistidas, erro sem schema, dispatch de main) |
+| tests/test_gmm.py | 31 | exclusao das binarias (BIC k=1 so com continuas vs k>1 com binarias), reuso do ajuste da selecao (um EM por candidato, identico ao pyod `GMM.fit`), validacao do painel real no score-only, n_test vs n_test_scored, regra de score (threshold negativo, NaN), escala, calibração (taxa contra o threshold do auxiliar), batch scoring, matriz float64, delta relativo com abs, convergencia, BIC/AIC, selecao de k por BIC (unimodal -> 1, bimodal -> >= 2, mesmos hiperparametros, desempate pelo menor k, k > n ignorado), diagnosticos fora da amostra via `train_pipeline` real (auxiliar so com painel_train e final com train+test; flag False sem ajuste extra e diagnosticos `null`; score identico com a flag True/False), metadados (`ensemble_eligible`, `bic_by_k`, bloco `holdout_diagnostics`, `null` para diagnosticos nao finitos, `allow_nan=False`), score-only (chaves persistidas, erro sem schema, dispatch de main); treino apartado do score (`--train-only` sem painel_score, meta sem contagens do score, dispatch de main) |
 
 ### 11.1 Como monitorar o desempenho do modelo
 
@@ -215,3 +215,11 @@ Executar `python src/models/_gmm.py --score-only` pontua apenas o painel_score c
 6. Prints finais: CSV/Parquet salvos, total de atipicos e `Modo: score-only (artefato: ...; treinado em <created_at>)`.
 
 Teste de ida e volta: `tests/test_score_only_roundtrip.py -k gmm` (treino -> score-only reproduz a mesma saida sem alterar os artefatos).
+
+## 13. Treino apartado do score (`--train-only`)
+
+- `python src/models/_gmm.py --train-only` treina (painel_train + painel_test) e persiste `model_artifacts/gmm.joblib` + `gmm_meta.json` sem ler `painel_score` (pode nem existir) e sem gravar `output/gmm.*`. E mutuamente exclusivo com `--score-only`.
+- A execucao padrao e `train_pipeline()` (so treino, 6 etapas no execution log) seguido de `score_pipeline()` (o mesmo codigo do `--score-only`): o artefato do `--train-only` e o mesmo da execucao padrao e `--train-only` seguido de `--score-only` gera output identico.
+- O meta do treino nao guarda nada derivado do painel_score: `score_rows`, `anomaly_rows`, `drift_stats_all`/`drift_stats_anomalies` e `input_files.score` sairam do meta e ficam no drift log do score (`stage = "score_only"`, gravado tambem na execucao padrao).
+- Orquestrador: `python src/run_pipeline.py models --models gmm --train-only` (nao exige painel_score).
+- Teste: `tests/test_score_only_roundtrip.py -k gmm` (`test_train_only_without_score_panel_then_score_only`: `--train-only` com o painel_score removido e depois `--score-only` reproduz o output da execucao padrao).

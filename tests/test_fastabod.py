@@ -84,8 +84,9 @@ class _FakeHoldoutModel:
         return np.asarray(X, dtype=np.float64).sum(axis=1)
 
 
-def _run_fastabod_train_pipeline(tmp: Path, holdout_enabled: bool) -> tuple[list[np.ndarray], pd.DataFrame, dict]:
-    """Executa o train_pipeline real em diretorio temporario; devolve (matrizes recebidas pelo fit, saida, meta)."""
+def _run_fastabod_train_pipeline(tmp: Path, holdout_enabled: bool, train_only: bool = False) -> tuple[list[np.ndarray], pd.DataFrame | None, dict]:
+    """Executa o main() real (treino + score; so treino com train_only, sem painel_score) em diretorio temporario;
+    devolve (matrizes recebidas pelo fit, saida ou None, meta)."""
     train_path, test_path, score_path = tmp / "train.parquet", tmp / "test.parquet", tmp / "score.parquet"
     iqr_path = tmp / "dict_iqr.json"
     _holdout_panel(_HOLDOUT_N_TRAIN, 1, "2024-01-01", 270).to_parquet(train_path, index=False)
@@ -107,7 +108,7 @@ def _run_fastabod_train_pipeline(tmp: Path, holdout_enabled: bool) -> tuple[list
     patchers = [
         patch.object(fastabod, "TRAIN_PATH", train_path),
         patch.object(fastabod, "TEST_PATH", test_path),
-        patch.object(fastabod, "SCORE_PATH", score_path),
+        patch.object(fastabod, "SCORE_PATH", tmp / "ausente.parquet" if train_only else score_path),
         patch.object(fastabod, "DICT_IQR_PATH", iqr_path),
         patch.object(fastabod, "MODEL_PATH", tmp / "model.joblib"),
         patch.object(fastabod, "MODEL_META_PATH", tmp / "meta.json"),
@@ -124,8 +125,8 @@ def _run_fastabod_train_pipeline(tmp: Path, holdout_enabled: bool) -> tuple[list
         for p in patchers:
             stack.enter_context(p)
         stack.enter_context(redirect_stdout(io.StringIO()))
-        fastabod.train_pipeline()
-    output = pd.read_parquet(tmp / "out.parquet")
+        fastabod.main(train_only=train_only)
+    output = None if train_only else pd.read_parquet(tmp / "out.parquet")
     meta = json.loads((tmp / "meta.json").read_text(encoding="utf-8"))
     return fit_inputs, output, meta
 
@@ -164,11 +165,6 @@ def _persist_kwargs(model, **overrides) -> dict:
             n_test=400,
             n_test_scored=400,
         ),
-        score_rows=500,
-        score_nan_rows=3,
-        anomaly_rows=12,
-        drift_stats_all={"count": 500.0, "p95": -0.0010},
-        drift_stats_anomalies={"count": 12.0, "p95": -0.0006},
     )
     kwargs.update(overrides)
     return kwargs
@@ -389,7 +385,7 @@ class TestFastABOD(unittest.TestCase):
         self.assertIn("from models._abod_core import AbodVectorized", module_text)
 
     def test_persist_model_meta_required_fields(self):
-        """Verifica metadados obrigatorios incluindo anomaly_degree_definition, dedup, score_nan_rows e sem afirmacoes empiricas."""
+        """Verifica metadados obrigatorios incluindo anomaly_degree_definition, dedup, sem contagens do score e sem afirmacoes empiricas."""
         with tempfile.TemporaryDirectory() as tmpdir:
             tmp = Path(tmpdir)
             model_path = tmp / "fastabod.joblib"
@@ -411,7 +407,9 @@ class TestFastABOD(unittest.TestCase):
             self.assertEqual(meta["embedding_dicts_required"], [])
             self.assertEqual(meta["n_duplicates_removed"], 4)
             self.assertEqual(meta["n_train_distinct"], 3)
-            self.assertEqual(meta["score_nan_rows"], 3)
+            # contagens do score (score_nan_rows etc.) vao para o log de drift do score, nao para o meta do treino
+            for key in ("score_nan_rows", "score_rows", "anomaly_rows", "drift_stats_all", "drift_stats_anomalies"):
+                self.assertNotIn(key, meta)
             self.assertEqual(meta["parameters"]["algorithm"], fastabod.FABOD_ALGORITHM)
             self.assertEqual(meta["parameters"]["matrix_dtype"], "float64")
             self.assertAlmostEqual(float(meta["threshold_degree"]), -0.0007)
@@ -547,16 +545,30 @@ class TestFastabodScoreOnly(unittest.TestCase):
                 fastabod.score_pipeline()
 
     def test_main_dispatches_train_or_score_pipeline(self):
-        """Verifica que main() delega a train_pipeline e main(score_only=True) a score_pipeline."""
-        with patch("models._fastabod.train_pipeline") as train_mock, patch("models._fastabod.score_pipeline") as score_mock:
+        """main(): treino e depois score; score_only so score; train_only so treino; ambos juntos e erro."""
+        calls: list[str] = []
+        with patch("models._fastabod.train_pipeline", side_effect=lambda: calls.append("train")), patch("models._fastabod.score_pipeline", side_effect=lambda: calls.append("score")):
             fastabod.main()
-        train_mock.assert_called_once_with()
-        score_mock.assert_not_called()
-
-        with patch("models._fastabod.train_pipeline") as train_mock, patch("models._fastabod.score_pipeline") as score_mock:
+            self.assertEqual(calls, ["train", "score"])
+            calls.clear()
             fastabod.main(score_only=True)
-        score_mock.assert_called_once_with()
-        train_mock.assert_not_called()
+            self.assertEqual(calls, ["score"])
+            calls.clear()
+            fastabod.main(train_only=True)
+            self.assertEqual(calls, ["train"])
+            with self.assertRaises(ValueError):
+                fastabod.main(score_only=True, train_only=True)
+
+    def test_train_only_does_not_read_score_panel(self):
+        """--train-only: treina sem painel_score (SCORE_PATH inexistente), nao grava saida e o meta nao guarda nada do score."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            fit_inputs, output, meta = _run_fastabod_train_pipeline(Path(tmpdir), holdout_enabled=False, train_only=True)
+            self.assertFalse((Path(tmpdir) / "out.parquet").exists())
+        self.assertIsNone(output)
+        self.assertEqual(len(fit_inputs), 1)
+        self.assertNotIn("score", meta["input_files"])
+        for key in ("score_rows", "anomaly_rows", "drift_stats_all", "drift_stats_anomalies"):
+            self.assertNotIn(key, meta)
 
 
 class TestFastABODHoldoutDiagnostics(unittest.TestCase):

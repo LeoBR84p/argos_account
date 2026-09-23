@@ -59,7 +59,7 @@ def main(score_only: bool = False, train_only: bool = False) -> None:
     if score_only:
         reference = _load_reference()
         _require_ledger()
-        print(f"Modo: score-only (artefato: {BENFORD_RESULT_JSON_PATH}; treinado em {reference.get('created_at')})")
+        print(f"Score (artefato: {BENFORD_RESULT_JSON_PATH}; treinado em {reference.get('created_at')})")
         _run_score(logger, reference)
         return
     _require_ledger()

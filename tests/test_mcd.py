@@ -75,7 +75,7 @@ class _FakeHoldoutModel:
 
 
 def _run_mcd_train_pipeline(tmp: Path, holdout_enabled: bool) -> tuple[list[np.ndarray], pd.DataFrame, dict]:
-    """Executa o train_pipeline real em diretorio temporario; devolve (matrizes recebidas pelo fit, saida, meta)."""
+    """Executa o main() real (treino + score) em diretorio temporario; devolve (matrizes recebidas pelo fit, saida, meta)."""
     train_path, test_path, score_path = tmp / "train.parquet", tmp / "test.parquet", tmp / "score.parquet"
     iqr_path = tmp / "dict_iqr.json"
     _holdout_panel(_HOLDOUT_N_TRAIN, 1, "2024-01-01", 270).to_parquet(train_path, index=False)
@@ -114,7 +114,7 @@ def _run_mcd_train_pipeline(tmp: Path, holdout_enabled: bool) -> tuple[list[np.n
         for p in patchers:
             stack.enter_context(p)
         stack.enter_context(redirect_stdout(io.StringIO()))
-        mcd.train_pipeline()
+        mcd.main()
     output = pd.read_parquet(tmp / "out.parquet")
     meta = json.loads((tmp / "meta.json").read_text(encoding="utf-8"))
     return fit_inputs, output, meta
@@ -164,10 +164,6 @@ def _persist_kwargs(model, **overrides) -> dict:
             n_test=400,
             n_test_scored=400,
         ),
-        score_rows=500,
-        anomaly_rows=12,
-        drift_stats_all={"count": 500.0, "p95": 9.0},
-        drift_stats_anomalies={"count": 12.0, "p95": 15.0},
     )
     kwargs.update(overrides)
     return kwargs
@@ -654,16 +650,47 @@ class TestMcdScoreOnly(unittest.TestCase):
                 mcd.score_pipeline()
 
     def test_main_dispatches_train_or_score_pipeline(self):
-        """Verifica que main() delega a train_pipeline e main(score_only=True) a score_pipeline."""
-        with patch("models._mcd.train_pipeline") as train_mock, patch("models._mcd.score_pipeline") as score_mock:
+        """main(): treino e depois score; score_only so score; train_only so treino; ambos juntos e erro."""
+        calls: list[str] = []
+        with patch("models._mcd.train_pipeline", side_effect=lambda: calls.append("train")), patch("models._mcd.score_pipeline", side_effect=lambda: calls.append("score")):
             mcd.main()
-        train_mock.assert_called_once_with()
-        score_mock.assert_not_called()
-
-        with patch("models._mcd.train_pipeline") as train_mock, patch("models._mcd.score_pipeline") as score_mock:
+            self.assertEqual(calls, ["train", "score"])
+            calls.clear()
             mcd.main(score_only=True)
-        score_mock.assert_called_once_with()
-        train_mock.assert_not_called()
+            self.assertEqual(calls, ["score"])
+            calls.clear()
+            mcd.main(train_only=True)
+            self.assertEqual(calls, ["train"])
+            with self.assertRaises(ValueError):
+                mcd.main(score_only=True, train_only=True)
+
+    def test_train_pipeline_does_not_read_score_panel(self):
+        """--train-only: treina sem painel_score; o meta nao guarda nada derivado do score."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            train_path, test_path, iqr_path = tmp / "train.parquet", tmp / "test.parquet", tmp / "dict_iqr.json"
+            _holdout_panel(_HOLDOUT_N_TRAIN, 1, "2024-01-01", 270).to_parquet(train_path, index=False)
+            _holdout_panel(_HOLDOUT_N_TEST, 2, "2024-10-01", 90).to_parquet(test_path, index=False)
+            iqr_path.write_text(json.dumps(_HOLDOUT_IQR_PAYLOAD), encoding="utf-8")
+            null_logger = logging.getLogger("mcd_train_only_test")
+            null_logger.addHandler(logging.NullHandler())
+            null_logger.propagate = False
+            with ExitStack() as stack:
+                for target, value in [
+                    ("TRAIN_PATH", train_path), ("TEST_PATH", test_path), ("SCORE_PATH", tmp / "ausente.parquet"),
+                    ("DICT_IQR_PATH", iqr_path), ("MODEL_PATH", tmp / "model.joblib"), ("MODEL_META_PATH", tmp / "meta.json"),
+                    ("OUTPUT_PARQUET_PATH", tmp / "out.parquet"), ("MODEL_ARTIFACTS_DIR", tmp), ("OUTPUT_DIR", tmp),
+                ]:
+                    stack.enter_context(patch.object(mcd, target, value))
+                stack.enter_context(patch.object(mcd, "get_general_logger", return_value=null_logger))
+                stack.enter_context(patch.object(mcd, "_fit_mcd", side_effect=lambda X: _FakeHoldoutModel(X, float(mcd.MCD_CONTAMINATION))))
+                stack.enter_context(redirect_stdout(io.StringIO()))
+                mcd.main(train_only=True)
+            meta = json.loads((tmp / "meta.json").read_text(encoding="utf-8"))
+            self.assertFalse((tmp / "out.parquet").exists())
+        self.assertNotIn("score", meta["input_files"])
+        for key in ("score_rows", "anomaly_rows", "drift_stats_all", "drift_stats_anomalies"):
+            self.assertNotIn(key, meta)
 
 
 class TestMCDHoldoutDiagnostics(unittest.TestCase):

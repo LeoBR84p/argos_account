@@ -254,6 +254,23 @@ class TestIqrMainRaisesWhenMissing(unittest.TestCase):
 				with self.assertRaises(FileNotFoundError):
 					iqr.main()
 
+	def test_train_only_is_noop_without_score_panel(self):
+		"""IQR nao treina: --train-only nao le painel_score nem grava saida; com --score-only junto e erro."""
+		import contextlib
+		import io
+		with tempfile.TemporaryDirectory() as tmpdir:
+			out_parquet = Path(tmpdir) / "iqr.parquet"
+			stdout = io.StringIO()
+			with patch("models._iqr.PANEL_SCORE_PATH", Path("/nonexistent/panel.parquet")), \
+				patch("models._iqr.IQR_OUTPUT_PARQUET_PATH", out_parquet), \
+				patch("models._iqr.log_execution_event") as log_mock, contextlib.redirect_stdout(stdout):
+				iqr.main(train_only=True)
+			self.assertFalse(out_parquet.exists())
+		self.assertIn("train-only", stdout.getvalue())
+		self.assertEqual(log_mock.call_count, 1)
+		with self.assertRaises(ValueError):
+			iqr.main(score_only=True, train_only=True)
+
 
 class TestIqrMainHappyPath(unittest.TestCase):
 	def test_main_runs_and_persists_outputs(self):

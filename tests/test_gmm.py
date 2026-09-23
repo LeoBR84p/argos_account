@@ -101,10 +101,6 @@ def _persist_kwargs(model, **overrides) -> dict:
 		lower_bound=-10.25,
 		bic=6204.0,
 		aic=6074.0,
-		score_rows=500,
-		anomaly_rows=12,
-		drift_stats_all={"count": 500.0, "p95": 9.0},
-		drift_stats_anomalies={"count": 12.0, "p95": 15.0},
 	)
 	kwargs.update(overrides)
 	return kwargs
@@ -543,7 +539,8 @@ class TestGmmHoldoutDiagnostics(unittest.TestCase):
 	N_TRAIN = 240
 	N_TEST = 90
 
-	def _run_train_pipeline(self, holdout_enabled: bool) -> dict:
+	def _run_train_pipeline(self, holdout_enabled: bool, train_only: bool = False) -> dict:
+		"""main() real (treino + score); com train_only so o treino, sem painel_score (SCORE_PATH inexistente)."""
 		train_df = _synthetic_panel(self.N_TRAIN, "2024-01-01", 1)
 		test_df = _synthetic_panel(self.N_TEST, "2024-10-01", 2)
 		score_df = _synthetic_panel(120, "2025-01-01", 3)
@@ -559,11 +556,17 @@ class TestGmmHoldoutDiagnostics(unittest.TestCase):
 		saved: dict = {}
 		with tempfile.TemporaryDirectory() as tmpdir:
 			tmp = Path(tmpdir)
+			score_path, iqr_path = tmp / ("ausente.parquet" if train_only else "painel_score.parquet"), tmp / "dict_iqr.json"
+			if not train_only:
+				score_df.to_parquet(score_path, index=False)
+			iqr_path.write_text("{}", encoding="utf-8")
 			with (
 				patch("models._gmm.HOLDOUT_DIAGNOSTICS", holdout_enabled),
 				patch("models._gmm.GMM_N_COMPONENTS_CANDIDATES", (1, 2)),
 				patch("models._gmm.GMM_TRAINING_ROWS_CAP", 0),
-				patch("models._gmm._load_panels", return_value=(train_df.copy(), test_df.copy(), score_df.copy())),
+				patch("models._gmm._load_panels", return_value=(train_df.copy(), test_df.copy())),
+				patch("models._gmm.SCORE_PATH", score_path),
+				patch("models._gmm.DICT_IQR_PATH", iqr_path),
 				patch("models._gmm._load_iqr_dictionary", return_value=(iqr_pair, iqr_1d)),
 				patch("models._gmm._fit_gmm", side_effect=_spy_fit),
 				patch("models._gmm._save_outputs", side_effect=lambda df: saved.setdefault("result", df.copy())),
@@ -575,15 +578,15 @@ class TestGmmHoldoutDiagnostics(unittest.TestCase):
 				patch("models._gmm.MODEL_PATH", tmp / "gmm.joblib"),
 				patch("models._gmm.MODEL_META_PATH", tmp / "gmm_meta.json"),
 			):
-				gmm.train_pipeline()
+				gmm.main(train_only=train_only)
 			meta = json.loads((tmp / "gmm_meta.json").read_text(encoding="utf-8"))
 			payload = joblib.load(tmp / "gmm.joblib")
 		return {
 			"fit_calls": fit_calls,
 			"meta": meta,
 			"payload": payload,
-			"result": saved["result"],
-			"drift_extra": drift_mock.call_args.kwargs["extra"],
+			"result": saved.get("result"),
+			"drift_extra": drift_mock.call_args.kwargs["extra"] if drift_mock.called else None,
 			"train_df": train_df,
 			"test_df": test_df,
 		}
@@ -611,10 +614,12 @@ class TestGmmHoldoutDiagnostics(unittest.TestCase):
 		self.assertEqual(meta["training_rows_fit_train_only"], self.N_TRAIN)
 		self.assertIn(meta["n_components_selected"], (1, 2))
 		self.assertEqual(meta["ensemble_eligible"], meta["n_components_selected"] > 1)
-		self.assertEqual(run["drift_extra"]["threshold_train_only"], block["threshold_train_only"])
+		# diagnosticos do treino ficam no meta; o drift e do score (contagens do painel_score)
+		self.assertNotIn("threshold_train_only", run["drift_extra"])
+		self.assertEqual(run["drift_extra"]["score_rows"], 120)
 
 	def test_disabled_skips_auxiliary_fit_and_writes_null_diagnostics(self):
-		"""Verifica HOLDOUT_DIAGNOSTICS=False: um unico ajuste e diagnosticos None no meta e no drift."""
+		"""Verifica HOLDOUT_DIAGNOSTICS=False: um unico ajuste e diagnosticos None no meta; meta sem contagens do score."""
 		run = self._run_train_pipeline(False)
 		self.assertEqual(len(run["fit_calls"]), 1)
 		meta = run["meta"]
@@ -622,8 +627,19 @@ class TestGmmHoldoutDiagnostics(unittest.TestCase):
 		self.assertIs(block["enabled"], False)
 		for key in ("threshold_train_only", "threshold_test_calibrated", "anomaly_rate_test", "threshold_delta_abs", "threshold_delta_rel", "threshold_stability_warning", "n_test", "n_test_scored", "n_components_selected_train_only"):
 			self.assertIsNone(block[key], key)
-		self.assertIsNone(run["drift_extra"]["threshold_test_calibrated"])
-		self.assertIs(run["drift_extra"]["holdout_diagnostics_enabled"], False)
+		for key in ("score_rows", "anomaly_rows", "drift_stats_all", "drift_stats_anomalies"):
+			self.assertNotIn(key, meta)
+		self.assertNotIn("score", meta["input_files"])
+
+	def test_train_only_does_not_read_score_panel(self):
+		"""--train-only: treina sem painel_score, sem saida nem drift do score; meta sem contagens do score."""
+		run = self._run_train_pipeline(False, train_only=True)
+		self.assertIsNone(run["result"])
+		self.assertIsNone(run["drift_extra"])
+		self.assertEqual(len(run["fit_calls"]), 1)
+		self.assertNotIn("score", run["meta"]["input_files"])
+		for key in ("score_rows", "anomaly_rows", "drift_stats_all", "drift_stats_anomalies"):
+			self.assertNotIn(key, run["meta"])
 
 	def test_score_is_identical_with_or_without_diagnostics(self):
 		"""Verifica que atipico, graus e threshold de decisao nao dependem de HOLDOUT_DIAGNOSTICS."""
@@ -722,16 +738,19 @@ class TestGmmScoreOnly(unittest.TestCase):
 				gmm.score_pipeline()
 
 	def test_main_dispatches_train_or_score_pipeline(self):
-		"""Verifica que main() delega a train_pipeline e main(score_only=True) a score_pipeline."""
-		with patch("models._gmm.train_pipeline") as train_mock, patch("models._gmm.score_pipeline") as score_mock:
+		"""main(): treino e depois score; score_only so score; train_only so treino; ambos juntos e erro."""
+		calls: list[str] = []
+		with patch("models._gmm.train_pipeline", side_effect=lambda: calls.append("train")), patch("models._gmm.score_pipeline", side_effect=lambda: calls.append("score")):
 			gmm.main()
-		train_mock.assert_called_once_with()
-		score_mock.assert_not_called()
-
-		with patch("models._gmm.train_pipeline") as train_mock, patch("models._gmm.score_pipeline") as score_mock:
+			self.assertEqual(calls, ["train", "score"])
+			calls.clear()
 			gmm.main(score_only=True)
-		score_mock.assert_called_once_with()
-		train_mock.assert_not_called()
+			self.assertEqual(calls, ["score"])
+			calls.clear()
+			gmm.main(train_only=True)
+			self.assertEqual(calls, ["train"])
+			with self.assertRaises(ValueError):
+				gmm.main(score_only=True, train_only=True)
 
 
 if __name__ == "__main__":

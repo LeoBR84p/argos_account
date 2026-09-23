@@ -4,6 +4,8 @@ Para cada modelo:
 1. `python src/models/_<m>.py` (treino + score) gera output/<m>.parquet e o artefato.
 2. `python src/models/_<m>.py --score-only` deve reproduzir o mesmo output sem alterar o artefato.
 3. Meta sem `score_only_schema_version` deve fazer o score-only falhar pedindo retreino.
+4. `--train-only` SEM painel_score presente, seguido de `--score-only` com ele, deve reproduzir o output da
+   execucao padrao (treino apartado do score); o meta do treino nao guarda nada derivado do painel_score.
 """
 from __future__ import annotations
 
@@ -44,8 +46,21 @@ MODELS: list[tuple[str, str, list[str]]] = [
 ]
 
 
+# Output da execucao padrao por modelo (preenchido por test_score_only_reproduces_training_run; evita retreinar).
+_DEFAULT_OUTPUTS: dict[str, pd.DataFrame] = {}
+# Chaves do meta derivadas do painel_score (contagens/estatisticas do score): nunca no meta do treino.
+_SCORE_DERIVED_META_KEYS = ("score_rows", "anomaly_rows", "drift_stats_all", "drift_stats_anomalies", "score_nan_rows", "exceedance_rate_1d")
+
+
 def _sha256(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _default_output(root: Path, model_name: str, script: str) -> pd.DataFrame:
+    if model_name not in _DEFAULT_OUTPUTS:
+        run_model_script(root, script)
+        _DEFAULT_OUTPUTS[model_name] = read_output(root, model_name)
+    return _DEFAULT_OUTPUTS[model_name]
 
 
 @pytest.fixture(scope="module")
@@ -65,6 +80,7 @@ def test_score_only_reproduces_training_run(runtime_root: Path, model_name: str,
     run_model_script(runtime_root, script)
     assert output_parquet.exists(), f"treino nao gerou {output_parquet}"
     expected = read_output(runtime_root, model_name)
+    _DEFAULT_OUTPUTS[model_name] = expected
     hashes_before = {name: _sha256(artifacts_dir / name) for name in artifact_files}
     for name in artifact_files:
         if name.endswith("_meta.json"):
@@ -85,6 +101,37 @@ def test_score_only_reproduces_training_run(runtime_root: Path, model_name: str,
 
     hashes_after = {name: _sha256(artifacts_dir / name) for name in artifact_files}
     assert hashes_after == hashes_before, "score-only alterou artefatos do modelo"
+
+
+@pytest.mark.parametrize("model_name,script,artifact_files", MODELS, ids=[m[0] for m in MODELS])
+def test_train_only_without_score_panel_then_score_only(runtime_root: Path, model_name: str, script: str, artifact_files: list[str]) -> None:
+    """--train-only sem painel_score + --score-only == execucao padrao (mesmo output)."""
+    artifacts_dir = runtime_root / "model_artifacts"
+    output_parquet = runtime_root / "output" / f"{model_name}.parquet"
+    score_panel = runtime_root / "input" / "processed" / "painel_score.parquet"
+    hidden_panel = score_panel.with_name("painel_score.parquet.oculto")
+    expected = _default_output(runtime_root, model_name, script)
+
+    output_parquet.unlink(missing_ok=True)
+    score_panel.rename(hidden_panel)
+    try:
+        run_model_script(runtime_root, script, "--train-only")
+    finally:
+        hidden_panel.rename(score_panel)
+    assert not output_parquet.exists(), "--train-only gravou output do score"
+    for name in artifact_files:
+        assert (artifacts_dir / name).exists(), f"--train-only nao gerou {name}"
+        if name.endswith("_meta.json"):
+            meta = json.loads((artifacts_dir / name).read_text(encoding="utf-8"))
+            leaked = [key for key in _SCORE_DERIVED_META_KEYS if key in meta]
+            assert not leaked, f"{name} com chaves derivadas do painel_score: {leaked}"
+            assert "score" not in (meta.get("input_files") or {}), f"{name} referencia painel_score em input_files"
+
+    run_model_script(runtime_root, script, "--score-only")
+    actual = read_output(runtime_root, model_name)
+    assert list(actual.columns) == list(expected.columns)
+    assert len(actual) == len(expected)
+    pd.testing.assert_frame_equal(actual, expected, check_exact=False, rtol=1e-5, atol=1e-6, check_dtype=False)
 
 
 @pytest.mark.parametrize(

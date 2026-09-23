@@ -244,10 +244,6 @@ class TestEcod(unittest.TestCase):
                     },
                     threshold_degree=0.75,
                     holdout=ecod._build_holdout_diagnostics(enabled=False),
-                    score_rows=8,
-                    anomaly_rows=2,
-                    drift_stats_all={"count": 8.0, "p95": 1.2},
-                    drift_stats_anomalies={"count": 2.0, "p95": 2.4},
                     train_rows_after_downsampling=6,
                 )
                 payload = ecod.joblib.load(model_path)
@@ -259,15 +255,13 @@ class TestEcod(unittest.TestCase):
                 self.assertEqual(meta["active_mask"], [True, False])
                 self.assertEqual(meta["excluded_features"], ["b"])
                 self.assertNotIn("features_dropped_constant", meta)
-                self.assertEqual(meta["score_rows"], 8)
-                self.assertEqual(meta["anomaly_rows"], 2)
+                for key in ("score_rows", "anomaly_rows", "drift_stats_all", "drift_stats_anomalies"):
+                    self.assertNotIn(key, meta)
                 self.assertEqual(meta["training_rows_fit"], 6)
                 self.assertNotIn("train_rows_after_downsampling", meta)
                 self.assertNotIn("threshold_degree", meta["parameters"])
                 self.assertNotIn("fill_values", payload)
                 self.assertEqual(meta["feature_fill_values"], {})
-                self.assertEqual(meta["drift_stats_all"], {"count": 8.0, "p95": 1.2})
-                self.assertEqual(meta["drift_stats_anomalies"], {"count": 2.0, "p95": 2.4})
 
 
 class TestEcodResolveFeatureSeries(unittest.TestCase):
@@ -347,7 +341,7 @@ class TestEcodMainRaisesWhenMissing(unittest.TestCase):
 				patch("models._ecod.TEST_PATH", test), \
 				patch("models._ecod.SCORE_PATH", Path("/nonexistent/score.parquet")):
 				with self.assertRaises(FileNotFoundError):
-					ecod.main()
+					ecod.main(score_only=True)
 
 
 class TestEcodScoreOnly(unittest.TestCase):
@@ -379,10 +373,6 @@ class TestEcodScoreOnly(unittest.TestCase):
 					training_meta=self._training_meta(),
 					threshold_degree=float(model.threshold_),
 					holdout=ecod._build_holdout_diagnostics(enabled=False),
-					score_rows=8,
-					anomaly_rows=2,
-					drift_stats_all={"count": 8.0},
-					drift_stats_anomalies={"count": 2.0},
 					train_rows_after_downsampling=6,
 				)
 				payload = ecod.joblib.load(model_path)
@@ -424,15 +414,30 @@ class TestEcodScoreOnly(unittest.TestCase):
 		self.assertIn("python src/models/_ecod.py", str(ctx.exception))
 
 	def test_main_dispatches_to_pipelines(self):
-		"""Verifica que main(score_only=True) chama score_pipeline e main() chama train_pipeline."""
-		with patch("models._ecod.score_pipeline") as score_mock, patch("models._ecod.train_pipeline") as train_mock:
-			ecod.main(score_only=True)
-			score_mock.assert_called_once_with()
-			train_mock.assert_not_called()
-		with patch("models._ecod.score_pipeline") as score_mock, patch("models._ecod.train_pipeline") as train_mock:
+		"""main(): treino e depois score; score_only so score; train_only so treino; ambos juntos e erro."""
+		calls: list[str] = []
+		with patch("models._ecod.train_pipeline", side_effect=lambda: calls.append("train")), patch("models._ecod.score_pipeline", side_effect=lambda: calls.append("score")):
 			ecod.main()
-			train_mock.assert_called_once_with()
-			score_mock.assert_not_called()
+			self.assertEqual(calls, ["train", "score"])
+			calls.clear()
+			ecod.main(score_only=True)
+			self.assertEqual(calls, ["score"])
+			calls.clear()
+			ecod.main(train_only=True)
+			self.assertEqual(calls, ["train"])
+			with self.assertRaises(ValueError):
+				ecod.main(score_only=True, train_only=True)
+
+	def test_train_only_does_not_read_score_panel(self):
+		"""--train-only: treina sem painel_score (SCORE_PATH inexistente), nao grava saida e o meta nao guarda nada do score."""
+		with tempfile.TemporaryDirectory() as tmpdir:
+			fit_inputs, output, meta = _run_ecod_train_pipeline(Path(tmpdir), holdout_enabled=False, train_only=True)
+			self.assertFalse((Path(tmpdir) / "out.parquet").exists())
+		self.assertIsNone(output)
+		self.assertEqual(len(fit_inputs), 1)
+		self.assertNotIn("score", meta["input_files"])
+		for key in ("score_rows", "anomaly_rows", "drift_stats_all", "drift_stats_anomalies"):
+			self.assertNotIn(key, meta)
 
 
 class TestEcodFixes(unittest.TestCase):
@@ -537,7 +542,6 @@ class TestEcodFixes(unittest.TestCase):
 						active_mask=[True], feature_variances={"a": 1.0},
 						training_meta={"training_rows_total": 1, "training_period_start": None, "training_period_end": None, "global_avg": 1.0, "global_median": 1.0},
 						threshold_degree=float("nan"), holdout=ecod._build_holdout_diagnostics(enabled=False),
-						score_rows=1, anomaly_rows=0, drift_stats_all={}, drift_stats_anomalies={},
 						train_rows_after_downsampling=1,
 					)
 
@@ -589,8 +593,9 @@ _HOLDOUT_N_TRAIN = 120
 _HOLDOUT_N_TEST = 40
 
 
-def _run_ecod_train_pipeline(tmp: Path, holdout_enabled: bool) -> tuple[list[np.ndarray], pd.DataFrame, dict]:
-	"""Executa o train_pipeline real em diretorio temporario; devolve (matrizes recebidas pelo fit, saida, meta)."""
+def _run_ecod_train_pipeline(tmp: Path, holdout_enabled: bool, train_only: bool = False) -> tuple[list[np.ndarray], pd.DataFrame | None, dict]:
+	"""Executa o main() real (treino + score; so treino com train_only, sem painel_score) em diretorio temporario;
+	devolve (matrizes recebidas pelo fit, saida ou None, meta)."""
 	train_path, test_path, score_path = tmp / "train.parquet", tmp / "test.parquet", tmp / "score.parquet"
 	iqr_path = tmp / "dict_iqr.json"
 	_holdout_panel(_HOLDOUT_N_TRAIN, 1, "2024-01-01", 270).to_parquet(train_path, index=False)
@@ -612,7 +617,7 @@ def _run_ecod_train_pipeline(tmp: Path, holdout_enabled: bool) -> tuple[list[np.
 	patchers = [
 		patch.object(ecod, "TRAIN_PATH", train_path),
 		patch.object(ecod, "TEST_PATH", test_path),
-		patch.object(ecod, "SCORE_PATH", score_path),
+		patch.object(ecod, "SCORE_PATH", tmp / "ausente.parquet" if train_only else score_path),
 		patch.object(ecod, "DICT_IQR_PATH", iqr_path),
 		patch.object(ecod, "MODEL_PATH", tmp / "model.joblib"),
 		patch.object(ecod, "MODEL_META_PATH", tmp / "meta.json"),
@@ -629,8 +634,8 @@ def _run_ecod_train_pipeline(tmp: Path, holdout_enabled: bool) -> tuple[list[np.
 		for p in patchers:
 			stack.enter_context(p)
 		stack.enter_context(redirect_stdout(io.StringIO()))
-		ecod.train_pipeline()
-	output = pd.read_parquet(tmp / "out.parquet")
+		ecod.main(train_only=train_only)
+	output = None if train_only else pd.read_parquet(tmp / "out.parquet")
 	meta = json.loads((tmp / "meta.json").read_text(encoding="utf-8"))
 	return fit_inputs, output, meta
 

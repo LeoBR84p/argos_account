@@ -563,7 +563,7 @@ def score_pipeline() -> None:
     print(f"CSV salvo: {OUTPUT_CSV_PATH}")
     print(f"Parquet salvo: {OUTPUT_PARQUET_PATH}")
     print(f"Total de registros atipicos: {len(result_df):,}")
-    print(f"Modo: score-only (artefato: {MODEL_PATH}; treinado em {meta.get('created_at')})")
+    print(f"Score (artefato: {MODEL_PATH}; treinado em {meta.get('created_at')})")
 
 
 def _load_score_only_meta(meta_path: Path) -> dict[str, Any]:

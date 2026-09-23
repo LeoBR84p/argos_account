@@ -122,7 +122,7 @@ As secoes 8.1+ deste arquivo registram os deltas as-is do modelo sobre esse cont
 | output/benfordregression.parquet | Parquet snappy | lancamentos atipicos com score final |
 | output/benfordregression.csv | CSV BRL | saída operacional |
 | model_artifacts/benfordregression.joblib | joblib lz4 | modelos 1d/2d, encoders, fallback_dict e thresholds |
-| model_artifacts/benfordregression_meta.json | JSON | métricas de treino/teste/score, estabilidade e drift |
+| model_artifacts/benfordregression_meta.json | JSON | métricas de treino/teste e estabilidade (sem contagens do score: secao 13) |
 
 ### 8.2 Campos de output
 
@@ -182,15 +182,15 @@ Consumidores externos (ex.: analyze_contamination) devem usar `score_rows_atipic
 
 ## 10. Logging e drift
 
-- execution log em 10 etapas com grupos de treino/teste/score, thresholds (1d, 2d, final, n_splits e oof_anomaly_rate) e estabilidade de threshold.
-- drift log com threshold_1d/2d/final, contagens do score (score_groups, score_groups_scored, score_groups_fallback, score_groups_zero_validos, score_groups_below_min, score_groups_new_account, score_rows_no_date), holdout_diagnostics_enabled, threshold_train_only, threshold_test_calibrated, anomaly_rate_test, threshold_delta_rel, threshold_stability_warning, n_test, score_rows, anomaly_rows, score_groups e score_groups_fallback (campos de diagnostico None quando desativados).
+- execution log em 7 etapas (treino: grupos de treino/teste, thresholds 1d, 2d, final, n_splits e oof_anomaly_rate, estabilidade de threshold) e 5 etapas prefixadas `score-only` (score, na execucao padrao e no modo score-only).
+- drift log so no score (`stage = "score_only"`) com threshold_1d/2d/final, contagens do score (score_groups, score_groups_scored, score_groups_fallback, score_groups_zero_validos, score_groups_below_min, score_groups_new_account, score_rows_no_date), score_rows, score_rows_after_merge, anomaly_rows, anomaly_groups e exceedance_rate_1d/2d. Os diagnosticos fora da amostra ficam no meta (bloco abaixo) e no execution log do treino.
 - meta: `r2_1d_ridge_holdout`, `r2_1d_rf_holdout`, `r2_2d_ridge_holdout`, `r2_2d_rf_holdout` (as chaves antigas `r2_*` repetem os mesmos valores), `model_selection`, `selection_train_groups`, `test_groups` (grupos do painel_test da selecao) e o bloco `holdout_diagnostics = {enabled, method, holdout_months, threshold_train_only, threshold_test_calibrated, anomaly_rate_test, contamination, threshold_delta_abs, threshold_delta_rel, threshold_stability_warning, n_test, granularity}` com thresholds e deltas por teste (`{"1d": ..., "2d": ..., "final": ...}`); `threshold_calibration = {source, n_splits, n_groups, oof_anomaly_rate, rule}`; as chaves top-level antigas (`threshold_test_calibrated_1d/2d`, `threshold_delta_abs_1d/2d`, `threshold_delta_rel_1d/2d`, `threshold_stability_warning`) repetem os valores do bloco (None quando desativado).
 
 ## 11. Testes disponiveis
 
 | Arquivo de teste | Número de testes | O que cobre |
 | --- | --- | --- |
-| tests/test_benfordregression.py | 34 | vetores universais, `_extract_leading_digits` e `_build_regression_dataset` diretos (digitos de mont_mi bruto, grupos mensais), fallback, regra de atipico, propagacao pelo mes do lancamento, metadados obrigatorios, thresholds K-fold (mesmo tipo de modelo; fallback_mean sem o proprio grupo; taxa fora da amostra ~ contamination no experimento da auditoria), selecao fora da amostra, diagnostico (flag False sem ajuste extra; score identico com a flag True/False), score-only (schema >= 2), CSV BRL |
+| tests/test_benfordregression.py | 35 | vetores universais, `_extract_leading_digits` e `_build_regression_dataset` diretos (digitos de mont_mi bruto, grupos mensais), fallback, regra de atipico, propagacao pelo mes do lancamento, metadados obrigatorios, thresholds K-fold (mesmo tipo de modelo; fallback_mean sem o proprio grupo; taxa fora da amostra ~ contamination no experimento da auditoria), selecao fora da amostra, diagnostico (flag False sem ajuste extra; score identico com a flag True/False), score-only (schema >= 2), CSV BRL; treino apartado do score (`--train-only` sem painel_score, meta sem contagens do score, dispatch de main) |
 
 ### 11.1 Como monitorar o desempenho do modelo
 
@@ -206,3 +206,11 @@ Consumidores externos (ex.: analyze_contamination) devem usar `score_rows_atipic
 - O threshold nunca e recalculado no score-only; o `painel_score` deve ter sido gerado com o mesmo `ruler.json`/`dict_iqr.json` do treino (`python src/features.py --score-only`).
 - Teste de ida e volta: `tests/test_score_only_roundtrip.py -k benfordregression` (treino+score vs score-only com saida identica e artefato inalterado).
 - Execucao paralela com outros modelos: `python src/run_pipeline.py models --models benfordregression,... [--score-only]` (ver README, passo 16).
+
+## 13. Treino apartado do score (`--train-only`)
+
+- `python src/models/_benfordregression.py --train-only` treina (painel_train + painel_test) e persiste `model_artifacts/benfordregression.joblib` + `benfordregression_meta.json` sem ler `painel_score` (pode nem existir) e sem gravar `output/benfordregression.*`. E mutuamente exclusivo com `--score-only`.
+- A execucao padrao e `train_pipeline()` (so treino, 7 etapas no execution log) seguido de `score_pipeline()` (o mesmo codigo do `--score-only`): o artefato do `--train-only` e o mesmo da execucao padrao e `--train-only` seguido de `--score-only` gera output identico.
+- O meta do treino nao guarda nada derivado do painel_score: contagens `score_groups*`/`score_rows_no_date`, `score_rows`, `score_rows_after_merge`, `anomaly_rows`, `anomaly_groups`, `exceedance_rate_1d/2d`, `drift_stats_all`/`drift_stats_anomalies` e `input_files.score` sairam do meta e ficam no drift log do score (`stage = "score_only"`, gravado tambem na execucao padrao).
+- Orquestrador: `python src/run_pipeline.py models --models benfordregression --train-only` (nao exige painel_score).
+- Teste: `tests/test_score_only_roundtrip.py -k benfordregression` (`test_train_only_without_score_panel_then_score_only`: `--train-only` com o painel_score removido e depois `--score-only` reproduz o output da execucao padrao).

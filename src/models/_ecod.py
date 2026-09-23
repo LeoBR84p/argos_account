@@ -114,17 +114,27 @@ LOAD_COLUMNS = sorted(
 )
 
 
-def main(score_only: bool = False) -> None:
+def main(score_only: bool = False, train_only: bool = False) -> None:
+	"""Padrao: treino (painel_train + painel_test) e depois score do painel_score.
+
+	`score_only` pontua com o artefato existente; `train_only` so treina e persiste o artefato (nao le
+	painel_score). `train_only` seguido de `score_only` equivale a execucao padrao.
+	"""
+	if score_only and train_only:
+		raise ValueError("score_only e train_only sao mutuamente exclusivos")
 	if score_only:
 		score_pipeline()
 		return
 	train_pipeline()
+	if train_only:
+		return
+	score_pipeline()
 
 
 def train_pipeline() -> None:
+	"""Treina em painel_train + painel_test e persiste o artefato; nao le painel_score (score em score_pipeline)."""
 	logger = get_general_logger(__file__)
-	drift_logger = get_drift_logger()
-	total_steps = 10
+	total_steps = 7
 
 	def _log_step(step_idx: int, step_name: str, step_start: datetime, result: str) -> None:
 		log_execution_event(
@@ -138,14 +148,13 @@ def train_pipeline() -> None:
 
 	with tqdm(total=total_steps, desc="Pipeline ECOD", unit="etapa") as pbar:
 		step_start = datetime.now()
-		train_df, test_df, score_df = _load_panels()
-		_log_step(1, "carregar paineis", step_start, f"train={len(train_df)}; test={len(test_df)}; score={len(score_df)}")
+		train_df, test_df = _load_panels()
+		_log_step(1, "carregar paineis", step_start, f"train={len(train_df)}; test={len(test_df)}")
 		pbar.update(1)
 
 		step_start = datetime.now()
 		_validate_required_columns(train_df, "painel_train")
 		_validate_required_columns(test_df, "painel_test")
-		_validate_required_columns(score_df, "painel_score")
 		_log_step(2, "validar colunas obrigatorias", step_start, "validacao_ok")
 		pbar.update(1)
 
@@ -155,8 +164,6 @@ def train_pipeline() -> None:
 		holdout_train_df = train_df if HOLDOUT_DIAGNOSTICS else None
 		del train_df
 		train_full = _prepare_reference_keys(train_full)
-		score_df = _prepare_reference_keys(score_df)
-		score_rows = int(len(score_df))
 		training_meta = _collect_training_metadata(train_full)
 		train_fit_df = _downsample_training_frame(train_full)
 		del train_full
@@ -202,56 +209,6 @@ def train_pipeline() -> None:
 		pbar.update(1)
 
 		step_start = datetime.now()
-		result_df, threshold_degree = _predict_ecod(model, score_df, active_features)
-		del score_df
-		all_stats = _compute_degree_stats(result_df["atipico_degree"].to_numpy(dtype=np.float32, copy=False))
-		anomaly_stats = _compute_degree_stats(
-			result_df.loc[result_df["atipico"] == 1, "atipico_degree"].to_numpy(dtype=np.float32, copy=False)
-		)
-		anomaly_rows = int((result_df["atipico"] == 1).sum())
-		log_drift_event(
-			drift_logger,
-			executed_file=__file__,
-			model_name="ecod",
-			stage="score",
-			stats_all=all_stats,
-			stats_anomalies=anomaly_stats,
-			extra={
-				"threshold_degree": threshold_degree,
-				"holdout_diagnostics_enabled": holdout["enabled"],
-				"threshold_train_only": holdout["threshold_train_only"],
-				"threshold_test_calibrated": holdout["threshold_test_calibrated"],
-				"anomaly_rate_test": holdout["anomaly_rate_test"],
-				"threshold_delta_abs": holdout["threshold_delta_abs"],
-				"threshold_delta_rel": holdout["threshold_delta_rel"],
-				"threshold_stability_warning": holdout["threshold_stability_warning"],
-				"contamination": float(ECOD_CONTAMINATION),
-				"score_rows": int(len(result_df)),
-				"anomaly_rows": anomaly_rows,
-				"feature_count_total": len(feature_names),
-				"feature_count_active": len(active_features),
-				"feature_count_excluded": len(excluded_features),
-			},
-		)
-		_log_step(
-			7,
-			"pontuar score",
-			step_start,
-			(
-				f"atipicos={anomaly_rows}; "
-				f"threshold_degree={threshold_degree:.6f}; "
-				f"p50={all_stats['p50']:.6f}; p90={all_stats['p90']:.6f}; "
-				f"p95={all_stats['p95']:.6f}; p99={all_stats['p99']:.6f}; max={all_stats['max']:.6f}"
-			),
-		)
-		pbar.update(1)
-
-		step_start = datetime.now()
-		result_df = _enrich_anomalies(result_df, training_meta["global_avg"], training_meta["global_median"])
-		_log_step(8, "enriquecer referencias e filtrar", step_start, f"saida_parquet={len(result_df)}")
-		pbar.update(1)
-
-		step_start = datetime.now()
 		_persist_model(
 			model=model,
 			feature_names=feature_names,
@@ -262,25 +219,13 @@ def train_pipeline() -> None:
 			training_meta=training_meta,
 			threshold_degree=threshold_degree,
 			holdout=holdout,
-			score_rows=score_rows,
-			anomaly_rows=anomaly_rows,
-			drift_stats_all=all_stats,
-			drift_stats_anomalies=anomaly_stats,
 			train_rows_after_downsampling=train_rows_fit,
 		)
-		_log_step(9, "persistir modelo e metadados", step_start, f"modelo={MODEL_PATH.name}; meta={MODEL_META_PATH.name}")
+		_log_step(7, "persistir modelo e metadados", step_start, f"modelo={MODEL_PATH.name}; meta={MODEL_META_PATH.name}")
 		pbar.update(1)
 
-		step_start = datetime.now()
-		_save_outputs(result_df)
-		_log_step(10, "persistir saidas", step_start, f"parquet_registros={len(result_df)}")
-		pbar.update(1)
-
-	print(f"CSV salvo: {OUTPUT_CSV_PATH}")
-	print(f"Parquet salvo: {OUTPUT_PARQUET_PATH}")
 	print(f"Modelo salvo: {MODEL_PATH}")
 	print(f"Metadados salvos: {MODEL_META_PATH}")
-	print(f"Total de registros atipicos: {len(result_df):,}")
 
 
 def score_pipeline() -> None:
@@ -378,7 +323,7 @@ def score_pipeline() -> None:
 	print(f"CSV salvo: {OUTPUT_CSV_PATH}")
 	print(f"Parquet salvo: {OUTPUT_PARQUET_PATH}")
 	print(f"Total de registros atipicos: {len(result_df):,}")
-	print(f"Modo: score-only (artefato: {MODEL_PATH}; treinado em {meta.get('created_at')})")
+	print(f"Score (artefato: {MODEL_PATH}; treinado em {meta.get('created_at')})")
 
 
 def _load_score_artifacts() -> tuple[dict[str, Any], dict[str, Any]]:
@@ -428,15 +373,15 @@ def _load_score_panel() -> pd.DataFrame:
 	return _read_panel(SCORE_PATH)
 
 
-def _load_panels() -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
-	for path in [TRAIN_PATH, TEST_PATH, SCORE_PATH, DICT_IQR_PATH]:
+def _load_panels() -> tuple[pd.DataFrame, pd.DataFrame]:
+	"""Paineis do treino (painel_train, painel_test); o painel_score so e lido no score_pipeline."""
+	for path in [TRAIN_PATH, TEST_PATH, DICT_IQR_PATH]:
 		if not path.exists():
 			raise FileNotFoundError(f"Arquivo nao encontrado: {path}")
 
 	train_df = _read_panel(TRAIN_PATH)
 	test_df = _read_panel(TEST_PATH)
-	score_df = _read_panel(SCORE_PATH)
-	return train_df, test_df, score_df
+	return train_df, test_df
 
 
 def _read_panel(path: Path) -> pd.DataFrame:
@@ -874,10 +819,6 @@ def _persist_model(
 	training_meta: dict[str, Any],
 	threshold_degree: float,
 	holdout: dict[str, Any],
-	score_rows: int,
-	anomaly_rows: int,
-	drift_stats_all: dict[str, float],
-	drift_stats_anomalies: dict[str, float],
 	train_rows_after_downsampling: int,
 ) -> None:
 	MODEL_ARTIFACTS_DIR.mkdir(parents=True, exist_ok=True)
@@ -925,7 +866,6 @@ def _persist_model(
 		"input_files": {
 			"train": str(TRAIN_PATH),
 			"test": str(TEST_PATH),
-			"score": str(SCORE_PATH),
 			"dict_iqr": str(DICT_IQR_PATH),
 		},
 		"output_files": {
@@ -952,10 +892,6 @@ def _persist_model(
 		"feature_variances": feature_variances,
 		"training_rows": training_meta["training_rows_total"],
 		"training_rows_fit": int(train_rows_after_downsampling),
-		"score_rows": int(score_rows),
-		"anomaly_rows": int(anomaly_rows),
-		"drift_stats_all": drift_stats_all,
-		"drift_stats_anomalies": drift_stats_anomalies,
 		"holdout_diagnostics": holdout,
 		"threshold_decision_note": "threshold de decisao = threshold do modelo final (painel_train + painel_test); holdout_diagnostics e apenas informativo",
 		"training_period": {
@@ -1006,11 +942,17 @@ def _save_csv_brl(df: pd.DataFrame, path: Path) -> None:
 if __name__ == "__main__":
 	import argparse
 
-	parser = argparse.ArgumentParser(description="Treina e pontua o ECOD, ou apenas pontua painel_score com o artefato treinado.")
-	parser.add_argument(
+	parser = argparse.ArgumentParser(description="Treina e pontua o ECOD (padrao), apenas treina (--train-only) ou apenas pontua painel_score com o artefato treinado (--score-only).")
+	mode = parser.add_mutually_exclusive_group()
+	mode.add_argument(
 		"--score-only",
 		action="store_true",
 		help="Pontua apenas painel_score usando o artefato treinado em model_artifacts/, sem treinar.",
 	)
+	mode.add_argument(
+		"--train-only",
+		action="store_true",
+		help="Apenas treina e persiste o artefato (painel_train + painel_test); nao le painel_score.",
+	)
 	args = parser.parse_args()
-	main(score_only=args.score_only)
+	main(score_only=args.score_only, train_only=args.train_only)

@@ -103,7 +103,7 @@ As secoes 8.1+ deste arquivo registram os deltas as-is do modelo sobre esse cont
 | output/mcd.parquet | Parquet snappy | Registros atipicos com degree |
 | output/mcd.csv | CSV BRL | Saída operacional |
 | model_artifacts/mcd.joblib | joblib lz4 | Modelo + metadados robustos |
-| model_artifacts/mcd_meta.json | JSON | `threshold_degree`, `feature_names`, `excluded_binary_features`, `amount_contract`, `feature_fill_values`, bloco `holdout_diagnostics` (deltas e anomaly_rate_test fora da amostra), covariancia, suportes, `global_avg`/`global_median`, `training_period`, `score_only_schema_version` e drift |
+| model_artifacts/mcd_meta.json | JSON | `threshold_degree`, `feature_names`, `excluded_binary_features`, `amount_contract`, `feature_fill_values`, bloco `holdout_diagnostics` (deltas e anomaly_rate_test fora da amostra), covariancia, suportes, `global_avg`/`global_median`, `training_period` e `score_only_schema_version` (sem contagens do score: secao 13) |
 
 ### 8.2 Campos de output
 
@@ -167,14 +167,14 @@ As secoes 8.1+ deste arquivo registram os deltas as-is do modelo sobre esse cont
 
 ## 10. Logging e drift
 
-- execution log em 7 etapas (treino) ou 5 etapas prefixadas `score-only` (modo score-only).
-- drift log (`stage = "score"` no treino, `"score_only"` no score-only) com threshold_train_model, holdout_diagnostics_enabled, threshold_train_only, threshold_test_calibrated, threshold_delta_abs/rel, threshold_stability_warning, anomaly_rate_test, n_test, n_test_scored (null quando `HOLDOUT_DIAGNOSTICS = False`), contamination e score_rows/anomaly_rows. `anomaly_rate_train` foi removida: a fracao do treino acima do proprio quantil (1 - contamination) e a contamination por construcao (tautologica). No score-only, `contamination` e a do artefato.
+- execution log em 6 etapas (treino) e 5 etapas prefixadas `score-only` (score, na execucao padrao e no modo score-only).
+- drift log so no score (`stage = "score_only"`) com threshold_degree, contamination, artifact_created_at e score_rows/anomaly_rows. Os diagnosticos fora da amostra (threshold_train_only, threshold_test_calibrated, threshold_delta_abs/rel, threshold_stability_warning, anomaly_rate_test, n_test, n_test_scored) ficam no bloco `holdout_diagnostics` do meta e no execution log do treino. `anomaly_rate_train` foi removida: a fracao do treino acima do proprio quantil (1 - contamination) e a contamination por construcao (tautologica). No score-only, `contamination` e a do artefato.
 
 ## 11. Testes disponiveis
 
 | Arquivo de teste | Número de testes | O que cobre |
 | --- | --- | --- |
-| tests/test_mcd.py | 26 | regra de score (float64, NaN), exclusao das binarias (subconjunto h com a classe rara; mediana do score por classe), validacao do painel real no score-only, diagnosticos fora da amostra (quantil/taxa do painel_test, bloco nulo com a flag desligada, auxiliar ajustado so no painel_train, flag desligada sem ajuste extra, score identico com a flag ligada ou desligada), batch scoring, matriz float64, delta relativo, colunas obrigatorias do contrato de montante, sinal e estatisticas globais do mont_mi bruto, downsample identico ao anterior, CSV BRL vetorizado, det singular -> null, metadados (suportes, `allow_nan=False`), score-only (chaves persistidas, erro sem schema, dispatch de main) |
+| tests/test_mcd.py | 27 | regra de score (float64, NaN), exclusao das binarias (subconjunto h com a classe rara; mediana do score por classe), validacao do painel real no score-only, diagnosticos fora da amostra (quantil/taxa do painel_test, bloco nulo com a flag desligada, auxiliar ajustado so no painel_train, flag desligada sem ajuste extra, score identico com a flag ligada ou desligada), batch scoring, matriz float64, delta relativo, colunas obrigatorias do contrato de montante, sinal e estatisticas globais do mont_mi bruto, downsample identico ao anterior, CSV BRL vetorizado, det singular -> null, metadados (suportes, `allow_nan=False`), score-only (chaves persistidas, erro sem schema, dispatch de main); treino apartado do score (`--train-only` sem painel_score, meta sem contagens do score, dispatch de main) |
 
 ### 11.1 Como monitorar o desempenho do modelo
 
@@ -195,3 +195,11 @@ Executar `python src/models/_mcd.py --score-only` pontua apenas o painel_score c
 6. Prints finais: CSV/Parquet salvos, total de atipicos e `Modo: score-only (artefato: ...; treinado em <created_at>)`.
 
 Teste de ida e volta: `tests/test_score_only_roundtrip.py -k mcd` (treino -> score-only reproduz a mesma saida sem alterar os artefatos).
+
+## 13. Treino apartado do score (`--train-only`)
+
+- `python src/models/_mcd.py --train-only` treina (painel_train + painel_test) e persiste `model_artifacts/mcd.joblib` + `mcd_meta.json` sem ler `painel_score` (pode nem existir) e sem gravar `output/mcd.*`. E mutuamente exclusivo com `--score-only`.
+- A execucao padrao e `train_pipeline()` (so treino, 6 etapas no execution log) seguido de `score_pipeline()` (o mesmo codigo do `--score-only`): o artefato do `--train-only` e o mesmo da execucao padrao e `--train-only` seguido de `--score-only` gera output identico.
+- O meta do treino nao guarda nada derivado do painel_score: `score_rows`, `anomaly_rows`, `drift_stats_all`/`drift_stats_anomalies` e `input_files.score` sairam do meta e ficam no drift log do score (`stage = "score_only"`, gravado tambem na execucao padrao).
+- Orquestrador: `python src/run_pipeline.py models --models mcd --train-only` (nao exige painel_score).
+- Teste: `tests/test_score_only_roundtrip.py -k mcd` (`test_train_only_without_score_panel_then_score_only`: `--train-only` com o painel_score removido e depois `--score-only` reproduz o output da execucao padrao).

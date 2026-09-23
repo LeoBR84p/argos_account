@@ -23,7 +23,7 @@ No pipeline (`AbodVectorized`, mesma semantica do PyOD, verificada por teste de 
 - pares em que um vizinho coincide com p (norma zero) sao descartados (como no PyOD)
 - atipico_degree = decision_function(x) = $-\mathrm{Var}(wcos)$ com ddof=0 (score $\le 0$; maior = mais anomalo)
 - atipico = 1 quando atipico_degree > threshold_degree (threshold do modelo final; comparacao em float64)
-- score NaN quando restam menos de 2 pares validos (o PyOD devolvia -0.0 com 1 par, o maximo possivel, e NaN com 0, com warnings suprimidos): a linha recebe atipico = 0 e e contada em `score_nan_rows` (meta e drift log)
+- score NaN quando restam menos de 2 pares validos (o PyOD devolvia -0.0 com 1 par, o maximo possivel, e NaN com 0, com warnings suprimidos): a linha recebe atipico = 0 e e contada em `score_nan_rows` (drift log do score)
 - linhas duplicadas do treino sao removidas antes do fit (`n_duplicates_removed`), evitando NaN em `decision_scores_`/`threshold_`; `threshold_` nao finito aborta o treino (`ValueError`)
 - calculo por lotes com `einsum` em float64 (`FABOD_ABOD_BATCH_SIZE`, config.py)
 - minimos reais (`models._abod_core`): `n_neighbors >= 4` e ao menos 5 linhas distintas no treino. No treino o proprio ponto ocupa uma vaga de vizinho e e descartado; com 4 linhas distintas (k efetivo 3) sobram 2 vizinhos e 1 par, e todo score de treino (e o threshold) seria NaN. Abaixo disso o fit falha com mensagem clara
@@ -111,7 +111,7 @@ As secoes 8.1+ deste arquivo registram os deltas as-is do modelo sobre esse cont
 | output/fastabod.parquet | Parquet snappy | Registros atipicos com degree |
 | output/fastabod.csv | CSV BRL | Saída operacional |
 | model_artifacts/fastabod.joblib | joblib lz4 | `AbodVectorized` (X_train_ padronizado e deduplicado + NearestNeighbors) + `feature_scaler` (StandardScaler; identidade em mont_mi_z) + `scaled_feature_names` + features + `threshold_degree` |
-| model_artifacts/fastabod_meta.json | JSON | `threshold_degree`, bloco `holdout_diagnostics` (deltas e anomaly_rate_test fora da amostra), `feature_scaling`, `amount_contract`, `feature_fill_values`, `n_duplicates_removed`, `score_nan_rows`, `global_avg`/`global_median`, `score_only_schema_version` e drift |
+| model_artifacts/fastabod_meta.json | JSON | `threshold_degree`, bloco `holdout_diagnostics` (deltas e anomaly_rate_test fora da amostra), `feature_scaling`, `amount_contract`, `feature_fill_values`, `n_duplicates_removed`, `global_avg`/`global_median` e `score_only_schema_version` (sem contagens do score, como `score_nan_rows`: secao 13) |
 
 ### 8.2 Campos de output
 
@@ -176,14 +176,14 @@ As secoes 8.1+ deste arquivo registram os deltas as-is do modelo sobre esse cont
 
 ## 10. Logging e drift
 
-- execution log em 7 etapas (treino) ou 5 etapas prefixadas `score-only`; warning estruturado `fastabod_score_nan_rows` quando ha score NaN.
-- drift log (`stage = "score"` no treino, `"score_only"` no score-only) com threshold_train_model (= threshold_degree), holdout_diagnostics_enabled, threshold_train_only, threshold_test_calibrated, threshold_delta_abs/rel, threshold_stability_warning, anomaly_rate_test, n_test, n_test_scored (null quando `HOLDOUT_DIAGNOSTICS = False`), score_rows, anomaly_rows, score_nan_rows e n_duplicates_removed.
+- execution log em 6 etapas (treino) e 5 etapas prefixadas `score-only` (score, na execucao padrao e no modo score-only); warning estruturado `fastabod_score_nan_rows` quando ha score NaN.
+- drift log so no score (`stage = "score_only"`) com threshold_degree, score_rows, anomaly_rows e score_nan_rows. Os diagnosticos fora da amostra (threshold_train_only, threshold_test_calibrated, threshold_delta_abs/rel, threshold_stability_warning, anomaly_rate_test, n_test, n_test_scored) e n_duplicates_removed ficam no meta e no execution log do treino.
 
 ## 11. Testes disponiveis
 
 | Arquivo de teste | Número de testes | O que cobre |
 | --- | --- | --- |
-| tests/test_fastabod.py | 26 | mont_mi_z passthrough (identidade no scaler, roundtrip joblib, analyze_contamination aplica o mesmo transform), padronizacao (scaler do treino aplicado antes do ABOD, coluna constante com escala 1, dias_ultimo deixa de dominar a vizinhanca, artefato sem scaler exige retreino), regra de score, NaN -> atipico 0 e contagem, `_fit_fabod` (AbodVectorized, dedup, pickle, threshold nao finito), diagnosticos fora da amostra (quantil/taxa do painel_test, bloco nulo com a flag desligada, auxiliar ajustado so no painel_train, flag desligada sem ajuste extra, score identico com a flag ligada ou desligada), batch scoring, matriz float64, delta relativo, contrato sem pyod/warnings, metadados, score-only (chaves persistidas, erro sem schema, dispatch de main) |
+| tests/test_fastabod.py | 27 | mont_mi_z passthrough (identidade no scaler, roundtrip joblib, analyze_contamination aplica o mesmo transform), padronizacao (scaler do treino aplicado antes do ABOD, coluna constante com escala 1, dias_ultimo deixa de dominar a vizinhanca, artefato sem scaler exige retreino), regra de score, NaN -> atipico 0 e contagem, `_fit_fabod` (AbodVectorized, dedup, pickle, threshold nao finito), diagnosticos fora da amostra (quantil/taxa do painel_test, bloco nulo com a flag desligada, auxiliar ajustado so no painel_train, flag desligada sem ajuste extra, score identico com a flag ligada ou desligada), batch scoring, matriz float64, delta relativo, contrato sem pyod/warnings, metadados, score-only (chaves persistidas, erro sem schema, dispatch de main); treino apartado do score (`--train-only` sem painel_score, meta sem contagens do score, dispatch de main) |
 | tests/test_abod_core.py | 8 | igualdade numerica de `AbodVectorized` com `pyod.models.abod.ABOD(method="fast")` (`decision_scores_`, `threshold_`, `labels_`, `decision_function`, clamp de k), invariancia ao lote, dedup, regra NaN, variancia = np.var dos pares validos, pickle e validacao de entrada |
 
 ### 11.1 Como monitorar o desempenho do modelo
@@ -205,3 +205,11 @@ Executar `python src/models/_fastabod.py --score-only` pontua apenas o painel_sc
 6. Prints finais: CSV/Parquet salvos, total de atipicos e `Modo: score-only (artefato: ...; treinado em <created_at>)`.
 
 Teste de ida e volta: `tests/test_score_only_roundtrip.py -k fastabod` (treino -> score-only reproduz a mesma saida sem alterar os artefatos).
+
+## 13. Treino apartado do score (`--train-only`)
+
+- `python src/models/_fastabod.py --train-only` treina (painel_train + painel_test) e persiste `model_artifacts/fastabod.joblib` + `fastabod_meta.json` sem ler `painel_score` (pode nem existir) e sem gravar `output/fastabod.*`. E mutuamente exclusivo com `--score-only`.
+- A execucao padrao e `train_pipeline()` (so treino, 6 etapas no execution log) seguido de `score_pipeline()` (o mesmo codigo do `--score-only`): o artefato do `--train-only` e o mesmo da execucao padrao e `--train-only` seguido de `--score-only` gera output identico.
+- O meta do treino nao guarda nada derivado do painel_score: `score_rows`, `score_nan_rows`, `anomaly_rows`, `drift_stats_all`/`drift_stats_anomalies` e `input_files.score` sairam do meta e ficam no drift log do score (`stage = "score_only"`, gravado tambem na execucao padrao).
+- Orquestrador: `python src/run_pipeline.py models --models fastabod --train-only` (nao exige painel_score).
+- Teste: `tests/test_score_only_roundtrip.py -k fastabod` (`test_train_only_without_score_panel_then_score_only`: `--train-only` com o painel_score removido e depois `--score-only` reproduz o output da execucao padrao).

@@ -24,20 +24,40 @@ LEVEL_FALLBACK_1D = "fallback_no_conta_1d"
 LEVEL_NO_MATCH = "no_match"
 
 
-def main(score_only: bool = False) -> None:
+def main(score_only: bool = False, train_only: bool = False) -> None:
 	"""Gera arquivo de atipicos por IQR com base no dicionario do treino.
 
 	O IQR nao possui etapa de treino neste modulo: os limites vem de dict_iqr.json
 	(gerado por features.py sobre mont_mi BRUTO do treino, com n/q1/q3 por grupo). Logo,
 	`score_only` e aceito apenas por paridade de CLI com os demais modelos e nao altera o
-	comportamento.
+	comportamento, e `train_only` e um no-op (so registra a mensagem; nao le painel_score nem
+	grava saida): o "treino" do IQR e o dict_iqr.json de features.py. `train_only` seguido de
+	`score_only` equivale a execucao padrao.
 
 	Nivel usado por linha (coluna iqr_nivel): par (no_conta_5d, area_depto, sign) com
 	n >= IQR_MIN_GROUP_N; senao fallback (no_conta_1d, sign) com n >= IQR_MIN_GROUP_N; senao
 	no_match (sem limites; nunca atipico). Com n muito pequeno o IQR e ~0 e qualquer valor
 	diferente viraria atipico. As contagens por nivel sao impressas e registradas no log.
 	"""
+	if score_only and train_only:
+		raise ValueError("score_only e train_only sao mutuamente exclusivos")
 	logger = get_general_logger(__file__)
+	if train_only:
+		now = datetime.now()
+		message = (
+			f"IQR sem treino neste modulo: os limites vem de {DICT_IQR_PATH} (gerado por src/features.py); "
+			"--train-only nao faz nada (nao le painel_score nem grava saida)"
+		)
+		log_execution_event(
+			logger,
+			executed_file=__file__,
+			process_step="train-only - sem treino (no-op)",
+			start_time=now,
+			end_time=now,
+			result=message,
+		)
+		print(f"Modo: train-only. {message}")
+		return
 	total_steps = 6
 	source_path = PANEL_SCORE_PATH
 	dict_path = DICT_IQR_PATH
@@ -143,7 +163,7 @@ def main(score_only: bool = False) -> None:
 	print(f"Parquet salvo: {out_parquet}")
 	print(f"Total de registros atipicos: {len(out_df):,}")
 	if score_only:
-		print(f"Modo: score-only (artefato: {dict_path}; o IQR nao possui treino neste modulo)")
+		print(f"Score (artefato: {dict_path}; o IQR nao possui treino neste modulo)")
 
 
 def _validate_required_columns(df: pd.DataFrame) -> None:
@@ -331,10 +351,16 @@ if __name__ == "__main__":
 	import argparse
 
 	parser = argparse.ArgumentParser(description="Aplica o dicionario IQR (dict_iqr.json) ao painel_score.")
-	parser.add_argument(
+	mode = parser.add_mutually_exclusive_group()
+	mode.add_argument(
 		"--score-only",
 		action="store_true",
 		help="Aceito por paridade com os demais modelos; o IQR ja e somente score (limites vem de dict_iqr.json).",
 	)
+	mode.add_argument(
+		"--train-only",
+		action="store_true",
+		help="No-op por paridade com os demais modelos: o IQR nao treina (dict_iqr.json vem de features.py); nao le painel_score.",
+	)
 	args = parser.parse_args()
-	main(score_only=args.score_only)
+	main(score_only=args.score_only, train_only=args.train_only)

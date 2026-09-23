@@ -378,7 +378,7 @@ class TestBenfordMainEndToEnd(_BenfordRunMixin, unittest.TestCase):
 			artifacts = self._paths(tmp)["artifacts"]
 			before = {p.name: (p.read_bytes(), p.stat().st_mtime_ns) for p in artifacts.iterdir()}
 			stdout = self._run(tmp, score_only=True)
-			self.assertIn("score-only", stdout)
+			self.assertIn("Score (artefato:", stdout)
 			after = {p.name: (p.read_bytes(), p.stat().st_mtime_ns) for p in artifacts.iterdir()}
 			self.assertEqual(before, after)
 			for name in ("benford.csv", "benford_score.json"):

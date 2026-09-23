@@ -99,7 +99,7 @@ As secoes 8.1+ deste arquivo registram os deltas as-is do modelo sobre esse cont
 | output/copod.parquet | Parquet snappy | Registros atipicos com degree |
 | output/copod.csv | CSV BRL | Saída operacional |
 | model_artifacts/copod.joblib | joblib lz4 | Modelo + features ativas |
-| model_artifacts/copod_meta.json | JSON | `threshold_degree`, bloco `holdout_diagnostics` (deltas e anomaly_rate_test fora da amostra), `amount_contract`, `feature_fill_values` e drift (`score_only_schema_version = 3`) |
+| model_artifacts/copod_meta.json | JSON | `threshold_degree`, bloco `holdout_diagnostics` (deltas e anomaly_rate_test fora da amostra), `amount_contract`, `feature_fill_values` e `score_only_schema_version = 3` (sem contagens do score: secao 13) |
 
 ### 8.2 Campos de output
 
@@ -163,14 +163,14 @@ As secoes 8.1+ deste arquivo registram os deltas as-is do modelo sobre esse cont
 
 ## 10. Logging e drift
 
-- execution log em 9 etapas.
-- drift log com threshold_train_model (= threshold_degree), holdout_diagnostics_enabled, threshold_train_only, threshold_test_calibrated, anomaly_rate_test, threshold_delta_abs/rel, threshold_stability_warning (null quando `HOLDOUT_DIAGNOSTICS = False`), contamination, score_rows e anomaly_rows.
+- execution log em 7 etapas (treino) e 5 etapas prefixadas `score-only` (score, na execucao padrao e no modo score-only).
+- drift log so no score (`stage = "score_only"`) com threshold_degree, contamination, score_rows, anomaly_rows e contagem de features ativas/excluidas. Os diagnosticos fora da amostra (threshold_train_only, threshold_test_calibrated, anomaly_rate_test, threshold_delta_abs/rel, threshold_stability_warning) ficam no bloco `holdout_diagnostics` do meta e no execution log do treino.
 
 ## 11. Testes disponiveis
 
 | Arquivo de teste | Número de testes | O que cobre |
 | --- | --- | --- |
-| tests/test_copod.py | 21 | features (mont_mi_z obrigatorio, sem fallback), constantes do config, exclusao de variancia zero, score em lotes, diagnosticos fora da amostra (quantil/taxa do painel_test, deltas com abs no denominador, auxiliar ajustado so no painel_train, flag desligada sem ajuste extra, score identico com a flag ligada ou desligada), metadados de threshold e score-only |
+| tests/test_copod.py | 22 | features (mont_mi_z obrigatorio, sem fallback), constantes do config, exclusao de variancia zero, score em lotes, diagnosticos fora da amostra (quantil/taxa do painel_test, deltas com abs no denominador, auxiliar ajustado so no painel_train, flag desligada sem ajuste extra, score identico com a flag ligada ou desligada), metadados de threshold e score-only; treino apartado do score (`--train-only` sem painel_score, meta sem contagens do score, dispatch de main) |
 
 ### 11.1 Como monitorar o desempenho do modelo
 
@@ -186,3 +186,11 @@ As secoes 8.1+ deste arquivo registram os deltas as-is do modelo sobre esse cont
 - O threshold nunca e recalculado no score-only; o `painel_score` deve ter sido gerado com o mesmo `ruler.json`/`dict_iqr.json` do treino (`python src/features.py --score-only`).
 - Teste de ida e volta: `tests/test_score_only_roundtrip.py -k copod` (treino+score vs score-only com saida identica e artefato inalterado).
 - Execucao paralela com outros modelos: `python src/run_pipeline.py models --models copod,... [--score-only]` (ver README, passo 16).
+
+## 13. Treino apartado do score (`--train-only`)
+
+- `python src/models/_copod.py --train-only` treina (painel_train + painel_test) e persiste `model_artifacts/copod.joblib` + `copod_meta.json` sem ler `painel_score` (pode nem existir) e sem gravar `output/copod.*`. E mutuamente exclusivo com `--score-only`.
+- A execucao padrao e `train_pipeline()` (so treino, 7 etapas no execution log) seguido de `score_pipeline()` (o mesmo codigo do `--score-only`): o artefato do `--train-only` e o mesmo da execucao padrao e `--train-only` seguido de `--score-only` gera output identico.
+- O meta do treino nao guarda nada derivado do painel_score: `score_rows`, `anomaly_rows`, `drift_stats_all`/`drift_stats_anomalies` e `input_files.score` sairam do meta e ficam no drift log do score (`stage = "score_only"`, gravado tambem na execucao padrao).
+- Orquestrador: `python src/run_pipeline.py models --models copod --train-only` (nao exige painel_score).
+- Teste: `tests/test_score_only_roundtrip.py -k copod` (`test_train_only_without_score_panel_then_score_only`: `--train-only` com o painel_score removido e depois `--score-only` reproduz o output da execucao padrao).

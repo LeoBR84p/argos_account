@@ -75,14 +75,7 @@ def _persist_minimal_model(tmp: Path) -> tuple[Path, Path]:
             holdout_diagnostics=br._holdout_diagnostics_block(enabled=False),
             train_groups=10,
             test_groups=4,
-            score_counts=_score_counts(),
-            score_rows=100,
-            score_rows_after_merge=100,
-            anomaly_rows=5,
-            anomaly_groups=1,
             train_rows_total=12000,
-            drift_stats_all={"count": 3.0, "p95": 1.8},
-            drift_stats_anomalies={"count": 1.0, "p95": 2.5},
             feature_names=br._build_feature_names({"ADM": 0, "FIN": 1}, {str(d): d - 1 for d in range(1, 10)}),
             area_encoder={"ADM": 0, "FIN": 1},
             no_conta_1d_map={str(d): d - 1 for d in range(1, 10)},
@@ -95,8 +88,6 @@ def _persist_minimal_model(tmp: Path) -> tuple[Path, Path]:
                     "2d": br.BENFORD_UNIVERSAL_2D.tolist(),
                 },
             },
-            exceedance_rate_1d=0.2,
-            exceedance_rate_2d=0.1,
             training_meta=_training_meta(),
         )
     return model_path, meta_path
@@ -456,14 +447,7 @@ class TestBenfordRegression(unittest.TestCase):
                     ),
                     train_groups=100,
                     test_groups=40,
-                    score_counts=_score_counts(score_groups=30, score_groups_scored=24, score_groups_fallback=5, score_groups_zero_validos=2, score_groups_below_min=4),
-                    score_rows=1000,
-                    score_rows_after_merge=1000,
-                    anomaly_rows=45,
-                    anomaly_groups=6,
                     train_rows_total=12000,
-                    drift_stats_all={"count": 30.0, "p95": 1.8},
-                    drift_stats_anomalies={"count": 6.0, "p95": 2.5},
                     feature_names=br._build_feature_names({"ADM": 0}, {"1": 0}),
                     area_encoder={"ADM": 0},
                     no_conta_1d_map={"1": 0},
@@ -476,8 +460,6 @@ class TestBenfordRegression(unittest.TestCase):
                             "2d": br.BENFORD_UNIVERSAL_2D.tolist(),
                         },
                     },
-                    exceedance_rate_1d=0.2,
-                    exceedance_rate_2d=0.1,
                     training_meta=_training_meta(),
                 )
                 with open(meta_path, "r", encoding="utf-8-sig") as fp:
@@ -494,10 +476,12 @@ class TestBenfordRegression(unittest.TestCase):
                 self.assertIn("fora da amostra", meta["model_selection"])
                 self.assertIn(meta["model_1d_selected"], ["ridge", "random_forest", "fallback_mean"])
                 self.assertIn(meta["model_2d_selected"], ["ridge", "random_forest", "fallback_mean"])
-                self.assertEqual(int(meta["score_groups_fallback"]), 5)
-                self.assertEqual(int(meta["score_groups_zero_validos"]), 2)
-                self.assertEqual(int(meta["score_groups_below_min"]), 4)
-                self.assertEqual(int(meta["score_rows_after_merge"]), int(meta["score_rows"]))
+                # contagens do score vao para o log de drift do score, nao para o meta do treino
+                for key in ("score_groups_fallback", "score_groups_zero_validos", "score_groups_below_min", "score_rows",
+                            "score_rows_after_merge", "anomaly_rows", "anomaly_groups", "drift_stats_all",
+                            "drift_stats_anomalies", "exceedance_rate_1d", "exceedance_rate_2d"):
+                    self.assertNotIn(key, meta)
+                self.assertNotIn("score", meta["input_files"])
                 self.assertEqual(
                     meta["freq_postprocessing"],
                     "clip[0,1]_renormalize_row_uniform_on_non_positive_or_non_finite_sum",
@@ -596,7 +580,7 @@ class TestBenfordRegression(unittest.TestCase):
 
         with (
             patch.object(br, "tqdm", _DummyTqdm),
-            patch.object(br, "_load_panels", return_value=(train_df.copy(), train_df.copy(), train_df.copy())),
+            patch.object(br, "_load_panels", return_value=(train_df.copy(), train_df.copy())),
             patch.object(br, "_validate_required_columns"),
             patch.object(br, "_prepare_reference_keys", side_effect=lambda x: x.copy()),
             patch.object(br, "_build_label_encoders", return_value=({"ADM": 0}, {str(i): i - 1 for i in range(1, 10)})),
@@ -614,8 +598,10 @@ class TestBenfordRegression(unittest.TestCase):
             patch.object(br, "_save_outputs"),
             patch.object(br, "log_drift_event"),
             patch.object(br, "log_execution_event"),
+            patch.object(br, "score_pipeline") as score_mock,
         ):
             br.main()
+        score_mock.assert_called_once_with()
 
 
 class TestBenfordRegressionScoreOnly(unittest.TestCase):
@@ -712,15 +698,19 @@ class TestBenfordRegressionScoreOnly(unittest.TestCase):
                 br.score_pipeline()
 
     def test_main_dispatches_to_score_pipeline_or_train_pipeline(self):
-        """Verifica que main(score_only=True) chama score_pipeline e main() chama train_pipeline."""
-        with patch.object(br, "score_pipeline") as score_mock, patch.object(br, "train_pipeline") as train_mock:
-            br.main(score_only=True)
-            score_mock.assert_called_once_with()
-            train_mock.assert_not_called()
-        with patch.object(br, "score_pipeline") as score_mock, patch.object(br, "train_pipeline") as train_mock:
+        """main(): treino e depois score; score_only so score; train_only so treino; ambos juntos e erro."""
+        calls: list[str] = []
+        with patch.object(br, "train_pipeline", side_effect=lambda: calls.append("train")), patch.object(br, "score_pipeline", side_effect=lambda: calls.append("score")):
             br.main()
-            train_mock.assert_called_once_with()
-            score_mock.assert_not_called()
+            self.assertEqual(calls, ["train", "score"])
+            calls.clear()
+            br.main(score_only=True)
+            self.assertEqual(calls, ["score"])
+            calls.clear()
+            br.main(train_only=True)
+            self.assertEqual(calls, ["train"])
+            with self.assertRaises(ValueError):
+                br.main(score_only=True, train_only=True)
 
 
 def _benford_panel(n: int, start: str, end: str, seed: int, deviant: bool = False) -> pd.DataFrame:
@@ -776,7 +766,8 @@ class TestBenfordRegressionHoldout(unittest.TestCase):
         self.assertIsNone(disabled["threshold_train_only"])
         self.assertIsNone(disabled["threshold_stability_warning"])
 
-    def _run(self, holdout_enabled: bool) -> tuple[list[tuple[str, int]], int, dict, pd.DataFrame, dict]:
+    def _run(self, holdout_enabled: bool, train_only: bool = False) -> tuple[list[tuple[str, int]], int, dict, pd.DataFrame | None, dict]:
+        """main() real (treino + score); com train_only so o treino, sem painel_score (SCORE_PATH inexistente)."""
         train = _benford_panel(1600, "2025-01-01", "2025-09-30", seed=1)
         test = _benford_panel(600, "2025-10-01", "2025-12-31", seed=2)
         score = _benford_panel(500, "2026-01-01", "2026-03-31", seed=3, deviant=True)
@@ -805,8 +796,11 @@ class TestBenfordRegressionHoldout(unittest.TestCase):
                 ),
                 encoding="utf-8",
             )
+            if not train_only:
+                score.to_parquet(tmp / "painel_score.parquet", index=False)
             with (
-                patch.object(br, "_load_panels", return_value=(train.copy(), test.copy(), score.copy())),
+                patch.object(br, "_load_panels", return_value=(train.copy(), test.copy())),
+                patch.object(br, "SCORE_PATH", tmp / ("ausente.parquet" if train_only else "painel_score.parquet")),
                 patch.object(br, "_fit_regressor", side_effect=_spy_fit),
                 patch.object(br, "_compute_residual_mad", side_effect=_spy_mad),
                 patch.object(br, "HOLDOUT_DIAGNOSTICS", holdout_enabled),
@@ -827,9 +821,9 @@ class TestBenfordRegressionHoldout(unittest.TestCase):
                 patch.object(br, "log_execution_event"),
                 patch.object(br, "log_drift_event"),
             ):
-                br.train_pipeline()
+                br.main(train_only=train_only)
             meta = json.loads((tmp / "benfordregression_meta.json").read_text(encoding="utf-8"))
-            output = pd.read_parquet(tmp / "benfordregression.parquet")
+            output = None if train_only else pd.read_parquet(tmp / "benfordregression.parquet")
             payload = joblib.load(tmp / "benfordregression.joblib")
         return fits, len(mad_calls), meta, output, payload
 
@@ -868,6 +862,15 @@ class TestBenfordRegressionHoldout(unittest.TestCase):
         self.assertFalse(meta["holdout_diagnostics"]["enabled"])
         self.assertIsNone(meta["threshold_test_calibrated_1d"])
         self.assertIsNone(meta["threshold_stability_warning"])
+
+    def test_train_only_does_not_read_score_panel(self):
+        """--train-only: treina sem painel_score, nao grava saida e o meta nao guarda nada do score."""
+        fits, _, meta, output, _ = self._run(holdout_enabled=False, train_only=True)
+        self.assertIsNone(output)
+        self.assertEqual(len(fits), 6)
+        self.assertNotIn("score", meta["input_files"])
+        for key in ("score_rows", "anomaly_rows", "score_groups_scored", "exceedance_rate_1d", "drift_stats_all"):
+            self.assertNotIn(key, meta)
 
     def test_score_is_identical_with_flag_on_or_off(self):
         _, _, meta_on, out_on, _ = self._run(holdout_enabled=True)

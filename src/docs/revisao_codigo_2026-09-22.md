@@ -178,6 +178,15 @@ Aplicado na quarta rodada (verificação geral, 2026-09-23):
 - **Consolidação**: `analyze_contamination` com dicionários IK, scalers e colunas ativas por modelo, cotovelo por proeminência do log(delta); `analyze_ia` lê `score_r_pct` numérico; `outcome_reader` por (emp, no_doc); `run_pipeline` com resumo sempre gravado; proxy sem senha em shell/`setx`; testes isolados de `log/` e com pyod real fixado no conftest.
 - Todos os artefatos mudaram de schema: exige `features.py` + retreino completo.
 
+Aplicado na quinta rodada (treino apartado do score, 2026-09-23):
+
+- `mont_mi_z` fora da reescala em kNN/LOF/EIF/FastABOD (já na régua winsorizada); AE/TCN com `sign(z)·log1p(|z|)` no montante.
+- KDE com unidade fixa (conta, área, mês) na calibração e no score; treino não lê START_SCORE/END_SCORE.
+- `--train-only` em todos os modelos, Benford e `run_pipeline`: o treino não lê o painel_score nem grava dados dele no meta; cache do TCN independente do painel_score.
+- Benford: referência só de START_TRAIN..END_TRAIN; score comparado a ela (`output/benford_score.json`).
+- `analyze_contamination` escolhe a contamination nos dados de ajuste (painel_train + painel_test), amostra determinística por unidade; nunca lê o painel_score.
+- Limitação conhecida: no KDE, o cotovelo de contamination nos dados de ajuste é aproximado (autoinclusão do kernel).
+
 Pendente:
 
 - Modelo probabilístico de `k`/φ em `probability.py`: aguarda definição de φ e dados de revisão humana.

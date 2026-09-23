@@ -78,14 +78,7 @@ def _persist_minimal_model(tmp: Path, threshold: float = 1.2) -> tuple[Path, Pat
             kde_models_trained=1,
             train_groups_fallback=0,
             n_train_distribution={"p25": 10.0, "p50": 20.0, "p75": 30.0, "max": 200.0},
-            score_group_counts=_score_group_counts(),
-            score_rows=10,
-            score_rows_after_merge=10,
-            anomaly_rows=1,
-            anomaly_groups=1,
             train_rows_total=12000,
-            drift_stats_all={"count": 1.0, "p95": 1.8},
-            drift_stats_anomalies={"count": 1.0, "p95": 2.6},
             training_meta=_training_meta(),
         )
     return model_path, meta_path
@@ -234,16 +227,7 @@ class TestKDEAdaptive(unittest.TestCase):
                     kde_models_trained=7,
                     train_groups_fallback=2,
                     n_train_distribution={"p25": 10.0, "p50": 20.0, "p75": 30.0, "max": 200.0},
-                    score_group_counts=_score_group_counts(
-                        score_groups=10, score_groups_with_model=7, score_groups_fallback=3, score_groups_new_account=2, score_groups_small_history=1, score_groups_small=1, atipico_groups=9
-                    ),
-                    score_rows=1000,
-                    score_rows_after_merge=1000,
-                    anomaly_rows=80,
-                    anomaly_groups=9,
                     train_rows_total=12000,
-                    drift_stats_all={"count": 10.0, "p95": 1.8},
-                    drift_stats_anomalies={"count": 9.0, "p95": 2.6},
                     training_meta=_training_meta(),
                 )
                 with open(meta_path, "r", encoding="utf-8-sig") as fp:
@@ -255,14 +239,14 @@ class TestKDEAdaptive(unittest.TestCase):
                 self.assertTrue(meta["holdout_diagnostics"]["enabled"])
                 self.assertAlmostEqual(float(meta["holdout_diagnostics"]["anomaly_rate_test"]), 0.05, places=9)
                 self.assertEqual(meta["freq_postprocessing"], "nao_aplicavel_kde_nao_usa_predicao_de_frequencias")
-                self.assertEqual(int(meta["score_groups_with_model"]) + int(meta["score_groups_fallback"]), int(meta["score_groups"]))
-                self.assertEqual(int(meta["score_groups_with_model"]), 7)
                 self.assertEqual(int(meta["kde_models_trained"]), 7)
                 self.assertEqual(int(meta["train_groups_fallback"]), 2)
-                self.assertEqual(int(meta["score_groups_small"]), 1)
-                self.assertEqual(int(meta["score_groups_new_account"]), 2)
-                self.assertEqual(int(meta["score_groups_small_history"]), 1)
-                self.assertNotIn("atipico_groups", meta)
+                # contagens do score vao para o log de drift do score, nao para o meta do treino
+                for key in ("score_groups", "score_groups_with_model", "score_groups_fallback", "score_groups_small",
+                            "score_groups_new_account", "score_groups_small_history", "atipico_groups", "score_rows",
+                            "score_rows_after_merge", "anomaly_rows", "anomaly_groups", "drift_stats_all", "drift_stats_anomalies"):
+                    self.assertNotIn(key, meta)
+                self.assertNotIn("score", meta["input_files"])
                 self.assertIn("leave-one-out", meta["threshold_calibration"]["rule"])
                 self.assertEqual(meta["threshold_source"], "holdout_painel_test")
                 self.assertEqual(meta["threshold_global_source"], "loo_in_sample")
@@ -495,7 +479,7 @@ class TestKdeadaptiveMainRaisesWhenMissing(unittest.TestCase):
 
         with (
             patch.object(kde, "tqdm", _DummyTqdm),
-            patch.object(kde, "_load_panels", return_value=(base_df.copy(), base_df.copy(), base_df.copy())),
+            patch.object(kde, "_load_panels", return_value=(base_df.copy(), base_df.copy())),
             patch.object(kde, "_validate_required_columns"),
             patch.object(kde, "_prepare_reference_keys", side_effect=lambda x: x.copy()),
             patch.object(kde, "_train_kde_models", return_value=({}, {"n_train": 1}, {"kde_models_trained": 0, "train_groups_fallback": 0, "n_train_distribution": {"p25": 1.0, "p50": 1.0, "p75": 1.0, "max": 1.0}})),
@@ -511,8 +495,10 @@ class TestKdeadaptiveMainRaisesWhenMissing(unittest.TestCase):
             patch.object(kde, "_save_outputs"),
             patch.object(kde, "log_drift_event"),
             patch.object(kde, "log_execution_event"),
+            patch.object(kde, "score_pipeline") as score_mock,
         ):
             kde.main()
+        score_mock.assert_called_once_with()
 
 
 class TestKdeadaptiveScoreOnly(unittest.TestCase):
@@ -590,15 +576,19 @@ class TestKdeadaptiveScoreOnly(unittest.TestCase):
                 kde.score_pipeline()
 
     def test_main_dispatches_to_score_pipeline_or_train_pipeline(self):
-        """Verifica que main(score_only=True) chama score_pipeline e main() chama train_pipeline."""
-        with patch.object(kde, "score_pipeline") as score_mock, patch.object(kde, "train_pipeline") as train_mock:
-            kde.main(score_only=True)
-            score_mock.assert_called_once_with()
-            train_mock.assert_not_called()
-        with patch.object(kde, "score_pipeline") as score_mock, patch.object(kde, "train_pipeline") as train_mock:
+        """main(): treino e depois score; score_only so score; train_only so treino; ambos juntos e erro."""
+        calls: list[str] = []
+        with patch.object(kde, "train_pipeline", side_effect=lambda: calls.append("train")), patch.object(kde, "score_pipeline", side_effect=lambda: calls.append("score")):
             kde.main()
-            train_mock.assert_called_once_with()
-            score_mock.assert_not_called()
+            self.assertEqual(calls, ["train", "score"])
+            calls.clear()
+            kde.main(score_only=True)
+            self.assertEqual(calls, ["score"])
+            calls.clear()
+            kde.main(train_only=True)
+            self.assertEqual(calls, ["train"])
+            with self.assertRaises(ValueError):
+                kde.main(score_only=True, train_only=True)
 
 
 # ---------------------------------------------------------------------------
@@ -976,7 +966,8 @@ def _holdout_panel(n: int, start: str, end: str, seed: int, shift_account: str |
 class TestKdeadaptiveHoldoutDiagnostics(unittest.TestCase):
     """Diagnostico fora da amostra: KDEs auxiliares so no painel_train, finais em train+test, score independente da flag."""
 
-    def _run(self, holdout_enabled: bool) -> tuple[list[int], dict, pd.DataFrame]:
+    def _run(self, holdout_enabled: bool, train_only: bool = False) -> tuple[list[int], dict, pd.DataFrame | None]:
+        """main() real (treino + score); com train_only so o treino, sem painel_score (SCORE_PATH inexistente)."""
         train = _holdout_panel(420, "2025-01-01", "2025-09-30", seed=1)
         test = _holdout_panel(150, "2025-10-01", "2025-12-31", seed=2)
         score = _holdout_panel(150, "2026-01-01", "2026-03-31", seed=3, shift_account="30000")
@@ -999,8 +990,11 @@ class TestKdeadaptiveHoldoutDiagnostics(unittest.TestCase):
                 ),
                 encoding="utf-8",
             )
+            if not train_only:
+                score.to_parquet(tmp / "painel_score.parquet", index=False)
             with (
-                patch.object(kde, "_load_panels", return_value=(train.copy(), test.copy(), score.copy())),
+                patch.object(kde, "_load_panels", return_value=(train.copy(), test.copy())),
+                patch.object(kde, "SCORE_PATH", tmp / ("ausente.parquet" if train_only else "painel_score.parquet")),
                 patch.object(kde, "_train_kde_models", side_effect=_spy_train),
                 patch.object(kde, "HOLDOUT_DIAGNOSTICS", holdout_enabled),
                 patch.object(kde, "DICT_IQR_PATH", iqr_path),
@@ -1015,9 +1009,9 @@ class TestKdeadaptiveHoldoutDiagnostics(unittest.TestCase):
                 patch.object(kde, "log_execution_event"),
                 patch.object(kde, "log_drift_event"),
             ):
-                kde.train_pipeline()
+                kde.main(train_only=train_only)
             meta = json.loads((tmp / "kdeadaptive_meta.json").read_text(encoding="utf-8"))
-            output = pd.read_parquet(tmp / "kdeadaptive.parquet")
+            output = None if train_only else pd.read_parquet(tmp / "kdeadaptive.parquet")
         return fit_rows, meta, output
 
     def test_auxiliary_fit_uses_only_train_rows_and_final_uses_train_plus_test(self):
@@ -1039,6 +1033,15 @@ class TestKdeadaptiveHoldoutDiagnostics(unittest.TestCase):
         self.assertFalse(meta["holdout_diagnostics"]["enabled"])
         self.assertIsNone(meta["holdout_diagnostics"]["anomaly_rate_test"])
         self.assertIsNone(meta["threshold_test_calibrated"])
+
+    def test_train_only_does_not_read_score_panel(self):
+        """--train-only: treina sem painel_score, nao grava saida e o meta nao guarda nada do score."""
+        fit_rows, meta, output = self._run(holdout_enabled=False, train_only=True)
+        self.assertIsNone(output)
+        self.assertEqual(fit_rows, [420, 570])
+        self.assertNotIn("score", meta["input_files"])
+        for key in ("score_rows", "anomaly_rows", "score_groups", "drift_stats_all"):
+            self.assertNotIn(key, meta)
 
     def test_score_is_identical_with_flag_on_or_off(self):
         _, meta_on, out_on = self._run(holdout_enabled=True)

@@ -165,20 +165,26 @@ Set-ExecutionPolicy -ExecutionPolicy RemoteSigned -Scope CurrentUser
 
         - python src/proxy.py --run "python src/analyze_ia.py"
 
-15) Rodar apenas o score (inferencia) com artefatos de um treino anterior
+15) Treino e score apartados (--train-only / --score-only)
+
+    > Todos os modelos dos passos 8, 9 e 11 (e o Benford) aceitam --train-only: treina e grava
+      model_artifacts/ sem ler painel_score e sem gravar output. Sem flag, o script roda o treino e em
+      seguida o mesmo score do --score-only (train-only + score-only = execucao padrao).
+    > O treino nao depende do periodo de score: mudar START_SCORE/END_SCORE nao exige retreino.
+      O KDE pontua por (conta, area, mes): pontuar 6 meses de uma vez = 6 scores mensais.
+
 
     > Todos os modelos dos passos 8, 9 e 11 aceitam a flag --score-only. Nesse modo o script
       nao le painel_train/painel_test, nao treina e nao altera nada em model_artifacts/:
       carrega <modelo>.joblib|.pt + <modelo>_meta.json (e os dicionarios de embedding/dict_iqr),
       pontua apenas painel_score e grava output/<modelo>.csv|.parquet e os logs.
     > Pre-requisito: o artefato precisa ter sido gerado por um treino com a versao atual do codigo
-      (meta.json com score_only_schema_version >= 1, global_avg/global_median e threshold). Artefato
-      antigo gera erro pedindo retreino. Rode um treino completo uma vez antes de usar o modo.
+      (score_only_schema_version do meta igual ao do codigo). Artefato antigo gera erro pedindo retreino. Rode um treino completo uma vez antes de usar o modo.
     > O painel_score deve ter sido gerado com o mesmo ruler.json/dict_iqr.json e os mesmos
       dicionarios IK do treino (nao reexecute features.py/train_embedding_ik.py entre o treino e o score).
-    > IQR nao possui treino neste modulo (usa dict_iqr.json); a flag e aceita por paridade.
-    > Autoencoder/TCN: o background do SHAP e persistido no .pt; se ausente (artefato antigo) e
-      painel_train existir, e reconstruido; caso contrario o SHAP e pulado com aviso.
+    > IQR nao possui treino neste modulo (usa dict_iqr.json); as flags sao aceitas por paridade
+      (--train-only e no-op).
+    > Autoencoder/TCN: o background do SHAP e persistido no .pt.
 
         - python src/models/_iqr.py --score-only
         - python src/models/_mcd.py --score-only
@@ -213,6 +219,8 @@ Set-ExecutionPolicy -ExecutionPolicy RemoteSigned -Scope CurrentUser
 
         - python src/run_pipeline.py full --from set_contamination --decisions-contamination <json>
         - python src/run_pipeline.py full --score-only                     (pula analyze/set_contamination e models_rescore)
+        - python src/run_pipeline.py models --train-only                   (so treino, sem painel_score)
+        - python src/run_pipeline.py full --train-only                     (pula probability e outcome_reader)
 
     > As etapas set_embedding e set_contamination exigem decisao humana: sem --decisions-* o modo full
       para antes delas com instrucoes. Quando o proprio full roda analyze_contamination, a decisao precisa
@@ -221,7 +229,8 @@ Set-ExecutionPolicy -ExecutionPolicy RemoteSigned -Scope CurrentUser
       Modelos que precisam dos dicionarios IK (isoforest, eif, knn, lof) falham cedo se
       dict_account_ik.json/dict_unit_ik.json nao existirem.
     > Com --score-only o full pula analyze_contamination, set_contamination e models_rescore (mudar
-      contamination exige retreino). summary.json e o evento no pipeline_log sao gravados tambem em falha.
+      contamination exige retreino). analyze_contamination escolhe a contamination nos dados de ajuste
+      (painel_train + painel_test), nunca no painel_score. summary.json e o evento no pipeline_log sao gravados tambem em falha.
 
 17) Extra
 

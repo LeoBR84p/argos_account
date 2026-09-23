@@ -132,17 +132,27 @@ SCORE_GROUP_COLUMNS = [
 LOAD_COLUMNS = sorted(set(OUTPUT_COLUMNS + KDE_FEATURE_COLUMNS))
 
 
-def main(score_only: bool = False) -> None:
+def main(score_only: bool = False, train_only: bool = False) -> None:
+	"""Padrao: treino (painel_train + painel_test) e depois score do painel_score.
+
+	`score_only` pontua com o artefato existente; `train_only` so treina e persiste o artefato (nao le
+	painel_score). `train_only` seguido de `score_only` equivale a execucao padrao.
+	"""
+	if score_only and train_only:
+		raise ValueError("score_only e train_only sao mutuamente exclusivos")
 	if score_only:
 		score_pipeline()
 		return
 	train_pipeline()
+	if train_only:
+		return
+	score_pipeline()
 
 
 def train_pipeline() -> None:
+	"""Treina em painel_train + painel_test e persiste o artefato; nao le painel_score (score em score_pipeline)."""
 	logger = get_general_logger(__file__)
-	drift_logger = get_drift_logger()
-	total_steps = 9
+	total_steps = 7
 
 	def _log_step(step_idx: int, step_name: str, step_start: datetime, result: str) -> None:
 		log_execution_event(
@@ -156,21 +166,19 @@ def train_pipeline() -> None:
 
 	with tqdm(total=total_steps, desc="Pipeline KDEAdaptive", unit="etapa") as pbar:
 		step_start = datetime.now()
-		train_df, test_df, score_df = _load_panels()
-		_log_step(1, "carregar paineis", step_start, f"train={len(train_df)}; test={len(test_df)}; score={len(score_df)}")
+		train_df, test_df = _load_panels()
+		_log_step(1, "carregar paineis", step_start, f"train={len(train_df)}; test={len(test_df)}")
 		pbar.update(1)
 
 		step_start = datetime.now()
 		_validate_required_columns(train_df, "painel_train")
 		_validate_required_columns(test_df, "painel_test")
-		_validate_required_columns(score_df, "painel_score")
 		_log_step(2, "validar colunas obrigatorias", step_start, "validacao_ok")
 		pbar.update(1)
 
 		step_start = datetime.now()
 		train_df = _prepare_reference_keys(train_df)
 		test_df = _prepare_reference_keys(test_df)
-		score_df = _prepare_reference_keys(score_df)
 		train_full = pd.concat([train_df, test_df], axis=0, ignore_index=True)
 		train_rows_total = int(len(train_full))
 		_log_step(3, "preparar chaves de referencia", step_start, f"train_rows_total={train_rows_total}")
@@ -233,68 +241,7 @@ def train_pipeline() -> None:
 		pbar.update(1)
 
 		step_start = datetime.now()
-		score_groups_df = _build_score_groups(
-			score_df,
-			kde_models=kde_models,
-			global_kde=global_kde,
-			threshold=threshold,
-			threshold_global=threshold_global,
-			thresholds_by_size=thresholds_by_size,
-		)
-		counts = _score_group_counts(score_groups_df)
-		_warn_if_no_date_units(counts)
-		_log_step(7, "pontuar score por unidades (grupo, mes)", step_start, _format_group_counts(counts))
-		pbar.update(1)
-
-		step_start = datetime.now()
-		result_df, score_rows_after_merge = _merge_group_scores(score_df, score_groups_df)
-		dict_pair_df, dict_1d_df = _load_iqr_dictionary(DICT_IQR_PATH)
 		training_meta = _collect_training_metadata(train_full)
-		global_avg = float(training_meta["global_avg"])
-		global_median = float(training_meta["global_median"])
-		result_df = _enrich_with_reference_stats(result_df, dict_pair_df, dict_1d_df, global_avg, global_median)
-
-		anomaly_rows_before_filter = int((result_df["atipico"] == 1).sum())
-		anomaly_groups = int(score_groups_df.loc[score_groups_df["atipico"] == 1, ["no_conta_5d", "area_depto"]].drop_duplicates().shape[0])
-		result_df = result_df.loc[result_df["atipico"] == 1, OUTPUT_COLUMNS].copy()
-		_log_step(8, "propagar scores, enriquecer e filtrar", step_start, f"saida_parquet={len(result_df)}")
-		pbar.update(1)
-
-		step_start = datetime.now()
-		all_stats = _compute_degree_stats(pd.to_numeric(score_groups_df["atipico_degree"], errors="coerce").to_numpy(dtype=np.float64, copy=False))
-		anomaly_stats = _compute_degree_stats(
-			score_groups_df.loc[score_groups_df["atipico"] == 1, "atipico_degree"].to_numpy(dtype=np.float64, copy=False)
-		)
-
-		log_drift_event(
-			drift_logger,
-			executed_file=__file__,
-			model_name="kdeadaptive",
-			stage="score",
-			stats_all=all_stats,
-			stats_anomalies=anomaly_stats,
-			extra={
-				"threshold": threshold,
-				"threshold_global": threshold_global,
-				"threshold_source": calibration_info["threshold_source"],
-				"threshold_global_source": calibration_info["threshold_global_source"],
-				"threshold_loo": calibration_info["threshold_loo"],
-				"thresholds_by_size_enabled": bool(thresholds_by_size.get("enabled", False)),
-				"thresholds_by_size": thresholds_by_size.get("thresholds", {}),
-				"size_bucket_cuts": thresholds_by_size.get("cuts", {}),
-				"holdout_diagnostics_enabled": bool(holdout["enabled"]),
-				"threshold_train_only": holdout["threshold_train_only"],
-				"threshold_test_calibrated": holdout["threshold_test_calibrated"],
-				"anomaly_rate_test": holdout["anomaly_rate_test"],
-				"threshold_delta_rel": holdout["threshold_delta_rel"],
-				"threshold_stability_warning": holdout["threshold_stability_warning"],
-				"n_test": holdout["n_test"],
-				"score_rows": int(len(score_df)),
-				"anomaly_rows": anomaly_rows_before_filter,
-				**counts,
-			},
-		)
-
 		_persist_model(
 			kde_models=kde_models,
 			global_kde=global_kde,
@@ -307,25 +254,14 @@ def train_pipeline() -> None:
 			kde_models_trained=int(train_stats["kde_models_trained"]),
 			train_groups_fallback=int(train_stats["train_groups_fallback"]),
 			n_train_distribution=train_stats["n_train_distribution"],
-			score_group_counts=counts,
-			score_rows=int(len(score_df)),
-			score_rows_after_merge=score_rows_after_merge,
-			anomaly_rows=anomaly_rows_before_filter,
-			anomaly_groups=anomaly_groups,
 			train_rows_total=train_rows_total,
-			drift_stats_all=all_stats,
-			drift_stats_anomalies=anomaly_stats,
 			training_meta=training_meta,
 		)
-		_save_outputs(result_df)
-		_log_step(9, "persistir modelo e saidas", step_start, f"modelo={MODEL_PATH.name}; meta={MODEL_META_PATH.name}; parquet_registros={len(result_df)}")
+		_log_step(7, "persistir modelo", step_start, f"modelo={MODEL_PATH.name}; meta={MODEL_META_PATH.name}")
 		pbar.update(1)
 
-	print(f"CSV salvo: {OUTPUT_CSV_PATH}")
-	print(f"Parquet salvo: {OUTPUT_PARQUET_PATH}")
 	print(f"Modelo salvo: {MODEL_PATH}")
 	print(f"Metadados salvos: {MODEL_META_PATH}")
-	print(f"Total de registros atipicos: {len(result_df):,}")
 
 
 def score_pipeline() -> None:
@@ -387,7 +323,7 @@ def score_pipeline() -> None:
 		pbar.update(1)
 
 		step_start = datetime.now()
-		result_df, _ = _merge_group_scores(score_df, score_groups_df)
+		result_df, score_rows_after_merge = _merge_group_scores(score_df, score_groups_df)
 		dict_pair_df, dict_1d_df = _load_iqr_dictionary(DICT_IQR_PATH)
 		result_df = _enrich_with_reference_stats(
 			result_df,
@@ -398,6 +334,7 @@ def score_pipeline() -> None:
 		)
 
 		anomaly_rows_before_filter = int((result_df["atipico"] == 1).sum())
+		anomaly_groups = int(score_groups_df.loc[score_groups_df["atipico"] == 1, ["no_conta_5d", "area_depto"]].drop_duplicates().shape[0])
 		result_df = result_df.loc[result_df["atipico"] == 1, OUTPUT_COLUMNS].copy()
 		_log_step(4, "propagar scores, enriquecer e filtrar", step_start, f"saida_parquet={len(result_df)}")
 		pbar.update(1)
@@ -422,7 +359,9 @@ def score_pipeline() -> None:
 				"thresholds_by_size": (thresholds_by_size or {}).get("thresholds", {}),
 				"size_bucket_cuts": (thresholds_by_size or {}).get("cuts", {}),
 				"score_rows": int(len(score_df)),
+				"score_rows_after_merge": int(score_rows_after_merge),
 				"anomaly_rows": anomaly_rows_before_filter,
+				"anomaly_groups": anomaly_groups,
 				**counts,
 				"artifact_created_at": meta.get("created_at"),
 			},
@@ -435,7 +374,7 @@ def score_pipeline() -> None:
 	print(f"CSV salvo: {OUTPUT_CSV_PATH}")
 	print(f"Parquet salvo: {OUTPUT_PARQUET_PATH}")
 	print(f"Total de registros atipicos: {len(result_df):,}")
-	print(f"Modo: score-only (artefato: {MODEL_PATH}; treinado em {meta.get('created_at')})")
+	print(f"Score (artefato: {MODEL_PATH}; treinado em {meta.get('created_at')})")
 
 
 def _report_problem(message: str, *, process_step: str, is_error: bool) -> None:
@@ -611,11 +550,12 @@ def _load_score_panel() -> pd.DataFrame:
 	return _read_panel(SCORE_PATH)
 
 
-def _load_panels() -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
-	for path in [TRAIN_PATH, TEST_PATH, SCORE_PATH, DICT_IQR_PATH]:
+def _load_panels() -> tuple[pd.DataFrame, pd.DataFrame]:
+	"""Paineis do treino (painel_train, painel_test); o painel_score so e lido no score_pipeline."""
+	for path in [TRAIN_PATH, TEST_PATH, DICT_IQR_PATH]:
 		if not path.exists():
 			raise FileNotFoundError(f"Arquivo nao encontrado: {path}")
-	return _read_panel(TRAIN_PATH), _read_panel(TEST_PATH), _read_panel(SCORE_PATH)
+	return _read_panel(TRAIN_PATH), _read_panel(TEST_PATH)
 
 
 def _read_panel(path: Path) -> pd.DataFrame:
@@ -1856,14 +1796,7 @@ def _persist_model(
 	kde_models_trained: int,
 	train_groups_fallback: int,
 	n_train_distribution: dict[str, float],
-	score_group_counts: dict[str, int],
-	score_rows: int,
-	score_rows_after_merge: int,
-	anomaly_rows: int,
-	anomaly_groups: int,
 	train_rows_total: int,
-	drift_stats_all: dict[str, float],
-	drift_stats_anomalies: dict[str, float],
 	training_meta: dict[str, Any],
 ) -> None:
 	_require_finite(
@@ -1905,7 +1838,6 @@ def _persist_model(
 		"input_files": {
 			"train": str(TRAIN_PATH),
 			"test": str(TEST_PATH),
-			"score": str(SCORE_PATH),
 			"dict_iqr": str(DICT_IQR_PATH),
 		},
 		"output_files": {
@@ -1966,14 +1898,7 @@ def _persist_model(
 		"threshold_delta_abs": holdout_diagnostics.get("threshold_delta_abs"),
 		"threshold_delta_rel": holdout_diagnostics.get("threshold_delta_rel"),
 		"threshold_stability_warning": holdout_diagnostics.get("threshold_stability_warning"),
-		**{key: int(value) for key, value in score_group_counts.items() if key != "atipico_groups"},
-		"score_rows": int(score_rows),
-		"score_rows_after_merge": int(score_rows_after_merge),
-		"anomaly_rows": int(anomaly_rows),
-		"anomaly_groups": int(anomaly_groups),
 		"train_rows_total": int(train_rows_total),
-		"drift_stats_all": drift_stats_all,
-		"drift_stats_anomalies": drift_stats_anomalies,
 		"score_only_schema_version": SCORE_ONLY_SCHEMA_VERSION,
 		"global_avg": float(training_meta["global_avg"]),
 		"global_median": float(training_meta["global_median"]),
@@ -2006,7 +1931,7 @@ def _persist_model(
 		},
 		"small_groups_policy": (
 			f"unidades do score com menos de {int(KDEADAPTIVE_MIN_LANCAMENTOS)} linhas validas sao pontuadas pela mesma media "
-			"(sem guarda por tamanho); a contagem esta em score_groups_small"
+			"(sem guarda por tamanho); a contagem esta em score_groups_small (log de drift do score)"
 		),
 		"no_valid_rows_policy": "unidade sem linha com todas as features finitas: nao pontuada (score_raw=NaN, atipico=0, is_fallback=True)",
 		"bandwidth_strategy": (
@@ -2064,7 +1989,17 @@ def _save_csv_brl(df: pd.DataFrame, path: Path) -> None:
 if __name__ == "__main__":
 	import argparse
 
-	parser = argparse.ArgumentParser(description='Pipeline KDEAdaptive: treino + score (padrao) ou apenas score com --score-only.')
-	parser.add_argument("--score-only", action="store_true", help="Pontua apenas painel_score usando o artefato treinado em model_artifacts/, sem treinar.")
+	parser = argparse.ArgumentParser(description='Pipeline KDEAdaptive: treino + score (padrao), apenas treino com --train-only ou apenas score com --score-only.')
+	mode = parser.add_mutually_exclusive_group()
+	mode.add_argument(
+		"--score-only",
+		action="store_true",
+		help="Pontua apenas painel_score usando o artefato treinado em model_artifacts/, sem treinar.",
+	)
+	mode.add_argument(
+		"--train-only",
+		action="store_true",
+		help="Apenas treina e persiste o artefato (painel_train + painel_test); nao le painel_score.",
+	)
 	args = parser.parse_args()
-	main(score_only=args.score_only)
+	main(score_only=args.score_only, train_only=args.train_only)
