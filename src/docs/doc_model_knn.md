@@ -48,7 +48,7 @@ No projeto, usa-se a saída do modelo como degree monotono de anomalia e limiar 
 ## 4. Adaptações para o contexto BNDES
 
 1. Uso de embeddings IK (dict_account_ik.json e dict_unit_ik.json) junto com 7 features escalares.
-2. Monitoramento de estabilidade do threshold no painel_test (threshold_test_calibrated = quantil 1-contamination dos scores do painel_test) com alerta relativo. O painel_test entra no fit junto com o painel_train (nao e hold-out): a medida e in-sample e nao substitui threshold_train_model na decisao.
+2. Diagnostico fora da amostra (HOLDOUT_DIAGNOSTICS = True): um kNN auxiliar, com os mesmos parametros, cap e preparo, e ajustado SO no painel_train (painel_test = ultimos TEST_HOLDOUT_MONTHS meses do periodo de treino). Com ele: threshold_train_only (threshold do auxiliar), threshold_test_calibrated (quantil 1-contamination dos graus do painel_test pelo auxiliar), anomaly_rate_test (fracao do painel_test com grau > threshold_train_only, comparavel com contamination) e delta/alerta de estabilidade entre os dois thresholds. O auxiliar e descartado; o modelo final continua ajustado em train+test e a decisao usa threshold_train_model do modelo final (o score nao muda com a flag).
 3. Downsample estratificado por período/no_conta_1d sob cap de treino.
 4. Enriquecimento final com avg/median via dict_iqr (fallback final = media/mediana globais do treino, na mesma coluna usada para mont_mi/sign).
 
@@ -71,7 +71,9 @@ No projeto, usa-se a saída do modelo como degree monotono de anomalia e limiar 
 | training_rows_cap | 200000 | KNN_TRAINING_ROWS_CAP | Controle de custo |
 | score_batch_size | 250000 | KNN_SCORE_BATCH_SIZE | Controle de memoria (score e calibração em lotes; matriz montada uma vez) |
 | random_state | 67 | KNN_RANDOM_STATE (= RANDOM_SEED) | Reprodutibilidade do downsample |
-| threshold_stability_alert | 0.10 | KNN_THRESHOLD_STABILITY_ALERT | Monitoramento de drift de threshold |
+| threshold_stability_alert | 0.10 | KNN_THRESHOLD_STABILITY_ALERT | Alerta de estabilidade: threshold_delta_rel = abs(threshold_train_only - threshold_test_calibrated) / abs(threshold_train_only) |
+| holdout_diagnostics | True | HOLDOUT_DIAGNOSTICS | Ajusta o kNN auxiliar so no painel_train (um ajuste extra); False = diagnosticos None |
+| holdout_months | 3 | TEST_HOLDOUT_MONTHS | Tamanho do painel_test (ultimos meses do treino) usado no diagnostico |
 
 ### 6.1 Fluxo de calibração de contamination na rodada
 
@@ -84,7 +86,7 @@ No projeto, usa-se a saída do modelo como degree monotono de anomalia e limiar 
 
 | Dataset | Colunas utilizadas | Motivo |
 | --- | --- | --- |
-| painel_train.parquet + painel_test.parquet | 7 escalares + no_conta_5d + area_depto | Treino e calibração |
+| painel_train.parquet + painel_test.parquet | 7 escalares + no_conta_5d + area_depto | Treino do modelo final (train+test); diagnostico fora da amostra (auxiliar so no painel_train, avaliado no painel_test) |
 | painel_score.parquet | mesmas features + campos base de output | Inferencia |
 | dict_account_ik.json | category_to_vector | Embedding de conta |
 | dict_unit_ik.json | category_to_vector | Embedding de area |
@@ -150,8 +152,8 @@ As secoes 8.1+ deste arquivo registram os deltas as-is do modelo sobre esse cont
 2. Carrega dicionarios IK e valida tokens/dimensoes.
 3. Prepara base de treino, aplica cap e downsample.
 4. Monta matriz: 7 escalares + embedding conta + embedding area.
-5. Treina KNN e calcula threshold_train_model.
-6. Calcula threshold_test_calibrated no painel_test (in-sample; so monitoramento).
+5. Diagnostico fora da amostra: com HOLDOUT_DIAGNOSTICS, ajusta o kNN auxiliar so no painel_train (mesmo downsample/matriz/`_fit_knn`), pontua o painel_test por `_predict_knn` e calcula threshold_train_only, threshold_test_calibrated, anomaly_rate_test e o alerta de estabilidade; o auxiliar e descartado antes do ajuste final (nunca ha dois modelos em memoria). Com False, loga "diagnosticos desativados" e nao ajusta nada extra.
+6. Treina o KNN final em train+test e calcula threshold_train_model.
 7. Pontua painel_score em lotes (decision_function).
 8. Filtra atipicos, enriquece com dict_iqr e persiste artefatos.
 
@@ -194,15 +196,16 @@ As secoes 8.1+ deste arquivo registram os deltas as-is do modelo sobre esse cont
 
 ## 10. Logging e drift
 
-1. execution log em 8 etapas com thresholds, anomaly_rate_train e p95/max (anomaly_rate_test foi removida: era o quantil dos mesmos scores, sempre igual a contamination).
-2. drift log com threshold_train_model, threshold_test_calibrated, contamination, anomaly_rate_train, n_test_calibrated, score_rows e anomaly_rows.
-3. O meta nao contem afirmacoes empiricas nao calculadas (a antiga `complementarity_note` com correlacao Spearman foi removida).
+1. execution log em 8 etapas com thresholds, anomaly_rate_train, diagnostico fora da amostra e p95/max.
+2. drift log com threshold_train_model, contamination, anomaly_rate_train, holdout_diagnostics_enabled, threshold_train_only, threshold_test_calibrated, anomaly_rate_test, threshold_delta_rel, threshold_stability_warning, n_test, score_rows e anomaly_rows (campos de diagnostico None quando desativados).
+3. Meta: bloco `holdout_diagnostics = {enabled, method, holdout_months, threshold_train_only, threshold_test_calibrated, anomaly_rate_test, contamination, threshold_delta_abs, threshold_delta_rel, threshold_stability_warning, n_test}`. As chaves top-level antigas (`threshold_test_calibrated`, `n_test_calibrated`, `threshold_delta_abs`, `threshold_delta_rel`, `threshold_stability_warning`) e `anomaly_rate_test` repetem os valores do bloco (None quando desativado). anomaly_rate_test volta ao meta: na fase 2 foi removida por ser tautologica (quantil dos mesmos scores dentro da amostra); agora e medida fora da amostra e compara-se com contamination.
+4. O meta nao contem afirmacoes empiricas nao calculadas (a antiga `complementarity_note` com correlacao Spearman foi removida).
 
 ## 11. Testes disponiveis
 
 | Arquivo de teste | Número de testes | O que cobre |
 | --- | --- | --- |
-| tests/test_knn.py | 32 | regra de score/sinal, calibração em lotes com validacao de tamanho, batch scoring, normalização e embeddings vetorizados (equivalencia com a implementacao anterior), downsample (identico a implementacao anterior), CSV BRL, metadados (chaves score-only, rejeicao de valores nao finitos), score_pipeline e despacho de main |
+| tests/test_knn.py | 37 | regra de score/sinal, diagnostico fora da amostra (auxiliar ajustado so com as linhas do painel_train e final com train+test; flag False sem ajuste extra e `holdout_diagnostics.enabled = false`; score identico com a flag True/False; bloco com delta relativo por abs()), avaliacao do painel_test em lotes com validacao de tamanho, CSV BRL com serie vazia/so NaN, batch scoring, normalização e embeddings vetorizados (equivalencia com a implementacao anterior), downsample (identico a implementacao anterior), CSV BRL, metadados (chaves score-only, rejeicao de valores nao finitos), score_pipeline e despacho de main |
 
 ### 11.1 Como monitorar o desempenho do modelo
 

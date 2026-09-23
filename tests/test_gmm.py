@@ -66,19 +66,40 @@ def _training_meta() -> dict:
 	}
 
 
+def _holdout(**overrides) -> dict:
+	holdout = {
+		"enabled": True,
+		"threshold_train_only": 8.5,
+		"threshold_test_calibrated": 9.0,
+		"anomaly_rate_test": 0.0030,
+		"n_test": 400,
+		"threshold_delta_abs": 0.5,
+		"threshold_delta_rel": 0.0588235,
+		"threshold_stability_warning": False,
+	}
+	holdout.update(overrides)
+	return holdout
+
+
+def _selection(k: int = 1) -> dict:
+	return {
+		"n_components_selected": int(k),
+		"candidates": [1, 2, 3],
+		"bic_by_k": {"1": 6204.0, "2": 6300.0, "3": None},
+		"aic_by_k": {"1": 6074.0, "2": 6100.0, "3": None},
+		"converged_by_k": {"1": True, "2": True, "3": None},
+	}
+
+
 def _persist_kwargs(model, **overrides) -> dict:
 	kwargs = dict(
 		model=model,
 		feature_names=list(gmm.SCALAR_FEATURES),
 		training_meta=_training_meta(),
 		threshold_train_model=8.5,
-		threshold_test_calibrated=9.0,
-		n_test_calibrated=400,
 		anomaly_rate_train=0.0025,
-		anomaly_rate_test=0.0030,
-		threshold_delta_abs=0.5,
-		threshold_delta_rel=0.0588235,
-		threshold_stability_warning=False,
+		holdout=_holdout(),
+		selection=_selection(1),
 		converged=True,
 		n_iter_em=2,
 		lower_bound=-10.25,
@@ -148,7 +169,7 @@ class TestGMM(unittest.TestCase):
 		"""Verifica escala positiva do GMM: ponto extremo recebe score maior que ponto normal."""
 		rng = np.random.default_rng(117)
 		X_train = rng.normal(size=(400, 7))
-		model = gmm._fit_gmm(X_train)
+		model = gmm._fit_gmm(X_train, n_components=1)
 		normal = np.zeros((1, 7), dtype=np.float64)
 		extreme = np.full((1, 7), 6.0, dtype=np.float64)
 		normal_score = float(np.asarray(model.decision_function(normal), dtype=np.float64)[0])
@@ -159,18 +180,34 @@ class TestGMM(unittest.TestCase):
 		"""Verifica threshold calibrado, n_test_calibrated e anomaly_rate_test em painel_test."""
 		test_df = self._build_minimal_score_df().loc[np.arange(3).repeat(5)].reset_index(drop=True)
 		rng = np.random.default_rng(117)
-		model = gmm._fit_gmm(rng.normal(size=(300, 7)))
+		model = gmm._fit_gmm(rng.normal(size=(300, 7)), n_components=1)
 		threshold, n_test, rate = gmm._calibrate_threshold_test(model, test_df)
 		self.assertEqual(n_test, len(test_df))
+		assert threshold is not None and rate is not None
 		self.assertTrue(np.isfinite(threshold))
 		self.assertGreaterEqual(rate, 0.0)
 		self.assertLessEqual(rate, 1.0)
+
+	def test_calibrate_threshold_test_rate_uses_reference_threshold(self):
+		"""Verifica anomaly_rate_test = fracao de graus > threshold_reference (threshold do auxiliar)."""
+		test_df = self._build_minimal_score_df()
+
+		class Model:
+			def decision_function(self, X):
+				return np.array([1.0, 2.0, 3.0], dtype=np.float64)
+
+		with patch("models._gmm.GMM_CONTAMINATION", 0.5):
+			threshold, n_test, rate = gmm._calibrate_threshold_test(Model(), test_df, threshold_reference=1.5)
+		self.assertAlmostEqual(threshold, 2.0)
+		self.assertEqual(n_test, 3)
+		self.assertAlmostEqual(rate, 2.0 / 3.0)
+		self.assertEqual(gmm._calibrate_threshold_test(Model(), test_df.iloc[0:0]), (None, 0, None))
 
 	def test_batch_scoring_matches_full_scoring(self):
 		"""Verifica que batch scoring produz os mesmos graus do score completo."""
 		rng = np.random.default_rng(117)
 		X_train = rng.normal(size=(500, 7))
-		model = gmm._fit_gmm(X_train)
+		model = gmm._fit_gmm(X_train, n_components=1)
 		score_df = self._build_minimal_score_df().loc[np.arange(3).repeat(100)].reset_index(drop=True)
 
 		with patch("models._gmm.GMM_SCORE_BATCH_SIZE", 50):
@@ -212,7 +249,7 @@ class TestGMM(unittest.TestCase):
 	def test_weights_length_and_sum(self):
 		"""Verifica que pesos do GMM correspondem ao numero de componentes e somam aproximadamente 1."""
 		rng = np.random.default_rng(117)
-		model = gmm._fit_gmm(rng.normal(size=(300, 7)))
+		model = gmm._fit_gmm(rng.normal(size=(300, 7)), n_components=1)
 		weights = np.asarray(model.weights_, dtype=np.float64)
 		self.assertEqual(len(weights), 1)
 		self.assertAlmostEqual(float(weights.sum()), 1.0, places=6)
@@ -220,7 +257,7 @@ class TestGMM(unittest.TestCase):
 	def test_converged_true_on_well_conditioned_data(self):
 		"""Verifica convergencia do EM em dados sinteticos bem condicionados."""
 		rng = np.random.default_rng(117)
-		model = gmm._fit_gmm(rng.normal(size=(500, 7)))
+		model = gmm._fit_gmm(rng.normal(size=(500, 7)), n_components=1)
 		detector = model.detector_
 		self.assertIsNotNone(detector)
 		assert detector is not None
@@ -230,7 +267,7 @@ class TestGMM(unittest.TestCase):
 		"""Verifica BIC/AIC finitos e positivos em dados sinteticos bem condicionados."""
 		rng = np.random.default_rng(117)
 		X_train = rng.normal(size=(500, 7))
-		model = gmm._fit_gmm(X_train)
+		model = gmm._fit_gmm(X_train, n_components=1)
 		detector = model.detector_
 		self.assertIsNotNone(detector)
 		assert detector is not None
@@ -269,7 +306,29 @@ class TestGMM(unittest.TestCase):
 			self.assertIn("aic", meta)
 			self.assertIn("gaussian_assumption_note", meta)
 			self.assertIn("complementarity_note", meta)
-			self.assertIn("n_components_note", meta)
+			self.assertNotIn("n_components_note", meta)
+			self.assertEqual(meta["n_components_selected"], 1)
+			self.assertEqual(meta["parameters"]["n_components"], 1)
+			self.assertEqual(meta["parameters"]["n_components_candidates"], [1, 2, 3])
+			self.assertEqual(meta["bic_by_k"], {"1": 6204.0, "2": 6300.0, "3": None})
+			self.assertEqual(meta["aic_by_k"], {"1": 6074.0, "2": 6100.0, "3": None})
+			self.assertIs(meta["ensemble_eligible"], False)
+			self.assertIn("fora da votacao", meta["ensemble_note"])
+			block = meta["holdout_diagnostics"]
+			self.assertIs(block["enabled"], True)
+			self.assertEqual(block["holdout_months"], gmm.TEST_HOLDOUT_MONTHS)
+			self.assertIn("painel_train", block["method"])
+			self.assertAlmostEqual(block["threshold_train_only"], 8.5)
+			self.assertAlmostEqual(block["threshold_test_calibrated"], 9.0)
+			self.assertAlmostEqual(block["anomaly_rate_test"], 0.0030)
+			self.assertAlmostEqual(block["contamination"], gmm.GMM_CONTAMINATION)
+			self.assertEqual(block["n_test"], 400)
+			self.assertIs(block["threshold_stability_warning"], False)
+			# chaves top-level mantidas por compatibilidade
+			self.assertAlmostEqual(meta["threshold_test_calibrated"], 9.0)
+			self.assertAlmostEqual(meta["anomaly_rate_test"], 0.0030)
+			self.assertEqual(meta["n_test_calibrated"], 400)
+			self.assertNotIn("in-sample", json.dumps(meta))
 			self.assertIn("anomaly_degree_definition", meta)
 			self.assertNotIn("score_definition", meta)
 			self.assertNotIn("multimodalidade", meta["complementarity_note"])
@@ -291,12 +350,24 @@ class TestGMM(unittest.TestCase):
 			meta_path = tmp / "gmm_meta.json"
 			model = _DummyGMM(threshold=-0.75, decisions=[1.0], weights=[0.5, 0.5], converged=False, n_iter=100, lower_bound=float("-inf"))
 			with patch("models._gmm.MODEL_ARTIFACTS_DIR", tmp), patch("models._gmm.MODEL_PATH", model_path), patch("models._gmm.MODEL_META_PATH", meta_path):
-				gmm._persist_model(**_persist_kwargs(model, threshold_train_model=-0.75, threshold_test_calibrated=-0.5, bic=float("nan"), lower_bound=float("-inf")))
+				gmm._persist_model(
+					**_persist_kwargs(
+						model,
+						threshold_train_model=-0.75,
+						holdout=_holdout(threshold_train_only=-0.8, threshold_test_calibrated=-0.5),
+						selection=_selection(2),
+						bic=float("nan"),
+						lower_bound=float("-inf"),
+					)
+				)
 				meta_text = meta_path.read_text(encoding="utf-8")
 				self.assertNotIn("NaN", meta_text)
 				self.assertNotIn("Infinity", meta_text)
 				meta = json.loads(meta_text)
 				self.assertIn("multimodalidade", meta["complementarity_note"])
+				self.assertIs(meta["ensemble_eligible"], True)
+				self.assertEqual(meta["n_components_selected"], 2)
+				self.assertIn("participa da votacao", meta["ensemble_note"])
 				self.assertIsNone(meta["bic"])
 				self.assertIsNone(meta["lower_bound"])
 				self.assertAlmostEqual(meta["threshold_degree"], -0.75)
@@ -311,7 +382,7 @@ class TestGMM(unittest.TestCase):
 		rng = np.random.default_rng(117)
 		X_train = rng.normal(size=(20_000, 7))
 		X_score = rng.normal(size=(1_000_000, 7))
-		model = gmm._fit_gmm(X_train)
+		model = gmm._fit_gmm(X_train, n_components=1)
 		with patch("models._gmm.GMM_SCORE_BATCH_SIZE", 250_000):
 			degrees = []
 			for start in range(0, len(X_score), gmm.GMM_SCORE_BATCH_SIZE):
@@ -321,6 +392,196 @@ class TestGMM(unittest.TestCase):
 		full_scores = np.asarray(model.decision_function(X_score), dtype=np.float64)
 		self.assertEqual(all_scores.shape[0], 1_000_000)
 		self.assertTrue(np.allclose(all_scores, full_scores))
+
+
+class TestGmmBicSelection(unittest.TestCase):
+	def test_unimodal_data_selects_one_component(self):
+		"""Verifica que dados de uma unica gaussiana levam BIC a k=1."""
+		rng = np.random.default_rng(117)
+		X = rng.normal(size=(600, 3))
+		with patch("models._gmm.GMM_N_COMPONENTS_CANDIDATES", (1, 2, 3)):
+			selection = gmm._select_n_components_bic(X)
+		self.assertEqual(selection["n_components_selected"], 1)
+		self.assertEqual(selection["candidates"], [1, 2, 3])
+		self.assertEqual(set(selection["bic_by_k"]), {"1", "2", "3"})
+		self.assertEqual(min(selection["bic_by_k"], key=lambda k: selection["bic_by_k"][k]), "1")
+
+	def test_bimodal_data_selects_more_than_one_component(self):
+		"""Verifica que dados com dois grupos bem separados levam BIC a k >= 2."""
+		rng = np.random.default_rng(117)
+		X = np.vstack([rng.normal(loc=-8.0, size=(300, 3)), rng.normal(loc=8.0, size=(300, 3))])
+		with patch("models._gmm.GMM_N_COMPONENTS_CANDIDATES", (1, 2, 3)):
+			selection = gmm._select_n_components_bic(X)
+		self.assertGreaterEqual(selection["n_components_selected"], 2)
+		bic = selection["bic_by_k"]
+		self.assertLess(bic[str(selection["n_components_selected"])], bic["1"])
+		self.assertTrue(all(np.isfinite(v) for v in selection["aic_by_k"].values()))
+
+	def test_uses_same_hyperparameters_and_tie_breaks_on_smaller_k(self):
+		"""Verifica parametros repassados ao GaussianMixture e desempate pelo menor k."""
+		created: list[dict] = []
+
+		class _FakeMixture:
+			def __init__(self, **kwargs):
+				created.append(kwargs)
+				self.converged_ = True
+
+			def fit(self, X):
+				return self
+
+			def bic(self, X):
+				return 10.0
+
+			def aic(self, X):
+				return 5.0
+
+		with patch("models._gmm.GaussianMixture", _FakeMixture), patch("models._gmm.GMM_N_COMPONENTS_CANDIDATES", (3, 1, 2)):
+			selection = gmm._select_n_components_bic(np.zeros((10, 2)))
+		self.assertEqual(selection["n_components_selected"], 1)
+		self.assertEqual([c["n_components"] for c in created], [1, 2, 3])
+		for kwargs in created:
+			self.assertEqual(kwargs["covariance_type"], gmm.GMM_COVARIANCE_TYPE)
+			self.assertEqual(kwargs["tol"], float(gmm.GMM_TOL))
+			self.assertEqual(kwargs["reg_covar"], float(gmm.GMM_REG_COVAR))
+			self.assertEqual(kwargs["max_iter"], int(gmm.GMM_MAX_ITER))
+			self.assertEqual(kwargs["n_init"], int(gmm.GMM_N_INIT))
+			self.assertEqual(kwargs["random_state"], int(gmm.GMM_RANDOM_STATE))
+
+	def test_skips_candidates_larger_than_sample_and_validates_candidates(self):
+		"""Verifica k > n_amostras ignorado (None) e erro para candidatos invalidos."""
+		rng = np.random.default_rng(117)
+		X = rng.normal(size=(3, 2))
+		with patch("models._gmm.GMM_N_COMPONENTS_CANDIDATES", (1, 5)):
+			selection = gmm._select_n_components_bic(X)
+		self.assertEqual(selection["n_components_selected"], 1)
+		self.assertIsNone(selection["bic_by_k"]["5"])
+		self.assertIsNone(selection["aic_by_k"]["5"])
+		for bad in ((), (0, 1)):
+			with patch("models._gmm.GMM_N_COMPONENTS_CANDIDATES", bad):
+				with self.assertRaises(ValueError):
+					gmm._select_n_components_bic(X)
+
+
+def _synthetic_panel(n: int, start: str, seed: int) -> pd.DataFrame:
+	rng = np.random.default_rng(seed)
+	dates = pd.date_range(start, periods=n, freq="D")
+	day = dates.day_of_year.to_numpy(dtype=np.float64)
+	return pd.DataFrame(
+		{
+			"id": [f"{start}-{i}" for i in range(n)],
+			"emp": ["E1"] * n,
+			"no_doc": [f"D{i}" for i in range(n)],
+			"tipo_doc": ["AB"] * n,
+			"no_conta_5d": rng.choice(["11111", "22222"], n),
+			"area_depto": ["ADM"] * n,
+			"data_lancto": dates,
+			"mont_mi": rng.normal(100.0, 10.0, n),
+			"mont_mi_z": rng.normal(0.0, 1.0, n),
+			"tipo_doc_hot": rng.integers(0, 2, n),
+			"sin_data": np.sin(2 * np.pi * day / 365.0),
+			"cos_data": np.cos(2 * np.pi * day / 365.0),
+			"dias_ultimo": rng.integers(0, 30, n).astype(np.float64),
+			"e_primeiro": rng.integers(0, 2, n),
+			"log1p_var_median_3m": rng.normal(0.0, 0.3, n),
+		}
+	)
+
+
+class TestGmmHoldoutDiagnostics(unittest.TestCase):
+	N_TRAIN = 240
+	N_TEST = 90
+
+	def _run_train_pipeline(self, holdout_enabled: bool) -> dict:
+		train_df = _synthetic_panel(self.N_TRAIN, "2024-01-01", 1)
+		test_df = _synthetic_panel(self.N_TEST, "2024-10-01", 2)
+		score_df = _synthetic_panel(120, "2025-01-01", 3)
+		iqr_pair = pd.DataFrame({"no_conta_5d": ["11111"], "area_depto": ["ADM"], "sign": ["positive"], "avg": [1.0], "median": [1.0]})
+		iqr_1d = pd.DataFrame({"no_conta_1d": ["1"], "sign": ["positive"], "avg": [1.0], "median": [1.0]})
+		fit_calls: list[np.ndarray] = []
+		real_fit = gmm._fit_gmm
+
+		def _spy_fit(X, *, n_components):
+			fit_calls.append(np.array(X, copy=True))
+			return real_fit(X, n_components=n_components)
+
+		saved: dict = {}
+		with tempfile.TemporaryDirectory() as tmpdir:
+			tmp = Path(tmpdir)
+			with (
+				patch("models._gmm.HOLDOUT_DIAGNOSTICS", holdout_enabled),
+				patch("models._gmm.GMM_N_COMPONENTS_CANDIDATES", (1, 2)),
+				patch("models._gmm.GMM_TRAINING_ROWS_CAP", 0),
+				patch("models._gmm._load_panels", return_value=(train_df.copy(), test_df.copy(), score_df.copy())),
+				patch("models._gmm._load_iqr_dictionary", return_value=(iqr_pair, iqr_1d)),
+				patch("models._gmm._fit_gmm", side_effect=_spy_fit),
+				patch("models._gmm._save_outputs", side_effect=lambda df: saved.setdefault("result", df.copy())),
+				patch("models._gmm.get_general_logger"),
+				patch("models._gmm.get_drift_logger"),
+				patch("models._gmm.log_execution_event"),
+				patch("models._gmm.log_drift_event") as drift_mock,
+				patch("models._gmm.MODEL_ARTIFACTS_DIR", tmp),
+				patch("models._gmm.MODEL_PATH", tmp / "gmm.joblib"),
+				patch("models._gmm.MODEL_META_PATH", tmp / "gmm_meta.json"),
+			):
+				gmm.train_pipeline()
+			meta = json.loads((tmp / "gmm_meta.json").read_text(encoding="utf-8"))
+			payload = joblib.load(tmp / "gmm.joblib")
+		return {
+			"fit_calls": fit_calls,
+			"meta": meta,
+			"payload": payload,
+			"result": saved["result"],
+			"drift_extra": drift_mock.call_args.kwargs["extra"],
+			"train_df": train_df,
+			"test_df": test_df,
+		}
+
+	def test_enabled_fits_auxiliary_on_train_only_and_final_on_train_plus_test(self):
+		"""Verifica auxiliar ajustado so com painel_train (mesmo k) e modelo final com train+test."""
+		run = self._run_train_pipeline(True)
+		self.assertEqual(len(run["fit_calls"]), 2)
+		final_X, aux_X = run["fit_calls"]
+		expected_final, _ = gmm._prepare_scalar_matrix(pd.concat([run["train_df"], run["test_df"]], ignore_index=True))
+		expected_aux, _ = gmm._prepare_scalar_matrix(run["train_df"])
+		np.testing.assert_array_equal(final_X, expected_final)
+		np.testing.assert_array_equal(aux_X, expected_aux)
+		meta = run["meta"]
+		block = meta["holdout_diagnostics"]
+		self.assertIs(block["enabled"], True)
+		self.assertEqual(block["n_test"], self.N_TEST)
+		for key in ("threshold_train_only", "threshold_test_calibrated", "anomaly_rate_test", "threshold_delta_abs", "threshold_delta_rel"):
+			self.assertIsNotNone(block[key], key)
+		self.assertGreaterEqual(block["anomaly_rate_test"], 0.0)
+		self.assertLessEqual(block["anomaly_rate_test"], 1.0)
+		self.assertNotEqual(block["threshold_train_only"], meta["threshold_train_model"])
+		self.assertEqual(meta["threshold_test_calibrated"], block["threshold_test_calibrated"])
+		self.assertEqual(meta["training_rows_fit_train_only"], self.N_TRAIN)
+		self.assertIn(meta["n_components_selected"], (1, 2))
+		self.assertEqual(meta["ensemble_eligible"], meta["n_components_selected"] > 1)
+		self.assertEqual(run["drift_extra"]["threshold_train_only"], block["threshold_train_only"])
+
+	def test_disabled_skips_auxiliary_fit_and_writes_null_diagnostics(self):
+		"""Verifica HOLDOUT_DIAGNOSTICS=False: um unico ajuste e diagnosticos None no meta e no drift."""
+		run = self._run_train_pipeline(False)
+		self.assertEqual(len(run["fit_calls"]), 1)
+		meta = run["meta"]
+		block = meta["holdout_diagnostics"]
+		self.assertIs(block["enabled"], False)
+		for key in ("threshold_train_only", "threshold_test_calibrated", "anomaly_rate_test", "threshold_delta_abs", "threshold_delta_rel", "threshold_stability_warning", "n_test"):
+			self.assertIsNone(block[key], key)
+		self.assertIsNone(meta["threshold_test_calibrated"])
+		self.assertIsNone(meta["anomaly_rate_test"])
+		self.assertIsNone(run["drift_extra"]["threshold_test_calibrated"])
+		self.assertIs(run["drift_extra"]["holdout_diagnostics_enabled"], False)
+
+	def test_score_is_identical_with_or_without_diagnostics(self):
+		"""Verifica que atipico, graus e threshold de decisao nao dependem de HOLDOUT_DIAGNOSTICS."""
+		on = self._run_train_pipeline(True)
+		off = self._run_train_pipeline(False)
+		self.assertEqual(on["meta"]["threshold_degree"], off["meta"]["threshold_degree"])
+		self.assertEqual(on["payload"]["threshold_degree"], off["payload"]["threshold_degree"])
+		self.assertEqual(on["meta"]["n_components_selected"], off["meta"]["n_components_selected"])
+		pd.testing.assert_frame_equal(on["result"].reset_index(drop=True), off["result"].reset_index(drop=True))
 
 
 class TestGmmMainRaisesWhenMissing(unittest.TestCase):
@@ -344,7 +605,7 @@ class TestGmmScoreOnly(unittest.TestCase):
 		model_path = tmp / "gmm.joblib"
 		meta_path = tmp / "gmm_meta.json"
 		with patch("models._gmm.MODEL_ARTIFACTS_DIR", tmp), patch("models._gmm.MODEL_PATH", model_path), patch("models._gmm.MODEL_META_PATH", meta_path):
-			gmm._persist_model(**_persist_kwargs(model, threshold_delta_rel=0.05))
+			gmm._persist_model(**_persist_kwargs(model, holdout=_holdout(threshold_delta_rel=0.05)))
 		return model_path, meta_path
 
 	def test_persist_model_writes_score_only_keys(self):

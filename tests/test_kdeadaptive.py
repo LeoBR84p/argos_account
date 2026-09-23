@@ -41,10 +41,7 @@ def _persist_minimal_model(tmp: Path, threshold: float = 1.2) -> tuple[Path, Pat
             threshold=threshold,
             threshold_global=1.4,
             thresholds_by_size={"enabled": False, "thresholds": {}, "cuts": {}},
-            threshold_test_calibrated=1.35,
-            threshold_delta_abs=0.15,
-            threshold_delta_rel=0.125,
-            threshold_stability_warning=False,
+            holdout_diagnostics=kde._holdout_diagnostics_block(enabled=True, threshold_train_only=1.3, threshold_test_calibrated=1.35, anomaly_rate_test=0.05, n_test=40),
             kde_models_trained=1,
             train_groups_fallback=0,
             n_train_distribution={"p25": 10.0, "p50": 20.0, "p75": 30.0, "max": 200.0},
@@ -203,10 +200,7 @@ class TestKDEAdaptive(unittest.TestCase):
                         "bucket_counts": {"small": 20, "medium": 20, "large": 20},
                         "fallback_counts": {"small": 0, "medium": 0, "large": 0},
                     },
-                    threshold_test_calibrated=1.35,
-                    threshold_delta_abs=0.15,
-                    threshold_delta_rel=0.125,
-                    threshold_stability_warning=True,
+                    holdout_diagnostics=kde._holdout_diagnostics_block(enabled=True, threshold_train_only=1.2, threshold_test_calibrated=1.35, anomaly_rate_test=0.05, n_test=40),
                     kde_models_trained=7,
                     train_groups_fallback=2,
                     n_train_distribution={"p25": 10.0, "p50": 20.0, "p75": 30.0, "max": 200.0},
@@ -227,7 +221,11 @@ class TestKDEAdaptive(unittest.TestCase):
                 with open(meta_path, "r", encoding="utf-8-sig") as fp:
                     meta = json.load(fp)
                 self.assertEqual(meta["model_type"], "KDEAdaptive")
-                self.assertTrue(bool(meta["threshold_stability_warning"]))
+                self.assertTrue(bool(meta["threshold_stability_warning"]))  # |1.2 - 1.35| / 1.2 = 0.125
+                self.assertAlmostEqual(float(meta["threshold_delta_rel"]), 0.125, places=9)
+                self.assertAlmostEqual(float(meta["threshold_test_calibrated"]), 1.35, places=9)
+                self.assertTrue(meta["holdout_diagnostics"]["enabled"])
+                self.assertAlmostEqual(float(meta["holdout_diagnostics"]["anomaly_rate_test"]), 0.05, places=9)
                 self.assertEqual(meta["freq_postprocessing"], "nao_aplicavel_kde_nao_usa_predicao_de_frequencias")
                 self.assertEqual(int(meta["score_groups_with_model"]) + int(meta["score_groups_fallback"]), int(meta["score_groups"]))
                 self.assertEqual(int(meta["score_groups_with_model"]), 7)
@@ -866,6 +864,105 @@ class TestKdeadaptiveVectorizedEquivalence(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmpdir:
             with self.assertRaises(ValueError):
                 _persist_minimal_model(Path(tmpdir), threshold=float("nan"))
+
+
+def _holdout_panel(n: int, start: str, end: str, seed: int, shift_account: str | None = None) -> pd.DataFrame:
+    rng = np.random.default_rng(seed)
+    dates = pd.to_datetime(rng.integers(pd.Timestamp(start).value // 10**9, pd.Timestamp(end).value // 10**9, size=n), unit="s").normalize()
+    conta = rng.choice(["10000", "20000", "30000"], size=n)
+    mont_z = rng.normal(0.0, 1.0, size=n)
+    if shift_account is not None:
+        mont_z = np.where(conta == shift_account, mont_z + 6.0, mont_z)
+    return pd.DataFrame(
+        {
+            "id": [f"{seed}-{i}" for i in range(n)],
+            "emp": ["E1"] * n,
+            "no_doc": [f"D{i}" for i in range(n)],
+            "tipo_doc": ["AA"] * n,
+            "no_conta_5d": conta,
+            "area_depto": rng.choice(["ADM", "FIN"], size=n),
+            "data_lancto": dates,
+            "mont_mi": 100.0 + 30.0 * mont_z,
+            "mont_mi_z": mont_z,
+            "log1p_var_median_3m": rng.normal(0.0, 0.2, size=n),
+            "dias_ultimo": rng.integers(1, 30, size=n).astype(float),
+            "sin_data": np.sin(dates.dayofyear.to_numpy() * 2.0 * np.pi / 365.0),
+            "cos_data": np.cos(dates.dayofyear.to_numpy() * 2.0 * np.pi / 365.0),
+        }
+    )
+
+
+class TestKdeadaptiveHoldoutDiagnostics(unittest.TestCase):
+    """Diagnostico fora da amostra: KDEs auxiliares so no painel_train, finais em train+test, score independente da flag."""
+
+    def _run(self, holdout_enabled: bool) -> tuple[list[int], dict, pd.DataFrame]:
+        train = _holdout_panel(420, "2025-01-01", "2025-09-30", seed=1)
+        test = _holdout_panel(150, "2025-10-01", "2025-12-31", seed=2)
+        score = _holdout_panel(150, "2026-01-01", "2026-03-31", seed=3, shift_account="30000")
+        fit_rows: list[int] = []
+        real_train = kde._train_kde_models
+
+        def _spy_train(df):
+            fit_rows.append(int(len(df)))
+            return real_train(df)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            iqr_path = tmp / "dict_iqr.json"
+            iqr_path.write_text(
+                json.dumps(
+                    {
+                        "rows": [{"no_conta_5d": "10000", "area_depto": "ADM", "sign": "positive", "avg": 100.0, "median": 99.0}],
+                        "rows_no_conta_1d": [{"no_conta_1d": "3", "sign": "positive", "avg": 90.0, "median": 91.0}],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            with (
+                patch.object(kde, "_load_panels", return_value=(train.copy(), test.copy(), score.copy())),
+                patch.object(kde, "_train_kde_models", side_effect=_spy_train),
+                patch.object(kde, "HOLDOUT_DIAGNOSTICS", holdout_enabled),
+                patch.object(kde, "DICT_IQR_PATH", iqr_path),
+                patch.object(kde, "MODEL_ARTIFACTS_DIR", tmp),
+                patch.object(kde, "MODEL_PATH", tmp / "kdeadaptive.joblib"),
+                patch.object(kde, "MODEL_META_PATH", tmp / "kdeadaptive_meta.json"),
+                patch.object(kde, "OUTPUT_DIR", tmp),
+                patch.object(kde, "OUTPUT_CSV_PATH", tmp / "kdeadaptive.csv"),
+                patch.object(kde, "OUTPUT_PARQUET_PATH", tmp / "kdeadaptive.parquet"),
+                patch.object(kde, "get_general_logger"),
+                patch.object(kde, "get_drift_logger"),
+                patch.object(kde, "log_execution_event"),
+                patch.object(kde, "log_drift_event"),
+            ):
+                kde.train_pipeline()
+            meta = json.loads((tmp / "kdeadaptive_meta.json").read_text(encoding="utf-8"))
+            output = pd.read_parquet(tmp / "kdeadaptive.parquet")
+        return fit_rows, meta, output
+
+    def test_auxiliary_fit_uses_only_train_rows_and_final_uses_train_plus_test(self):
+        fit_rows, meta, _ = self._run(holdout_enabled=True)
+        self.assertEqual(fit_rows, [420, 570])  # auxiliar (so painel_train) e final (train+test)
+        block = meta["holdout_diagnostics"]
+        self.assertTrue(block["enabled"])
+        self.assertEqual(block["n_test"], 6)  # grupos (conta, depto) do painel_test
+        for key in ["threshold_train_only", "threshold_test_calibrated", "anomaly_rate_test", "threshold_delta_abs", "threshold_delta_rel"]:
+            self.assertIsNotNone(block[key])
+        self.assertEqual(meta["threshold_test_calibrated"], block["threshold_test_calibrated"])
+
+    def test_disabled_skips_auxiliary_fit_and_records_disabled_block(self):
+        fit_rows, meta, _ = self._run(holdout_enabled=False)
+        self.assertEqual(fit_rows, [570])
+        self.assertFalse(meta["holdout_diagnostics"]["enabled"])
+        self.assertIsNone(meta["holdout_diagnostics"]["anomaly_rate_test"])
+        self.assertIsNone(meta["threshold_test_calibrated"])
+
+    def test_score_is_identical_with_flag_on_or_off(self):
+        _, meta_on, out_on = self._run(holdout_enabled=True)
+        _, meta_off, out_off = self._run(holdout_enabled=False)
+        self.assertEqual(meta_on["threshold"], meta_off["threshold"])
+        self.assertEqual(meta_on["threshold_global"], meta_off["threshold_global"])
+        self.assertGreater(len(out_on), 0)
+        pd.testing.assert_frame_equal(out_on.reset_index(drop=True), out_off.reset_index(drop=True))
 
 
 if __name__ == "__main__":

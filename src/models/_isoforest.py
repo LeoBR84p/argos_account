@@ -1045,6 +1045,9 @@ _BRL_TRANSLATION = str.maketrans({",": ".", ".": ","})
 
 def _format_brl_series(series: pd.Series) -> pd.Series:
     """Equivalente vetorizado de series.apply(_format_brl_number)."""
+    # Serie vazia ou sem valores numericos: o acessor .str falharia em dtype nao-string.
+    if not pd.to_numeric(series, errors="coerce").notna().any():
+        return pd.Series("", index=series.index, dtype=object)
     values = pd.to_numeric(series, errors="coerce").astype(np.float64)
     formatted = values.map("{:,.2f}".format, na_action="ignore").str.translate(_BRL_TRANSLATION)
     return formatted.fillna("").astype(object)

@@ -111,6 +111,19 @@ Set-ExecutionPolicy -ExecutionPolicy RemoteSigned -Scope CurrentUser
         - python src/probability.py
         - python src/probability.py --only-prints
 
+    > phi = fracao dos documentos (no_doc) enviados a revisao que se confirmam como erro real
+      (phi = 0,25: de cada 4 documentos revisados, 1 e erro). Durante o piloto e estimado do registro
+      de revisoes com prior Beta(1, 3): phi = (erros + 1) / (revisados + 4), que vale 0,25 sem revisoes.
+      phi multiplica o ScoreR de todos os documentos por igual: nao muda quais documentos sao
+      selecionados nem a ordem entre eles, apenas o percentual exibido.
+    > Registrar cada revisao em input/revisoes/revisoes_piloto.csv (separador ';'):
+        no_doc;erro;data_revisao;analista;observacao
+      erro = 1/0, sim/nao ou erro/legitimo; vazio = pendente; no_doc repetido vale a revisao mais recente.
+
+        - python src/phi_estimator.py --init      (cria o registro vazio)
+        - python src/phi_estimator.py             (mostra phi atual e intervalo de 90%)
+        - --phi <valor> em probability.py/outcome_reader.py sobrescreve a estimativa
+
 13) Gerar conjunto de registros para analise com IA (opcional)
 
     > ScoreR é a chance de um determinado registro ser o não um erro, dados os modelos que o apontaram.

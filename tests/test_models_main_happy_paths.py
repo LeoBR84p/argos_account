@@ -179,7 +179,7 @@ class TestModelsMainHappyPaths(unittest.TestCase):
             patch("models._benfordregression._prepare_reference_keys", side_effect=lambda x: x),
             patch("models._benfordregression._build_label_encoders", return_value=({"ADM": 0}, {"1": 0})),
             patch("models._benfordregression._build_periods_history_map", return_value={}),
-            patch("models._benfordregression._build_regression_dataset", side_effect=[ds_train, ds_train, ds_score]),
+            patch("models._benfordregression._build_regression_dataset", side_effect=[ds_train, ds_train, ds_train, ds_score]),
             patch("models._benfordregression._build_fallback_dict", return_value={"account_dept": {}, "account_1d": {}, "global": {"1d": breg.BENFORD_UNIVERSAL_1D.tolist(), "2d": breg.BENFORD_UNIVERSAL_2D.tolist()}}),
             patch("models._benfordregression._train_and_select", return_value=(None, "fallback_mean", -1.0, -1.0)),
             patch("models._benfordregression._compute_residual_mad", return_value=np.array([0.1], dtype=np.float64)),

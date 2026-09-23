@@ -1,8 +1,11 @@
+import io
 import json
+import logging
 import sys
 import tempfile
 import types
 import unittest
+from contextlib import ExitStack, redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
@@ -26,6 +29,103 @@ sys.modules.setdefault("pyod.models", fake_pyod_models)
 sys.modules.setdefault("pyod.models.mcd", fake_pyod_models_mcd)
 
 from models import _mcd as mcd
+
+
+def _holdout_panel(n: int, seed: int, start: str, days: int, z_shift: float = 0.0) -> pd.DataFrame:
+    rng = np.random.default_rng(seed)
+    dates = pd.Timestamp(start) + pd.to_timedelta(rng.integers(0, days, size=n), unit="D")
+    return pd.DataFrame(
+        {
+            "id": [f"{seed}-{i}" for i in range(n)],
+            "emp": ["E1"] * n,
+            "no_doc": [f"D{seed}-{i}" for i in range(n)],
+            "tipo_doc": ["AA"] * n,
+            "no_conta_5d": rng.choice(["11001", "21002"], size=n),
+            "area_depto": ["ADM"] * n,
+            "data_lancto": dates,
+            "mont_mi": rng.normal(100.0, 10.0, size=n),
+            "mont_mi_z": rng.normal(size=n) + z_shift,
+            "tipo_doc_hot": rng.integers(0, 2, size=n).astype(float),
+            "sin_data": rng.uniform(-1.0, 1.0, size=n),
+            "cos_data": rng.uniform(-1.0, 1.0, size=n),
+            "dias_ultimo": rng.integers(1, 30, size=n).astype(float),
+            "e_primeiro": rng.integers(0, 2, size=n).astype(float),
+            "log1p_var_median_3m": rng.normal(0.0, 0.1, size=n),
+        }
+    )
+
+
+_HOLDOUT_IQR_PAYLOAD = {
+    "rows": [{"no_conta_5d": "11001", "area_depto": "ADM", "sign": "positive", "avg": 100.0, "median": 99.0}],
+    "rows_no_conta_1d": [
+        {"no_conta_1d": "1", "sign": "positive", "avg": 100.0, "median": 99.0},
+        {"no_conta_1d": "2", "sign": "positive", "avg": 100.0, "median": 99.0},
+    ],
+}
+# painel_test com mont_mi_z deslocado: permite verificar que o auxiliar nao viu nenhuma linha do painel_test
+_HOLDOUT_TEST_SHIFT = 50.0
+_HOLDOUT_N_TRAIN = 120
+_HOLDOUT_N_TEST = 40
+
+
+class _FakeHoldoutModel:
+    """Modelo deterministico: grau = soma das features; threshold_ = quantil (1 - contamination) do treino."""
+
+    def __init__(self, X: np.ndarray, contamination: float):
+        X = np.asarray(X, dtype=np.float64)
+        self.decision_scores_ = X.sum(axis=1)
+        self.threshold_ = float(np.quantile(self.decision_scores_, 1.0 - contamination))
+        self.location_ = X.mean(axis=0)
+        self.covariance_ = np.eye(X.shape[1])
+
+    def decision_function(self, X: np.ndarray) -> np.ndarray:
+        return np.asarray(X, dtype=np.float64).sum(axis=1)
+
+
+def _run_mcd_train_pipeline(tmp: Path, holdout_enabled: bool) -> tuple[list[np.ndarray], pd.DataFrame, dict]:
+    """Executa o train_pipeline real em diretorio temporario; devolve (matrizes recebidas pelo fit, saida, meta)."""
+    train_path, test_path, score_path = tmp / "train.parquet", tmp / "test.parquet", tmp / "score.parquet"
+    iqr_path = tmp / "dict_iqr.json"
+    _holdout_panel(_HOLDOUT_N_TRAIN, 1, "2024-01-01", 270).to_parquet(train_path, index=False)
+    _holdout_panel(_HOLDOUT_N_TEST, 2, "2024-10-01", 90, z_shift=_HOLDOUT_TEST_SHIFT).to_parquet(test_path, index=False)
+    score = _holdout_panel(60, 3, "2025-01-01", 90)
+    # linhas extremas garantem atipicos na saida
+    score.loc[score.index[:5], "mont_mi_z"] = 500.0
+    score.to_parquet(score_path, index=False)
+    iqr_path.write_text(json.dumps(_HOLDOUT_IQR_PAYLOAD), encoding="utf-8")
+    fit_inputs: list[np.ndarray] = []
+
+    def _spy_fit(X):
+        fit_inputs.append(np.array(X, copy=True))
+        return _FakeHoldoutModel(X, float(mcd.MCD_CONTAMINATION))
+
+    null_logger = logging.getLogger("mcd_holdout_test")
+    null_logger.addHandler(logging.NullHandler())
+    null_logger.propagate = False
+    patchers = [
+        patch.object(mcd, "TRAIN_PATH", train_path),
+        patch.object(mcd, "TEST_PATH", test_path),
+        patch.object(mcd, "SCORE_PATH", score_path),
+        patch.object(mcd, "DICT_IQR_PATH", iqr_path),
+        patch.object(mcd, "MODEL_PATH", tmp / "model.joblib"),
+        patch.object(mcd, "MODEL_META_PATH", tmp / "meta.json"),
+        patch.object(mcd, "OUTPUT_CSV_PATH", tmp / "out.csv"),
+        patch.object(mcd, "OUTPUT_PARQUET_PATH", tmp / "out.parquet"),
+        patch.object(mcd, "MODEL_ARTIFACTS_DIR", tmp),
+        patch.object(mcd, "OUTPUT_DIR", tmp),
+        patch.object(mcd, "HOLDOUT_DIAGNOSTICS", holdout_enabled),
+        patch.object(mcd, "get_general_logger", return_value=null_logger),
+        patch.object(mcd, "get_drift_logger", return_value=null_logger),
+        patch.object(mcd, "_fit_mcd", side_effect=_spy_fit),
+    ]
+    with ExitStack() as stack:
+        for p in patchers:
+            stack.enter_context(p)
+        stack.enter_context(redirect_stdout(io.StringIO()))
+        mcd.train_pipeline()
+    output = pd.read_parquet(tmp / "out.parquet")
+    meta = json.loads((tmp / "meta.json").read_text(encoding="utf-8"))
+    return fit_inputs, output, meta
 
 
 class _DummyMCD:
@@ -66,13 +166,15 @@ def _persist_kwargs(model, **overrides) -> dict:
         feature_names=list(mcd.SCALAR_FEATURES),
         training_meta=_training_meta(),
         threshold_train_model=8.5,
-        threshold_test_calibrated=9.0,
-        n_test_calibrated=400,
         anomaly_rate_train=0.0025,
-        anomaly_rate_test=0.0030,
-        threshold_delta_abs=0.5,
-        threshold_delta_rel=0.0588235,
-        threshold_stability_warning=False,
+        holdout=mcd._build_holdout_diagnostics(
+            enabled=True,
+            threshold_train_only=8.5,
+            threshold_test_calibrated=9.0,
+            anomaly_rate_test=0.003,
+            n_test=400,
+            n_test_calibrated=400,
+        ),
         score_rows=500,
         anomaly_rows=12,
         drift_stats_all={"count": 500.0, "p95": 9.0},
@@ -207,19 +309,31 @@ class TestMCD(unittest.TestCase):
         self.assertTrue(np.isnan(out["atipico_degree"].iloc[1]))
 
     def test_calibrate_threshold_test_outputs(self):
-        """Verifica threshold calibrado, n_test_calibrated e anomaly_rate_test em painel_test."""
+        """Verifica threshold calibrado (quantil 1 - contamination), n_test_calibrated e anomaly_rate_test vs threshold do auxiliar."""
         test_df = self._build_minimal_score_df()
+        decisions = np.array([1.0, np.nan, 5.0], dtype=np.float64)
 
         class Model:
             def decision_function(self, X):
-                return np.array([1.0, 2.0, 5.0], dtype=np.float64)[: len(X)]
+                return decisions[: len(X)]
 
-        threshold, n_test, rate = mcd._calibrate_threshold_test(Model(), test_df)
-        self.assertEqual(n_test, 3)
-        self.assertGreaterEqual(threshold, 1.0)
-        self.assertLessEqual(threshold, 5.0)
-        self.assertGreaterEqual(rate, 0.0)
-        self.assertLessEqual(rate, 1.0)
+        with patch("models._mcd.MCD_CONTAMINATION", 0.25):
+            threshold, n_test, rate = mcd._calibrate_threshold_test(Model(), test_df, 2.0)
+        finite = decisions[np.isfinite(decisions)]
+        self.assertEqual(n_test, int(finite.size))
+        self.assertAlmostEqual(threshold, float(np.quantile(finite, 0.75)), places=10)
+        # fracao sobre todo o painel_test; NaN nunca conta como atipico
+        self.assertAlmostEqual(rate, float(np.sum(finite > 2.0)) / len(decisions), places=10)
+        self.assertEqual(mcd._calibrate_threshold_test(Model(), test_df.iloc[0:0], 2.0), (None, 0, None))
+
+    def test_build_holdout_diagnostics_disabled_is_null(self):
+        """HOLDOUT_DIAGNOSTICS=False: bloco com enabled=False e diagnosticos nulos."""
+        disabled = mcd._build_holdout_diagnostics(enabled=False)
+        self.assertFalse(disabled["enabled"])
+        self.assertEqual(disabled["holdout_months"], mcd.TEST_HOLDOUT_MONTHS)
+        for key in ["threshold_train_only", "threshold_test_calibrated", "anomaly_rate_test", "threshold_delta_abs",
+                    "threshold_delta_rel", "threshold_stability_warning", "n_test", "n_test_calibrated"]:
+            self.assertIsNone(disabled[key])
 
     def test_batch_scoring_matches_full_scoring(self):
         """Verifica que batch scoring produz os mesmos graus do score completo."""
@@ -369,6 +483,17 @@ class TestMCD(unittest.TestCase):
             self.assertTrue(np.isfinite(float(meta["covariance_condition_number"])))
             self.assertTrue(np.isfinite(float(meta["covariance_logdet"])))
             self.assertGreater(float(meta["threshold_train_model"]), 0.0)
+            holdout = meta["holdout_diagnostics"]
+            self.assertTrue(holdout["enabled"])
+            self.assertEqual(holdout["method"], mcd.HOLDOUT_METHOD_NOTE)
+            self.assertAlmostEqual(float(holdout["threshold_train_only"]), 8.5)
+            self.assertAlmostEqual(float(meta["threshold_test_calibrated"]), 9.0)
+            self.assertAlmostEqual(float(meta["threshold_delta_abs"]), abs(8.5 - (9.0)))
+            self.assertAlmostEqual(float(meta["threshold_delta_rel"]), abs(8.5 - (9.0)) / abs(8.5))
+            self.assertAlmostEqual(float(meta["anomaly_rate_test"]), 0.0030)
+            self.assertEqual(meta["n_test_calibrated"], 400)
+            self.assertEqual(holdout["n_test"], 400)
+            self.assertEqual(meta["threshold_stability_warning"], holdout["threshold_stability_warning"])
 
     def test_persist_model_singular_covariance_writes_null_not_nan(self):
         """Verifica que diagnosticos nao finitos viram null e que thresholds nao finitos abortam a persistencia."""
@@ -390,7 +515,8 @@ class TestMCD(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     mcd._persist_model(**_persist_kwargs(nan_model))
                 with self.assertRaises(ValueError):
-                    mcd._persist_model(**_persist_kwargs(singular, threshold_test_calibrated=float("inf")))
+                    bad_holdout = dict(_persist_kwargs(singular)["holdout"], threshold_test_calibrated=float("inf"))
+                    mcd._persist_model(**_persist_kwargs(singular, holdout=bad_holdout))
                 with self.assertRaises(KeyError):
                     mcd._persist_model(**_persist_kwargs(singular, training_meta={"training_rows_total": 1}))
 
@@ -431,7 +557,7 @@ class TestMcdScoreOnly(unittest.TestCase):
         model_path = tmp / "mcd.joblib"
         meta_path = tmp / "mcd_meta.json"
         with patch("models._mcd.MODEL_ARTIFACTS_DIR", tmp), patch("models._mcd.MODEL_PATH", model_path), patch("models._mcd.MODEL_META_PATH", meta_path):
-            mcd._persist_model(**_persist_kwargs(model, threshold_delta_rel=0.05))
+            mcd._persist_model(**_persist_kwargs(model))
         return model_path, meta_path
 
     def test_persist_model_writes_score_only_keys(self):
@@ -490,6 +616,60 @@ class TestMcdScoreOnly(unittest.TestCase):
             mcd.main(score_only=True)
         score_mock.assert_called_once_with()
         train_mock.assert_not_called()
+
+
+class TestMCDHoldoutDiagnostics(unittest.TestCase):
+    def test_auxiliary_fit_uses_only_train_panel(self):
+        """HOLDOUT_DIAGNOSTICS=True: modelo final ajustado em train+test e auxiliar SO no painel_train."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            fit_inputs, _, meta = _run_mcd_train_pipeline(Path(tmpdir), holdout_enabled=True)
+        self.assertEqual(len(fit_inputs), 2)
+        final_X, aux_X = fit_inputs
+        self.assertEqual(final_X.shape[0], _HOLDOUT_N_TRAIN + _HOLDOUT_N_TEST)
+        self.assertEqual(aux_X.shape[0], _HOLDOUT_N_TRAIN)
+        # coluna 0 = mont_mi_z; o painel_test esta deslocado em +_HOLDOUT_TEST_SHIFT
+        self.assertLess(float(aux_X[:, 0].max()), _HOLDOUT_TEST_SHIFT / 2)
+        self.assertGreater(float(final_X[:, 0].max()), _HOLDOUT_TEST_SHIFT / 2)
+        holdout = meta["holdout_diagnostics"]
+        self.assertTrue(holdout["enabled"])
+        self.assertEqual(holdout["n_test"], _HOLDOUT_N_TEST)
+        self.assertEqual(holdout["holdout_months"], mcd.TEST_HOLDOUT_MONTHS)
+        self.assertIsNotNone(holdout["threshold_train_only"])
+        self.assertIsNotNone(holdout["threshold_test_calibrated"])
+        # painel_test deslocado (deriva): taxa fora da amostra acima da contamination configurada
+        self.assertGreater(float(holdout["anomaly_rate_test"]), float(holdout["contamination"]))
+        self.assertLessEqual(float(holdout["anomaly_rate_test"]), 1.0)
+        self.assertEqual(meta["threshold_test_calibrated"], holdout["threshold_test_calibrated"])
+        self.assertEqual(meta["threshold_delta_rel"], holdout["threshold_delta_rel"])
+        self.assertEqual(meta["threshold_stability_warning"], holdout["threshold_stability_warning"])
+        self.assertAlmostEqual(
+            float(holdout["threshold_delta_abs"]),
+            abs(float(holdout["threshold_train_only"]) - float(holdout["threshold_test_calibrated"])),
+            places=8,
+        )
+
+    def test_disabled_skips_auxiliary_fit(self):
+        """HOLDOUT_DIAGNOSTICS=False: um unico ajuste e diagnosticos nulos no meta."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            fit_inputs, _, meta = _run_mcd_train_pipeline(Path(tmpdir), holdout_enabled=False)
+        self.assertEqual(len(fit_inputs), 1)
+        self.assertEqual(fit_inputs[0].shape[0], _HOLDOUT_N_TRAIN + _HOLDOUT_N_TEST)
+        holdout = meta["holdout_diagnostics"]
+        self.assertFalse(holdout["enabled"])
+        for key in ["threshold_train_only", "threshold_test_calibrated", "anomaly_rate_test", "threshold_delta_abs",
+                    "threshold_delta_rel", "threshold_stability_warning"]:
+            self.assertIsNone(holdout[key])
+        self.assertIsNone(meta["threshold_test_calibrated"])
+
+    def test_score_identical_with_or_without_diagnostics(self):
+        """O score (atipico e threshold de decisao) nao depende de HOLDOUT_DIAGNOSTICS."""
+        with tempfile.TemporaryDirectory() as tmp_on, tempfile.TemporaryDirectory() as tmp_off:
+            _, out_on, meta_on = _run_mcd_train_pipeline(Path(tmp_on), holdout_enabled=True)
+            _, out_off, meta_off = _run_mcd_train_pipeline(Path(tmp_off), holdout_enabled=False)
+        self.assertEqual(meta_on["threshold_degree"], meta_off["threshold_degree"])
+        self.assertEqual(meta_on["threshold_train_model"], meta_off["threshold_train_model"])
+        self.assertGreater(len(out_on), 0)
+        pd.testing.assert_frame_equal(out_on, out_off)
 
 
 if __name__ == "__main__":

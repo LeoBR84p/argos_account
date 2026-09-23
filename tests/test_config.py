@@ -113,8 +113,15 @@ class TestConfig(unittest.TestCase):
         self.assertTrue(1 <= config.ENSEMBLER_MIN_MODELS <= 15)
 
     def test_gmm_config(self):
-        """Verifica parametros basicos do GMM com EM configurado para deploy conservador."""
-        self.assertEqual(config.GMM_N_COMPONENTS, 1)
+        """Verifica parametros basicos do GMM: candidatos de k para selecao por BIC e EM configurado."""
+        self.assertFalse(hasattr(config, "GMM_N_COMPONENTS"))
+        candidates = config.GMM_N_COMPONENTS_CANDIDATES
+        self.assertIsInstance(candidates, tuple)
+        self.assertGreater(len(candidates), 0)
+        for k in candidates:
+            self.assertIsInstance(k, int)
+            self.assertNotIsInstance(k, bool)
+            self.assertGreaterEqual(k, 1)
         self.assertEqual(config.GMM_COVARIANCE_TYPE, "full")
         self.assertGreater(config.GMM_TOL, 0.0)
         self.assertGreater(config.GMM_REG_COVAR, 0.0)
@@ -124,6 +131,13 @@ class TestConfig(unittest.TestCase):
         self.assertGreater(config.GMM_TRAINING_ROWS_CAP, 0)
         self.assertGreater(config.GMM_THRESHOLD_STABILITY_ALERT, 0.0)
         self.assertTrue(1 <= config.ENSEMBLER_MIN_MODELS <= 15)
+
+    def test_temporal_holdout_config(self):
+        """Verifica split temporal (TEST_HOLDOUT_MONTHS) e flag de diagnosticos fora da amostra."""
+        self.assertFalse(hasattr(config, "TEST_TO_TRAIN_RATIO"))
+        self.assertIsInstance(config.TEST_HOLDOUT_MONTHS, int)
+        self.assertGreaterEqual(config.TEST_HOLDOUT_MONTHS, 1)
+        self.assertIsInstance(config.HOLDOUT_DIAGNOSTICS, bool)
 
 
 if __name__ == "__main__":

@@ -45,13 +45,7 @@ def _persist_minimal_model(tmp: Path) -> tuple[Path, Path]:
             r2_2d_rf=-1.0,
             threshold_1d=0.2,
             threshold_2d=0.3,
-            threshold_test_calibrated_1d=0.25,
-            threshold_test_calibrated_2d=0.31,
-            threshold_delta_abs_1d=0.05,
-            threshold_delta_rel_1d=0.25,
-            threshold_delta_abs_2d=0.01,
-            threshold_delta_rel_2d=0.033,
-            threshold_stability_warning=False,
+            holdout_diagnostics=br._holdout_diagnostics_block(enabled=False),
             train_groups=10,
             test_groups=4,
             score_groups=3,
@@ -417,13 +411,13 @@ class TestBenfordRegression(unittest.TestCase):
                     r2_2d_rf=0.1,
                     threshold_1d=0.2,
                     threshold_2d=0.3,
-                    threshold_test_calibrated_1d=0.25,
-                    threshold_test_calibrated_2d=0.31,
-                    threshold_delta_abs_1d=0.05,
-                    threshold_delta_rel_1d=0.25,
-                    threshold_delta_abs_2d=0.01,
-                    threshold_delta_rel_2d=0.033,
-                    threshold_stability_warning=True,
+                    holdout_diagnostics=br._holdout_diagnostics_block(
+                        enabled=True,
+                        threshold_train_only={"1d": 0.2, "2d": 0.3},
+                        threshold_test_calibrated={"1d": 0.25, "2d": 0.31},
+                        anomaly_rate_test=0.02,
+                        n_test=40,
+                    ),
                     train_groups=100,
                     test_groups=40,
                     score_groups=30,
@@ -456,7 +450,15 @@ class TestBenfordRegression(unittest.TestCase):
                 with open(meta_path, "r", encoding="utf-8-sig") as fp:
                     meta = json.load(fp)
                 self.assertEqual(meta["model_type"], "BenfordRegression")
-                self.assertTrue(bool(meta["threshold_stability_warning"]))
+                self.assertTrue(bool(meta["threshold_stability_warning"]))  # |0.2 - 0.25| / 0.2 = 0.25
+                self.assertAlmostEqual(float(meta["threshold_test_calibrated_1d"]), 0.25, places=9)
+                self.assertAlmostEqual(float(meta["threshold_delta_rel_1d"]), 0.25, places=9)
+                self.assertAlmostEqual(float(meta["threshold_delta_abs_2d"]), 0.01, places=9)
+                self.assertTrue(meta["holdout_diagnostics"]["enabled"])
+                self.assertAlmostEqual(float(meta["holdout_diagnostics"]["anomaly_rate_test"]), 0.02, places=9)
+                self.assertAlmostEqual(float(meta["r2_2d_ridge_holdout"]), 0.2, places=9)
+                self.assertAlmostEqual(float(meta["r2_1d_rf_holdout"]), -0.2, places=9)
+                self.assertIn("fora da amostra", meta["model_selection"])
                 self.assertIn(meta["model_1d_selected"], ["ridge", "random_forest", "fallback_mean"])
                 self.assertIn(meta["model_2d_selected"], ["ridge", "random_forest", "fallback_mean"])
                 self.assertEqual(int(meta["score_groups_fallback"]), 5)
@@ -558,7 +560,7 @@ class TestBenfordRegression(unittest.TestCase):
             patch.object(br, "_prepare_reference_keys", side_effect=lambda x: x.copy()),
             patch.object(br, "_build_label_encoders", return_value=({"ADM": 0}, {str(i): i - 1 for i in range(1, 10)})),
             patch.object(br, "_build_periods_history_map", return_value={("12345", "ADM"): 2}),
-            patch.object(br, "_build_regression_dataset", side_effect=[dataset, dataset, dataset]),
+            patch.object(br, "_build_regression_dataset", side_effect=[dataset, dataset, dataset, dataset]),
             patch.object(br, "_build_fallback_dict", return_value={"account_dept": {}, "account_1d": {}, "global": {"1d": br.BENFORD_UNIVERSAL_1D.tolist(), "2d": br.BENFORD_UNIVERSAL_2D.tolist()}}),
             patch.object(br, "_train_and_select", side_effect=[(None, "fallback_mean", -1.0, -1.0), (None, "fallback_mean", -1.0, -1.0)]),
             patch.object(br, "_compute_residual_mad", return_value=np.array([0.2], dtype=np.float64)),
@@ -653,6 +655,160 @@ class TestBenfordRegressionScoreOnly(unittest.TestCase):
             br.main()
             train_mock.assert_called_once_with()
             score_mock.assert_not_called()
+
+
+def _benford_panel(n: int, start: str, end: str, seed: int, deviant: bool = False) -> pd.DataFrame:
+    """Painel cujo digito inicial depende da conta (Benford, uniforme, concentrado em 5): regressao aprende."""
+    rng = np.random.default_rng(seed)
+    dates = pd.to_datetime(rng.integers(pd.Timestamp(start).value // 10**9, pd.Timestamp(end).value // 10**9, size=n), unit="s").normalize()
+    conta = rng.choice(["10000", "20000", "30000"], size=n)
+    benford = 10.0 ** rng.uniform(1.0, 4.0, size=n)
+    uniform = rng.integers(1, 10, size=n) * 10.0 ** rng.integers(1, 4, size=n) + rng.uniform(0.0, 0.9, size=n)
+    five = (5.0 + rng.uniform(0.0, 0.99, size=n)) * 10.0 ** rng.integers(1, 4, size=n)
+    mont = np.where(conta == "10000", benford, np.where(conta == "20000", uniform, five))
+    area = rng.choice(["ADM", "FIN"], size=n)
+    if deviant:  # grupo (10000, FIN) passa a ter todos os valores com digito inicial 9
+        mask = (conta == "10000") & (area == "FIN")
+        mont = np.where(mask, (9.0 + rng.uniform(0.0, 0.99, size=n)) * 10.0 ** rng.integers(1, 4, size=n), mont)
+    return pd.DataFrame(
+        {
+            "id": [f"{seed}-{i}" for i in range(n)],
+            "emp": ["E1"] * n,
+            "no_doc": [f"D{i}" for i in range(n)],
+            "tipo_doc": ["AA"] * n,
+            "no_conta_5d": conta,
+            "area_depto": area,
+            "data_lancto": dates,
+            "mont_mi": mont,
+            "mont_mi_z": (mont - mont.mean()) / mont.std(),
+            "tipo_doc_hot": rng.integers(0, 2, size=n),
+        }
+    )
+
+
+class TestBenfordRegressionHoldout(unittest.TestCase):
+    """Selecao Ridge vs RF fora da amostra + reajuste final em train+test; diagnostico nao muda o score."""
+
+    def test_fit_regressor_fallback_returns_none_and_train_and_select_handles_empty_train(self):
+        self.assertIsNone(br._fit_regressor("fallback_mean", np.zeros((3, 2)), np.zeros((3, 9))))
+        out = br._train_and_select(np.empty((0, 2)), np.empty((0, 9)), np.zeros((3, 2)), np.zeros((3, 9)))
+        self.assertEqual(out, (None, "fallback_mean", -1.0, -1.0))
+
+    def test_holdout_block_rel_delta_uses_abs_denominator_and_none_when_disabled(self):
+        block = br._holdout_diagnostics_block(
+            enabled=True,
+            threshold_train_only={"1d": 0.2, "2d": 0.4},
+            threshold_test_calibrated={"1d": 0.21, "2d": 0.2},
+            anomaly_rate_test=0.01,
+            n_test=5,
+        )
+        self.assertAlmostEqual(block["threshold_delta_rel"]["1d"], 0.05)
+        self.assertAlmostEqual(block["threshold_delta_rel"]["2d"], 0.5)
+        self.assertTrue(block["threshold_stability_warning"])
+        disabled = br._holdout_diagnostics_block(enabled=False)
+        self.assertFalse(disabled["enabled"])
+        self.assertIsNone(disabled["threshold_train_only"])
+        self.assertIsNone(disabled["threshold_stability_warning"])
+
+    def _run(self, holdout_enabled: bool) -> tuple[list[tuple[str, int]], int, dict, pd.DataFrame, dict]:
+        train = _benford_panel(1600, "2025-01-01", "2025-09-30", seed=1)
+        test = _benford_panel(600, "2025-10-01", "2025-12-31", seed=2)
+        score = _benford_panel(500, "2026-01-01", "2026-03-31", seed=3, deviant=True)
+        fits: list[tuple[str, int]] = []
+        mad_calls: list[int] = []
+        real_fit = br._fit_regressor
+        real_mad = br._compute_residual_mad
+
+        def _spy_fit(model_name, X, y):
+            fits.append((str(model_name), int(X.shape[0])))
+            return real_fit(model_name, X, y)
+
+        def _spy_mad(**kwargs):
+            mad_calls.append(int(kwargs["X"].shape[0]))
+            return real_mad(**kwargs)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            iqr_path = tmp / "dict_iqr.json"
+            iqr_path.write_text(
+                json.dumps(
+                    {
+                        "rows": [{"no_conta_5d": "10000", "area_depto": "ADM", "sign": "positive", "avg": 100.0, "median": 99.0}],
+                        "rows_no_conta_1d": [{"no_conta_1d": "3", "sign": "positive", "avg": 90.0, "median": 91.0}],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            with (
+                patch.object(br, "_load_panels", return_value=(train.copy(), test.copy(), score.copy())),
+                patch.object(br, "_fit_regressor", side_effect=_spy_fit),
+                patch.object(br, "_compute_residual_mad", side_effect=_spy_mad),
+                patch.object(br, "HOLDOUT_DIAGNOSTICS", holdout_enabled),
+                patch.object(br, "BENFORDREGRESSION_MIN_LANCAMENTOS", 5),
+                patch.object(br, "BENFORDREGRESSION_RF_N_ESTIMATORS", 10),
+                # RF com n_jobs > 1 soma as arvores em ordem variavel (diferenca no ultimo ULP entre execucoes).
+                patch.object(br, "N_JOBS", 1),
+                patch.object(br, "BENFORDREGRESSION_CONTAMINATION", 0.1),
+                patch.object(br, "DICT_IQR_PATH", iqr_path),
+                patch.object(br, "MODEL_ARTIFACTS_DIR", tmp),
+                patch.object(br, "MODEL_PATH", tmp / "benfordregression.joblib"),
+                patch.object(br, "MODEL_META_PATH", tmp / "benfordregression_meta.json"),
+                patch.object(br, "OUTPUT_DIR", tmp),
+                patch.object(br, "OUTPUT_CSV_PATH", tmp / "benfordregression.csv"),
+                patch.object(br, "OUTPUT_PARQUET_PATH", tmp / "benfordregression.parquet"),
+                patch.object(br, "get_general_logger"),
+                patch.object(br, "get_drift_logger"),
+                patch.object(br, "log_execution_event"),
+                patch.object(br, "log_drift_event"),
+            ):
+                br.train_pipeline()
+            meta = json.loads((tmp / "benfordregression_meta.json").read_text(encoding="utf-8"))
+            output = pd.read_parquet(tmp / "benfordregression.parquet")
+            payload = joblib.load(tmp / "benfordregression.joblib")
+        return fits, len(mad_calls), meta, output, payload
+
+    def test_selection_fits_only_train_and_final_refit_uses_train_plus_test(self):
+        fits, mad_calls, meta, _, payload = self._run(holdout_enabled=True)
+        n_sel_train = int(meta["selection_train_groups"])
+        n_full = int(meta["train_groups"])
+        self.assertGreater(n_full, n_sel_train)
+        self.assertGreater(int(meta["test_groups"]), 0)
+        selection_fits = [f for f in fits if f[1] == n_sel_train]
+        final_fits = [f for f in fits if f[1] == n_full]
+        self.assertEqual(sorted(selection_fits), sorted([("ridge", n_sel_train), ("random_forest", n_sel_train)] * 2))
+        # O tipo escolhido fora da amostra e reajustado em train+test (1d e 2d).
+        self.assertIn(meta["model_1d_selected"], ["ridge", "random_forest"])
+        self.assertIn(meta["model_2d_selected"], ["ridge", "random_forest"])
+        self.assertEqual(sorted(final_fits), sorted([(meta["model_1d_selected"], n_full), (meta["model_2d_selected"], n_full)]))
+        self.assertEqual(len(fits), 6)
+        self.assertEqual(int(payload["model_1d"].n_features_in_), len(meta["feature_names"]))
+        for key in ["r2_1d_ridge_holdout", "r2_1d_rf_holdout", "r2_2d_ridge_holdout", "r2_2d_rf_holdout"]:
+            self.assertIn(key, meta)
+        block = meta["holdout_diagnostics"]
+        self.assertTrue(block["enabled"])
+        self.assertEqual(block["n_test"], int(meta["test_groups"]))
+        self.assertEqual(set(block["threshold_train_only"]), {"1d", "2d"})
+        self.assertIsNotNone(block["anomaly_rate_test"])
+        self.assertEqual(meta["threshold_test_calibrated_1d"], block["threshold_test_calibrated"]["1d"])
+        self.assertEqual(mad_calls, 6)  # final (2) + auxiliar no painel_train (2) + auxiliar no painel_test (2)
+
+    def test_disabled_has_no_extra_fit_and_records_disabled_block(self):
+        fits_on, _, _, _, _ = self._run(holdout_enabled=True)
+        fits_off, mad_calls, meta, _, _ = self._run(holdout_enabled=False)
+        self.assertEqual(fits_off, fits_on)  # selecao fora da amostra independe da flag; nenhum ajuste extra
+        self.assertEqual(mad_calls, 2)
+        self.assertFalse(meta["holdout_diagnostics"]["enabled"])
+        self.assertIsNone(meta["threshold_test_calibrated_1d"])
+        self.assertIsNone(meta["threshold_stability_warning"])
+
+    def test_score_is_identical_with_flag_on_or_off(self):
+        _, _, meta_on, out_on, _ = self._run(holdout_enabled=True)
+        _, _, meta_off, out_off, _ = self._run(holdout_enabled=False)
+        self.assertEqual(meta_on["threshold_1d"], meta_off["threshold_1d"])
+        self.assertEqual(meta_on["threshold_2d"], meta_off["threshold_2d"])
+        self.assertEqual(meta_on["model_1d_selected"], meta_off["model_1d_selected"])
+        self.assertGreater(len(out_on), 0)
+        pd.testing.assert_frame_equal(out_on.reset_index(drop=True), out_off.reset_index(drop=True))
 
 
 if __name__ == "__main__":

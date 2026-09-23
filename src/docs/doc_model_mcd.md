@@ -44,9 +44,9 @@ Intuição: diferente de covariancia classica, o ajuste robusto nao "puxa" o cen
 
 1. Uso apenas de 7 features escalares (sem embeddings) para reduzir degradacao de SNR em alta dimensao.
 2. Cap de treino em 100k linhas.
-3. Calibração no painel_test com alerta de estabilidade.
+3. Diagnosticos fora da amostra: MCD auxiliar ajustado so no painel_train e avaliado no painel_test (ultimos `TEST_HOLDOUT_MONTHS` meses), com alerta de estabilidade e anomaly_rate_test (secao 9.4).
 4. Persistência de métricas numericas (covariance_det, condition number, logdet; `null` quando singular/nao finito, nunca um valor inventado) e dos suportes observados do FAST-MCD (`h_subset_size` = `raw_support_.sum()`, `reweighted_support_size` = `support_.sum()`).
-5. Thresholds e estatisticas globais nao finitos abortam a persistencia (`ValueError`); o meta.json nunca contem `NaN`/`Infinity`.
+5. Thresholds e estatisticas globais nao finitos abortam a persistencia (`ValueError`); o meta.json nunca contem `NaN`/`Infinity`. Diagnosticos fora da amostra nao calculados (flag desligada) sao gravados como `null`.
 
 ## 5. Premissas adotadas
 
@@ -102,7 +102,7 @@ As secoes 8.1+ deste arquivo registram os deltas as-is do modelo sobre esse cont
 | output/mcd.parquet | Parquet snappy | Registros atipicos com degree |
 | output/mcd.csv | CSV BRL | Saída operacional |
 | model_artifacts/mcd.joblib | joblib lz4 | Modelo + metadados robustos |
-| model_artifacts/mcd_meta.json | JSON | thresholds (`threshold_degree`), deltas, covariancia, suportes, `global_avg`/`global_median`, `training_period`, `score_only_schema_version` e drift |
+| model_artifacts/mcd_meta.json | JSON | thresholds (`threshold_degree`), bloco `holdout_diagnostics` (deltas e anomaly_rate_test fora da amostra), covariancia, suportes, `global_avg`/`global_median`, `training_period`, `score_only_schema_version` e drift |
 
 ### 8.2 Campos de output
 
@@ -135,7 +135,7 @@ As secoes 8.1+ deste arquivo registram os deltas as-is do modelo sobre esse cont
 1. Carrega paineis e valida colunas (exige tambem `mont_mi`/`mont_mi_w`).
 2. Prepara base (train + test) e aplica cap estratificado (sem copiar o painel; mesmas linhas amostradas).
 3. Treina MCD em float64 e calcula threshold_train_model.
-4. Calibra threshold no painel_test (diagnostico; painel_test tambem entra no fit).
+4. Diagnosticos fora da amostra (se `HOLDOUT_DIAGNOSTICS`): ajusta MCD auxiliar so no painel_train e calcula threshold_train_only, threshold_test_calibrated e anomaly_rate_test no painel_test (secao 9.4); o modelo final usa train + test.
 5. Pontua score em lotes no painel_score (matriz montada uma vez).
 6. Loga drift stats.
 7. Filtra atipicos, enriquece com dict_iqr e persiste artefatos/saidas.
@@ -144,23 +144,36 @@ As secoes 8.1+ deste arquivo registram os deltas as-is do modelo sobre esse cont
 
 - atipico_degree = decision_function(x) (distancia robusta ao quadrado)
 - atipico = 1 quando atipico_degree > threshold_train_model (float64); NaN -> atipico = 0
-- threshold_delta_rel = |delta| / |threshold_train_model|
+- threshold_delta_rel = |threshold_train_only - threshold_test_calibrated| / |threshold_train_only| (diagnostico fora da amostra; nao altera o threshold de decisao)
 
 ### 9.3 Features utilizadas
 
 - mont_mi_z/mont_mi_wz, tipo_doc_hot, sin_data, cos_data, dias_ultimo, e_primeiro, log1p_var_median_3m.
 - Sem embeddings.
 
+### 9.4 Diagnosticos fora da amostra (HOLDOUT_DIAGNOSTICS)
+
+- O modelo final continua ajustado em painel_train + painel_test e o threshold de decisao (`threshold_degree` = `threshold_train_model`) e o do modelo final: o score (`atipico`, `atipico_degree`) e identico com a flag ligada ou desligada.
+- Com `HOLDOUT_DIAGNOSTICS = True` (config.py), um MCD auxiliar e ajustado SO no painel_train, com os mesmos parametros, cap e preparo do modelo final (`_prepare_reference_keys`, `_downsample_training_frame`, `_prepare_scalar_matrix`, `_fit_mcd`). O painel_test (ultimos `TEST_HOLDOUT_MONTHS` meses do periodo de treino) e pontuado pelo auxiliar, que depois e descartado (nao e persistido).
+- Bloco `holdout_diagnostics` do meta (as chaves top-level antigas `threshold_test_calibrated`, `threshold_delta_abs`, `threshold_delta_rel`, `threshold_stability_warning`, `anomaly_rate_test` e `n_test_calibrated` continuam presentes com os mesmos valores):
+  - `threshold_train_only`: threshold do auxiliar (ajustado so no painel_train);
+  - `threshold_test_calibrated`: quantil (1 - contamination) dos graus do painel_test pelo auxiliar;
+  - `anomaly_rate_test`: fracao do painel_test com grau > `threshold_train_only` (NaN nunca conta). E fora da amostra: comparar com `contamination`; valor bem acima indica deriva temporal ou threshold otimista;
+  - `threshold_delta_abs` = |threshold_train_only - threshold_test_calibrated|, `threshold_delta_rel` = delta_abs / |threshold_train_only| (0 quando o denominador e 0) e `threshold_stability_warning` = delta_rel > `MCD_THRESHOLD_STABILITY_ALERT` (0,10);
+  - `enabled`, `method`, `holdout_months`, `contamination`, `n_test`.
+- Com `HOLDOUT_DIAGNOSTICS = False`: nenhum ajuste extra; os campos de diagnostico ficam `null` no meta e no drift log (`enabled = false`) e o log de execucao registra "diagnosticos desativados".
+- Custo: um ajuste extra do modelo por treino (no maximo `training_rows_cap` linhas do painel_train).
+
 ## 10. Logging e drift
 
 - execution log em 7 etapas (treino) ou 5 etapas prefixadas `score-only` (modo score-only).
-- drift log (`stage = "score"` no treino, `"score_only"` no score-only) com threshold_train_model, threshold_test_calibrated, contamination, rates e score_rows/anomaly_rows.
+- drift log (`stage = "score"` no treino, `"score_only"` no score-only) com threshold_train_model, holdout_diagnostics_enabled, threshold_train_only, threshold_test_calibrated, threshold_delta_abs/rel, threshold_stability_warning, anomaly_rate_test, n_test_calibrated (null quando `HOLDOUT_DIAGNOSTICS = False`), contamination, anomaly_rate_train e score_rows/anomaly_rows.
 
 ## 11. Testes disponiveis
 
 | Arquivo de teste | Número de testes | O que cobre |
 | --- | --- | --- |
-| tests/test_mcd.py | 20 | regra de score (float64, NaN), calibração, batch scoring, matriz float64, delta relativo, colunas obrigatorias, coluna base consistente, downsample identico ao anterior, CSV BRL vetorizado, det singular -> null, metadados (suportes, `allow_nan=False`), score-only (chaves persistidas, erro sem schema, dispatch de main) |
+| tests/test_mcd.py | 24 | regra de score (float64, NaN), diagnosticos fora da amostra (quantil/taxa do painel_test, bloco nulo com a flag desligada, auxiliar ajustado so no painel_train, flag desligada sem ajuste extra, score identico com a flag ligada ou desligada), batch scoring, matriz float64, delta relativo, colunas obrigatorias, coluna base consistente, downsample identico ao anterior, CSV BRL vetorizado, det singular -> null, metadados (suportes, `allow_nan=False`), score-only (chaves persistidas, erro sem schema, dispatch de main) |
 
 ### 11.1 Como monitorar o desempenho do modelo
 

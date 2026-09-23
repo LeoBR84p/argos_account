@@ -505,7 +505,7 @@ A documentação de `config.py` é dividida em **18 arquivos**, um por grupo de 
 | Arquivo | Parâmetros cobertos |
 | --- | --- |
 | `doc_config_global.md` | EMBEDDING_DIM, FEATURE_ABS_CLIP, OOV_TOKEN, AUTO_TOKEN, TOTALLY_ATYPICAL, ENSEMBLER_MIN_MODELS *(deprecated)*, ENSEMBLER_ENABLE_DEGREE_PERCENTILES *(deprecated)* |
-| `doc_config_periodos.md` | START_TRAIN, END_TRAIN, START_SCORE, END_SCORE, DOC_AUTO, TEST_TO_TRAIN_RATIO |
+| `doc_config_periodos.md` | START_TRAIN, END_TRAIN, START_SCORE, END_SCORE, DOC_AUTO, TEST_HOLDOUT_MONTHS, HOLDOUT_DIAGNOSTICS |
 | `doc_config_embeddings.md` | IK_EMBEDDING_DIM, IK_N_ESTIMATORS, IK_PSI, IK_RANDOM_STATE, IK_MIN_LANCAMENTOS |
 | `doc_config_iqr.md` | IQR_MULTIPLIER |
 | `doc_config_isoforest.md` | ISOFOR_* |

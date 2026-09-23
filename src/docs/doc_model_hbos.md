@@ -43,6 +43,7 @@ Intuição: e um modelo simples e muito rápido. Funciona bem quando a raridade 
 2. Exclui sin_data/cos_data/e_primeiro por racional documentado no código.
 3. Controle de bins efetivos e warning de faixa fora de [HBOS_MIN_BINS, HBOS_MAX_BINS].
 4. Enriquecimento final com avg/median via dict_iqr.
+5. Diagnosticos fora da amostra: HBOS auxiliar ajustado so no painel_train e avaliado no painel_test (ultimos `TEST_HOLDOUT_MONTHS` meses), com threshold_delta e anomaly_rate_test (secao 9.4).
 
 ## 5. Premissas adotadas
 
@@ -97,7 +98,7 @@ As secoes 8.1+ deste arquivo registram os deltas as-is do modelo sobre esse cont
 | output/hbos.parquet | Parquet snappy | Registros atipicos com degree |
 | output/hbos.csv | CSV BRL | Saída operacional |
 | model_artifacts/hbos.joblib | joblib lz4 | Modelo + bins + features ativas |
-| model_artifacts/hbos_meta.json | JSON | Parametros, thresholds, bins e drift |
+| model_artifacts/hbos_meta.json | JSON | Parametros, thresholds, bloco `holdout_diagnostics` (deltas e anomaly_rate_test fora da amostra), bins e drift |
 
 ### 8.2 Campos de output
 
@@ -131,7 +132,7 @@ As secoes 8.1+ deste arquivo registram os deltas as-is do modelo sobre esse cont
 2. Prepara base e cap de treino.
 3. Monta matriz de 4 features e remove variância zero.
 4. Treina HBOS (auto ou fallback_int).
-5. Calibra threshold no painel_test.
+5. Diagnosticos fora da amostra (se `HOLDOUT_DIAGNOSTICS`): ajusta HBOS auxiliar so no painel_train e calcula threshold_train_only, threshold_test_calibrated e anomaly_rate_test no painel_test (secao 9.4).
 6. Pontua painel_score em lotes.
 7. Loga drift + estatísticas de bins.
 8. Enriquece com dict_iqr, filtra atipicos e persiste artefatos.
@@ -148,16 +149,29 @@ As secoes 8.1+ deste arquivo registram os deltas as-is do modelo sobre esse cont
 - Sem embeddings.
 - Exclusoes intencionais: sin_data, cos_data, e_primeiro.
 
+### 9.4 Diagnosticos fora da amostra (HOLDOUT_DIAGNOSTICS)
+
+- O modelo final continua ajustado em painel_train + painel_test e o threshold de decisao (`threshold_degree` = `threshold_train_model`) e o do modelo final: o score (`atipico`, `atipico_degree`) e identico com a flag ligada ou desligada.
+- Com `HOLDOUT_DIAGNOSTICS = True` (config.py), um HBOS auxiliar e ajustado SO no painel_train, com os mesmos parametros, cap e preparo do modelo final (`_prepare_reference_keys`, `_downsample_training_frame`, `_prepare_scalar_matrix`, `_select_active_features`, `_fit_hbos`). O painel_test (ultimos `TEST_HOLDOUT_MONTHS` meses do periodo de treino) e pontuado pelo auxiliar, que depois e descartado (nao e persistido).
+- Bloco `holdout_diagnostics` do meta (por compatibilidade, os mesmos valores tambem ficam em `parameters.threshold_test_calibrated` e nas chaves top-level `threshold_test_calibrated`, `threshold_delta_abs`, `threshold_delta_rel` e `threshold_stability_warning`):
+  - `threshold_train_only`: threshold do auxiliar (ajustado so no painel_train);
+  - `threshold_test_calibrated`: quantil (1 - contamination) dos graus do painel_test pelo auxiliar;
+  - `anomaly_rate_test`: fracao do painel_test com grau > `threshold_train_only` (NaN nunca conta). E fora da amostra: comparar com `contamination`; valor bem acima indica deriva temporal ou threshold otimista;
+  - `threshold_delta_abs` = |threshold_train_only - threshold_test_calibrated|, `threshold_delta_rel` = delta_abs / |threshold_train_only| (0 quando o denominador e 0) e `threshold_stability_warning` = delta_rel > 0,10 (`HBOS_THRESHOLD_STABILITY_ALERT`, constante do modulo);
+  - `enabled`, `method`, `holdout_months`, `contamination`, `n_test`.
+- Com `HOLDOUT_DIAGNOSTICS = False`: nenhum ajuste extra; os campos de diagnostico ficam `null` no meta e no drift log (`enabled = false`) e o log de execucao registra "diagnosticos desativados".
+- Custo: um ajuste extra do modelo por treino (no maximo `training_rows_cap` linhas do painel_train).
+
 ## 10. Logging e drift
 
 - execution log em 10 etapas.
-- drift log com threshold_train_model, threshold_test_calibrated, contamination, score_rows, anomaly_rows e contagem de features ativas/excluidas.
+- drift log com threshold_train_model, holdout_diagnostics_enabled, threshold_train_only, threshold_test_calibrated, anomaly_rate_test, threshold_delta_abs/rel, threshold_stability_warning (null quando `HOLDOUT_DIAGNOSTICS = False`), contamination, score_rows, anomaly_rows e contagem de features ativas/excluidas.
 
 ## 11. Testes disponiveis
 
 | Arquivo de teste | Número de testes | O que cobre |
 | --- | --- | --- |
-| tests/test_hbos.py | 8 | matriz 4 features, clipping, bins, fallback, calibração, score em lote e metadados obrigatorios |
+| tests/test_hbos.py | 24 | matriz 4 features, clipping, bins, fallback, score em lote, diagnosticos fora da amostra (quantil/taxa do painel_test, deltas, auxiliar ajustado so no painel_train, flag desligada sem ajuste extra, score identico com a flag ligada ou desligada), metadados obrigatorios e score-only |
 
 ### 11.1 Como monitorar o desempenho do modelo
 

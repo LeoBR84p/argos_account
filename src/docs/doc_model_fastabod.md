@@ -48,7 +48,7 @@ Intuição: dois pontos podem ter distância parecida ao centro, mas geometria a
 
 1. Usa apenas 7 features escalares (sem embeddings) para reduzir custo angular.
 2. Cap de treino agressivo (20k) para viabilidade computacional; o custo do score e proporcional ao painel pontuado.
-3. Calibração no painel_test com threshold_delta_rel (denominador `|threshold_train_model|`) e warning; painel_test tambem entra no fit.
+3. Diagnosticos fora da amostra: FastABOD auxiliar ajustado so no painel_train e avaliado no painel_test (ultimos `TEST_HOLDOUT_MONTHS` meses), com threshold_delta_rel (denominador `|threshold_train_only|`), warning e anomaly_rate_test (secao 9.4); o modelo final usa train + test.
 4. Filtro de atipicos e depois enriquecimento por dict_iqr.
 5. Deduplicacao do treino e politica explicita para score NaN (colunas discretas tornam duplicatas exatas plausiveis).
 
@@ -109,7 +109,7 @@ As secoes 8.1+ deste arquivo registram os deltas as-is do modelo sobre esse cont
 | output/fastabod.parquet | Parquet snappy | Registros atipicos com degree |
 | output/fastabod.csv | CSV BRL | Saída operacional |
 | model_artifacts/fastabod.joblib | joblib lz4 | `AbodVectorized` (X_train_ deduplicado + NearestNeighbors) + features + `threshold_degree` |
-| model_artifacts/fastabod_meta.json | JSON | thresholds, deltas, rates, `n_duplicates_removed`, `score_nan_rows`, `global_avg`/`global_median`, `score_only_schema_version` e drift |
+| model_artifacts/fastabod_meta.json | JSON | thresholds, bloco `holdout_diagnostics` (deltas e anomaly_rate_test fora da amostra), rates, `n_duplicates_removed`, `score_nan_rows`, `global_avg`/`global_median`, `score_only_schema_version` e drift |
 
 ### 8.2 Campos de output
 
@@ -142,7 +142,7 @@ As secoes 8.1+ deste arquivo registram os deltas as-is do modelo sobre esse cont
 1. Carrega paineis e valida colunas (exige tambem `mont_mi`/`mont_mi_w`).
 2. Prepara treino (train + test), aplica cap estratificado (sem copiar o painel).
 3. Treina `AbodVectorized` em float64 (dedup, k vizinhos, threshold por percentil).
-4. Calibra threshold no painel_test (diagnostico).
+4. Diagnosticos fora da amostra (se `HOLDOUT_DIAGNOSTICS`): ajusta FastABOD auxiliar so no painel_train e calcula threshold_train_only, threshold_test_calibrated e anomaly_rate_test no painel_test (secao 9.4).
 5. Pontua score em lotes no painel_score; conta `score_nan_rows`.
 6. Loga drift stats.
 7. Filtra atipicos, enriquece com dict_iqr e persiste artefatos/saidas.
@@ -151,23 +151,36 @@ As secoes 8.1+ deste arquivo registram os deltas as-is do modelo sobre esse cont
 
 - atipico_degree = decision_function(x) = -Var(wcos) sobre pares de k vizinhos
 - atipico = 1 quando atipico_degree > threshold_train_model (float64); NaN -> atipico = 0
-- threshold_train_model e <= 0 por construcao (variancia negada); threshold_delta_rel = |delta| / |threshold_train_model|
+- threshold_train_model e <= 0 por construcao (variancia negada); threshold_delta_rel = |threshold_train_only - threshold_test_calibrated| / |threshold_train_only| (diagnostico fora da amostra; nao altera o threshold de decisao)
 
 ### 9.3 Features utilizadas
 
 - mont_mi_z/mont_mi_wz, tipo_doc_hot, sin_data, cos_data, dias_ultimo, e_primeiro, log1p_var_median_3m.
 - Sem embeddings.
 
+### 9.4 Diagnosticos fora da amostra (HOLDOUT_DIAGNOSTICS)
+
+- O modelo final continua ajustado em painel_train + painel_test e o threshold de decisao (`threshold_degree` = `threshold_train_model`) e o do modelo final: o score (`atipico`, `atipico_degree`) e identico com a flag ligada ou desligada.
+- Com `HOLDOUT_DIAGNOSTICS = True` (config.py), um FastABOD auxiliar e ajustado SO no painel_train, com os mesmos parametros, cap e preparo do modelo final (`_prepare_reference_keys`, `_downsample_training_frame`, `_prepare_scalar_matrix`, `_fit_fabod`). O painel_test (ultimos `TEST_HOLDOUT_MONTHS` meses do periodo de treino) e pontuado pelo auxiliar, que depois e descartado (nao e persistido).
+- Bloco `holdout_diagnostics` do meta (as chaves top-level antigas `threshold_test_calibrated`, `threshold_delta_abs`, `threshold_delta_rel`, `threshold_stability_warning`, `anomaly_rate_test` e `n_test_calibrated` continuam presentes com os mesmos valores):
+  - `threshold_train_only`: threshold do auxiliar (ajustado so no painel_train);
+  - `threshold_test_calibrated`: quantil (1 - contamination) dos graus do painel_test pelo auxiliar;
+  - `anomaly_rate_test`: fracao do painel_test com grau > `threshold_train_only` (NaN nunca conta). E fora da amostra: comparar com `contamination`; valor bem acima indica deriva temporal ou threshold otimista;
+  - `threshold_delta_abs` = |threshold_train_only - threshold_test_calibrated|, `threshold_delta_rel` = delta_abs / |threshold_train_only| (0 quando o denominador e 0) e `threshold_stability_warning` = delta_rel > `FABOD_THRESHOLD_STABILITY_ALERT` (0,10);
+  - `enabled`, `method`, `holdout_months`, `contamination`, `n_test`.
+- Com `HOLDOUT_DIAGNOSTICS = False`: nenhum ajuste extra; os campos de diagnostico ficam `null` no meta e no drift log (`enabled = false`) e o log de execucao registra "diagnosticos desativados".
+- Custo: um ajuste extra do modelo por treino (no maximo `training_rows_cap` linhas do painel_train).
+
 ## 10. Logging e drift
 
 - execution log em 7 etapas (treino) ou 5 etapas prefixadas `score-only`; warning estruturado `fastabod_score_nan_rows` quando ha score NaN.
-- drift log (`stage = "score"` no treino, `"score_only"` no score-only) com threshold_train_model, threshold_test_calibrated, anomaly_rate_train/test, score_rows, anomaly_rows, score_nan_rows e n_duplicates_removed.
+- drift log (`stage = "score"` no treino, `"score_only"` no score-only) com threshold_train_model, holdout_diagnostics_enabled, threshold_train_only, threshold_test_calibrated, threshold_delta_abs/rel, threshold_stability_warning, anomaly_rate_test, n_test_calibrated (null quando `HOLDOUT_DIAGNOSTICS = False`), anomaly_rate_train, score_rows, anomaly_rows, score_nan_rows e n_duplicates_removed.
 
 ## 11. Testes disponiveis
 
 | Arquivo de teste | Número de testes | O que cobre |
 | --- | --- | --- |
-| tests/test_fastabod.py | 17 | regra de score, NaN -> atipico 0 e contagem, `_fit_fabod` (AbodVectorized, dedup, pickle, threshold nao finito), calibração, batch scoring, matriz float64, delta relativo, contrato sem pyod/warnings, metadados, score-only (chaves persistidas, erro sem schema, dispatch de main) |
+| tests/test_fastabod.py | 21 | regra de score, NaN -> atipico 0 e contagem, `_fit_fabod` (AbodVectorized, dedup, pickle, threshold nao finito), diagnosticos fora da amostra (quantil/taxa do painel_test, bloco nulo com a flag desligada, auxiliar ajustado so no painel_train, flag desligada sem ajuste extra, score identico com a flag ligada ou desligada), batch scoring, matriz float64, delta relativo, contrato sem pyod/warnings, metadados, score-only (chaves persistidas, erro sem schema, dispatch de main) |
 | tests/test_abod_core.py | 8 | igualdade numerica de `AbodVectorized` com `pyod.models.abod.ABOD(method="fast")` (`decision_scores_`, `threshold_`, `labels_`, `decision_function`, clamp de k), invariancia ao lote, dedup, regra NaN, variancia = np.var dos pares validos, pickle e validacao de entrada |
 
 ### 11.1 Como monitorar o desempenho do modelo

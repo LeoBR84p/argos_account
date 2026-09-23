@@ -31,7 +31,9 @@ from config import (
 	BENFORDREGRESSION_RF_N_ESTIMATORS,
 	BENFORDREGRESSION_RIDGE_ALPHA,
 	BENFORDREGRESSION_THRESHOLD_STABILITY_ALERT,
+	HOLDOUT_DIAGNOSTICS,
 	N_JOBS,
+	TEST_HOLDOUT_MONTHS,
 )
 from helpers import get_drift_logger, get_general_logger, log_drift_event, log_execution_event
 from paths import (
@@ -80,6 +82,8 @@ BASE_FEATURE_NAMES = [
 ]
 FEATURE_NAMES = BASE_FEATURE_NAMES
 _BRL_TRANSLATION = str.maketrans({",": ".", ".": ","})
+HOLDOUT_METHOD = "modelo auxiliar ajustado so no painel_train; painel_test = ultimos TEST_HOLDOUT_MONTHS meses"
+REGRESSOR_NAMES = ("ridge", "random_forest")
 
 KEY_COLUMNS = [
 	"no_conta_5d",
@@ -163,10 +167,10 @@ def train_pipeline() -> None:
 
 		step_start = datetime.now()
 		train_full = pd.concat([train_df, test_df], axis=0, ignore_index=True)
-		del train_df
 		area_encoder, no_conta_1d_map = _build_label_encoders(train_full)
 		periods_map = _build_periods_history_map(train_full)
 
+		# Dataset do modelo final (train+test), com encoders e historico de periodos do treino completo.
 		train_dataset = _build_regression_dataset(
 			train_full,
 			area_encoder=area_encoder,
@@ -175,46 +179,49 @@ def train_pipeline() -> None:
 			min_lancamentos=int(BENFORDREGRESSION_MIN_LANCAMENTOS),
 			aggregate_monthly=True,
 		)
-		test_dataset = _build_regression_dataset(
-			test_df,
-			area_encoder=area_encoder,
-			no_conta_1d_map=no_conta_1d_map,
-			periods_map=periods_map,
-			min_lancamentos=int(BENFORDREGRESSION_MIN_LANCAMENTOS),
-			aggregate_monthly=True,
-		)
-
 		if len(train_dataset["X_df"]) == 0:
 			raise ValueError("Dataset de regressao de treino vazio apos filtro de min_lancamentos.")
 
 		fallback_dict = _build_fallback_dict(train_dataset["keys_df"], train_dataset["y_1d"], train_dataset["y_2d"])
 		training_meta = _collect_training_metadata(train_full)
-		del train_full, test_df
+		del train_full
+
+		# Datasets da selecao fora da amostra: encoders e historico SO do painel_train (o painel_test e
+		# featurizado como o score e featurizado pelo modelo final: historico conhecido antes do periodo).
+		selection_train_dataset, selection_test_dataset = _build_selection_datasets(train_df, test_df)
+		del train_df, test_df
 		_log_step(
 			4,
 			"construir datasets de regressao",
 			step_start,
 			(
-				f"train_groups={len(train_dataset['X_df'])}; test_groups={len(test_dataset['X_df'])}; "
-				f"train_accounts_deptos={train_dataset['keys_df'][['no_conta_5d', 'area_depto']].drop_duplicates().shape[0]}; "
-				f"test_accounts_deptos={test_dataset['keys_df'][['no_conta_5d', 'area_depto']].drop_duplicates().shape[0]}"
+				f"train_full_groups={len(train_dataset['X_df'])}; "
+				f"selection_train_groups={len(selection_train_dataset['X_df'])}; "
+				f"selection_test_groups={len(selection_test_dataset['X_df'])}; "
+				f"train_accounts_deptos={train_dataset['keys_df'][['no_conta_5d', 'area_depto']].drop_duplicates().shape[0]}"
 			),
 		)
 		pbar.update(1)
 
 		step_start = datetime.now()
 		feature_names = [str(col) for col in train_dataset["X_df"].columns]
-		_validate_dataset_columns(test_dataset, feature_names, "painel_test")
 		X_train = train_dataset["X_df"].to_numpy(dtype=np.float64, copy=False)
 		y_train_1d = train_dataset["y_1d"]
 		y_train_2d = train_dataset["y_2d"]
 
-		X_test = test_dataset["X_df"].to_numpy(dtype=np.float64, copy=False)
-		y_test_1d = test_dataset["y_1d"]
-		y_test_2d = test_dataset["y_2d"]
+		# Selecao Ridge vs RF fora da amostra: ambos ajustados so no painel_train, R2 no painel_test.
+		X_sel_train = selection_train_dataset["X_df"].to_numpy(dtype=np.float64, copy=False)
+		X_sel_test = selection_test_dataset["X_df"].to_numpy(dtype=np.float64, copy=False)
+		aux_1d, model_1d_name, r2_1d_ridge, r2_1d_rf = _train_and_select(
+			X_sel_train, selection_train_dataset["y_1d"], X_sel_test, selection_test_dataset["y_1d"]
+		)
+		aux_2d, model_2d_name, r2_2d_ridge, r2_2d_rf = _train_and_select(
+			X_sel_train, selection_train_dataset["y_2d"], X_sel_test, selection_test_dataset["y_2d"]
+		)
 
-		model_1d, model_1d_name, r2_1d_ridge, r2_1d_rf = _train_and_select(X_train, y_train_1d, X_test, y_test_1d)
-		model_2d, model_2d_name, r2_2d_ridge, r2_2d_rf = _train_and_select(X_train, y_train_2d, X_test, y_test_2d)
+		# Modelo final: o tipo escolhido e reajustado em train+test.
+		model_1d = _fit_regressor(model_1d_name, X_train, y_train_1d)
+		model_2d = _fit_regressor(model_2d_name, X_train, y_train_2d)
 
 		mad_train_1d = _compute_residual_mad(
 			model=model_1d,
@@ -239,58 +246,35 @@ def train_pipeline() -> None:
 		threshold_2d = _quantile_threshold(mad_train_2d, BENFORDREGRESSION_CONTAMINATION)
 		_log_step(
 			5,
-			"treinar modelos 1d e 2d",
+			"selecionar (fora da amostra) e reajustar modelos 1d e 2d em train+test",
 			step_start,
 			(
 				f"model_1d={model_1d_name}; model_2d={model_2d_name}; "
-				f"r2_1d_ridge={r2_1d_ridge:.6f}; r2_1d_rf={r2_1d_rf:.6f}; "
-				f"r2_2d_ridge={r2_2d_ridge:.6f}; r2_2d_rf={r2_2d_rf:.6f}; "
+				f"r2_1d_ridge_holdout={r2_1d_ridge:.6f}; r2_1d_rf_holdout={r2_1d_rf:.6f}; "
+				f"r2_2d_ridge_holdout={r2_2d_ridge:.6f}; r2_2d_rf_holdout={r2_2d_rf:.6f}; "
 				f"threshold_1d={threshold_1d:.6f}; threshold_2d={threshold_2d:.6f}"
 			),
 		)
 		pbar.update(1)
 
 		step_start = datetime.now()
-		mad_test_1d = _compute_residual_mad(
-			model=model_1d,
-			model_name=model_1d_name,
-			X=X_test,
-			y_true=y_test_1d,
-			keys_df=test_dataset["keys_df"],
-			fallback_dict=fallback_dict,
-			test_name="1d",
-		)
-		mad_test_2d = _compute_residual_mad(
-			model=model_2d,
-			model_name=model_2d_name,
-			X=X_test,
-			y_true=y_test_2d,
-			keys_df=test_dataset["keys_df"],
-			fallback_dict=fallback_dict,
-			test_name="2d",
-		)
-
-		threshold_test_calibrated_1d = _quantile_threshold(mad_test_1d, BENFORDREGRESSION_CONTAMINATION)
-		threshold_test_calibrated_2d = _quantile_threshold(mad_test_2d, BENFORDREGRESSION_CONTAMINATION)
-		threshold_delta_abs_1d = abs(threshold_1d - threshold_test_calibrated_1d)
-		threshold_delta_abs_2d = abs(threshold_2d - threshold_test_calibrated_2d)
-		threshold_delta_rel_1d = threshold_delta_abs_1d / threshold_1d if abs(threshold_1d) > 0.0 else 0.0
-		threshold_delta_rel_2d = threshold_delta_abs_2d / threshold_2d if abs(threshold_2d) > 0.0 else 0.0
-		threshold_stability_warning = bool(
-			threshold_delta_rel_1d > float(BENFORDREGRESSION_THRESHOLD_STABILITY_ALERT)
-			or threshold_delta_rel_2d > float(BENFORDREGRESSION_THRESHOLD_STABILITY_ALERT)
-		)
-		_log_step(
-			6,
-			"calibrar thresholds",
-			step_start,
-			(
-				f"threshold_test_calibrated_1d={threshold_test_calibrated_1d:.6f}; "
-				f"threshold_test_calibrated_2d={threshold_test_calibrated_2d:.6f}; "
-				f"delta_rel_1d={threshold_delta_rel_1d:.6f}; delta_rel_2d={threshold_delta_rel_2d:.6f}; "
-				f"threshold_stability_warning={threshold_stability_warning}"
-			),
-		)
+		if HOLDOUT_DIAGNOSTICS:
+			holdout = _compute_holdout_diagnostics(
+				aux_1d=aux_1d,
+				aux_1d_name=model_1d_name,
+				aux_2d=aux_2d,
+				aux_2d_name=model_2d_name,
+				selection_train_dataset=selection_train_dataset,
+				selection_test_dataset=selection_test_dataset,
+			)
+			holdout_result = _format_holdout_log(holdout)
+		else:
+			holdout = _holdout_diagnostics_block(enabled=False)
+			holdout_result = "diagnosticos desativados (HOLDOUT_DIAGNOSTICS=False)"
+		selection_train_groups = int(len(selection_train_dataset["X_df"]))
+		selection_test_groups = int(len(selection_test_dataset["X_df"]))
+		del aux_1d, aux_2d, selection_train_dataset, selection_test_dataset
+		_log_step(6, "diagnosticos fora da amostra (modelos da selecao, so painel_train)", step_start, holdout_result)
 		pbar.update(1)
 
 		step_start = datetime.now()
@@ -406,6 +390,13 @@ def train_pipeline() -> None:
 			extra={
 				"threshold_1d": threshold_1d,
 				"threshold_2d": threshold_2d,
+				"holdout_diagnostics_enabled": bool(holdout["enabled"]),
+				"threshold_train_only": holdout["threshold_train_only"],
+				"threshold_test_calibrated": holdout["threshold_test_calibrated"],
+				"anomaly_rate_test": holdout["anomaly_rate_test"],
+				"threshold_delta_rel": holdout["threshold_delta_rel"],
+				"threshold_stability_warning": holdout["threshold_stability_warning"],
+				"n_test": holdout["n_test"],
 				"score_rows": int(len(score_df)),
 				"anomaly_rows": anomaly_rows_before_filter,
 				"score_groups": int(len(score_groups_df)),
@@ -426,15 +417,10 @@ def train_pipeline() -> None:
 			r2_2d_rf=r2_2d_rf,
 			threshold_1d=threshold_1d,
 			threshold_2d=threshold_2d,
-			threshold_test_calibrated_1d=threshold_test_calibrated_1d,
-			threshold_test_calibrated_2d=threshold_test_calibrated_2d,
-			threshold_delta_abs_1d=threshold_delta_abs_1d,
-			threshold_delta_rel_1d=threshold_delta_rel_1d,
-			threshold_delta_abs_2d=threshold_delta_abs_2d,
-			threshold_delta_rel_2d=threshold_delta_rel_2d,
-			threshold_stability_warning=threshold_stability_warning,
+			holdout_diagnostics=holdout,
 			train_groups=int(len(train_dataset["X_df"])),
-			test_groups=int(len(test_dataset["X_df"])),
+			selection_train_groups=selection_train_groups,
+			test_groups=selection_test_groups,
 			score_groups=int(len(score_groups_df)),
 			score_groups_fallback=score_groups_fallback,
 			score_groups_zero_validos=score_groups_zero_validos,
@@ -1006,23 +992,48 @@ def _build_regression_dataset(
 	}
 
 
+def _build_regressor(model_name: str) -> Ridge | RandomForestRegressor:
+	if model_name == "ridge":
+		return Ridge(alpha=float(BENFORDREGRESSION_RIDGE_ALPHA), fit_intercept=True)
+	if model_name == "random_forest":
+		return RandomForestRegressor(
+			n_estimators=int(BENFORDREGRESSION_RF_N_ESTIMATORS),
+			max_depth=int(BENFORDREGRESSION_RF_MAX_DEPTH),
+			min_samples_leaf=int(BENFORDREGRESSION_RF_MIN_SAMPLES_LEAF),
+			random_state=int(BENFORDREGRESSION_RANDOM_STATE),
+			n_jobs=int(N_JOBS),
+		)
+	raise ValueError(f"Regressor desconhecido: {model_name}")
+
+
+def _fit_regressor(model_name: str, X: np.ndarray, y: np.ndarray) -> Ridge | RandomForestRegressor | None:
+	"""Ajusta o regressor do tipo informado (mesmos hiperparametros na selecao e no modelo final).
+
+	"fallback_mean" (ou qualquer nome fora de REGRESSOR_NAMES) nao ajusta nada e devolve None.
+	"""
+	if model_name not in REGRESSOR_NAMES:
+		return None
+	model = _build_regressor(model_name)
+	model.fit(X, y)
+	return model
+
+
 def _train_and_select(
 	X_train: np.ndarray,
 	y_train: np.ndarray,
 	X_test: np.ndarray,
 	y_test: np.ndarray,
 ) -> tuple[Ridge | RandomForestRegressor | None, str, float, float]:
-	ridge = Ridge(alpha=float(BENFORDREGRESSION_RIDGE_ALPHA), fit_intercept=True)
-	rf = RandomForestRegressor(
-		n_estimators=int(BENFORDREGRESSION_RF_N_ESTIMATORS),
-		max_depth=int(BENFORDREGRESSION_RF_MAX_DEPTH),
-		min_samples_leaf=int(BENFORDREGRESSION_RF_MIN_SAMPLES_LEAF),
-		random_state=int(BENFORDREGRESSION_RANDOM_STATE),
-		n_jobs=int(N_JOBS),
-	)
+	"""Selecao fora da amostra: Ridge e RF ajustados em (X_train, y_train), R2 em (X_test, y_test).
 
-	ridge.fit(X_train, y_train)
-	rf.fit(X_train, y_train)
+	Devolve o modelo escolhido AJUSTADO SO NO TREINO (o pipeline reajusta o tipo escolhido em train+test).
+	Sem linhas de treino ou de teste nao ha evidencia fora da amostra: fallback_mean com R2 = -1.
+	"""
+	if X_train.shape[0] == 0 or y_train.shape[0] == 0:
+		return None, "fallback_mean", -1.0, -1.0
+
+	ridge = _fit_regressor("ridge", X_train, y_train)
+	rf = _fit_regressor("random_forest", X_train, y_train)
 
 	if X_test.shape[0] == 0 or y_test.shape[0] == 0:
 		r2_ridge = -1.0
@@ -1038,6 +1049,145 @@ def _train_and_select(
 	if r2_ridge > r2_rf and r2_ridge >= 0.0:
 		return ridge, "ridge", r2_ridge, r2_rf
 	return None, "fallback_mean", r2_ridge, r2_rf
+
+
+def _build_selection_datasets(train_df: pd.DataFrame, test_df: pd.DataFrame) -> tuple[dict[str, Any], dict[str, Any]]:
+	"""Datasets (painel_train, painel_test) da selecao fora da amostra, com encoders/historico SO do painel_train."""
+	area_encoder, no_conta_1d_map = _build_label_encoders(train_df)
+	periods_map = _build_periods_history_map(train_df)
+	datasets = []
+	for df, label in ((train_df, "painel_train"), (test_df, "painel_test")):
+		dataset = _build_regression_dataset(
+			df,
+			area_encoder=area_encoder,
+			no_conta_1d_map=no_conta_1d_map,
+			periods_map=periods_map,
+			min_lancamentos=int(BENFORDREGRESSION_MIN_LANCAMENTOS),
+			aggregate_monthly=True,
+		)
+		datasets.append(dataset)
+	feature_names = [str(col) for col in datasets[0]["X_df"].columns]
+	_validate_dataset_columns(datasets[1], feature_names, "painel_test")
+	return datasets[0], datasets[1]
+
+
+def _holdout_diagnostics_block(
+	*,
+	enabled: bool,
+	threshold_train_only: dict[str, float] | None = None,
+	threshold_test_calibrated: dict[str, float] | None = None,
+	anomaly_rate_test: float | None = None,
+	n_test: int | None = None,
+) -> dict[str, Any]:
+	"""Bloco holdout_diagnostics do meta; thresholds por teste ({"1d", "2d"}); None quando desativado/indefinido."""
+	threshold_delta_abs: dict[str, float] | None = None
+	threshold_delta_rel: dict[str, float] | None = None
+	threshold_stability_warning: bool | None = None
+	if threshold_train_only is not None and threshold_test_calibrated is not None:
+		threshold_delta_abs = {}
+		threshold_delta_rel = {}
+		for test_name in ("1d", "2d"):
+			reference = float(threshold_train_only[test_name])
+			delta_abs = float(abs(reference - float(threshold_test_calibrated[test_name])))
+			threshold_delta_abs[test_name] = delta_abs
+			threshold_delta_rel[test_name] = float(delta_abs / abs(reference)) if abs(reference) > 0.0 else 0.0
+		threshold_stability_warning = bool(
+			any(value > float(BENFORDREGRESSION_THRESHOLD_STABILITY_ALERT) for value in threshold_delta_rel.values())
+		)
+	return {
+		"enabled": bool(enabled),
+		"method": HOLDOUT_METHOD,
+		"holdout_months": int(TEST_HOLDOUT_MONTHS),
+		"threshold_train_only": None if threshold_train_only is None else {k: float(v) for k, v in threshold_train_only.items()},
+		"threshold_test_calibrated": None if threshold_test_calibrated is None else {k: float(v) for k, v in threshold_test_calibrated.items()},
+		"anomaly_rate_test": None if anomaly_rate_test is None else float(anomaly_rate_test),
+		"contamination": float(BENFORDREGRESSION_CONTAMINATION),
+		"threshold_delta_abs": threshold_delta_abs,
+		"threshold_delta_rel": threshold_delta_rel,
+		"threshold_stability_warning": threshold_stability_warning,
+		"n_test": None if n_test is None else int(n_test),
+		"granularity": (
+			"grupos (no_conta_5d, area_depto, ano_mes) do painel_test com total_validos >= min_lancamentos; "
+			"thresholds = quantil 1-contamination do MAD de residuos por teste (1d, 2d); anomaly_rate_test = fracao "
+			"de grupos com mean(mad_1d / threshold_train_only_1d, mad_2d / threshold_train_only_2d) > 1"
+		),
+	}
+
+
+def _format_holdout_log(holdout: dict[str, Any]) -> str:
+	def _fmt(value: Any) -> str:
+		if value is None:
+			return "None"
+		if isinstance(value, dict):
+			return "/".join(f"{k}:{float(v):.6f}" for k, v in value.items())
+		return f"{float(value):.6f}"
+
+	parts = [f"{key}={_fmt(holdout.get(key))}" for key in ["threshold_train_only", "threshold_test_calibrated", "anomaly_rate_test", "threshold_delta_rel"]]
+	parts.append(f"threshold_stability_warning={holdout.get('threshold_stability_warning')}")
+	parts.append(f"n_test={holdout.get('n_test')}")
+	return "; ".join(parts)
+
+
+def _compute_holdout_diagnostics(
+	*,
+	aux_1d: Ridge | RandomForestRegressor | None,
+	aux_1d_name: str,
+	aux_2d: Ridge | RandomForestRegressor | None,
+	aux_2d_name: str,
+	selection_train_dataset: dict[str, Any],
+	selection_test_dataset: dict[str, Any],
+) -> dict[str, Any]:
+	"""Diagnostico fora da amostra com os modelos da selecao (tipo escolhido, ajustado SO no painel_train).
+
+	Nao ha ajuste extra: os auxiliares sao os proprios modelos da selecao. Com fallback_mean, as
+	frequencias de fallback vem so do painel_train. Os auxiliares sao descartados pelo pipeline.
+	"""
+	if len(selection_train_dataset["X_df"]) == 0:
+		return _holdout_diagnostics_block(enabled=True, n_test=int(len(selection_test_dataset["X_df"])))
+	uses_fallback = aux_1d_name not in REGRESSOR_NAMES or aux_2d_name not in REGRESSOR_NAMES
+	fallback_train_only = (
+		_build_fallback_dict(selection_train_dataset["keys_df"], selection_train_dataset["y_1d"], selection_train_dataset["y_2d"])
+		if uses_fallback
+		else {"account_dept": {}, "account_1d": {}, "global": {}}
+	)
+	models = {"1d": (aux_1d, aux_1d_name), "2d": (aux_2d, aux_2d_name)}
+
+	def _mad(dataset: dict[str, Any], test_name: str) -> np.ndarray:
+		model, model_name = models[test_name]
+		return _compute_residual_mad(
+			model=model,
+			model_name=model_name,
+			X=dataset["X_df"].to_numpy(dtype=np.float64, copy=False),
+			y_true=dataset[f"y_{test_name}"],
+			keys_df=dataset["keys_df"],
+			fallback_dict=fallback_train_only,
+			test_name=test_name,
+		)
+
+	threshold_train_only = {
+		test_name: _quantile_threshold(_mad(selection_train_dataset, test_name), BENFORDREGRESSION_CONTAMINATION)
+		for test_name in ("1d", "2d")
+	}
+	n_test = int(len(selection_test_dataset["X_df"]))
+	if n_test == 0:
+		return _holdout_diagnostics_block(enabled=True, threshold_train_only=threshold_train_only, n_test=0)
+	mad_test = {test_name: np.asarray(_mad(selection_test_dataset, test_name), dtype=np.float64) for test_name in ("1d", "2d")}
+	threshold_test_calibrated = {
+		test_name: _quantile_threshold(mad_test[test_name], BENFORDREGRESSION_CONTAMINATION) for test_name in ("1d", "2d")
+	}
+	# Mesma regra de decisao de _score_groups: media das razoes MAD / threshold (piso 1e-12) > 1.
+	degree_test = (
+		mad_test["1d"] / max(float(threshold_train_only["1d"]), 1e-12) + mad_test["2d"] / max(float(threshold_train_only["2d"]), 1e-12)
+	) / 2.0
+	finite = np.isfinite(degree_test)
+	anomaly_rate_test = float((degree_test[finite] > 1.0).mean()) if np.any(finite) else None
+	return _holdout_diagnostics_block(
+		enabled=True,
+		threshold_train_only=threshold_train_only,
+		threshold_test_calibrated=threshold_test_calibrated,
+		anomaly_rate_test=anomaly_rate_test,
+		n_test=n_test,
+	)
 
 
 def _predict_fallback_freq(
@@ -1353,15 +1503,10 @@ def _persist_model(
 	r2_2d_rf: float,
 	threshold_1d: float,
 	threshold_2d: float,
-	threshold_test_calibrated_1d: float,
-	threshold_test_calibrated_2d: float,
-	threshold_delta_abs_1d: float,
-	threshold_delta_rel_1d: float,
-	threshold_delta_abs_2d: float,
-	threshold_delta_rel_2d: float,
-	threshold_stability_warning: bool,
+	holdout_diagnostics: dict[str, Any],
 	train_groups: int,
 	test_groups: int,
+	selection_train_groups: int | None = None,
 	score_groups: int,
 	score_groups_fallback: int,
 	score_groups_zero_validos: int,
@@ -1386,8 +1531,11 @@ def _persist_model(
 		{
 			"threshold_1d": threshold_1d,
 			"threshold_2d": threshold_2d,
-			"threshold_test_calibrated_1d": threshold_test_calibrated_1d,
-			"threshold_test_calibrated_2d": threshold_test_calibrated_2d,
+			"r2_1d_ridge_holdout": r2_1d_ridge,
+			"r2_1d_rf_holdout": r2_1d_rf,
+			"r2_2d_ridge_holdout": r2_2d_ridge,
+			"r2_2d_rf_holdout": r2_2d_rf,
+			**_holdout_finite_values(holdout_diagnostics),
 			"global_avg": training_meta["global_avg"],
 			"global_median": training_meta["global_median"],
 		}
@@ -1442,20 +1590,33 @@ def _persist_model(
 		},
 		"model_1d_selected": model_1d_selected,
 		"model_2d_selected": model_2d_selected,
+		"model_selection": (
+			"Ridge e RandomForest ajustados so no dataset do painel_train (encoders e historico do painel_train), "
+			"R2 no dataset do painel_test (fora da amostra); o tipo escolhido e reajustado em train+test (modelo final). "
+			"R2 < 0 nos dois -> fallback_mean"
+		),
+		"r2_1d_ridge_holdout": r2_1d_ridge,
+		"r2_1d_rf_holdout": r2_1d_rf,
+		"r2_2d_ridge_holdout": r2_2d_ridge,
+		"r2_2d_rf_holdout": r2_2d_rf,
+		# Chaves antigas de R2 mantidas por compatibilidade (mesmos valores, agora fora da amostra).
 		"r2_1d_ridge": r2_1d_ridge,
 		"r2_1d_rf": r2_1d_rf,
 		"r2_2d_ridge": r2_2d_ridge,
 		"r2_2d_rf": r2_2d_rf,
 		"threshold_1d": threshold_1d,
 		"threshold_2d": threshold_2d,
-		"threshold_test_calibrated_1d": threshold_test_calibrated_1d,
-		"threshold_test_calibrated_2d": threshold_test_calibrated_2d,
-		"threshold_delta_abs_1d": threshold_delta_abs_1d,
-		"threshold_delta_rel_1d": threshold_delta_rel_1d,
-		"threshold_delta_abs_2d": threshold_delta_abs_2d,
-		"threshold_delta_rel_2d": threshold_delta_rel_2d,
-		"threshold_stability_warning": bool(threshold_stability_warning),
+		"holdout_diagnostics": holdout_diagnostics,
+		# Chaves top-level mantidas por compatibilidade (mesmos valores de holdout_diagnostics; None se desativado).
+		"threshold_test_calibrated_1d": _holdout_value(holdout_diagnostics, "threshold_test_calibrated", "1d"),
+		"threshold_test_calibrated_2d": _holdout_value(holdout_diagnostics, "threshold_test_calibrated", "2d"),
+		"threshold_delta_abs_1d": _holdout_value(holdout_diagnostics, "threshold_delta_abs", "1d"),
+		"threshold_delta_rel_1d": _holdout_value(holdout_diagnostics, "threshold_delta_rel", "1d"),
+		"threshold_delta_abs_2d": _holdout_value(holdout_diagnostics, "threshold_delta_abs", "2d"),
+		"threshold_delta_rel_2d": _holdout_value(holdout_diagnostics, "threshold_delta_rel", "2d"),
+		"threshold_stability_warning": holdout_diagnostics.get("threshold_stability_warning"),
 		"train_groups": int(train_groups),
+		"selection_train_groups": None if selection_train_groups is None else int(selection_train_groups),
 		"test_groups": int(test_groups),
 		"score_groups": int(score_groups),
 		"score_groups_fallback": int(score_groups_fallback),
@@ -1495,6 +1656,25 @@ def _persist_model(
 
 	with open(MODEL_META_PATH, "w", encoding="utf-8") as fp:
 		json.dump(meta, fp, ensure_ascii=True, indent=2, allow_nan=False)
+
+
+def _holdout_value(holdout_diagnostics: dict[str, Any], key: str, test_name: str) -> float | None:
+	value = holdout_diagnostics.get(key)
+	if not isinstance(value, dict) or value.get(test_name) is None:
+		return None
+	return float(value[test_name])
+
+
+def _holdout_finite_values(holdout_diagnostics: dict[str, Any]) -> dict[str, float]:
+	"""Valores numericos presentes em holdout_diagnostics (achatados), para a checagem de finitude."""
+	values: dict[str, float] = {}
+	for key in ["threshold_train_only", "threshold_test_calibrated", "threshold_delta_abs", "threshold_delta_rel", "anomaly_rate_test"]:
+		value = holdout_diagnostics.get(key)
+		if isinstance(value, dict):
+			values.update({f"holdout_diagnostics.{key}.{k}": v for k, v in value.items() if v is not None})
+		elif value is not None:
+			values[f"holdout_diagnostics.{key}"] = value
+	return values
 
 
 def _require_finite(values: dict[str, Any]) -> None:

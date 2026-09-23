@@ -161,13 +161,16 @@ Aplicado (com testes de equivalência numérica contra a implementação anterio
 - **Código/slop**: `MODEL_ARTIFACTS_DIR.mkdir`, classes picláveis fora de `__main__` (`_eif_core`, `_scoring_core`, `_abod_core`), textos fabricados removidos, código morto removido, `allow_nan=False` nos metas, log só JSON no TCN, prompt do TCN não interativo, `ANALYZE_DIR` correto em `set_*`, README.
 - **Otimização**: embeddings por `get_indexer`, matriz de score única por lote, filtro antes do enriquecimento, downsample sem cópia (mesmas linhas), `threadpool_limits`, score paralelo por lotes (IsoForest/EIF), KDE por `groupby.indices` + fallback global em chamada única + `joblib` por grupos, dígitos vetorizados, `features.py` com leitura por colunas/merges por índice/rolling Cython, ingestion sem COUNT/ORDER BY.
 
-Pendente por decisão do usuário ou fora do escopo desta entrega:
+Aplicado na segunda rodada:
 
-- `painel_test` continua entrando no fit (hold-out recusado): `threshold_test_calibrated` e afins seguem sendo métricas in-sample (documentado nos metas/docs).
-- Modelo probabilístico de `k`/φ em `probability.py` (independência entre modelos; direção de φ; incompatibilidade com `ScoreR ≤ φ`): mantido, com hipóteses documentadas e aviso impresso. Exige derivação/decisão de produto.
-- GMM com `n_components = 1` (redundante com MCD) e valores de `*_CONTAMINATION` (em especial `LOF_CONTAMINATION = 0.0352`, derivado da polaridade invertida): rever após reexecutar `analyze_contamination.py` com o código corrigido.
-- `scheduler_patience` vs `early_stopping_patience` no AE (config): não alterado.
-- Todos os artefatos precisam ser **retreinados** (`python src/run_pipeline.py models`) antes de usar `--score-only`: os metas antigos não têm `score_only_schema_version` (AE/TCN exigem versão 2, com scaler).
+- Split temporal (`TEST_HOLDOUT_MONTHS = 3`) e diagnósticos fora da amostra (`HOLDOUT_DIAGNOSTICS`, modelo auxiliar só no painel_train) em copod, hbos, mcd, gmm, fastabod, knn, eif, kdeadaptive e benfordregression; seleção Ridge vs RF fora da amostra.
+- GMM com `n_components` por BIC; com k = 1 sai da votação em `outcome_reader`/`probability`.
+- `scheduler_patience = 3` no AE; CSV vazio não quebra mais `_format_brl_series`.
+
+Pendente:
+
+- Modelo probabilístico de `k`/φ em `probability.py`: aguarda definição de φ e dados de revisão humana.
+- Retreino completo e nova análise de contamination (em especial `LOF_CONTAMINATION`) nos dados reais.
 
 ## 5. Baseline de testes (antes de qualquer alteração)
 

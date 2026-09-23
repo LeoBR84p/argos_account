@@ -2,9 +2,9 @@
   "_meta": {
     "generator": "convert_config2json.py",
     "source": "config.py",
-    "generated_at": "2026-09-22T16:54:59",
+    "generated_at": "2026-09-23T01:13:03",
     "description": "Parametros globais e por modelo extraidos de config.py",
-    "config_sha256": "620166306b73e21709e91fba7c83604c586bff0f059b9304fb719c5a82b0e832"
+    "config_sha256": "6be2c5236f94dd61fa4a0668ff18975ebd07c41ccc183efabe7d3658ea742348"
   },
   "globals": {
     "auto_token": "AUTO",
@@ -234,13 +234,17 @@
     "end_score": "2026-04-30",
     "end_train": "2025-12-31",
     "feature_abs_clip": 1000000.0,
+    "holdout_diagnostics": true,
     "iqr_multiplier": 3.0,
     "n_jobs": 4,
     "oov_token": "OOV",
+    "phi_credible_level": 0.9,
+    "phi_prior_errors": 1.0,
+    "phi_prior_non_errors": 3.0,
     "random_seed": 67,
     "start_score": "2026-04-01",
     "start_train": "2024-01-01",
-    "test_to_train_ratio": 0.2,
+    "test_holdout_months": 3,
     "torch_num_threads": 4,
     "totally_atypical": true
   },
@@ -264,7 +268,7 @@
       "learning_rate": 0.001,
       "weight_decay": 0.0005,
       "scheduler_factor": 0.3,
-      "scheduler_patience": 7,
+      "scheduler_patience": 3,
       "early_stopping_patience": 10,
       "epochs": 100,
       "layer_dims": [
@@ -396,7 +400,14 @@
       "contamination": 0.0242,
       "covariance_type": "full",
       "max_iter": 100,
-      "n_components": 1,
+      "n_components_candidates": [
+        1,
+        2,
+        3,
+        4,
+        5,
+        6
+      ],
       "n_init": 1,
       "random_state": 67,
       "reg_covar": 1e-06,

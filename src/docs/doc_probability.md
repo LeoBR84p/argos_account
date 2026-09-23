@@ -1,6 +1,6 @@
 ﻿# doc_probability.md
 
-Última versão em: 29/03/2026
+Última versão em: 22/09/2026
 
 ## 1. Identificação
 
@@ -32,6 +32,7 @@ Ao fim, o script imprime e salva o número mínimo de modelos (`k`) que precisam
 | `input/processed/painel_score.parquet` | Baseline total de registros e distribuição por `no_doc` |
 | `output/{modelo}.parquet` ou `output/{modelo}.csv` | Saída de cada modelo com coluna `atipico` (usa o arquivo mais recente; se ausente, modelo permanece na tabela com zeros) |
 | `src/config.json` | Campo `models.<chave>.contamination` para cada modelo que tenha esse parametro |
+| `model_artifacts/{modelo}_meta.json` | Opcional; `ensemble_eligible: false` exclui o modelo da votacao e das estatisticas (ver 3.1) |
 
 **Mapeamento nome ensemble -> chave config.json:**
 
@@ -54,6 +55,17 @@ Ao fim, o script imprime e salva o número mínimo de modelos (`k`) que precisam
 | `gmm` | `gmm` | Sim |
 
 Modelos sem `contamination` no config usam o proprio `% atipicos` como fallback (marcado com `*` na tabela).
+
+### 3.1 Elegibilidade para a votacao
+
+Antes de ler os outputs, o script aplica `outcome_reader._filter_ensemble_eligible`: modelos cujo meta tem `ensemble_eligible: false` (hoje apenas o GMM quando o BIC escolhe k = 1) saem da tabela, de `C_real`, `pct_k2`, unicidade, `Wi_Score`, `Peso em K`, `k_X` e `k cego`, com aviso impresso (e `logger.warning`). Meta ausente, ilegivel ou sem a chave mantem o modelo.
+
+Com menos modelos elegiveis que o k pedido, o script usa `min(k, n_elegiveis)` (minimo 1) e imprime aviso explicito, sem falhar:
+
+- `--min-voters` (piso do k cego) -> `min(min_voters, n_elegiveis)`;
+- `ENSEMBLER_MIN_MODELS` (k do ensemble usado pelo outcome_reader) -> `min(ENSEMBLER_MIN_MODELS, n_elegiveis)`, exibido como `k do ensemble (ENSEMBLER_MIN_MODELS) efetivo` e registrado nas notas.
+
+As notas (`probabilidades_notas.txt`) listam os modelos excluidos e o numero de elegiveis.
 
 ---
 
@@ -187,7 +199,9 @@ Regra de segurança:
 ```text
 1. Carregar painel_score.parquet -> total_score_rows, no_doc_total_counts
 2. Ler config.json -> contamination por modelo
-3. Para cada modelo (ordenado por arquivo-fonte):
+2b. Excluir modelos com ensemble_eligible=false no meta (aviso) e ajustar min_voters / ENSEMBLER_MIN_MODELS
+    para min(k, n_elegiveis) quando necessario (aviso)
+3. Para cada modelo elegivel (ordenado por arquivo-fonte):
    a. Localizar output mais recente (.parquet ou .csv)
    b. Se output ausente: usar zeros e registrar aviso
    c. Filtrar atipico == 1 -> atypical_rows, model_no_doc_counts
@@ -273,7 +287,8 @@ python src/probability.py --only-prints
 
 | Script | Relação |
 | --- | --- |
-| `src/outcome_reader.py` | Reutiliza `_load_score_baseline`, `_find_latest_model_output`, `_load_output_rows_and_no_doc_counts` e `ENSEMBLE_MODELS` |
+| `src/outcome_reader.py` | Reutiliza `_load_score_baseline`, `_find_latest_model_output`, `_load_output_rows_and_no_doc_counts`, `_filter_ensemble_eligible`, `_resolve_min_models` e `ENSEMBLE_MODELS` |
+| `model_artifacts/<m>_meta.json` | Chave `ensemble_eligible` (hoje gravada por `src/models/_gmm.py`) |
 | `src/config.json` | Fonte dos valores de `contamination` por modelo |
 | `src/analyze_contamination.py` | Gera os valores de `contamination` que acabam persistidos em `config.json` |
 
@@ -285,3 +300,11 @@ python src/probability.py --only-prints
 - **Wi_Score = 1.0**: todo o universo de alertas do modelo esta contido no consenso de $k \ge 2$; alta precisão relativa.
 - **k_99 = 1**: existe pelo menos um modelo tao preciso que sua concordancia isolada ja e suficiente para 99% de confiança.
 - **C_real**: e uma estimativa de primeira ordem. Modelos com fallback (`*`) inflam a media; em producao, os valores calibrados por `analyze_contamination.py` devem substituir os defaults.
+
+## Estimativa de phi (piloto)
+
+- Definicao: phi = P(erro | documento sinalizado), a fracao dos `no_doc` enviados a revisao que se confirmam como erro real.
+- Fonte: `input/revisoes/revisoes_piloto.csv` (`no_doc;erro;data_revisao;analista;observacao`), lido por `src/phi_estimator.py`.
+- Formula: phi = (erros + a) / (revisados + a + b), com prior Beta(a, b) = Beta(`PHI_PRIOR_ERRORS`, `PHI_PRIOR_NON_ERRORS`) = Beta(1, 3), media 0,25 e peso de 4 revisoes. Intervalo de credibilidade de `PHI_CREDIBLE_LEVEL` (90%) pelos quantis da posterior.
+- Sem registro ou sem revisoes decididas, phi = 0,25. `--phi` sobrescreve a estimativa.
+- O valor e impresso em cada execucao de `probability.py` e `outcome_reader.py`, com a fonte, o numero de revisoes e o intervalo.
