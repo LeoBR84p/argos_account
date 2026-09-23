@@ -1,11 +1,14 @@
 ﻿import json
+import shutil
 import sys
 import tempfile
 import unittest
+from contextlib import ExitStack
 from pathlib import Path
 from typing import Any, cast
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
+import joblib
 import numpy as np
 import pandas as pd
 
@@ -14,7 +17,34 @@ SRC = ROOT / "src"
 if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
 
-from models import _eif as eif
+from models import _eif as eif  # noqa: E402
+
+TESTS_DIR = Path(__file__).resolve().parent
+if str(TESTS_DIR) not in sys.path:
+    sys.path.insert(0, str(TESTS_DIR))
+from _score_only_fixture import build_runtime_root  # noqa: E402
+
+
+def _legacy_normalize_category(value, fill_auto):
+    if pd.isna(value):
+        return "AUTO" if fill_auto else "OOV"
+    text = str(value).strip()
+    if not text:
+        return "AUTO" if fill_auto else "OOV"
+    return text
+
+
+def _legacy_format_brl_number(value):
+    if pd.isna(value):
+        return ""
+    us = f"{float(value):,.2f}"
+    return us.replace(",", "_").replace(".", ",").replace("_", ".")
+
+
+def _dummy_scaler() -> Any:
+    return eif.StandardScaler().fit(np.random.default_rng(0).normal(size=(20, len(eif.SCALAR_FEATURES))))
+
+
 class TestEIF(unittest.TestCase):
     def test_c_factor_non_negative(self):
         """Verifica fator c(n) em casos limite e n regular."""
@@ -77,7 +107,6 @@ class TestEIF(unittest.TestCase):
             n_estimators=64,
             max_samples=128,
             max_depth=7,
-            contamination=0.01,
             random_state=91,
         )
         model.fit(X_train)
@@ -129,7 +158,6 @@ class TestEIF(unittest.TestCase):
             n_estimators=32,
             max_samples=64,
             max_depth=6,
-            contamination=0.05,
             random_state=19,
         )
         X_train = np.random.default_rng(19).normal(size=(200, 27)).astype(np.float32)
@@ -140,6 +168,7 @@ class TestEIF(unittest.TestCase):
             score_df=score_df,
             account_dict=account_dict,
             unit_dict=unit_dict,
+            feature_scaler=eif._fit_feature_scaler(score_df),
             threshold_degree=0.50,
         )
         self.assertTrue((out["atipico"].isin([0, 1])).all())
@@ -155,17 +184,18 @@ class TestEIF(unittest.TestCase):
                 n_estimators=8,
                 max_samples=16,
                 max_depth=4,
-                contamination=0.05,
                 random_state=13,
             )
             model.fit(np.random.default_rng(13).normal(size=(64, 27)).astype(np.float32))
             with patch("models._eif.MODEL_ARTIFACTS_DIR", tmp), patch("models._eif.MODEL_PATH", model_path), patch("models._eif.MODEL_META_PATH", meta_path):
                 eif._persist_model(
                     model=model,
+                    feature_scaler=_dummy_scaler(),
                     feature_names=[f"f{i}" for i in range(27)],
                     embedding_sizes={"no_conta_5d": 10, "area_depto": 10},
                     embedding_meta={"account_dim": 10, "unit_dim": 10, "account_categories": 100, "unit_categories": 20},
-                    training_meta={"training_rows_total": 1000, "training_period_start": "2024-01-01", "training_period_end": "2025-09-30", "global_avg": 10.0, "global_median": 9.0, "reference_base_column": "mont_mi_w", "training_rows_fit": 64},
+                    embedding_hashes={"dict_account_ik": "a" * 64, "dict_unit_ik": "b" * 64},
+                    training_meta={"training_rows_total": 1000, "training_period_start": "2024-01-01", "training_period_end": "2025-09-30", "global_avg": 10.0, "global_median": 9.0, "training_rows_fit": 64},
                     threshold_degree=0.45,
                     threshold_decision=-0.45,
                     anomaly_rate_train=0.0025,
@@ -196,6 +226,35 @@ class TestEIF(unittest.TestCase):
             self.assertAlmostEqual(float(meta["anomaly_rate_train"]), 0.0025, places=6)
             self.assertAlmostEqual(float(meta["anomaly_rate_test"]), 0.0030, places=6)
             self.assertEqual(int(meta["n_test_calibrated"]), 400)
+            self.assertEqual(meta["feature_scaling"]["method"], "StandardScaler")
+            self.assertEqual(meta["feature_scaling"]["features_scaled"], eif.SCALAR_FEATURES)
+            self.assertNotIn("contamination", vars(model))  # atributo morto removido do ExtendedIsolationForest
+
+    def test_fit_feature_scaler_standardizes_scalars_only(self):
+        """EIF corta por hiperplanos obliquos: as 7 escalares sao padronizadas (desvio 0 -> 1); embeddings nao."""
+        df = _synthetic_panel(50, seed=4)
+        df["e_primeiro"] = 0
+        scaler = eif._fit_feature_scaler(df)
+        self.assertEqual(float(scaler.scale_[eif.SCALAR_FEATURES.index("e_primeiro")]), 1.0)
+        acc = {"embedding_dim": 2, "category_to_vector": {"OOV": [0.5, 0.5], "AUTO": [0.5, 0.5]}}
+        prepared = eif._prepare_reference_keys(df)
+        X, _, _ = eif._prepare_model_matrix(prepared, acc, acc, scaler)
+        n_scalar = len(eif.SCALAR_FEATURES)
+        np.testing.assert_allclose(X[:, :n_scalar].mean(axis=0), 0.0, atol=1e-5)
+        np.testing.assert_allclose(X[:, n_scalar:], 0.5)
+        raw, _, _ = eif._prepare_model_matrix(prepared, acc, acc, None)
+        np.testing.assert_allclose(X[:, :n_scalar], scaler.transform(raw[:, :n_scalar]), rtol=1e-6, atol=1e-6)
+        empty, _, _ = eif._prepare_model_matrix(prepared.iloc[0:0], acc, acc, scaler)
+        self.assertEqual(empty.shape, (0, n_scalar + 4))
+        with self.assertRaises(ValueError):
+            eif._fit_feature_scaler(df.iloc[0:0])
+
+    def test_prepare_reference_keys_nan_amount_and_null_account(self):
+        df = pd.DataFrame({"no_conta_5d": pd.Series(["11001", None, " 21002 "], dtype=object), "area_depto": ["ADM", None, ""], "mont_mi": [5.0, np.nan, -2.0]})
+        out = eif._prepare_reference_keys(df)
+        self.assertEqual(out["sign"].tolist(), ["positive", None, "negative"])
+        self.assertEqual(out["no_conta_5d"].tolist(), ["11001", None, "21002"])
+        self.assertEqual(out["no_conta_1d"].tolist(), ["1", None, "2"])
 
     def test_load_embedding_dictionary_validates_required_tokens(self):
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -235,7 +294,7 @@ class TestEIF(unittest.TestCase):
         )
         account = {"embedding_dim": 1, "category_to_vector": {"OOV": [0.0], "AUTO": [0.0], "10000": [0.1]}}
         unit = {"embedding_dim": 1, "category_to_vector": {"OOV": [0.0], "AUTO": [0.0], "ADM": [0.1]}}
-        thr, n, rate = eif._calibrate_threshold_test(cast(Any, _Model()), test_df, account, unit, -0.5)
+        thr, n, rate = eif._calibrate_threshold_test(cast(Any, _Model()), test_df, account, unit, None, -0.5)
         self.assertEqual(thr, 0.0)
         self.assertEqual(n, 0)
         self.assertEqual(rate, 0.0)
@@ -325,7 +384,7 @@ class TestEifMainRaisesWhenMissing(unittest.TestCase):
             patch.object(eif, "tqdm", _DummyTqdm),
             patch.object(eif, "_load_panels", return_value=(base_df.copy(), base_df.copy(), base_df.copy())),
             patch.object(eif, "_validate_required_columns"),
-            patch.object(eif, "_load_embedding_dictionary", side_effect=[{"embedding_dim": 1, "total_categories": 2, "category_to_vector": {"OOV": [0.0], "AUTO": [0.0], "10000": [0.1]}}, {"embedding_dim": 1, "total_categories": 2, "category_to_vector": {"OOV": [0.0], "AUTO": [0.0], "ADM": [0.1]}}]),
+            patch.object(eif, "_load_embedding_dictionary", side_effect=[{"embedding_dim": 1, "total_categories": 2, "category_to_vector": {"OOV": [0.0], "AUTO": [0.0], "10000": [0.1]}, "sha256": "a" * 64}, {"embedding_dim": 1, "total_categories": 2, "category_to_vector": {"OOV": [0.0], "AUTO": [0.0], "ADM": [0.1]}, "sha256": "b" * 64}]),
             patch.object(eif, "_prepare_reference_keys", side_effect=lambda x: x.copy()),
             patch.object(eif, "_collect_training_metadata", return_value={"training_rows_total": 2, "training_period_start": "2025-01-01", "training_period_end": "2025-01-01", "global_avg": 10.0, "global_median": 10.0}),
             patch.object(eif, "_downsample_training_frame", side_effect=lambda x: x.copy()),
@@ -348,16 +407,17 @@ class TestEifScoreOnly(unittest.TestCase):
     def _persist_kwargs(self, model):
         return dict(
             model=model,
+            feature_scaler=_dummy_scaler(),
             feature_names=[f"f{i}" for i in range(27)],
             embedding_sizes={"no_conta_5d": 10, "area_depto": 10},
             embedding_meta={"account_dim": 10, "unit_dim": 10, "account_categories": 100, "unit_categories": 20},
+            embedding_hashes={"dict_account_ik": "a" * 64, "dict_unit_ik": "b" * 64},
             training_meta={
                 "training_rows_total": 1000,
                 "training_period_start": "2024-01-01",
                 "training_period_end": "2025-09-30",
                 "global_avg": 12.5,
                 "global_median": 9.75,
-                "reference_base_column": "mont_mi_w",
                 "training_rows_fit": 32,
             },
             threshold_degree=0.45,
@@ -378,7 +438,7 @@ class TestEifScoreOnly(unittest.TestCase):
             tmp = Path(tmpdir)
             model_path = tmp / "eif.joblib"
             meta_path = tmp / "eif_meta.json"
-            model = eif.ExtendedIsolationForest(n_estimators=4, max_samples=16, max_depth=4, contamination=0.05, random_state=3)
+            model = eif.ExtendedIsolationForest(n_estimators=4, max_samples=16, max_depth=4, random_state=3)
             model.fit(np.random.default_rng(3).normal(size=(32, 27)).astype(np.float32))
             with patch("models._eif.MODEL_ARTIFACTS_DIR", tmp), patch("models._eif.MODEL_PATH", model_path), patch("models._eif.MODEL_META_PATH", meta_path):
                 eif._persist_model(**self._persist_kwargs(model))
@@ -386,16 +446,22 @@ class TestEifScoreOnly(unittest.TestCase):
             with open(meta_path, "r", encoding="utf-8-sig") as fp:
                 meta = json.load(fp)
         for container in (payload, meta):
-            self.assertEqual(container["score_only_schema_version"], 1)
+            self.assertEqual(container["score_only_schema_version"], eif.SCORE_ONLY_SCHEMA_VERSION)
+            self.assertGreaterEqual(container["score_only_schema_version"], 2)
             self.assertAlmostEqual(float(container["threshold_degree"]), 0.45, places=6)
             self.assertAlmostEqual(float(container["global_avg"]), 12.5, places=6)
             self.assertAlmostEqual(float(container["global_median"]), 9.75, places=6)
-            self.assertEqual(container["reference_base_column"], "mont_mi_w")
+            self.assertEqual(container["reference_base_column"], "mont_mi")
+            self.assertEqual(container["embedding_dict_sha256"], {"dict_account_ik": "a" * 64, "dict_unit_ik": "b" * 64})
         self.assertEqual(meta["training_period"], {"start": "2024-01-01", "end": "2025-09-30"})
+        self.assertAlmostEqual(payload["contamination"], float(eif.EIF_CONTAMINATION))
+        self.assertIsInstance(payload["feature_scaler"], eif.StandardScaler)
+        self.assertEqual(payload["scaled_feature_names"], eif.SCALAR_FEATURES)
+        self.assertNotIn("fill_values", payload)
 
     def test_persist_model_rejects_non_finite_threshold(self):
         """Verifica que threshold nao finito impede a persistencia (nunca NaN no JSON)."""
-        model = eif.ExtendedIsolationForest(n_estimators=2, max_samples=8, max_depth=3, contamination=0.05, random_state=1)
+        model = eif.ExtendedIsolationForest(n_estimators=2, max_samples=8, max_depth=3, random_state=1)
         model.fit(np.random.default_rng(1).normal(size=(16, 27)).astype(np.float32))
         kwargs = self._persist_kwargs(model)
         kwargs["threshold_degree"] = float("nan")
@@ -453,9 +519,10 @@ class TestEifScoreOnly(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmpdir:
             model_path = Path(tmpdir) / "eif.joblib"
-            model = eif.ExtendedIsolationForest(n_estimators=2, max_samples=8, max_depth=3, contamination=0.05, random_state=1)
+            model = eif.ExtendedIsolationForest(n_estimators=2, max_samples=8, max_depth=3, random_state=1)
             model.fit(np.random.default_rng(1).normal(size=(16, 3)).astype(np.float32))
-            joblib.dump({"model": model, "feature_names": ["a", "b", "c"]}, model_path)
+            required = {"feature_scaler": None, "scaled_feature_names": [], "embedding_dict_sha256": {}, "threshold_degree": 0.5, "contamination": 0.01}
+            joblib.dump({"model": model, "feature_names": ["a", "b", "c"], **required}, model_path)
             main_mod = _sys.modules["__main__"]
             had_tree = hasattr(main_mod, "EIFTree")
             had_forest = hasattr(main_mod, "ExtendedIsolationForest")
@@ -665,7 +732,7 @@ class TestEifEquivalence(unittest.TestCase):
     def test_forest_matches_legacy_sequential_implementation(self):
         X_train = np.random.default_rng(21).normal(size=(600, 12)).astype(np.float32)
         X_new = np.random.default_rng(22).normal(size=(2500, 12)).astype(np.float32)
-        model = eif.ExtendedIsolationForest(n_estimators=24, max_samples=128, max_depth=7, contamination=0.05, random_state=8, n_jobs=4)
+        model = eif.ExtendedIsolationForest(n_estimators=24, max_samples=128, max_depth=7, random_state=8, n_jobs=4)
         model.fit(X_train)
         legacy_trees, c_cache, legacy_decision = _legacy_fit_forest(X_train, 24, 128, 7, 8)
         np.testing.assert_array_equal(model._c_cache, c_cache)
@@ -691,7 +758,7 @@ class TestEifEquivalence(unittest.TestCase):
         legacy = eif.EIFTree(d=5, max_depth=6)
         legacy.__dict__.update({k: (v.astype(np.float32) if k in ("normals", "intercepts") else v) for k, v in tree.__dict__.items()})
         np.testing.assert_array_equal(legacy.path_lengths_vectorized(X_new, c_cache), expected)
-        forest = eif.ExtendedIsolationForest(n_estimators=1, max_samples=128, max_depth=6, contamination=0.05, random_state=3)
+        forest = eif.ExtendedIsolationForest(n_estimators=1, max_samples=128, max_depth=6, random_state=3)
         forest.fit(X_train)
         del forest.__dict__["n_jobs"]  # artefato antigo sem o atributo
         self.assertTrue(np.all(np.isfinite(forest.decision_function(X_new))))
@@ -713,7 +780,7 @@ class TestEifEquivalence(unittest.TestCase):
     def test_normalize_category_series_matches_scalar(self):
         s = pd.Series(["A", " B ", "", "   ", None, np.nan, 1.5, 7, True], dtype=object)
         for fill_auto in (True, False):
-            expected = s.map(lambda x: eif._normalize_category(x, fill_auto=fill_auto)).astype(object)
+            expected = s.map(lambda x: _legacy_normalize_category(x, fill_auto=fill_auto)).astype(object)
             self.assertEqual(eif._normalize_category_series(s, fill_auto=fill_auto).tolist(), expected.tolist())
 
     def test_extract_embedding_matrix_matches_legacy(self):
@@ -722,7 +789,7 @@ class TestEifEquivalence(unittest.TestCase):
         tokens, matrix = eif._build_embedding_lookup(c2v, 2)
 
         def legacy(series, fill_auto):
-            normalized = series.map(lambda raw: eif._normalize_category(raw, fill_auto=fill_auto)).astype(str)
+            normalized = series.map(lambda raw: _legacy_normalize_category(raw, fill_auto=fill_auto)).astype(str)
             mapped = normalized.map(c2v)
             rows = np.empty((len(series), 2), dtype=np.float32)
             missing = mapped.isna().to_numpy()
@@ -749,7 +816,7 @@ class TestEifEquivalence(unittest.TestCase):
             def decision_function(self, X):
                 return np.array([-0.5] * len(X), dtype=np.float32)
 
-        out = eif._predict_eif(model=cast(Any, _Model()), score_df=score_df, account_dict=acc, unit_dict=unit, threshold_degree=float(np.nextafter(0.5, 0.0)))
+        out = eif._predict_eif(model=cast(Any, _Model()), score_df=score_df, account_dict=acc, unit_dict=unit, feature_scaler=None, threshold_degree=float(np.nextafter(0.5, 0.0)))
         self.assertIs(out, score_df)
         self.assertEqual(int(out["atipico"].sum()), 4)
         self.assertEqual(out["atipico_degree"].dtype, np.float32)
@@ -757,7 +824,7 @@ class TestEifEquivalence(unittest.TestCase):
 
     def test_format_brl_series_matches_scalar_formatter(self):
         s = pd.Series([1234.56, -10, 0.0, np.nan, 1e9, -0.005, 999999.995, None], dtype=object)
-        self.assertEqual(eif._format_brl_series(s).tolist(), s.apply(eif._format_brl_number).tolist())
+        self.assertEqual(eif._format_brl_series(s).tolist(), s.apply(_legacy_format_brl_number).tolist())
 
     def test_validate_required_columns_requires_used_features(self):
         df = _synthetic_panel(5, seed=1)
@@ -766,16 +833,20 @@ class TestEifEquivalence(unittest.TestCase):
             eif._validate_required_columns(df.drop(columns=["cos_data"]), "painel")
         with self.assertRaises(KeyError):
             eif._validate_required_columns(df.drop(columns=["mont_mi"]), "painel")
+        # contrato de montante: mont_mi_z obrigatorio, sem fallback para mont_mi_wz
+        with self.assertRaises(KeyError) as ctx:
+            eif._validate_required_columns(df.drop(columns=["mont_mi_z"]).assign(mont_mi_wz=0.0), "painel_train")
+        self.assertIn("mont_mi_z", str(ctx.exception))
+        self.assertNotIn("mont_mi_wz", eif.LOAD_COLUMNS)
         self.assertNotIn("sign", eif.LOAD_COLUMNS)
         self.assertNotIn("no_conta_1d", eif.LOAD_COLUMNS)
 
-    def test_reference_base_column_matches_prepare_reference_keys(self):
+    def test_global_reference_stats_use_raw_amount(self):
         df = pd.DataFrame({"mont_mi": [1.0, 3.0], "mont_mi_w": [10.0, 30.0]})
-        self.assertEqual(eif._reference_base_column(df), "mont_mi")
+        self.assertEqual(eif.REFERENCE_BASE_COLUMN, "mont_mi")
         avg, med = eif._build_global_reference_stats(df)
         self.assertAlmostEqual(avg, 2.0)
         self.assertAlmostEqual(med, 2.0)
-        self.assertEqual(eif._reference_base_column(df.drop(columns=["mont_mi"])), "mont_mi_w")
 
 
 def _pipeline_panel(n: int, start: str, end: str, seed: int) -> pd.DataFrame:
@@ -822,14 +893,14 @@ class TestEifHoldoutDiagnostics(unittest.TestCase):
         test_df["no_conta_1d"] = "1"
         account = {"embedding_dim": 1, "category_to_vector": {"OOV": [0.0], "AUTO": [0.0]}}
         unit = {"embedding_dim": 1, "category_to_vector": {"OOV": [0.0], "AUTO": [0.0]}}
-        thr, n, rate = eif._calibrate_threshold_test(cast(Any, _Model()), test_df, account, unit, -0.5)
+        thr, n, rate = eif._calibrate_threshold_test(cast(Any, _Model()), test_df, account, unit, None, -0.5)
         scores = np.linspace(-1.0, 1.0, 11)
         self.assertEqual(n, 11)
         self.assertAlmostEqual(thr, float(np.quantile(scores, float(eif.EIF_CONTAMINATION))), places=6)
         self.assertAlmostEqual(rate, float((scores < -0.5).mean()), places=12)
 
-    def _run(self, holdout_enabled: bool) -> tuple[list[int], dict, pd.DataFrame]:
-        train = _pipeline_panel(80, "2025-01-01", "2025-09-30", seed=1)
+    def _run(self, holdout_enabled: bool, n_train: int = 80) -> tuple[list[int], dict, pd.DataFrame]:
+        train = _pipeline_panel(n_train, "2025-01-01", "2025-09-30", seed=1)
         test = _pipeline_panel(30, "2025-10-01", "2025-12-31", seed=2)
         score = _pipeline_panel(40, "2026-01-01", "2026-03-31", seed=3)
         emb = {"OOV": [0.0, 0.0], "AUTO": [0.0, 0.0], "10000": [0.3, -0.2], "20000": [-0.1, 0.4], "ADM": [0.2, 0.1], "FIN": [-0.3, 0.2]}
@@ -906,6 +977,107 @@ class TestEifHoldoutDiagnostics(unittest.TestCase):
         self.assertEqual(meta_on["threshold_degree"], meta_off["threshold_degree"])
         self.assertGreater(len(out_on), 0)
         pd.testing.assert_frame_equal(out_on.reset_index(drop=True), out_off.reset_index(drop=True))
+
+    def test_empty_train_panel_skips_diagnostic_without_aborting(self):
+        with patch("builtins.print") as print_mock:
+            fit_rows, meta, _ = self._run(holdout_enabled=True, n_train=0)
+        self.assertEqual(fit_rows, [30])  # so o ajuste final (painel_test)
+        self.assertIn("painel_train vazio", meta["holdout_diagnostics"]["skipped_reason"])
+        self.assertIsNone(meta["holdout_diagnostics"]["threshold_train_only"])
+        self.assertTrue(any("AVISO" in str(c.args[0]) for c in print_mock.call_args_list if c.args))
+
+
+def _runtime_patches(root: Path, drift_mock: MagicMock) -> list[Any]:
+    art = root / "model_artifacts"
+    proc = root / "input" / "processed"
+    out = root / "output"
+    targets = {
+        "TRAIN_PATH": proc / "painel_train.parquet",
+        "TEST_PATH": proc / "painel_test.parquet",
+        "SCORE_PATH": proc / "painel_score.parquet",
+        "DICT_IQR_PATH": art / "dict_iqr.json",
+        "DICT_ACCOUNT_IK_PATH": art / "dict_account_ik.json",
+        "DICT_UNIT_IK_PATH": art / "dict_unit_ik.json",
+        "MODEL_ARTIFACTS_DIR": art,
+        "MODEL_PATH": art / "eif.joblib",
+        "MODEL_META_PATH": art / "eif_meta.json",
+        "OUTPUT_DIR": out,
+        "OUTPUT_CSV_PATH": out / "eif.csv",
+        "OUTPUT_PARQUET_PATH": out / "eif.parquet",
+    }
+    patches = [patch.object(eif, name, value) for name, value in targets.items()]
+    patches += [
+        patch.object(eif, "get_general_logger", return_value=MagicMock()),
+        patch.object(eif, "get_drift_logger", return_value=MagicMock()),
+        patch.object(eif, "log_drift_event", drift_mock),
+        patch.object(eif, "EIF_N_ESTIMATORS", 20),
+    ]
+    return patches
+
+
+class TestEifRuntimeScoreOnly(unittest.TestCase):
+    """Treino real + score-only em runtime sintetico (fixture de tests/_score_only_fixture.py)."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls._tmp = Path(tempfile.mkdtemp(prefix="eif_rt_"))
+        cls.base_root = build_runtime_root(cls._tmp / "base", n_train=900, n_test=300, n_score=200)
+        with ExitStack() as stack:
+            for p in _runtime_patches(cls.base_root, MagicMock()):
+                stack.enter_context(p)
+            eif.train_pipeline()
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls._tmp, ignore_errors=True)
+
+    def _copy_root(self, name: str) -> Path:
+        root = self._tmp / name
+        shutil.copytree(self.base_root, root)
+        return root
+
+    def _score_only(self, root: Path, *extra: Any) -> MagicMock:
+        drift = MagicMock()
+        with ExitStack() as stack:
+            for p in [*_runtime_patches(root, drift), *extra]:
+                stack.enter_context(p)
+            eif.score_pipeline()
+        return drift
+
+    def test_artifact_has_scaler_and_hashes(self):
+        payload = joblib.load(self.base_root / "model_artifacts" / "eif.joblib")
+        self.assertEqual(payload["feature_scaler"].n_features_in_, len(eif.SCALAR_FEATURES))
+        self.assertEqual(payload["scaled_feature_names"], eif.SCALAR_FEATURES)
+        self.assertEqual(len(payload["embedding_dict_sha256"]["dict_account_ik"]), 64)
+
+    def test_contamination_change_warns_and_drift_logs_artifact_value(self):
+        root = self._copy_root("contam")
+        artifact_contamination = float(joblib.load(root / "model_artifacts" / "eif.joblib")["contamination"])
+        with patch("builtins.print") as print_mock:
+            drift = self._score_only(root, patch.object(eif, "EIF_CONTAMINATION", 0.10))
+        printed = " ".join(str(c.args[0]) for c in print_mock.call_args_list if c.args)
+        self.assertIn("AVISO", printed)
+        extra = drift.call_args.kwargs["extra"]
+        self.assertEqual(extra["contamination"], artifact_contamination)
+        self.assertEqual(extra["config_contamination"], 0.10)
+
+    def test_score_only_fails_when_ik_dict_changes(self):
+        root = self._copy_root("swap")
+        dict_path = root / "model_artifacts" / "dict_unit_ik.json"
+        payload = json.loads(dict_path.read_text(encoding="utf-8"))
+        payload["category_to_vector"]["FIN"] = [v + 1.0 for v in payload["category_to_vector"]["FIN"]]
+        dict_path.write_text(json.dumps(payload), encoding="utf-8")
+        with self.assertRaises(RuntimeError) as ctx:
+            with patch("sys.stderr"):
+                self._score_only(root)
+        self.assertIn("dict_unit_ik", str(ctx.exception))
+
+    def test_score_only_empty_panel_writes_empty_output(self):
+        root = self._copy_root("empty")
+        score_path = root / "input" / "processed" / "painel_score.parquet"
+        pd.read_parquet(score_path).iloc[0:0].to_parquet(score_path, index=False)
+        self._score_only(root)
+        self.assertEqual(len(pd.read_parquet(root / "output" / "eif.parquet")), 0)
 
 
 if __name__ == "__main__":

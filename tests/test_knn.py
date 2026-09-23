@@ -1,37 +1,42 @@
 ﻿import json
+import shutil
 import sys
 import tempfile
-import types
 import unittest
+import warnings
+from contextlib import ExitStack
 from pathlib import Path
 from typing import Any, cast
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
+import joblib
 import numpy as np
 import pandas as pd
 
 ROOT = Path(__file__).resolve().parents[1]
 SRC = ROOT / "src"
-if str(SRC) not in sys.path:
-    sys.path.insert(0, str(SRC))
+TESTS_DIR = Path(__file__).resolve().parent
+for _p in (str(SRC), str(TESTS_DIR)):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
 
-# Fake pyod modules for isolated unit tests
-fake_pyod = types.ModuleType("pyod")
-fake_pyod_models = types.ModuleType("pyod.models")
-fake_pyod_models.__path__ = []
-fake_pyod_models_knn = types.ModuleType("pyod.models.knn")
-setattr(fake_pyod_models_knn, "KNN", object)
-sys.modules.setdefault("pyod", fake_pyod)
-sys.modules.setdefault("pyod.models", fake_pyod_models)
-sys.modules.setdefault("pyod.models.knn", fake_pyod_models_knn)
-
-from models import _knn as knn
+from models import _knn as knn  # noqa: E402
+from _score_only_fixture import build_runtime_root  # noqa: E402
 
 
 # --- Implementacoes anteriores (referencia para os testes de equivalencia numerica) ---
+def _legacy_normalize_category(value, fill_auto):
+    if pd.isna(value):
+        return "AUTO" if fill_auto else "OOV"
+    text = str(value).strip()
+    if not text:
+        return "AUTO" if fill_auto else "OOV"
+    return text
+
+
 def _legacy_extract_embedding_matrix(series, category_to_vector, embedding_dim, fill_auto):
     fallback_oov = np.asarray(category_to_vector["OOV"], dtype=np.float32)
-    normalized = series.map(lambda raw: knn._normalize_category(raw, fill_auto=fill_auto)).astype(str)
+    normalized = series.map(lambda raw: _legacy_normalize_category(raw, fill_auto=fill_auto)).astype(str)
     mapped = normalized.map(category_to_vector)
     values = mapped.to_numpy(dtype=object)
     missing_mask = mapped.isna().to_numpy()
@@ -101,7 +106,7 @@ def _synthetic_training_frame(n: int = 400, seed: int = 11) -> pd.DataFrame:
             "mont_mi": rng.normal(size=n),
         }
     )
-    df.loc[df.index[:7], "data_lancto"] = pd.NaT  # estrato 'NaT|x'
+    df.loc[df.index[:7], "data_lancto"] = pd.NaT  # estrato de data invalida
     return df
 
 
@@ -109,6 +114,11 @@ class _DummyKNN:
     def __init__(self, threshold: float, decisions: list[float]):
         self.threshold_ = float(threshold)
         self.decision_scores_ = np.asarray(decisions, dtype=np.float64)
+
+
+def _dummy_scaler() -> Any:
+    rng = np.random.default_rng(0)
+    return knn.StandardScaler().fit(rng.normal(size=(20, len(knn.SCALAR_FEATURES))))
 
 
 class TestKNN(unittest.TestCase):
@@ -168,6 +178,7 @@ class TestKNN(unittest.TestCase):
             score_df=score_df,
             account_dict=account_dict,
             unit_dict=unit_dict,
+            feature_scaler=None,
             threshold_train_model=0.75,
         )
         self.assertTrue((out["atipico"] == np.array([0, 1, 1], dtype=np.int8)).all())
@@ -182,11 +193,11 @@ class TestKNN(unittest.TestCase):
             def decision_function(self, X):
                 return np.abs(np.asarray(X, dtype=np.float64)).sum(axis=1)
 
-        X_full, _, _ = knn._prepare_model_matrix(test_df, account_dict, unit_dict)
+        X_full, _, _ = knn._prepare_model_matrix(test_df, account_dict, unit_dict, None)
         scores = Model().decision_function(X_full)
         reference = float(np.median(scores))
         with patch("models._knn.KNN_SCORE_BATCH_SIZE", 4):
-            threshold, n_test, rate = knn._evaluate_holdout_panel(Model(), test_df.copy(), account_dict, unit_dict, reference)
+            threshold, n_test, rate = knn._evaluate_holdout_panel(Model(), test_df.copy(), account_dict, unit_dict, None, reference)
         degrees = scores.astype(np.float32).astype(np.float64)
         self.assertEqual(n_test, 6)
         self.assertAlmostEqual(threshold, float(np.quantile(degrees, 1.0 - float(knn.KNN_CONTAMINATION))), places=10)
@@ -197,34 +208,50 @@ class TestKNN(unittest.TestCase):
                 return np.zeros(len(X) + 1, dtype=np.float64)
 
         with self.assertRaises(ValueError):
-            knn._evaluate_holdout_panel(_WrongSize(), test_df.copy(), account_dict, unit_dict, 0.0)
+            knn._evaluate_holdout_panel(_WrongSize(), test_df.copy(), account_dict, unit_dict, None, 0.0)
 
     def test_holdout_block_uses_abs_denominator_and_none_when_disabled(self):
         block = knn._holdout_diagnostics_block(enabled=True, threshold_train_only=-2.0, threshold_test_calibrated=-1.0, anomaly_rate_test=0.01, n_test=10)
         self.assertAlmostEqual(block["threshold_delta_abs"], 1.0)
         self.assertAlmostEqual(block["threshold_delta_rel"], 0.5)
         self.assertTrue(block["threshold_stability_warning"])
+        self.assertIsNone(block["skipped_reason"])
         self.assertEqual(block["holdout_months"], int(knn.TEST_HOLDOUT_MONTHS))
         disabled = knn._holdout_diagnostics_block(enabled=False)
         self.assertFalse(disabled["enabled"])
         for key in ["threshold_train_only", "threshold_test_calibrated", "anomaly_rate_test", "threshold_delta_abs", "threshold_delta_rel", "threshold_stability_warning", "n_test"]:
             self.assertIsNone(disabled[key])
 
-    def test_threshold_train_model_equals_model_threshold(self):
-        """Verifica contrato de threshold_train_model derivado de model.threshold_."""
-        model = _DummyKNN(threshold=0.42, decisions=[0.1, 0.2, 0.6, 0.7])
-        threshold_train_model = float(getattr(model, "threshold_", 0.0))
-        self.assertAlmostEqual(threshold_train_model, 0.42, places=8)
+    def test_holdout_block_stability_warning_follows_config_limit(self):
+        """Delta relativo acima/abaixo de KNN_THRESHOLD_STABILITY_ALERT liga/desliga o alerta do modulo."""
+        alert = float(knn.KNN_THRESHOLD_STABILITY_ALERT)
+        above = knn._holdout_diagnostics_block(enabled=True, threshold_train_only=1.0, threshold_test_calibrated=1.0 + 2 * alert, anomaly_rate_test=0.0, n_test=5)
+        below = knn._holdout_diagnostics_block(enabled=True, threshold_train_only=1.0, threshold_test_calibrated=1.0 + alert / 2, anomaly_rate_test=0.0, n_test=5)
+        self.assertIs(above["threshold_stability_warning"], True)
+        self.assertIs(below["threshold_stability_warning"], False)
 
-    def test_anomaly_rate_train_matches_contamination(self):
-        """Verifica anomaly_rate_train aproximada da contamination com tolerancia 0.001."""
-        n = 1000
-        contamination = 0.0025
-        # 997 normais + 3 extremos -> taxa exatamente 0.003 (delta 0.0005)
-        decisions = np.concatenate([np.linspace(0.0, 0.4, n - 3), np.array([9.0, 10.0, 11.0])])
-        threshold = float(np.quantile(decisions, 1.0 - contamination))
-        rate = float((decisions > threshold).mean())
-        self.assertLessEqual(abs(rate - contamination), 0.001)
+    def test_fit_knn_threshold_and_train_rate_follow_contamination(self):
+        """kNN real: threshold_ = quantil 1-contamination de decision_scores_; taxa de ajuste ~ contamination."""
+        rng = np.random.default_rng(5)
+        X = rng.normal(size=(2000, 6)).astype(np.float32)
+        model = knn._fit_knn(X)
+        scores = np.asarray(model.decision_scores_, dtype=np.float64)
+        self.assertAlmostEqual(float(model.threshold_), float(np.percentile(scores, 100 * (1 - float(knn.KNN_CONTAMINATION)))), places=10)
+        self.assertLessEqual(abs(float((scores > model.threshold_).mean()) - float(knn.KNN_CONTAMINATION)), 0.001)
+        # decision_function consulta o NearestNeighbors ajustado (k-esima distancia).
+        dist, _ = model.neigh_.kneighbors(X[:5], n_neighbors=int(knn.KNN_N_NEIGHBORS))
+        np.testing.assert_allclose(model.decision_function(X[:5]), dist[:, -1])
+
+    def test_fit_knn_brute_drops_unused_balltree_without_future_warning(self):
+        """Com algorithm=brute o BallTree extra do pyod (tree_) nao fica no modelo e o FutureWarning e suprimido."""
+        X = np.random.default_rng(1).normal(size=(200, 4)).astype(np.float32)
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", FutureWarning)
+            model = knn._fit_knn(X)
+        self.assertEqual(str(knn.KNN_ALGORITHM), "brute")
+        self.assertIsNone(model.neigh_._tree)
+        self.assertFalse(hasattr(model, "tree_"))
+        self.assertEqual(model.decision_function(X[:3]).shape, (3,))
 
     def test_batch_scoring_matches_full_scoring(self):
         """Verifica que batch scoring produz os mesmos graus do score completo."""
@@ -236,16 +263,18 @@ class TestKNN(unittest.TestCase):
                 # deterministico por linha: soma absoluta das features
                 return np.abs(np.asarray(X, dtype=np.float64)).sum(axis=1)
 
+        scaler = knn._fit_feature_scaler(score_df)
         with patch("models._knn.KNN_SCORE_BATCH_SIZE", 50):
             out_batch = knn._predict_knn(
                 model=Model(),
-                score_df=score_df,
+                score_df=score_df.copy(),
                 account_dict=account_dict,
                 unit_dict=unit_dict,
+                feature_scaler=scaler,
                 threshold_train_model=0.0,
             )
 
-        X_full, _, _ = knn._prepare_model_matrix(score_df, account_dict, unit_dict)
+        X_full, _, _ = knn._prepare_model_matrix(score_df, account_dict, unit_dict, scaler)
         full_decision = Model().decision_function(X_full).astype(np.float32)
         self.assertTrue(np.allclose(out_batch["atipico_degree"].to_numpy(dtype=np.float32), full_decision))
 
@@ -254,55 +283,31 @@ class TestKNN(unittest.TestCase):
         module_text = (SRC / "models" / "_knn.py").read_text(encoding="utf-8")
         self.assertNotIn("score_samples(", module_text)
 
-    def test_threshold_stability_warning_bool(self):
-        """Verifica cenario de delta alto gera threshold_stability_warning bool."""
-        threshold_train_model = 1.0
-        threshold_test_calibrated = 1.5
-        delta_rel = abs(threshold_train_model - threshold_test_calibrated) / threshold_train_model
-        warning = bool(delta_rel > float(knn.KNN_THRESHOLD_STABILITY_ALERT))
-        self.assertIsInstance(warning, bool)
-        self.assertTrue(warning)
-
     def test_persist_model_meta_required_fields(self):
-        """Verifica metadados obrigatorios da secao 8 com notas de sinal e complementaridade."""
+        """Verifica metadados obrigatorios (sem notas de sinal falsas) e o bloco de diagnostico fora da amostra."""
         with tempfile.TemporaryDirectory() as tmpdir:
             tmp = Path(tmpdir)
-            model_path = tmp / "knn.joblib"
             meta_path = tmp / "knn_meta.json"
-            model = _DummyKNN(threshold=0.5, decisions=[0.1, 0.2, 0.8, 0.9])
-            with patch("models._knn.MODEL_ARTIFACTS_DIR", tmp), patch("models._knn.MODEL_PATH", model_path), patch("models._knn.MODEL_META_PATH", meta_path):
-                knn._persist_model(
-                    model=model,
-                    feature_names=[f"f{i}" for i in range(27)],
-                    embedding_sizes={"no_conta_5d": 10, "area_depto": 10},
-                    embedding_meta={"account_dim": 10, "unit_dim": 10, "account_categories": 100, "unit_categories": 20},
-                    training_meta={"training_rows_total": 1000, "training_rows_fit": 800, "training_period_start": "2024-01-01", "training_period_end": "2025-09-30", "global_avg": 12.5, "global_median": 9.0, "reference_base_column": "mont_mi_w"},
-                    threshold_train_model=0.5,
-                    anomaly_rate_train=0.003,
-                    holdout_diagnostics=knn._holdout_diagnostics_block(enabled=True, threshold_train_only=0.5, threshold_test_calibrated=0.6, anomaly_rate_test=0.004, n_test=400),
-                    score_rows=2000,
-                    anomaly_rows=40,
-                    drift_stats_all={"count": 2000.0, "p95": 1.2},
-                    drift_stats_anomalies={"count": 40.0, "p95": 2.5},
-                )
+            _persist_dummy(tmp)
             with open(meta_path, "r", encoding="utf-8-sig") as fp:
                 meta = json.load(fp)
             self.assertEqual(meta["model_type"], "kNN")
             self.assertIn("score_definition", meta)
-            self.assertIn("signal_note", meta)
-            self.assertNotIn("complementarity_note", meta)  # afirmacao empirica nao calculada removida
-            # anomaly_rate_test volta com significado: fora da amostra (auxiliar so no painel_train).
+            self.assertNotIn("signal_note", meta)  # afirmava sinal oposto ao IF/EIF (falso: todos maior = mais anomalo)
+            self.assertNotIn("complementarity_note", meta)
             self.assertAlmostEqual(float(meta["anomaly_rate_test"]), 0.004, places=8)
             self.assertTrue(meta["holdout_diagnostics"]["enabled"])
             self.assertAlmostEqual(float(meta["holdout_diagnostics"]["threshold_train_only"]), 0.5, places=8)
             self.assertAlmostEqual(float(meta["threshold_test_calibrated"]), 0.6, places=8)
             self.assertNotIn("in-sample", json.dumps(meta))
-            self.assertNotIn("nao e hold-out", json.dumps(meta))
-            self.assertIn("embedding_dicts_required", meta)
             self.assertEqual(meta["embedding_dicts_required"], ["dict_account_ik.json", "dict_unit_ik.json"])
             self.assertEqual(int(meta["n_test_calibrated"]), 400)
             self.assertEqual(int(meta["training_rows_fit"]), 800)
             self.assertTrue(bool(meta["threshold_stability_warning"]))
+            self.assertNotIn("leaf_size", meta["parameters"])  # brute: leaf_size nao se aplica
+            self.assertEqual(meta["feature_scaling"]["method"], "StandardScaler")
+            self.assertEqual(meta["feature_scaling"]["features_scaled"], knn.SCALAR_FEATURES)
+            self.assertEqual(meta["embedding_dict_sha256"], {"dict_account_ik": "a" * 64, "dict_unit_ik": "b" * 64})
 
     def test_persist_model_rejects_non_finite_threshold(self):
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -311,10 +316,12 @@ class TestKNN(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     knn._persist_model(
                         model=_DummyKNN(threshold=float("nan"), decisions=[0.1]),
+                        feature_scaler=_dummy_scaler(),
                         feature_names=["f0"],
                         embedding_sizes={"no_conta_5d": 1, "area_depto": 1},
                         embedding_meta={"account_dim": 1, "unit_dim": 1, "account_categories": 1, "unit_categories": 1},
-                        training_meta={"training_rows_total": 10, "training_rows_fit": 10, "training_period_start": None, "training_period_end": None, "global_avg": 1.0, "global_median": 1.0, "reference_base_column": "mont_mi"},
+                        embedding_hashes={"dict_account_ik": "a", "dict_unit_ik": "b"},
+                        training_meta={"training_rows_total": 10, "training_rows_fit": 10, "training_period_start": None, "training_period_end": None, "global_avg": 1.0, "global_median": 1.0},
                         threshold_train_model=float("nan"),
                         anomaly_rate_train=0.0,
                         holdout_diagnostics=knn._holdout_diagnostics_block(enabled=False),
@@ -325,13 +332,37 @@ class TestKNN(unittest.TestCase):
                     )
 
 
+def _persist_dummy(tmp: Path) -> tuple[Path, Path]:
+    model_path = tmp / "knn.joblib"
+    meta_path = tmp / "knn_meta.json"
+    model = _DummyKNN(threshold=0.5, decisions=[0.1, 0.2, 0.8, 0.9])
+    with patch("models._knn.MODEL_ARTIFACTS_DIR", tmp), patch("models._knn.MODEL_PATH", model_path), patch("models._knn.MODEL_META_PATH", meta_path):
+        knn._persist_model(
+            model=model,
+            feature_scaler=_dummy_scaler(),
+            feature_names=[f"f{i}" for i in range(27)],
+            embedding_sizes={"no_conta_5d": 10, "area_depto": 10},
+            embedding_meta={"account_dim": 10, "unit_dim": 10, "account_categories": 100, "unit_categories": 20},
+            embedding_hashes={"dict_account_ik": "a" * 64, "dict_unit_ik": "b" * 64},
+            training_meta={"training_rows_total": 1000, "training_rows_fit": 800, "training_period_start": "2024-01-01", "training_period_end": "2025-09-30", "global_avg": 12.5, "global_median": 9.0},
+            threshold_train_model=0.5,
+            anomaly_rate_train=0.003,
+            holdout_diagnostics=knn._holdout_diagnostics_block(enabled=True, threshold_train_only=0.5, threshold_test_calibrated=0.6, anomaly_rate_test=0.004, n_test=400),
+            score_rows=2000,
+            anomaly_rows=40,
+            drift_stats_all={"count": 2000.0, "p95": 1.2},
+            drift_stats_anomalies={"count": 40.0, "p95": 2.5},
+        )
+    return model_path, meta_path
+
+
 class TestKnnVectorizedEquivalence(unittest.TestCase):
     """Otimizacoes devem ser numericamente identicas as implementacoes anteriores."""
 
     def test_normalize_category_series_matches_scalar(self):
         series = pd.Series([" A ", "", None, np.nan, 12345, 1.5, pd.NA, "  ", "x y"], dtype=object)
         for fill_auto in (True, False):
-            expected = series.map(lambda v: knn._normalize_category(v, fill_auto)).tolist()
+            expected = series.map(lambda v: _legacy_normalize_category(v, fill_auto)).tolist()
             self.assertEqual(knn._normalize_category_series(series, fill_auto).tolist(), expected)
         cat = pd.Series(["B", None, ""], dtype="category")
         self.assertEqual(knn._normalize_category_series(cat, True).tolist(), ["B", "AUTO", "AUTO"])
@@ -350,6 +381,7 @@ class TestKnnVectorizedEquivalence(unittest.TestCase):
             p.write_text(json.dumps({"category_to_vector": c2v}), encoding="utf-8")
             loaded = knn._load_embedding_dictionary(p, "f")
         self.assertEqual(loaded["matrix"].shape, (5, 4))
+        self.assertEqual(len(loaded["sha256"]), 64)
         self.assertTrue(np.array_equal(knn._extract_embedding_matrix(series, loaded, fill_auto=False), _legacy_extract_embedding_matrix(series, c2v, 4, False)))
 
     def test_extract_embedding_matrix_raises_on_dim_mismatch(self):
@@ -367,17 +399,20 @@ class TestKnnVectorizedEquivalence(unittest.TestCase):
         with patch("models._knn.KNN_TRAINING_ROWS_CAP", 1000):
             self.assertIs(knn._downsample_training_frame(df), df)
 
+    def test_stratum_labels_treat_invalid_date_and_null_account(self):
+        df = pd.DataFrame({"data_lancto": [pd.NaT, "2024-03-05", "2024-03-06"], "no_conta_5d": ["11001", None, "21002"]})
+        self.assertEqual(knn._stratum_labels(df).tolist(), ["unknown|1", "2024-03|?", "2024-03|2"])
+
     def test_format_brl_series_matches_legacy(self):
         series = pd.Series([0.0, 1.5, -1234567.891, np.nan, 1e12, 0.005, -0.5, None], dtype=object)
         expected = series.map(_legacy_format_brl_number).tolist()
         self.assertEqual(knn._format_brl_series(series).tolist(), expected)
         self.assertEqual(expected[2], "-1.234.567,89")
 
-    def test_build_global_reference_stats_uses_output_column(self):
+    def test_build_global_reference_stats_uses_raw_amount(self):
         df = pd.DataFrame({"mont_mi": [1.0, 3.0], "mont_mi_w": [100.0, 300.0]})
         self.assertEqual(knn._build_global_reference_stats(df), (2.0, 2.0))
-        self.assertEqual(knn._reference_base_column(df), "mont_mi")
-        self.assertEqual(knn._reference_base_column(df.drop(columns=["mont_mi"])), "mont_mi_w")
+        self.assertEqual(knn.REFERENCE_BASE_COLUMN, "mont_mi")
 
     def test_validate_required_columns_requires_feature_columns(self):
         base = TestKNN()._build_minimal_score_df()
@@ -387,52 +422,121 @@ class TestKnnVectorizedEquivalence(unittest.TestCase):
         with self.assertRaises(KeyError):
             knn._validate_required_columns(base.drop(columns=["mont_mi"]), "painel")
 
+    def test_mont_mi_z_required_without_winsorized_fallback(self):
+        """Contrato: o modelo le mont_mi_z (bruto padronizado) no treino e no score; mont_mi_wz nao substitui."""
+        base = TestKNN()._build_minimal_score_df().drop(columns=["mont_mi_z"]).assign(mont_mi_wz=0.0)
+        with self.assertRaises(KeyError) as ctx:
+            knn._validate_required_columns(base, "painel_train")
+        self.assertIn("mont_mi_z", str(ctx.exception))
+        self.assertNotIn("mont_mi_wz", knn.LOAD_COLUMNS)
+        self.assertNotIn("mont_mi_w", knn.LOAD_COLUMNS)
+
+
+class TestKnnReferenceKeys(unittest.TestCase):
+    def test_nan_amount_has_null_sign_and_null_account_stays_null(self):
+        df = pd.DataFrame(
+            {
+                "no_conta_5d": pd.Series(["11001", None, " 21002 ", ""], dtype=object),
+                "area_depto": ["ADM", None, "", "FIN"],
+                "mont_mi": [5.0, np.nan, -2.0, 0.0],
+            }
+        )
+        out = knn._prepare_reference_keys(df)
+        self.assertEqual(out["sign"].tolist(), ["positive", None, "negative", "positive"])
+        self.assertEqual(out["no_conta_5d"].tolist(), ["11001", None, "21002", None])
+        self.assertEqual(out["no_conta_1d"].tolist(), ["1", None, "2", None])
+        self.assertEqual(out["area_depto"].tolist(), ["ADM", "AUTO", "AUTO", "FIN"])
+        # sem sinal/conta: sem match no dict_iqr -> media/mediana globais (nunca o grupo 'negative' ou 'N').
+        pair = pd.DataFrame({"no_conta_5d": ["11001"], "area_depto": ["ADM"], "sign": ["negative"], "avg": [1.0], "median": [1.0]})
+        one = pd.DataFrame({"no_conta_1d": ["N"], "sign": ["negative"], "avg": [7.0], "median": [7.0]})
+        enriched = knn._enrich_with_reference_stats(out, pair, one, global_avg=99.0, global_median=98.0)
+        self.assertEqual(enriched.loc[1, "avg"], 99.0)
+        self.assertEqual(enriched.loc[1, "median"], 98.0)
+
+
+class TestKnnScaling(unittest.TestCase):
+    def test_scaler_fitted_on_fit_rows_and_constant_column_has_unit_scale(self):
+        df = TestKNN()._build_minimal_score_df()
+        df["e_primeiro"] = 0
+        scaler = knn._fit_feature_scaler(df)
+        idx = knn.SCALAR_FEATURES.index("e_primeiro")
+        self.assertEqual(float(scaler.scale_[idx]), 1.0)
+        acc, unit = TestKNN()._build_embedding_dicts()
+        X, _, _ = knn._prepare_model_matrix(df, acc, unit, scaler)
+        np.testing.assert_allclose(X[:, : len(knn.SCALAR_FEATURES)].mean(axis=0), 0.0, atol=1e-6)
+        # embeddings nao sao padronizados
+        np.testing.assert_allclose(X[:, len(knn.SCALAR_FEATURES) : len(knn.SCALAR_FEATURES) + 10], 0.1, atol=1e-7)
+        with self.assertRaises(ValueError):
+            knn._fit_feature_scaler(df.iloc[0:0])
+        empty, _, _ = knn._prepare_model_matrix(df.iloc[0:0], acc, unit, scaler)
+        self.assertEqual(empty.shape, (0, 27))
+
+    def test_knn_not_dominated_by_dias_ultimo(self):
+        """Experimento do relatorio: sem padronizacao a distancia e dominada por dias_ultimo (em dias) e os 20 maiores
+        graus sao todos caudas de dias_ultimo; com o StandardScaler do modulo os 20 montantes extremos plantados
+        (|mont_mi_z| = 6, dias_ultimo tipico) voltam ao topo."""
+        train, planted = _dias_dominance_panel()
+        acc, unit = TestKNN()._build_embedding_dicts()
+        recall = {}
+        for label, scaler in (("raw", None), ("scaled", knn._fit_feature_scaler(train))):
+            X_fit, _, _ = knn._prepare_model_matrix(train, acc, unit, scaler)
+            model = knn._fit_knn(X_fit)
+            top = np.argsort(-np.asarray(model.decision_scores_))[: len(planted)]
+            recall[label] = len(set(top.tolist()) & set(planted.tolist())) / len(planted)
+        self.assertLessEqual(recall["raw"], 0.2)
+        self.assertGreaterEqual(recall["scaled"], 0.7)
+
+
+def _dias_dominance_panel(n: int = 2000, seed: int = 11) -> tuple[pd.DataFrame, np.ndarray]:
+    rng = np.random.default_rng(seed)
+    train = pd.DataFrame(
+        {
+            "no_conta_5d": ["10000"] * n,
+            "area_depto": ["ADM"] * n,
+            "mont_mi": rng.normal(size=n),
+            "mont_mi_z": rng.normal(size=n),
+            "tipo_doc_hot": rng.integers(0, 2, size=n),
+            "sin_data": rng.uniform(-1, 1, size=n),
+            "cos_data": rng.uniform(-1, 1, size=n),
+            "dias_ultimo": rng.exponential(scale=365.0, size=n).round(),
+            "e_primeiro": np.zeros(n, dtype=int),
+            "log1p_var_median_3m": rng.normal(0.3, 0.2, size=n),
+        }
+    )
+    planted = np.arange(20)
+    train.loc[planted, "mont_mi_z"] = np.where(planted % 2 == 0, 6.0, -6.0)
+    train.loc[planted, "dias_ultimo"] = float(train["dias_ultimo"].median())
+    return train, planted
+
 
 class TestKnnScoreOnly(unittest.TestCase):
-    def _persist_dummy(self, tmp: Path) -> tuple[Path, Path]:
-        model_path = tmp / "knn.joblib"
-        meta_path = tmp / "knn_meta.json"
-        model = _DummyKNN(threshold=0.5, decisions=[0.1, 0.2, 0.8, 0.9])
-        with patch("models._knn.MODEL_ARTIFACTS_DIR", tmp), patch("models._knn.MODEL_PATH", model_path), patch("models._knn.MODEL_META_PATH", meta_path):
-            knn._persist_model(
-                model=model,
-                feature_names=[f"f{i}" for i in range(27)],
-                embedding_sizes={"no_conta_5d": 10, "area_depto": 10},
-                embedding_meta={"account_dim": 10, "unit_dim": 10, "account_categories": 100, "unit_categories": 20},
-                training_meta={"training_rows_total": 1000, "training_rows_fit": 800, "training_period_start": "2024-01-01", "training_period_end": "2025-09-30", "global_avg": 12.5, "global_median": 9.0, "reference_base_column": "mont_mi_w"},
-                threshold_train_model=0.5,
-                anomaly_rate_train=0.003,
-                holdout_diagnostics=knn._holdout_diagnostics_block(enabled=True, threshold_train_only=0.5, threshold_test_calibrated=0.6, anomaly_rate_test=0.004, n_test=400),
-                score_rows=2000,
-                anomaly_rows=40,
-                drift_stats_all={"count": 2000.0, "p95": 1.2},
-                drift_stats_anomalies={"count": 40.0, "p95": 2.5},
-            )
-        return model_path, meta_path
-
     def test_persist_model_writes_score_only_keys(self):
-        """Verifica que payload e meta persistem as chaves exigidas pelo modo score-only."""
-        import joblib
-
+        """Verifica que payload e meta persistem as chaves exigidas pelo modo score-only (schema 2)."""
         with tempfile.TemporaryDirectory() as tmpdir:
-            model_path, meta_path = self._persist_dummy(Path(tmpdir))
+            model_path, meta_path = _persist_dummy(Path(tmpdir))
             payload = joblib.load(model_path)
             with open(meta_path, "r", encoding="utf-8-sig") as fp:
                 meta = json.load(fp)
 
         for obj in (payload, meta):
-            self.assertEqual(obj["score_only_schema_version"], 1)
+            self.assertEqual(obj["score_only_schema_version"], knn.SCORE_ONLY_SCHEMA_VERSION)
+            self.assertGreaterEqual(obj["score_only_schema_version"], 2)
             self.assertAlmostEqual(obj["threshold_degree"], 0.5, places=8)
             self.assertAlmostEqual(obj["global_avg"], 12.5, places=8)
             self.assertAlmostEqual(obj["global_median"], 9.0, places=8)
-            self.assertEqual(obj["reference_base_column"], "mont_mi_w")
+            self.assertEqual(obj["reference_base_column"], "mont_mi")
+            self.assertEqual(obj["embedding_dict_sha256"], {"dict_account_ik": "a" * 64, "dict_unit_ik": "b" * 64})
         self.assertEqual(meta["training_period"], {"start": "2024-01-01", "end": "2025-09-30"})
+        self.assertAlmostEqual(payload["contamination"], float(knn.KNN_CONTAMINATION))
+        self.assertEqual(payload["scaled_feature_names"], knn.SCALAR_FEATURES)
+        self.assertIsInstance(payload["feature_scaler"], knn.StandardScaler)
+        self.assertNotIn("fill_values", payload)
 
     def test_score_pipeline_raises_without_schema_version(self):
         """Verifica que artefato antigo (sem score_only_schema_version) falha pedindo retreino."""
         with tempfile.TemporaryDirectory() as tmpdir:
             tmp = Path(tmpdir)
-            model_path, meta_path = self._persist_dummy(tmp)
+            model_path, meta_path = _persist_dummy(tmp)
             with open(meta_path, "r", encoding="utf-8-sig") as fp:
                 meta = json.load(fp)
             meta.pop("score_only_schema_version", None)
@@ -452,6 +556,8 @@ class TestKnnScoreOnly(unittest.TestCase):
                 patch("models._knn.DICT_IQR_PATH", dict_iqr),
                 patch("models._knn.DICT_ACCOUNT_IK_PATH", dict_acc),
                 patch("models._knn.DICT_UNIT_IK_PATH", dict_unit),
+                patch("models._knn.get_general_logger", return_value=MagicMock()),
+                patch("models._knn.get_drift_logger", return_value=MagicMock()),
             ):
                 with self.assertRaises(RuntimeError) as ctx:
                     knn.score_pipeline()
@@ -482,7 +588,6 @@ class TestKnnMainRaisesWhenMissing(unittest.TestCase):
                 knn.main()
 
     def test_raises_when_test_panel_missing(self):
-        import tempfile
         with tempfile.TemporaryDirectory() as tmpdir:
             fake_train = Path(tmpdir) / "train.parquet"
             fake_train.touch()
@@ -518,36 +623,30 @@ class TestKnnAdditionalBranches(unittest.TestCase):
         account_dict = {"embedding_dim": 10, "category_to_vector": {"OOV": [0.0] * 10, "AUTO": [0.0] * 10, "10000": [0.1] * 10}}
         unit_dict = {"embedding_dim": 10, "category_to_vector": {"OOV": [0.0] * 10, "AUTO": [0.0] * 10, "ADM": [0.2] * 10}}
 
-        self.assertEqual(knn._evaluate_holdout_panel(object(), pd.DataFrame(), account_dict, unit_dict, 0.0), (None, 0, None))
+        self.assertEqual(knn._evaluate_holdout_panel(object(), pd.DataFrame(), account_dict, unit_dict, None, 0.0), (None, 0, None))
 
-        df = pd.DataFrame(
-            {
-                "id": ["1"],
-                "emp": ["E1"],
-                "no_doc": ["D1"],
-                "tipo_doc": ["AA"],
-                "no_conta_5d": ["10000"],
-                "area_depto": ["ADM"],
-                "data_lancto": pd.to_datetime(["2025-10-01"]),
-                "mont_mi": [10.0],
-                "mont_mi_z": [0.0],
-                "tipo_doc_hot": [0],
-                "sin_data": [0.1],
-                "cos_data": [0.9],
-                "dias_ultimo": [1.0],
-                "e_primeiro": [0],
-                "log1p_var_median_3m": [0.05],
-                "no_conta_1d": ["1"],
-                "sign": ["positive"],
-            }
-        )
+        df = TestKNN()._build_minimal_score_df().head(1)
 
         class _BadModel:
             def decision_function(self, X):
                 _ = X
                 return np.array([np.nan], dtype=np.float64)
 
-        self.assertEqual(knn._evaluate_holdout_panel(_BadModel(), df, account_dict, unit_dict, 0.0), (None, 0, None))
+        self.assertEqual(knn._evaluate_holdout_panel(_BadModel(), df, account_dict, unit_dict, None, 0.0), (None, 0, None))
+
+    def test_holdout_skipped_when_train_panel_smaller_than_k_plus_1(self):
+        """painel_train com < n_neighbors+1 linhas: diagnostico pulado (sem ajustar o auxiliar), treino nao aborta."""
+        df = knn._prepare_reference_keys(TestKNN()._build_minimal_score_df())
+        acc, unit = TestKNN()._build_embedding_dicts()
+        with patch("models._knn._fit_knn") as fit_mock:
+            block = knn._compute_holdout_diagnostics(df, df.copy(), acc, unit)
+            empty_block = knn._compute_holdout_diagnostics(df.iloc[0:0], df.copy(), acc, unit)
+        fit_mock.assert_not_called()
+        for b in (block, empty_block):
+            self.assertTrue(b["enabled"])
+            self.assertIn("n_neighbors + 1", b["skipped_reason"])
+            self.assertIsNone(b["threshold_train_only"])
+        self.assertTrue(knn._format_holdout_log(block).startswith("diagnostico pulado"))
 
     def test_load_embedding_dictionary_error_branches(self):
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -810,8 +909,116 @@ class TestKnnHoldoutDiagnostics(unittest.TestCase):
         pd.testing.assert_frame_equal(out_on.reset_index(drop=True), out_off.reset_index(drop=True))
 
 
+def _runtime_patches(root: Path, drift_mock: MagicMock) -> list[Any]:
+    art = root / "model_artifacts"
+    proc = root / "input" / "processed"
+    out = root / "output"
+    targets = {
+        "TRAIN_PATH": proc / "painel_train.parquet",
+        "TEST_PATH": proc / "painel_test.parquet",
+        "SCORE_PATH": proc / "painel_score.parquet",
+        "DICT_IQR_PATH": art / "dict_iqr.json",
+        "DICT_ACCOUNT_IK_PATH": art / "dict_account_ik.json",
+        "DICT_UNIT_IK_PATH": art / "dict_unit_ik.json",
+        "MODEL_ARTIFACTS_DIR": art,
+        "MODEL_PATH": art / "knn.joblib",
+        "MODEL_META_PATH": art / "knn_meta.json",
+        "OUTPUT_DIR": out,
+        "OUTPUT_CSV_PATH": out / "knn.csv",
+        "OUTPUT_PARQUET_PATH": out / "knn.parquet",
+    }
+    patches = [patch(f"models._knn.{name}", value) for name, value in targets.items()]
+    patches += [
+        patch("models._knn.get_general_logger", return_value=MagicMock()),
+        patch("models._knn.get_drift_logger", return_value=MagicMock()),
+        patch("models._knn.log_drift_event", drift_mock),
+    ]
+    return patches
+
+
+class TestKnnRuntimeScoreOnly(unittest.TestCase):
+    """Treino real + score-only em runtime sintetico (fixture de tests/_score_only_fixture.py)."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls._tmp = Path(tempfile.mkdtemp(prefix="knn_rt_"))
+        cls.base_root = build_runtime_root(cls._tmp / "base", n_train=900, n_test=300, n_score=200)
+        with ExitStack() as stack:
+            for p in _runtime_patches(cls.base_root, MagicMock()):
+                stack.enter_context(p)
+            knn.train_pipeline()
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls._tmp, ignore_errors=True)
+
+    def _copy_root(self, name: str) -> Path:
+        root = self._tmp / name
+        shutil.copytree(self.base_root, root)
+        return root
+
+    def _score_only(self, root: Path, *extra: Any) -> MagicMock:
+        drift = MagicMock()
+        with ExitStack() as stack:
+            for p in [*_runtime_patches(root, drift), *extra]:
+                stack.enter_context(p)
+            knn.score_pipeline()
+        return drift
+
+    def test_artifact_has_scaler_hashes_and_holdout(self):
+        payload = joblib.load(self.base_root / "model_artifacts" / "knn.joblib")
+        meta = json.loads((self.base_root / "model_artifacts" / "knn_meta.json").read_text(encoding="utf-8"))
+        self.assertEqual(payload["feature_scaler"].n_features_in_, len(knn.SCALAR_FEATURES))
+        self.assertFalse(hasattr(payload["model"], "tree_"))
+        self.assertEqual(len(payload["embedding_dict_sha256"]["dict_account_ik"]), 64)
+        self.assertTrue(meta["holdout_diagnostics"]["enabled"])
+        self.assertIsNotNone(meta["holdout_diagnostics"]["anomaly_rate_test"])
+
+    def test_contamination_change_warns_and_drift_logs_artifact_value(self):
+        root = self._copy_root("contam")
+        artifact_contamination = float(joblib.load(root / "model_artifacts" / "knn.joblib")["contamination"])
+        with patch("builtins.print") as print_mock:
+            drift = self._score_only(root, patch("models._knn.KNN_CONTAMINATION", 0.10))
+        printed = " ".join(str(c.args[0]) for c in print_mock.call_args_list if c.args)
+        self.assertIn("AVISO", printed)
+        self.assertIn("contamination", printed)
+        extra = drift.call_args.kwargs["extra"]
+        self.assertEqual(extra["contamination"], artifact_contamination)
+        self.assertEqual(extra["config_contamination"], 0.10)
+
+    def test_score_only_fails_when_ik_dict_changes(self):
+        root = self._copy_root("swap")
+        dict_path = root / "model_artifacts" / "dict_unit_ik.json"
+        payload = json.loads(dict_path.read_text(encoding="utf-8"))
+        payload["category_to_vector"]["ADM"] = [v + 1.0 for v in payload["category_to_vector"]["ADM"]]
+        dict_path.write_text(json.dumps(payload), encoding="utf-8")
+        with self.assertRaises(RuntimeError) as ctx:
+            with patch("sys.stderr"):
+                self._score_only(root)
+        self.assertIn("dict_unit_ik", str(ctx.exception))
+        self.assertIn("Reexecute o treino", str(ctx.exception))
+
+    def test_score_only_empty_panel_writes_empty_output(self):
+        root = self._copy_root("empty")
+        score_path = root / "input" / "processed" / "painel_score.parquet"
+        pd.read_parquet(score_path).iloc[0:0].to_parquet(score_path, index=False)
+        out_parquet = root / "output" / "knn.parquet"
+        self.assertGreater(len(pd.read_parquet(out_parquet)), 0)  # saida antiga do treino
+        self._score_only(root)
+        self.assertEqual(len(pd.read_parquet(out_parquet)), 0)
+
+    def test_train_with_tiny_train_panel_skips_holdout_and_finishes(self):
+        root = self._copy_root("tiny")
+        train_path = root / "input" / "processed" / "painel_train.parquet"
+        pd.read_parquet(train_path).head(10).to_parquet(train_path, index=False)
+        with ExitStack() as stack:
+            for p in _runtime_patches(root, MagicMock()):
+                stack.enter_context(p)
+            knn.train_pipeline()
+        meta = json.loads((root / "model_artifacts" / "knn_meta.json").read_text(encoding="utf-8"))
+        self.assertIn("n_neighbors + 1", meta["holdout_diagnostics"]["skipped_reason"])
+        self.assertIsNone(meta["holdout_diagnostics"]["threshold_train_only"])
+
+
 if __name__ == "__main__":
     __import__("helpers").run_logged_unittest_main(module_name=__name__, module_file=__file__)
-
-
-

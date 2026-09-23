@@ -1,13 +1,13 @@
 ﻿# doc_model_lof.md
 
-Última versão em: 29/03/2026
+Última versão em: 23/09/2026
 
 ## 1. Identificação
 
 - **Arquivo:** src/models/_lof.py
 - **Tipo:** Detector de anomalia por densidade local relativa (LOF)
 - **Posicao no ensemble:** votante 4 de 15 elegiveis (catálogo com 16 modelos; Benford padrão e check estrutural)
-- **Execução típica:** 35 min - calculado pelo log/pipeline_log.jsonl da ultima execução completa (inicio da etapa 1/9 ate fim da etapa 9/9), medido ainda com algorithm=ball_tree (antes da migracao para brute e do lookup vetorizado de embeddings; nao remedido) - AMD Ryzen 5 5400U (4 nucleos e 8 threads), 16 GB de memoria RAM DDR4 de 3200 MHz, placa de video integrada AMD Radeon Graphics e SSD de 238 GB, rodando sistema operacional de 64 bits
+- **Execução típica:** 35 min - calculado pelo log/pipeline_log.jsonl da ultima execução completa (inicio da etapa 1/9 ate fim da etapa 9/9, antes do diagnostico fora da amostra; hoje sao 10 etapas), medido ainda com algorithm=ball_tree (antes da migracao para brute e do lookup vetorizado de embeddings; nao remedido) - AMD Ryzen 5 5400U (4 nucleos e 8 threads), 16 GB de memoria RAM DDR4 de 3200 MHz, placa de video integrada AMD Radeon Graphics e SSD de 238 GB, rodando sistema operacional de 64 bits
 
 ## 2. Objetivo
 
@@ -49,17 +49,19 @@ Se $LOF\_k(p)\gg 1$, o ponto e localmente anomalo. No projeto, esse conceito e c
 
 ## 4. Adaptações para o contexto BNDES
 
-1. RobustScaler aplicado apenas em log1p_var_median_3m.
-2. Embeddings IK de conta/area combinados a features escalares.
-3. Cap de treino com amostragem estratificada por período e no_conta_1d.
-4. Enriquecimento de output com avg/median via dict_iqr.
+1. Montante: mont_mi_z = (mont_mi bruto - media) / desvio da regua do painel_train (mesma coluna no treino e no score; sem fallback para mont_mi_wz). O modelo ve as caudas naturais do montante no treino e a contamination fica calibrada na mesma escala do score.
+2. Padronizacao: StandardScaler nas 7 features escalares, ajustado nas linhas de ajuste do modelo (train+test apos o cap; coluna constante fica com escala 1) e persistido no artefato (`feature_scaler`, `scaled_feature_names`); o score-only aplica o mesmo scaler. Substitui o RobustScaler que so padronizava log1p_var_median_3m: sem padronizar as escalares, a distancia era dominada por dias_ultimo (em dias). Embeddings IK nao sao padronizados.
+3. Embeddings IK de conta/area combinados as features escalares; o sha256 de dict_account_ik.json e dict_unit_ik.json e gravado no artefato e conferido no score-only.
+4. Cap de treino com amostragem estratificada por período e no_conta_1d (data invalida -> estrato "unknown", conta nula -> "?").
+5. Diagnostico fora da amostra (HOLDOUT_DIAGNOSTICS = True): LOF auxiliar com os mesmos parametros, cap, padronizacao e preparo, ajustado SO no painel_train (painel_test = ultimos TEST_HOLDOUT_MONTHS meses). threshold_train_only = -offset_ do auxiliar; threshold_test_calibrated = quantil 1-contamination dos graus do painel_test pelo auxiliar; anomaly_rate_test = fracao do painel_test com grau > threshold_train_only; delta relativo e alerta de estabilidade (limite LOF_THRESHOLD_STABILITY_ALERT = 0.10 em config.py). painel_train com menos de n_neighbors + 1 linhas: diagnostico pulado com aviso (`skipped_reason`), sem abortar o treino. O auxiliar e descartado; o modelo final (train+test) e a decisao nao dependem dele.
+6. Enriquecimento de output com avg/median via dict_iqr (chaves de mont_mi bruto: mont_mi nulo -> sign nulo e no_conta_5d nulo -> sem match; fallback final = media/mediana globais do treino).
 
 ## 5. Premissas adotadas
 
 1. Estrutura de vizinhanca local e informativa para anomalia no painel.
 2. Valor inicial de contamination e 0,25% (0.0025); o valor vigente em config.py (0.0352) resulta da calibração por elbow (secao 9.1.1).
-3. Robusteza em log1p_var_median_3m melhora estabilidade local de distância.
-4. painel_train e painel_test entram juntos no fit (painel_test nao e hold-out).
+3. Distancias comparaveis entre features exigem escalares padronizadas (StandardScaler); os embeddings IK ja estao em escala comparavel entre si.
+4. painel_train e painel_test entram juntos no fit final; o painel_test so e fora da amostra para o LOF auxiliar do diagnostico.
 
 ## 6. Parâmetros configurados
 
@@ -71,16 +73,19 @@ Se $LOF\_k(p)\gg 1$, o ponto e localmente anomalo. No projeto, esse conceito e c
 | metric/p | minkowski / 2 | LOF_METRIC, LOF_P | Distância euclidiana |
 | algorithm | 3 (brute) | LOF_ALGORITHM | Exato; ArgKmin do sklearn em lotes (d=27 > 15); codigo fora de {1,2,3} gera ValueError |
 | n_jobs | N_JOBS (CONTABIL_N_JOBS, padrao 4) | LOF_N_JOBS | Limite de threads OpenMP/BLAS via threadpoolctl no fit e no score |
-| leaf_size | 50 | LOF_LEAF_SIZE | So passado ao sklearn com algorithm auto/ball_tree; ignorado com brute |
+| leaf_size | 50 | LOF_LEAF_SIZE | So passado ao sklearn (e registrado no meta) com algorithm auto/ball_tree; ignorado com brute |
 | training_rows_cap | 1000000 | LOF_TRAINING_ROWS_CAP | Controle de custo |
 | score_batch_size | 250000 | LOF_SCORE_BATCH_SIZE | Controle de memoria (matriz do score montada uma vez e fatiada) |
 | random_state | 67 | LOF_RANDOM_STATE (= RANDOM_SEED) | Reprodutibilidade do downsample |
+| holdout_diagnostics | True | HOLDOUT_DIAGNOSTICS | Ajusta o LOF auxiliar so no painel_train (um ajuste extra); False = diagnosticos None |
+| holdout_months | 3 | TEST_HOLDOUT_MONTHS | Tamanho do painel_test usado no diagnostico |
+| threshold_stability_alert | 0.10 | LOF_THRESHOLD_STABILITY_ALERT (config.py) | threshold_delta_rel = abs(threshold_train_only - threshold_test_calibrated) / abs(threshold_train_only) |
 
 ## 7. Dados de entrada
 
 | Dataset | Colunas utilizadas | Motivo |
 | --- | --- | --- |
-| painel_train.parquet + painel_test.parquet | 7 escalares + no_conta_5d + area_depto | Treino do LOF |
+| painel_train.parquet + painel_test.parquet | 7 escalares (mont_mi_z incluso) + mont_mi + no_conta_5d + area_depto | Treino do LOF final (train+test); diagnostico fora da amostra (auxiliar so no painel_train, avaliado no painel_test) |
 | painel_score.parquet | mesmas features + chaves de output | Inferencia |
 | dict_account_ik.json / dict_unit_ik.json | category_to_vector | Embeddings IK |
 | dict_iqr.json | avg/median por grupo/fallback | Contexto de referência |
@@ -104,8 +109,8 @@ As secoes 8.1+ deste arquivo registram os deltas as-is do modelo sobre esse cont
 | --- | --- | --- |
 | output/lof.parquet | Parquet snappy | Registros atipicos e degree |
 | output/lof.csv | CSV BRL | Saída operacional |
-| model_artifacts/lof.joblib | joblib lz4 | Modelo + scaler + metadados |
-| model_artifacts/lof_meta.json | JSON | Parametros, scaling e rastreabilidade |
+| model_artifacts/lof.joblib | joblib lz4 | Modelo + feature_scaler (StandardScaler das 7 escalares) + scaled_feature_names + contamination + sha256 dos dicionarios IK + metadados |
+| model_artifacts/lof_meta.json | JSON | Parametros, feature_scaling (media/escala por feature), holdout_diagnostics e rastreabilidade |
 
 **Padroes de serializacao aplicados:**
 
@@ -141,24 +146,27 @@ As secoes 8.1+ deste arquivo registram os deltas as-is do modelo sobre esse cont
 
 ### 9.1 Pipeline de execução
 
-1. Carrega e valida paineis.
-2. Carrega dicionarios IK.
-3. Prepara treino e aplica cap estratificado.
-4. Ajusta RobustScaler em log1p_var_median_3m.
-5. Treina LOF.
-6. Aplica score em lotes no painel_score.
-7. Registra drift stats e threshold_degree.
-8. Filtra atipicos e enriquece com referências (dict_iqr; fallback final = media/mediana globais do treino, na mesma coluna usada para mont_mi/sign).
-9. Persiste modelo/meta/saídas.
+1. Carrega paineis.
+2. Valida colunas obrigatorias (mont_mi_z e mont_mi obrigatorios; erro em stderr + evento JSON no log).
+3. Carrega dicionarios IK (com sha256 do arquivo lido).
+4. Prepara treino (train+test) e aplica cap estratificado.
+5. Diagnostico fora da amostra (LOF auxiliar so no painel_train, pontuando o painel_test por `_predict_lof`); pulado com aviso se o painel_train tiver menos de n_neighbors + 1 linhas.
+6. Ajusta o StandardScaler das 7 escalares nas linhas de ajuste e monta a matriz [escalares padronizadas | embedding conta | embedding area].
+7. Treina o LOF final.
+8. Aplica score em lotes no painel_score e registra drift stats e threshold_degree.
+9. Filtra atipicos e enriquece com referências (dict_iqr; fallback final = media/mediana globais do treino, em mont_mi bruto).
+10. Persiste modelo/meta/saídas.
 
 ### 9.1.2 Modo score-only
 
 - Execução: `python src/models/_lof.py --score-only` (sem a flag, `main()` executa treino + score como antes).
-- Le SOMENTE painel_score, model_artifacts/lof.joblib, lof_meta.json, dict_iqr.json e os dicionarios IK; nao le painel_train/painel_test e nao recalcula threshold nem scaler.
-- Exige artefato treinado com `score_only_schema_version >= 1` (payload e meta com `threshold_degree = -offset_`, `global_avg`, `global_median`, `reference_base_column`, `training_rows_fit`); artefato antigo gera `RuntimeError` pedindo retreino. Divergencia de `feature_names`, `embedding_sizes` ou `scalar_features` entre artefato e painel/dicionarios gera `ValueError`.
+- Le SOMENTE painel_score, model_artifacts/lof.joblib, lof_meta.json, dict_iqr.json e os dicionarios IK; nao le painel_train/painel_test e nao recalcula threshold nem scaler (usa `payload["threshold_degree"]` e `payload["feature_scaler"]`).
+- Exige artefato treinado com `score_only_schema_version >= 2` (payload com `feature_scaler`, `scaled_feature_names`, `embedding_dict_sha256`, `contamination`, `threshold_degree = -offset_`; meta com `global_avg`, `global_median`); artefato anterior gera `RuntimeError` pedindo retreino. sha256 atual de dict_account_ik.json ou dict_unit_ik.json diferente do gravado no treino gera `RuntimeError` pedindo retreino. Divergencia de `feature_names`, `embedding_sizes`, `scalar_features` ou do scaler gera `ValueError`. Erros de validacao vao para stderr e para o pipeline_log como evento JSON.
+- LOF_CONTAMINATION do config diferente da contamination do artefato: aviso explicito (console + evento JSON); o threshold do artefato continua valendo (mudar contamination exige retreino). O drift log registra `contamination` = valor do artefato e `config_contamination` = valor do config.
+- painel_score vazio: o scaler nao e chamado e a saida vazia sobrescreve output/lof.csv e output/lof.parquet (nunca fica output antigo).
 - Nao altera nada em model_artifacts/; grava apenas output/lof.csv, output/lof.parquet, pipeline_log.jsonl (etapas `score-only k/6 - ...`) e drift_monitor.jsonl (`stage = "score_only"`).
 - Prints finais: CSV/Parquet salvos, total de atipicos e `Modo: score-only (artefato: ...; treinado em <created_at>)`.
-- Valores nao finitos em threshold/estatisticas globais/scaling fazem o treino falhar antes de persistir (meta gravado com `allow_nan=False`).
+- Valores nao finitos em threshold/estatisticas globais/scaling/diagnostico fazem o treino falhar antes de persistir (meta gravado com `allow_nan=False`).
 
 ### 9.1.1 Fluxo de calibração de contamination na rodada
 
@@ -177,20 +185,20 @@ As secoes 8.1+ deste arquivo registram os deltas as-is do modelo sobre esse cont
 
 | Feature | Tipo | Origem no painel | Transformacao no modelo | Fill value |
 | --- | --- | --- | --- | --- |
-| mont_mi_z ou mont_mi_wz | float | painel_score / fallback treino | convertido para float32 e clipped por FEATURE_ABS_CLIP | 0.0 |
-| tipo_doc_hot | int/float | features.py | convertido para float32 | 0.0 |
-| sin_data | float | features.py | convertido para float32 | 0.0 |
-| cos_data | float | features.py | convertido para float32 | 0.0 |
-| dias_ultimo | float | features.py | convertido para float32 | -1.0 |
-| e_primeiro | int/float | features.py | convertido para float32 | 0.0 |
-| log1p_var_median_3m | float | features.py | RobustScaler (center/scale) antes do fit/score | 0.0 |
-| no_conta_5d_emb_* | float[] | dict_account_ik.json | lookup vetorial por categoria | vetor OOV |
-| area_depto_emb_* | float[] | dict_unit_ik.json | lookup vetorial por categoria | vetor AUTO/OOV |
+| mont_mi_z | float | features.py (montante bruto padronizado pela regua do painel_train; train, test e score) | float32, clip FEATURE_ABS_CLIP, StandardScaler | 0.0 |
+| tipo_doc_hot | int/float | features.py | float32, StandardScaler | 0.0 |
+| sin_data | float | features.py | float32, StandardScaler | 0.0 |
+| cos_data | float | features.py | float32, StandardScaler | 0.0 |
+| dias_ultimo | float | features.py | float32, StandardScaler | -1.0 |
+| e_primeiro | int/float | features.py | float32, StandardScaler | 0.0 |
+| log1p_var_median_3m | float | features.py (NaN sem historico na janela) | float32, StandardScaler | 0.0 |
+| no_conta_5d_emb_* | float[] | dict_account_ik.json | lookup vetorial por categoria (sem padronizacao) | vetor OOV |
+| area_depto_emb_* | float[] | dict_unit_ik.json | lookup vetorial por categoria (sem padronizacao) | vetor AUTO/OOV |
 
 Notas operacionais:
 
 1. O LOF usa 7 escalares + embeddings de conta e area na matriz final.
-2. Apenas log1p_var_median_3m recebe RobustScaler explicitamente no pipeline do modelo.
+2. O preenchimento (fill value) e aplicado antes da padronizacao; o StandardScaler e ajustado nas linhas de ajuste do modelo e aplicado no score. Os valores ficam em `scalar_fill_values` e `feature_scaling` do meta.
 
 ### 9.4 Uso do dicionario de embeddings IK
 
@@ -209,14 +217,15 @@ Notas operacionais:
 
 ## 10. Logging e drift
 
-1. execution log em 9 etapas.
-2. drift log com contamination, threshold_degree, score_rows e anomaly_rows.
+1. execution log em 10 etapas (treino) e 6 (score-only), com avisos (`AVISO: ...`) e erros de validacao (`ERRO: ...`) como eventos JSON.
+2. drift log com threshold_degree, contamination, holdout_diagnostics_enabled, holdout_skipped_reason, threshold_train_only, threshold_test_calibrated, anomaly_rate_test, threshold_delta_rel, threshold_stability_warning, n_test, score_rows e anomaly_rows; no score-only, `contamination` do artefato e `config_contamination`.
+3. Meta: bloco `holdout_diagnostics = {enabled, method, holdout_months, skipped_reason, threshold_train_only, threshold_test_calibrated, anomaly_rate_test, contamination, threshold_delta_abs, threshold_delta_rel, threshold_stability_warning, n_test}`.
 
 ## 11. Testes disponiveis
 
 | Arquivo de teste | Número de testes | O que cobre |
 | --- | --- | --- |
-| tests/test_lof.py | 31 | normalização (escalar e vetorizada), embeddings (lookup vetorizado vs implementacao anterior), scaler robusto, algoritmo, downsample (identico a implementacao anterior), score em lotes, CSV BRL, persistencia (chaves score-only, rejeicao de valores nao finitos), score_pipeline e despacho de main |
+| tests/test_lof.py | 43 | normalização vetorizada, embeddings (lookup vetorizado vs implementacao anterior; sha256), StandardScaler das 7 escalares (constante -> escala 1, embeddings intactos) e experimento "dias_ultimo nao domina" (montantes extremos plantados voltam ao topo), sign nulo para mont_mi NaN e conta nula, estratos com data invalida/conta nula, contrato mont_mi_z sem fallback, algoritmo e leaf_size, downsample (identico a implementacao anterior), score em lotes, threshold do artefato no score, painel vazio sem chamar o scaler, diagnostico fora da amostra (auxiliar so no painel_train, flag False sem ajuste extra, painel_train pequeno pulado com aviso, score identico com a flag), persistencia (schema 2, scaler, hashes, rejeicao de NaN), treino real + score-only em runtime sintetico (aviso e drift log de contamination, troca de dict IK -> RuntimeError, score vazio sobrescreve a saida), score_pipeline e despacho de main |
 
 ### 11.1 Como monitorar o desempenho do modelo
 

@@ -1,6 +1,6 @@
 ﻿# doc_model_knn.md
 
-Última versão em: 29/03/2026
+Última versão em: 23/09/2026
 
 ## 1. Identificação
 
@@ -47,10 +47,13 @@ No projeto, usa-se a saída do modelo como degree monotono de anomalia e limiar 
 
 ## 4. Adaptações para o contexto BNDES
 
-1. Uso de embeddings IK (dict_account_ik.json e dict_unit_ik.json) junto com 7 features escalares.
-2. Diagnostico fora da amostra (HOLDOUT_DIAGNOSTICS = True): um kNN auxiliar, com os mesmos parametros, cap e preparo, e ajustado SO no painel_train (painel_test = ultimos TEST_HOLDOUT_MONTHS meses do periodo de treino). Com ele: threshold_train_only (threshold do auxiliar), threshold_test_calibrated (quantil 1-contamination dos graus do painel_test pelo auxiliar), anomaly_rate_test (fracao do painel_test com grau > threshold_train_only, comparavel com contamination) e delta/alerta de estabilidade entre os dois thresholds. O auxiliar e descartado; o modelo final continua ajustado em train+test e a decisao usa threshold_train_model do modelo final (o score nao muda com a flag).
-3. Downsample estratificado por período/no_conta_1d sob cap de treino.
-4. Enriquecimento final com avg/median via dict_iqr (fallback final = media/mediana globais do treino, na mesma coluna usada para mont_mi/sign).
+1. Uso de embeddings IK (dict_account_ik.json e dict_unit_ik.json) junto com 7 features escalares; o sha256 dos dois dicionarios e gravado no artefato e conferido no score-only.
+2. Montante: mont_mi_z = (mont_mi bruto - media) / desvio da regua do painel_train, mesma coluna no treino e no score (sem fallback para mont_mi_wz). O modelo ve as caudas naturais do montante no treino e a contamination fica calibrada na mesma escala do score.
+3. Padronizacao: StandardScaler nas 7 escalares, ajustado nas linhas de ajuste do modelo (train+test apos o cap; coluna constante fica com escala 1) e persistido no artefato (`feature_scaler`, `scaled_feature_names`); o score-only aplica o mesmo scaler. Sem ela a distancia euclidiana era dominada por dias_ultimo (em dias): num painel com dias_ultimo exponencial (escala 365) e 20 montantes plantados em |mont_mi_z| = 6, nenhum dos 20 maiores graus era montante extremo; com o scaler, 19 de 20 (tests/test_knn.py). Embeddings IK nao sao padronizados.
+4. Diagnostico fora da amostra (HOLDOUT_DIAGNOSTICS = True): um kNN auxiliar, com os mesmos parametros, cap e preparo, e ajustado SO no painel_train (painel_test = ultimos TEST_HOLDOUT_MONTHS meses do periodo de treino). Com ele: threshold_train_only (threshold do auxiliar), threshold_test_calibrated (quantil 1-contamination dos graus do painel_test pelo auxiliar), anomaly_rate_test (fracao do painel_test com grau > threshold_train_only, comparavel com contamination) e delta/alerta de estabilidade entre os dois thresholds. O auxiliar (com seu proprio scaler, ajustado so no painel_train) e descartado; o modelo final continua ajustado em train+test e a decisao usa threshold_train_model do modelo final (o score nao muda com a flag). painel_train com menos de n_neighbors + 1 linhas: diagnostico pulado com aviso (`skipped_reason`), sem abortar o treino.
+5. Downsample estratificado por período/no_conta_1d sob cap de treino (data invalida -> "unknown", conta nula -> "?").
+6. Enriquecimento final com avg/median via dict_iqr (chaves em mont_mi bruto: mont_mi nulo -> sign nulo, conta nula -> sem match; fallback final = media/mediana globais do treino, em mont_mi bruto).
+7. pyod 2.0.7: o FutureWarning sobre `algorithm` e suprimido pontualmente (o valor e repassado ao NearestNeighbors interno e vale no fit e no decision_function). Com brute o pyod ainda constroi um BallTree proprio em `tree_`, nao usado pelo decision_function; o atributo e removido logo apos o fit (nao ocupa memoria nem o artefato).
 
 ## 5. Premissas adotadas
 
@@ -67,7 +70,7 @@ No projeto, usa-se a saída do modelo como degree monotono de anomalia e limiar 
 | method | largest | KNN_METHOD | Score de severidade por distância |
 | algorithm | brute | KNN_ALGORITHM | Exato; ArgKmin do sklearn em lotes (d=27 > 15) |
 | n_jobs | N_JOBS (CONTABIL_N_JOBS, padrao 4) | KNN_N_JOBS | Limite de threads OpenMP/BLAS via threadpoolctl no fit e no score |
-| leaf_size | 30 | KNN_LEAF_SIZE | Ignorado pelo sklearn com brute (so afeta arvores) |
+| leaf_size | 30 | KNN_LEAF_SIZE | Ignorado com brute (so afeta arvores); registrado no meta apenas quando algorithm != brute |
 | training_rows_cap | 200000 | KNN_TRAINING_ROWS_CAP | Controle de custo |
 | score_batch_size | 250000 | KNN_SCORE_BATCH_SIZE | Controle de memoria (score e calibração em lotes; matriz montada uma vez) |
 | random_state | 67 | KNN_RANDOM_STATE (= RANDOM_SEED) | Reprodutibilidade do downsample |
@@ -86,7 +89,7 @@ No projeto, usa-se a saída do modelo como degree monotono de anomalia e limiar 
 
 | Dataset | Colunas utilizadas | Motivo |
 | --- | --- | --- |
-| painel_train.parquet + painel_test.parquet | 7 escalares + no_conta_5d + area_depto | Treino do modelo final (train+test); diagnostico fora da amostra (auxiliar so no painel_train, avaliado no painel_test) |
+| painel_train.parquet + painel_test.parquet | 7 escalares (mont_mi_z incluso) + mont_mi + no_conta_5d + area_depto | Treino do modelo final (train+test); diagnostico fora da amostra (auxiliar so no painel_train, avaliado no painel_test) |
 | painel_score.parquet | mesmas features + campos base de output | Inferencia |
 | dict_account_ik.json | category_to_vector | Embedding de conta |
 | dict_unit_ik.json | category_to_vector | Embedding de area |
@@ -111,8 +114,8 @@ As secoes 8.1+ deste arquivo registram os deltas as-is do modelo sobre esse cont
 | --- | --- | --- |
 | output/knn.parquet | Parquet snappy | Registros atipicos com degree e referências |
 | output/knn.csv | CSV BRL | Saída operacional |
-| model_artifacts/knn.joblib | joblib lz4 | Modelo + metadados de features/embeddings |
-| model_artifacts/knn_meta.json | JSON | Parametros, thresholds, drift e rastreabilidade |
+| model_artifacts/knn.joblib | joblib lz4 | Modelo (sem o BallTree extra do pyod) + feature_scaler (StandardScaler das 7 escalares) + scaled_feature_names + contamination + sha256 dos dicionarios IK + metadados de features/embeddings |
+| model_artifacts/knn_meta.json | JSON | Parametros, feature_scaling, thresholds, holdout_diagnostics, drift e rastreabilidade |
 
 **Padroes de serializacao aplicados:**
 
@@ -148,11 +151,11 @@ As secoes 8.1+ deste arquivo registram os deltas as-is do modelo sobre esse cont
 
 ### 9.1 Pipeline de execução
 
-1. Carrega train/test/score e valida colunas.
-2. Carrega dicionarios IK e valida tokens/dimensoes.
+1. Carrega train/test/score e valida colunas (mont_mi_z e mont_mi obrigatorios; erro em stderr + evento JSON no log).
+2. Carrega dicionarios IK (sha256 do arquivo lido) e valida tokens/dimensoes.
 3. Prepara base de treino, aplica cap e downsample.
-4. Monta matriz: 7 escalares + embedding conta + embedding area.
-5. Diagnostico fora da amostra: com HOLDOUT_DIAGNOSTICS, ajusta o kNN auxiliar so no painel_train (mesmo downsample/matriz/`_fit_knn`), pontua o painel_test por `_predict_knn` e calcula threshold_train_only, threshold_test_calibrated, anomaly_rate_test e o alerta de estabilidade; o auxiliar e descartado antes do ajuste final (nunca ha dois modelos em memoria). Com False, loga "diagnosticos desativados" e nao ajusta nada extra.
+4. Diagnostico fora da amostra: com HOLDOUT_DIAGNOSTICS, ajusta scaler e kNN auxiliares so no painel_train (mesmo downsample/matriz/`_fit_knn`), pontua o painel_test por `_predict_knn` e calcula threshold_train_only, threshold_test_calibrated, anomaly_rate_test e o alerta de estabilidade; o auxiliar e descartado antes do ajuste final (nunca ha dois modelos em memoria). Com False, loga "diagnosticos desativados" e nao ajusta nada extra. painel_train com menos de n_neighbors + 1 linhas: pulado com aviso.
+5. Ajusta o StandardScaler nas linhas de ajuste e monta a matriz: 7 escalares padronizadas + embedding conta + embedding area.
 6. Treina o KNN final em train+test e calcula threshold_train_model.
 7. Pontua painel_score em lotes (decision_function).
 8. Filtra atipicos, enriquece com dict_iqr e persiste artefatos.
@@ -160,11 +163,13 @@ As secoes 8.1+ deste arquivo registram os deltas as-is do modelo sobre esse cont
 ### 9.1.1 Modo score-only
 
 - Execução: `python src/models/_knn.py --score-only` (sem a flag, `main()` executa treino + score como antes).
-- Le SOMENTE painel_score, model_artifacts/knn.joblib, knn_meta.json, dict_iqr.json e os dicionarios IK; nao le painel_train/painel_test, nao recalcula threshold (usa `threshold_degree = model.threshold_` do artefato) e nao recalibra no painel_test.
-- Exige artefato treinado com `score_only_schema_version >= 1` (payload e meta com `threshold_degree`, `global_avg`, `global_median`, `reference_base_column`, `training_period`, `training_rows_fit`); artefato antigo gera `RuntimeError` pedindo retreino. Divergencia de `feature_names`, `embedding_sizes` ou `scalar_features` entre artefato e painel/dicionarios gera `ValueError`.
+- Le SOMENTE painel_score, model_artifacts/knn.joblib, knn_meta.json, dict_iqr.json e os dicionarios IK; nao le painel_train/painel_test, nao recalcula threshold nem scaler (usa `threshold_degree = model.threshold_` e `feature_scaler` do artefato) e nao recalibra no painel_test.
+- Exige artefato treinado com `score_only_schema_version >= 2` (payload com `feature_scaler`, `scaled_feature_names`, `embedding_dict_sha256`, `contamination`, `threshold_degree`; meta com `global_avg`, `global_median`); artefato anterior gera `RuntimeError` pedindo retreino. sha256 atual de dict_account_ik.json ou dict_unit_ik.json diferente do gravado no treino gera `RuntimeError` pedindo retreino. Divergencia de `feature_names`, `embedding_sizes`, `scalar_features` ou do scaler gera `ValueError`. Erros de validacao vao para stderr e para o pipeline_log como evento JSON.
+- KNN_CONTAMINATION do config diferente da contamination do artefato: aviso explicito (console + evento JSON); o threshold do artefato continua valendo (mudar contamination exige retreino). O drift log registra `contamination` do artefato e `config_contamination`.
+- painel_score vazio: saida vazia gravada (sobrescreve output/knn.*), sem chamar o scaler.
 - Nao altera nada em model_artifacts/; grava apenas output/knn.csv, output/knn.parquet, pipeline_log.jsonl (etapas `score-only k/6 - ...`) e drift_monitor.jsonl (`stage = "score_only"`).
 - Prints finais: CSV/Parquet salvos, total de atipicos e `Modo: score-only (artefato: ...; treinado em <created_at>)`.
-- Valores nao finitos em thresholds/estatisticas globais fazem o treino falhar antes de persistir (meta gravado com `allow_nan=False`).
+- Valores nao finitos em thresholds/estatisticas globais/scaling fazem o treino falhar antes de persistir (meta gravado com `allow_nan=False`).
 
 ### 9.2 Sinal e threshold
 
@@ -176,15 +181,17 @@ As secoes 8.1+ deste arquivo registram os deltas as-is do modelo sobre esse cont
 
 | Feature | Tipo | Origem | Transformacao | Fill value |
 | --- | --- | --- | --- | --- |
-| mont_mi_z ou mont_mi_wz | float | painel | float32 + clip FEATURE_ABS_CLIP | 0.0 |
-| tipo_doc_hot | int/float | features.py | float32 | 0.0 |
-| sin_data | float | features.py | float32 | 0.0 |
-| cos_data | float | features.py | float32 | 0.0 |
-| dias_ultimo | float | features.py | float32 | -1.0 |
-| e_primeiro | int/float | features.py | float32 | 0.0 |
-| log1p_var_median_3m | float | features.py | float32 | 0.0 |
-| no_conta_5d_emb_* | float[] | dict_account_ik.json | lookup vetorial | vetor OOV |
-| area_depto_emb_* | float[] | dict_unit_ik.json | lookup vetorial | vetor AUTO/OOV |
+| mont_mi_z | float | painel (montante bruto padronizado pela regua do painel_train; train, test e score) | float32 + clip FEATURE_ABS_CLIP + StandardScaler | 0.0 |
+| tipo_doc_hot | int/float | features.py | float32 + StandardScaler | 0.0 |
+| sin_data | float | features.py | float32 + StandardScaler | 0.0 |
+| cos_data | float | features.py | float32 + StandardScaler | 0.0 |
+| dias_ultimo | float | features.py | float32 + StandardScaler | -1.0 |
+| e_primeiro | int/float | features.py | float32 + StandardScaler | 0.0 |
+| log1p_var_median_3m | float | features.py (NaN sem historico na janela) | float32 + StandardScaler | 0.0 |
+| no_conta_5d_emb_* | float[] | dict_account_ik.json | lookup vetorial (sem padronizacao) | vetor OOV |
+| area_depto_emb_* | float[] | dict_unit_ik.json | lookup vetorial (sem padronizacao) | vetor AUTO/OOV |
+
+O preenchimento e aplicado antes da padronizacao; os valores ficam em `scalar_fill_values` e `feature_scaling` (media/escala por feature) do meta.
 
 ### 9.4 Uso do dicionario de embeddings IK
 
@@ -196,16 +203,16 @@ As secoes 8.1+ deste arquivo registram os deltas as-is do modelo sobre esse cont
 
 ## 10. Logging e drift
 
-1. execution log em 8 etapas com thresholds, anomaly_rate_train, diagnostico fora da amostra e p95/max.
-2. drift log com threshold_train_model, contamination, anomaly_rate_train, holdout_diagnostics_enabled, threshold_train_only, threshold_test_calibrated, anomaly_rate_test, threshold_delta_rel, threshold_stability_warning, n_test, score_rows e anomaly_rows (campos de diagnostico None quando desativados).
-3. Meta: bloco `holdout_diagnostics = {enabled, method, holdout_months, threshold_train_only, threshold_test_calibrated, anomaly_rate_test, contamination, threshold_delta_abs, threshold_delta_rel, threshold_stability_warning, n_test}`. As chaves top-level antigas (`threshold_test_calibrated`, `n_test_calibrated`, `threshold_delta_abs`, `threshold_delta_rel`, `threshold_stability_warning`) e `anomaly_rate_test` repetem os valores do bloco (None quando desativado). anomaly_rate_test volta ao meta: na fase 2 foi removida por ser tautologica (quantil dos mesmos scores dentro da amostra); agora e medida fora da amostra e compara-se com contamination.
-4. O meta nao contem afirmacoes empiricas nao calculadas (a antiga `complementarity_note` com correlacao Spearman foi removida).
+1. execution log em 8 etapas com thresholds, anomaly_rate_train, diagnostico fora da amostra e p95/max; avisos (`AVISO: ...`) e erros de validacao (`ERRO: ...`) tambem como eventos JSON.
+2. drift log com threshold_train_model, contamination, anomaly_rate_train, holdout_diagnostics_enabled, holdout_skipped_reason, threshold_train_only, threshold_test_calibrated, anomaly_rate_test, threshold_delta_rel, threshold_stability_warning, n_test, score_rows e anomaly_rows (campos de diagnostico None quando desativados ou pulados); no score-only, `contamination` do artefato e `config_contamination`.
+3. Meta: bloco `holdout_diagnostics = {enabled, method, holdout_months, skipped_reason, threshold_train_only, threshold_test_calibrated, anomaly_rate_test, contamination, threshold_delta_abs, threshold_delta_rel, threshold_stability_warning, n_test}`. As chaves top-level antigas (`threshold_test_calibrated`, `n_test_calibrated`, `threshold_delta_abs`, `threshold_delta_rel`, `threshold_stability_warning`) e `anomaly_rate_test` repetem os valores do bloco (None quando desativado). anomaly_rate_test volta ao meta: na fase 2 foi removida por ser tautologica (quantil dos mesmos scores dentro da amostra); agora e medida fora da amostra e compara-se com contamination.
+4. O meta nao contem afirmacoes empiricas nao calculadas nem falsas (a antiga `complementarity_note` com correlacao Spearman e a `signal_note`, que dizia que o sinal do kNN era oposto ao do IF/EIF, foram removidas: em todos, atipico_degree maior = mais anomalo).
 
 ## 11. Testes disponiveis
 
 | Arquivo de teste | Número de testes | O que cobre |
 | --- | --- | --- |
-| tests/test_knn.py | 37 | regra de score/sinal, diagnostico fora da amostra (auxiliar ajustado so com as linhas do painel_train e final com train+test; flag False sem ajuste extra e `holdout_diagnostics.enabled = false`; score identico com a flag True/False; bloco com delta relativo por abs()), avaliacao do painel_test em lotes com validacao de tamanho, CSV BRL com serie vazia/so NaN, batch scoring, normalização e embeddings vetorizados (equivalencia com a implementacao anterior), downsample (identico a implementacao anterior), CSV BRL, metadados (chaves score-only, rejeicao de valores nao finitos), score_pipeline e despacho de main |
+| tests/test_knn.py | 48 | kNN real (threshold_ = quantil 1-contamination de decision_scores_, taxa de ajuste ~ contamination, decision_function = k-esima distancia; com brute sem tree_ e sem FutureWarning), StandardScaler (constante -> escala 1, embeddings intactos) e experimento "dias_ultimo nao domina", sign nulo para mont_mi NaN e conta nula, contrato mont_mi_z sem fallback, estratos com data invalida/conta nula, painel_train pequeno pulado sem ajustar o auxiliar, treino real + score-only em runtime sintetico (aviso e drift log de contamination, troca de dict IK -> RuntimeError, score vazio, painel_train com 10 linhas), regra de score/sinal, diagnostico fora da amostra (auxiliar ajustado so com as linhas do painel_train e final com train+test; flag False sem ajuste extra e `holdout_diagnostics.enabled = false`; score identico com a flag True/False; bloco com delta relativo por abs()), avaliacao do painel_test em lotes com validacao de tamanho, CSV BRL com serie vazia/so NaN, batch scoring, normalização e embeddings vetorizados (equivalencia com a implementacao anterior), downsample (identico a implementacao anterior), CSV BRL, metadados (chaves score-only, rejeicao de valores nao finitos), score_pipeline e despacho de main |
 
 ### 11.1 Como monitorar o desempenho do modelo
 
