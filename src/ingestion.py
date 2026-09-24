@@ -1,4 +1,5 @@
 #%%
+import re
 import sqlite3
 import sys
 from datetime import datetime
@@ -219,6 +220,17 @@ def _build_derived_clause(all_cols: list[str]) -> str:
     return (", " + ", ".join(derived_cols)) if derived_cols else ""
 
 
+def _sqlite_regexp(pattern, string, occurrence):
+    """REGEXP(pattern, texto, n) usada pela view lanctos_with_area_and_nature: n-esima ocorrencia ou 'None'.
+
+    SQLite nao tem REGEXP nativa; sem este registro a view falha com "no such function: REGEXP".
+    """
+    if string is None:
+        return "None"
+    found = re.findall(pattern, string)
+    return found[occurrence] if len(found) > occurrence else "None"
+
+
 def read_sqlite(
     db_name: str,
     date_from: str | None = None,
@@ -256,6 +268,7 @@ def read_sqlite(
         raise FileNotFoundError(f"SQLite nao encontrado: {db_path}")
 
     conn = sqlite3.connect(db_path)
+    conn.create_function("REGEXP", 3, _sqlite_regexp)
 
     # Valida a fonte para falhar com mensagem explicita quando o SQLite estiver vazio
     # ou sem a view esperada.

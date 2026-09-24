@@ -15,6 +15,19 @@ from helpers import get_general_logger, log_execution_event
 from paths import GENERAL_LEDGER_PATH, INPUT_DIR, MODELS_DIR, OUTPUT_DIR, PREPROCESSED_DIR, PROCESSED_DIR
 
 SOURCE_NAME = "lanctos_with_area_and_nature"
+
+
+def _sqlite_regexp(pattern, string, occurrence):
+    """REGEXP(pattern, texto, n) usada pela view lanctos_with_area_and_nature: n-esima ocorrencia ou 'None'.
+
+    SQLite nao tem REGEXP nativa; sem este registro a view falha com "no such function: REGEXP".
+    """
+    if string is None:
+        return "None"
+    found = re.findall(pattern, string)
+    return found[occurrence] if len(found) > occurrence else "None"
+
+
 OUTPUT_COLUMNS = ["emp", "ano", "conta_do_razao", "no_conta_5d", "descricao"]
 UNIQUE_KEYS = ["emp", "ano", "conta_do_razao"]
 
@@ -142,6 +155,7 @@ def build_general_ledger_from_sqlite(
         raise FileNotFoundError(f"SQLite nao encontrado: {db_path}")
 
     conn = sqlite3.connect(db_path)
+    conn.create_function("REGEXP", 3, _sqlite_regexp)
 
     obj_exists = conn.execute(
         "SELECT 1 FROM sqlite_master WHERE name = ? AND type IN ('table', 'view') LIMIT 1",

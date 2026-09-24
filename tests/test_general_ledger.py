@@ -234,5 +234,37 @@ class TestGeneralLedger(unittest.TestCase):
             general_ledger.main()
 
 
+    def test_build_from_view_with_regexp(self):
+        """SQLite real com view que usa REGEXP(padrao, texto, n); sem o registro da funcao a consulta falhava."""
+        import sqlite3
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            conn = sqlite3.connect(d / "x.sqlite")
+            conn.execute("create table base(emp text, data_lancto text, cl text, estorno text, conta_do_razao text, texto text)")
+            conn.executemany(
+                "insert into base values (?,?,?,?,?,?)",
+                [("BNDE", "2024-01-01", "40", None, "2100150001", "Caixa/Geral"),
+                 ("BNDE", "2024-02-01", "50", None, "2100150002", "Bancos/Conta")],
+            )
+            conn.execute(
+                "create view lanctos_with_area_and_nature as select *, REGEXP('[^/]+', texto, 0) as descricao from base"
+            )
+            conn.commit()
+            conn.close()
+            with (
+                patch("general_ledger.INPUT_DIR", d),
+                patch("general_ledger.GENERAL_LEDGER_PATH", d / "gl.parquet"),
+                patch("general_ledger.log_execution_event"),
+            ):
+                out_path, rows = general_ledger.build_general_ledger_from_sqlite(
+                    db_name="x.sqlite", date_from="01/01/2024", date_to="31/12/2024"
+                )
+            df = pd.read_parquet(out_path).sort_values("conta_do_razao")
+        self.assertEqual(rows, 2)
+        self.assertEqual(df["descricao"].tolist(), ["Caixa", "Bancos"])
+
+
 if __name__ == "__main__":
     __import__("helpers").run_logged_unittest_main(module_name=__name__, module_file=__file__)
