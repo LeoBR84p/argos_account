@@ -289,6 +289,36 @@ class TestIngestion(unittest.TestCase):
         self.assertEqual(n, 2)
 
 
+    def test_read_sqlite_view_with_regexp(self):
+        """A view real usa REGEXP(padrao, texto, n); sem o registro da funcao a leitura falhava ("no such function")."""
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            conn = sqlite3.connect(d / "x.sqlite")
+            conn.execute(
+                "create table base(id integer, emp text, data_lancto text, no_doc integer, no_conta integer, "
+                "conta_contr integer, mont_mi real, tipo_doc text, cl text, estorno text, nome_lotacao text)"
+            )
+            conn.executemany(
+                "insert into base values (?,?,?,?,?,?,?,?,?,?,?)",
+                [(0, "BNDE", "2024-01-01", 0, 10001, 20001, 1.0, "AB", "40", None, "A/B/C"),
+                 (1, "BNDE", "2024-01-02", 1, 10002, 20001, 2.0, "AB", "40", None, "X")],
+            )
+            conn.execute("create view lanctos_with_area_and_nature as select *, REGEXP('[^/]+', nome_lotacao, 1) as lotacao_2 from base")
+            conn.commit()
+            conn.close()
+            with patch("ingestion.INPUT_DIR", d):
+                out_path, n = ingestion.read_sqlite("x.sqlite", "01/01/2024", "31/12/2024")
+            df = pd.read_parquet(out_path).sort_values("id")
+        self.assertEqual(n, 2)
+        self.assertEqual(df["lotacao_2"].tolist(), ["B", "None"])
+
+    def test_sqlite_regexp_semantics(self):
+        """n-esima ocorrencia (base 0) ou 'None' quando nao existe ou o texto e nulo."""
+        self.assertEqual(ingestion._sqlite_regexp("[^/]+", "A/B/C", 2), "C")
+        self.assertEqual(ingestion._sqlite_regexp("[^/]+", "A", 1), "None")
+        self.assertEqual(ingestion._sqlite_regexp("[^/]+", None, 0), "None")
+
+
 if __name__ == "__main__":
     __import__("helpers").run_logged_unittest_main(module_name=__name__, module_file=__file__)
 
