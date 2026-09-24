@@ -365,9 +365,14 @@ def build_stages(cfg: RunConfig, *, models_spec: str | None, decisions_embedding
                     f"Etapa '{stage}' exige decisao humana: preencha o template em output/analyze/ e reexecute com "
                     f"--decisions-{stage.split('_')[1]} <arquivo.json> (ou rode `python src/{script}` manualmente)."
                 )
+            decisions_path = _resolve_decisions_path(decisions)
             if stage == "set_contamination" and "contamination_analysis" in c.generated:
-                _check_decision_matches_generated_analysis(decisions, c.generated["contamination_analysis"])
-            return _single(stage, f"src/{script}", ["--decisions-file", str(decisions), "--no-confirm"])(c)
+                _check_decision_matches_generated_analysis(decisions_path, c.generated["contamination_analysis"])
+            args = ["--decisions-file", str(decisions_path), "--no-confirm"]
+            analysis = _decision_analysis_file(decisions_path)
+            if analysis is not None:
+                args = ["--analysis-file", str(analysis), *args]
+            return _single(stage, f"src/{script}", args)(c)
 
         return _run
 
@@ -407,6 +412,27 @@ def _resolve_metadata_path(text: str) -> Path:
         if (base / p).exists():
             return base / p
     return PROJ_DIR / p
+
+
+def _resolve_decisions_path(decisions: Path) -> Path:
+    """Arquivo de decisao como informado; se relativo e ausente, procura pelo nome em ANALYZE_DIR."""
+    if decisions.exists():
+        return decisions
+    if not decisions.is_absolute() and (ANALYZE_DIR / decisions.name).exists():
+        return ANALYZE_DIR / decisions.name
+    raise RuntimeError(f"arquivo de decisao nao encontrado: {decisions} (procurado tambem em {ANALYZE_DIR}).")
+
+
+def _decision_analysis_file(decisions: Path) -> Path | None:
+    """_metadata.analysis_file da decisao (os scripts set_* exigem que coincida com --analysis-file)."""
+    try:
+        with open(decisions, "r", encoding="utf-8-sig") as fp:
+            doc = json.load(fp)
+    except (OSError, ValueError) as exc:
+        raise RuntimeError(f"arquivo de decisao ilegivel {decisions}: {exc}") from exc
+    meta = doc.get("_metadata") if isinstance(doc, dict) else None
+    raw = str((meta or {}).get("analysis_file") or "").strip()
+    return _resolve_metadata_path(raw) if raw else None
 
 
 def _check_decision_matches_generated_analysis(decisions: Path, generated: Path | None) -> None:
