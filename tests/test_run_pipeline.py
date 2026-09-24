@@ -153,6 +153,31 @@ class TestRunFull(_Base):
         with self.assertRaises(RuntimeError):
             stages["set_embedding"].run(self.cfg)
 
+    def test_decision_stage_passes_analysis_file_and_finds_bare_name(self) -> None:
+        """set_embedding exige --analysis-file: vem de _metadata.analysis_file; nome sem pasta e achado em ANALYZE_DIR."""
+        analyze = self.tmp / "analyze"
+        analyze.mkdir()
+        analysis = analyze / "embedding_size_analysis_1.json"
+        analysis.write_text("{}", encoding="utf-8")
+        decisions = analyze / "embedding_decisions_template_1.json"
+        decisions.write_text(json.dumps({"_metadata": {"analysis_file": str(analysis)}}), encoding="utf-8")
+        captured: list[list[str]] = []
+
+        def _fake_single(name, script, extra=None):
+            captured.append(list(extra or []))
+            return lambda c: []
+
+        with patch.object(rp, "ANALYZE_DIR", analyze), patch.object(rp, "_single", side_effect=_fake_single):
+            stages = rp.build_stages(self.cfg, models_spec=None, decisions_embedding=Path(decisions.name), decisions_contamination=None)
+            stages["set_embedding"].run(self.cfg)
+        args = captured[-1]
+        self.assertEqual(args[args.index("--analysis-file") + 1], str(analysis))
+        self.assertEqual(args[args.index("--decisions-file") + 1], str(decisions))
+        with patch.object(rp, "ANALYZE_DIR", analyze):
+            stages = rp.build_stages(self.cfg, models_spec=None, decisions_embedding=Path("inexistente.json"), decisions_contamination=None)
+            with self.assertRaisesRegex(RuntimeError, "nao encontrado"):
+                stages["set_embedding"].run(self.cfg)
+
     def test_plan_mode_returns_zero(self) -> None:
         with patch.object(rp, "get_general_logger"):
             rc = rp.main(["plan", "--from", "models", "--to", "probability"])
