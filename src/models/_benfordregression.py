@@ -24,6 +24,7 @@ from tqdm import tqdm
 
 from config import (
 	BENFORDREGRESSION_CONTAMINATION,
+	BENFORDREGRESSION_DIGIT_BATCH_ROWS,
 	BENFORDREGRESSION_MIN_LANCAMENTOS,
 	BENFORDREGRESSION_RANDOM_STATE,
 	BENFORDREGRESSION_RF_MAX_DEPTH,
@@ -622,6 +623,14 @@ def _extract_leading_digits(values: np.ndarray) -> tuple[np.ndarray, np.ndarray]
 	vals = np.asarray(values, dtype=np.float64).reshape(-1)
 	if vals.size == 0:
 		return np.empty((0,), dtype=np.int64), np.empty((0,), dtype=np.int64)
+	# Em lotes: as strings intermediarias ocupam ~170 bytes/linha (20M linhas -> >3 GB de uma vez).
+	if vals.size > BENFORDREGRESSION_DIGIT_BATCH_ROWS:
+		d1 = np.empty(vals.size, dtype=np.int64)
+		d2 = np.empty(vals.size, dtype=np.int64)
+		for start in range(0, vals.size, BENFORDREGRESSION_DIGIT_BATCH_ROWS):
+			stop = start + BENFORDREGRESSION_DIGIT_BATCH_ROWS
+			d1[start:stop], d2[start:stop] = _extract_leading_digits(vals[start:stop])
+		return d1, d2
 	finite = np.isfinite(vals)
 	text = np.where(finite, np.abs(vals), 0.0).astype(str)
 	mantissa = np.char.partition(text, "e")[:, 0]

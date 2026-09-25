@@ -151,6 +151,16 @@ class TestBenfordRegression(unittest.TestCase):
         e1, e2 = br._extract_leading_digits(np.empty((0,), dtype=np.float64))
         self.assertEqual((e1.size, e2.size), (0, 0))
 
+    def test_extract_leading_digits_batched_equals_single_pass(self):
+        """Em lotes (evita >3 GB de strings com 20M linhas) o resultado e identico ao de uma passada."""
+        rng = np.random.default_rng(0)
+        values = np.concatenate([rng.lognormal(6, 3, 20_003) * rng.choice([-1, 1], 20_003), [0.0, np.nan, np.inf, 5.0, 0.0045]])
+        full1, full2 = br._extract_leading_digits(values)
+        with patch.object(br, "BENFORDREGRESSION_DIGIT_BATCH_ROWS", 3_000):
+            b1, b2 = br._extract_leading_digits(values)
+        np.testing.assert_array_equal(b1, full1)
+        np.testing.assert_array_equal(b2, full2)
+
     def test_quantile_threshold_clamps_contamination(self):
         values = np.array([0.0, 1.0, 2.0, 3.0], dtype=np.float64)
         thr_low = br._quantile_threshold(values, contamination=2.0)
