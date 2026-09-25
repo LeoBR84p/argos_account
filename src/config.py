@@ -185,6 +185,8 @@ KNN_SCORE_BATCH_SIZE = 250_000
 KNN_TRAINING_ROWS_CAP = 200_000
 KNN_RANDOM_STATE = RANDOM_SEED
 KNN_THRESHOLD_STABILITY_ALERT = 0.10
+# Busca exata de vizinhos por blocos de embedding no score (distancias identicas ao brute); False = pyod.
+KNN_BLOCK_SEARCH = True
 # Diagnostico fora da amostra: amostra do painel_test pontuada pelo auxiliar (so diagnostico).
 KNN_HOLDOUT_TEST_SAMPLE = 250_000
 
@@ -244,6 +246,9 @@ LOF_TRAINING_ROWS_CAP = 1_000_000
 LOF_SCORE_BATCH_SIZE = 250_000
 LOF_RANDOM_STATE = RANDOM_SEED
 LOF_THRESHOLD_STABILITY_ALERT = 0.10
+# Busca exata de vizinhos por blocos de embedding no score (models/_neighbors_core.py); False = brute do sklearn.
+# Diferenca maxima de 4 ulp float32 no grau, sem mudar sinalizacoes.
+LOF_BLOCK_SEARCH = True
 # Diagnostico fora da amostra (so diagnostico; nao afeta modelo final nem score): amostras do auxiliar.
 LOF_HOLDOUT_TRAIN_CAP = 200_000
 LOF_HOLDOUT_TEST_SAMPLE = 250_000

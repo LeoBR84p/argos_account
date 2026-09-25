@@ -26,6 +26,7 @@ from threadpoolctl import threadpool_limits
 from tqdm import tqdm
 
 from config import (
+	KNN_BLOCK_SEARCH,
 	AUTO_TOKEN,
 	FEATURE_ABS_CLIP,
 	HOLDOUT_DIAGNOSTICS,
@@ -44,10 +45,13 @@ from config import (
 	TEST_HOLDOUT_MONTHS,
 )
 from helpers import get_drift_logger, get_general_logger, log_drift_event, log_execution_event
+from models._neighbors_core import block_search_for, knn_decision_function, unique_rows
 from paths import (
 	DICT_ACCOUNT_IK_PATH,
+	DICT_ACCOUNT_IK_TRAIN_PATH,
 	DICT_IQR_PATH,
 	DICT_UNIT_IK_PATH,
+	DICT_UNIT_IK_TRAIN_PATH,
 	KNN_META_PATH,
 	KNN_MODEL_PATH,
 	KNN_OUTPUT_CSV_PATH,
@@ -60,6 +64,10 @@ from paths import (
 )
 
 
+# C1: dicionarios IK ajustados SO no painel_train (train_embedding_ik.py), usados apenas pelo kNN auxiliar do
+# diagnostico fora da amostra (paths.DICT_ACCOUNT_IK_TRAIN_PATH / DICT_UNIT_IK_TRAIN_PATH).
+HOLDOUT_IK_DICTS_TRAIN = "train (ajustados so no painel_train)"
+HOLDOUT_IK_DICTS_FULL = "train+test (otimista)"
 TRAIN_PATH = PANEL_TRAIN_PATH
 TEST_PATH = PANEL_TEST_PATH
 SCORE_PATH = PANEL_SCORE_PATH
@@ -254,12 +262,17 @@ def train_pipeline() -> None:
 		step_start = datetime.now()
 		holdout_degrees: dict[str, np.ndarray] | None = None
 		if HOLDOUT_DIAGNOSTICS:
+			holdout_account_dict, holdout_unit_dict, holdout_ik = _load_holdout_embedding_dictionaries(account_dict, unit_dict)
+			if holdout_ik["holdout_ik_dicts"] == HOLDOUT_IK_DICTS_FULL:
+				_warn(logger, f"5/{total_steps} - diagnosticos fora da amostra", _holdout_ik_fallback_message())
 			holdout, holdout_degrees = _compute_holdout_diagnostics(
 				_prepare_reference_keys(train_df),
 				_prepare_reference_keys(test_df),
-				account_dict,
-				unit_dict,
+				holdout_account_dict,
+				holdout_unit_dict,
 			)
+			holdout.update(holdout_ik)
+			del holdout_account_dict, holdout_unit_dict
 			if holdout.get("skipped_reason"):
 				_warn(logger, f"5/{total_steps} - diagnosticos fora da amostra", str(holdout["skipped_reason"]))
 			holdout_result = _format_holdout_log(holdout)
@@ -552,6 +565,37 @@ def _load_panels() -> tuple[pd.DataFrame, pd.DataFrame]:
 		if not path.exists():
 			raise FileNotFoundError(f"Arquivo nao encontrado: {path}")
 	return _read_panel(TRAIN_PATH), _read_panel(TEST_PATH)
+
+
+def _load_holdout_embedding_dictionaries(
+	account_dict: dict[str, Any],
+	unit_dict: dict[str, Any],
+) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
+	"""Dicionarios IK do kNN auxiliar do diagnostico fora da amostra (contrato C1) e os campos do meta.
+
+	Preferencia: DICT_ACCOUNT_IK_TRAIN_PATH/DICT_UNIT_IK_TRAIN_PATH (ajustados so no painel_train, sem ver o
+	painel_test). Ausente qualquer um deles: os dicionarios completos (train+test) do modelo final, com
+	holdout_ik_dicts = "train+test (otimista)" (os embeddings ja viram o periodo de teste). Devolve
+	(conta, area, {"holdout_ik_dicts": ..., "holdout_ik_dicts_sha256": ...}).
+	"""
+	train_paths = [Path(DICT_ACCOUNT_IK_TRAIN_PATH), Path(DICT_UNIT_IK_TRAIN_PATH)]
+	if all(path.exists() for path in train_paths):
+		holdout_account = _load_embedding_dictionary(train_paths[0], "no_conta_5d")
+		holdout_unit = _load_embedding_dictionary(train_paths[1], "area_depto")
+		return holdout_account, holdout_unit, {
+			"holdout_ik_dicts": HOLDOUT_IK_DICTS_TRAIN,
+			"holdout_ik_dicts_sha256": _embedding_hashes(holdout_account, holdout_unit),
+		}
+	return account_dict, unit_dict, {"holdout_ik_dicts": HOLDOUT_IK_DICTS_FULL, "holdout_ik_dicts_sha256": _embedding_hashes(account_dict, unit_dict)}
+
+
+def _holdout_ik_fallback_message() -> str:
+	missing = [str(path) for path in (DICT_ACCOUNT_IK_TRAIN_PATH, DICT_UNIT_IK_TRAIN_PATH) if not Path(path).exists()]
+	return (
+		f"dicionarios IK so do painel_train ausentes ({missing}); o kNN auxiliar do diagnostico fora da amostra usa "
+		f"os dicionarios completos (train+test): holdout_ik_dicts = '{HOLDOUT_IK_DICTS_FULL}'. Reexecute "
+		"train_embedding_ik.py para gera-los."
+	)
 
 
 def _check_score_only_inputs() -> None:
@@ -887,6 +931,11 @@ def _prepare_model_matrix(
 	return matrix, _build_feature_names(account_dim, unit_dim), embedding_sizes
 
 
+def _effective_algorithm(model: Any) -> str:
+	"""Metodo de busca que o NearestNeighbors interno usou de fato (_fit_method: 'auto' com d > 15 vira 'brute')."""
+	return str(getattr(getattr(model, "neigh_", None), "_fit_method", None) or KNN_ALGORITHM)
+
+
 def _thread_limits():
 	"""Limita threads OpenMP/BLAS (ArgKmin do brute) a KNN_N_JOBS; sem limite quando <= 0."""
 	n_threads = int(KNN_N_JOBS)
@@ -940,17 +989,33 @@ def _fit_knn(X_train: np.ndarray) -> KNN:
 
 
 def _decision_function_batched(model: Any, X: np.ndarray) -> np.ndarray:
-	"""decision_function em lotes de KNN_SCORE_BATCH_SIZE (float64), validando o tamanho do retorno."""
-	n_rows = int(X.shape[0])
+	"""decision_function em lotes de KNN_SCORE_BATCH_SIZE (float64), validando o tamanho do retorno.
+
+	So as linhas distintas de X sao pontuadas (score por linha: identico ao integral) e o resultado e expandido
+	pelo inverso; com KNN_BLOCK_SEARCH (NearestNeighbors brute euclidiano) a busca de vizinhos e a busca exata por
+	blocos de embedding (models._neighbors_core), com as mesmas distancias do brute.
+	"""
+	X_unique, inverse = unique_rows(X)
+	n_rows = int(X_unique.shape[0])
 	scores = np.empty(n_rows, dtype=np.float64)
 	with _thread_limits():
+		score_fn = _score_function(model)
 		for start in tqdm(range(0, n_rows, KNN_SCORE_BATCH_SIZE), desc="Aplicando score", unit="lote", leave=False):
 			stop = min(start + KNN_SCORE_BATCH_SIZE, n_rows)
-			chunk = np.asarray(model.decision_function(X[start:stop]), dtype=np.float64).reshape(-1)
+			chunk = np.asarray(score_fn(X_unique[start:stop]), dtype=np.float64).reshape(-1)
 			if chunk.shape[0] != stop - start:
 				raise ValueError(f"decision_function devolveu {chunk.shape[0]} valores para lote de {stop - start} linhas.")
 			scores[start:stop] = chunk
-	return scores
+	return scores if inverse is None else scores[inverse]
+
+
+def _score_function(model: Any) -> Any:
+	"""decision_function do pyod ou, com KNN_BLOCK_SEARCH e NearestNeighbors brute euclidiano, a busca por blocos."""
+	neigh = getattr(model, "neigh_", None)
+	index = block_search_for(neigh, len(SCALAR_FEATURES)) if KNN_BLOCK_SEARCH and neigh is not None else None
+	if index is None or not hasattr(model, "_get_dist_by_method"):
+		return model.decision_function
+	return lambda X: knn_decision_function(model, X, index)
 
 
 def _predict_knn(
@@ -1343,7 +1408,6 @@ def _persist_model(
 	if recalibration is not None:
 		payload["recalibration"] = recalibration
 		payload["recalibration_schema_version"] = RECALIBRATION_SCHEMA_VERSION
-	joblib.dump(payload, MODEL_PATH, compress=("lz4", 3))  # type: ignore[arg-type]
 
 	parameters: dict[str, Any] = {
 		"n_neighbors": int(KNN_N_NEIGHBORS),
@@ -1354,9 +1418,11 @@ def _persist_model(
 		"score_batch_size": int(KNN_SCORE_BATCH_SIZE),
 		"training_rows_cap": int(KNN_TRAINING_ROWS_CAP),
 		"random_state": int(KNN_RANDOM_STATE),
+		"algorithm_effective": _effective_algorithm(model),
+		"block_search_score": bool(KNN_BLOCK_SEARCH),
 	}
-	if str(KNN_ALGORITHM) != "brute":
-		# leaf_size so afeta as arvores do NearestNeighbors (ball_tree/kd_tree; auto pode escolher uma).
+	if parameters["algorithm_effective"] in ("kd_tree", "ball_tree"):
+		# leaf_size so afeta as arvores do NearestNeighbors ('auto' com d > 15 vira brute no sklearn).
 		parameters["leaf_size"] = int(KNN_LEAF_SIZE)
 
 	meta = {
@@ -1419,8 +1485,8 @@ def _persist_model(
 	if recalibration is not None:
 		meta["recalibration_schema_version"] = RECALIBRATION_SCHEMA_VERSION
 		meta["recalibration_rule"] = RECALIBRATION_RULE
-	with open(MODEL_META_PATH, "w", encoding="utf-8") as fp:
-		json.dump(meta, fp, ensure_ascii=True, indent=2, allow_nan=False)
+	# Temporario + os.replace, meta por ultimo: interrupcao nunca deixa artefato parcial nem meta novo com payload velho.
+	_atomic_write_artifacts(payload, meta)
 
 
 def _save_outputs(df: pd.DataFrame) -> None:

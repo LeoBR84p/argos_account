@@ -675,6 +675,8 @@ def _runtime_patches(root: Path, drift_mock: MagicMock) -> list[Any]:
         "DICT_IQR_PATH": art / "dict_iqr.json",
         "DICT_ACCOUNT_IK_PATH": art / "dict_account_ik.json",
         "DICT_UNIT_IK_PATH": art / "dict_unit_ik.json",
+        "DICT_ACCOUNT_IK_TRAIN_PATH": art / "dict_account_ik_train.json",
+        "DICT_UNIT_IK_TRAIN_PATH": art / "dict_unit_ik_train.json",
         "MODEL_ARTIFACTS_DIR": art,
         "MODEL_PATH": art / "isoforest.joblib",
         "MODEL_META_PATH": art / "isoforest_meta.json",
@@ -845,7 +847,9 @@ class TestIsoforestRecalibrate(unittest.TestCase):
         self.assertEqual(-offset, payload["threshold_degree"])
         with patch.object(isoforest, "ISOFOR_CONTAMINATION", payload["contamination"]):
             holdout = isoforest._holdout_from_degrees(recal["holdout"], payload["contamination"])
-        self.assertEqual(holdout, meta["holdout_diagnostics"])
+        # holdout_ik_dicts* (origem dos dicionarios IK do auxiliar, contrato C1) nao vem dos graus.
+        self.assertEqual(holdout, {k: v for k, v in meta["holdout_diagnostics"].items() if not k.startswith("holdout_ik_dicts")})
+        self.assertEqual(meta["holdout_diagnostics"]["holdout_ik_dicts"], isoforest.HOLDOUT_IK_DICTS_TRAIN)
 
     def test_recalibrate_equals_training_from_scratch_and_score_only_output(self):
         root = self._copy_root("recal")
@@ -903,6 +907,117 @@ class TestIsoforestRecalibrate(unittest.TestCase):
             self._run(root, recalibrate=True)
         self.assertIn("nada a recalibrar", " ".join(str(c.args[0]) for c in print_mock.call_args_list if c.args))
         self.assertEqual({name: (art / name).read_bytes() for name in before}, before)
+
+def _write_ik_dict_r6(path: Path, dim: int, scale: float) -> None:
+    c2v = {"OOV": [0.0] * dim, "AUTO": [0.0] * dim, "10000": [scale] * dim}
+    path.write_text(json.dumps({"category_to_vector": c2v}), encoding="utf-8")
+
+
+def _ik_dict_pair_r6(tmp: Path, suffix: str, scale: float) -> tuple[Path, Path]:
+    acc = tmp / f"dict_account_ik{suffix}.json"
+    unit = tmp / f"dict_unit_ik{suffix}.json"
+    _write_ik_dict_r6(acc, 3, scale)
+    _write_ik_dict_r6(unit, 2, scale)
+    return acc, unit
+
+
+class TestIsoforestRound6(unittest.TestCase):
+    """Rodada 6: dicts IK so do painel_train (C1), dedup no score, escrita atomica."""
+
+    def test_holdout_uses_train_only_ik_dicts_when_present(self):
+        """Contrato C1: o auxiliar do diagnostico usa dict_*_ik_train.json e o meta registra a origem."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            full_acc, full_unit = _ik_dict_pair_r6(tmp, "", 1.0)
+            train_acc, train_unit = _ik_dict_pair_r6(tmp, "_train", 2.0)
+            account = isoforest._load_embedding_dictionary(full_acc, "no_conta_5d")
+            unit = isoforest._load_embedding_dictionary(full_unit, "area_depto")
+            with patch("models._isoforest.DICT_ACCOUNT_IK_TRAIN_PATH", train_acc), patch("models._isoforest.DICT_UNIT_IK_TRAIN_PATH", train_unit):
+                h_acc, h_unit, info = isoforest._load_holdout_embedding_dictionaries(account, unit)
+            self.assertEqual(info["holdout_ik_dicts"], isoforest.HOLDOUT_IK_DICTS_TRAIN)
+            self.assertEqual(h_acc["category_to_vector"]["10000"], [2.0] * 3)
+            self.assertEqual(h_unit["category_to_vector"]["10000"], [2.0] * 2)
+            self.assertEqual(info["holdout_ik_dicts_sha256"], isoforest._embedding_hashes(h_acc, h_unit))
+            self.assertNotEqual(info["holdout_ik_dicts_sha256"], isoforest._embedding_hashes(account, unit))
+
+    def test_holdout_falls_back_to_full_ik_dicts_with_warning(self):
+        """Sem os dicts so do painel_train: dicionarios completos e holdout_ik_dicts = 'train+test (otimista)'."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            full_acc, full_unit = _ik_dict_pair_r6(tmp, "", 1.0)
+            _ik_dict_pair_r6(tmp, "_train", 2.0)
+            account = isoforest._load_embedding_dictionary(full_acc, "no_conta_5d")
+            unit = isoforest._load_embedding_dictionary(full_unit, "area_depto")
+            # so um dos dois presente tambem cai no fallback
+            with patch("models._isoforest.DICT_ACCOUNT_IK_TRAIN_PATH", tmp / "dict_account_ik_train.json"), patch("models._isoforest.DICT_UNIT_IK_TRAIN_PATH", tmp / "ausente.json"):
+                h_acc, h_unit, info = isoforest._load_holdout_embedding_dictionaries(account, unit)
+                message = isoforest._holdout_ik_fallback_message()
+        self.assertIs(h_acc, account)
+        self.assertIs(h_unit, unit)
+        self.assertEqual(info["holdout_ik_dicts"], "train+test (otimista)")
+        self.assertIn("ausente.json", message)
+        self.assertNotIn("dict_account_ik_train.json", message)
+
+    def test_persist_model_is_atomic(self):
+        """Falha ao gravar o meta nao altera o artefato anterior nem deixa temporarios (tmp + os.replace, meta por ultimo)."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            model_path, meta_path = tmp / "isoforest.joblib", tmp / "isoforest_meta.json"
+            model_path.write_bytes(b"payload antigo")
+            meta_path.write_text("meta antigo", encoding="utf-8")
+            replaced: list[str] = []
+            real_replace = isoforest.os.replace
+            with (
+                patch("models._isoforest.MODEL_ARTIFACTS_DIR", tmp),
+                patch("models._isoforest.MODEL_PATH", model_path),
+                patch("models._isoforest.MODEL_META_PATH", meta_path),
+                patch("models._isoforest.json.dump", side_effect=OSError("disco cheio")),
+            ):
+                with self.assertRaises(OSError):
+                    isoforest._persist_model(**_persist_kwargs(self._model(), self._training_meta()))
+            self.assertEqual(model_path.read_bytes(), b"payload antigo")
+            self.assertEqual(meta_path.read_text(encoding="utf-8"), "meta antigo")
+            self.assertEqual(sorted(p.name for p in tmp.iterdir()), sorted([model_path.name, meta_path.name]))
+            with (
+                patch("models._isoforest.MODEL_ARTIFACTS_DIR", tmp),
+                patch("models._isoforest.MODEL_PATH", model_path),
+                patch("models._isoforest.MODEL_META_PATH", meta_path),
+                patch("models._isoforest.os.replace", side_effect=lambda a, b: (replaced.append(Path(b).name), real_replace(a, b))),
+            ):
+                isoforest._persist_model(**_persist_kwargs(self._model(), self._training_meta()))
+            self.assertEqual(replaced, [model_path.name, meta_path.name])
+            joblib.load(model_path)
+            json.loads(meta_path.read_text(encoding="utf-8"))
+
+    def _model(self):
+        from sklearn.ensemble import IsolationForest
+
+        model = IsolationForest(n_estimators=4, max_samples=16, contamination=0.05, random_state=3)
+        return model.fit(np.random.default_rng(3).normal(size=(32, 27)).astype(np.float32))
+
+    def _training_meta(self):
+        return {"training_rows_total": 32, "training_period_start": None, "training_period_end": None, "global_avg": 1.0, "global_median": 1.0, "training_rows_fit": 32}
+
+    def test_score_dedup_is_bitwise_identical(self):
+        """Item 37: _score_samples_batched pontua so as linhas distintas; resultado = score_samples integral."""
+        from sklearn.ensemble import IsolationForest
+
+        rng = np.random.default_rng(8)
+        base = rng.normal(size=(300, 27)).astype(np.float32)
+        X = base[rng.integers(0, 300, 2000)]
+        model = IsolationForest(n_estimators=30, max_samples=64, random_state=2).fit(base)
+        reference = model.score_samples(X)
+        calls: list[int] = []
+        real = model.score_samples
+
+        def _spy(Xb):
+            calls.append(len(Xb))
+            return real(Xb)
+
+        with patch.object(model, "score_samples", side_effect=_spy):
+            got = isoforest._score_samples_batched(model, X, 256, 2)
+        np.testing.assert_array_equal(got, reference)
+        self.assertEqual(sum(calls), len(np.unique(X, axis=0)))
 
 
 if __name__ == "__main__":

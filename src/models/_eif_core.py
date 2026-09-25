@@ -238,7 +238,18 @@ class ExtendedIsolationForest:
 
 
 def decision_function_batched(model: Any, X: np.ndarray, batch_size: int) -> np.ndarray:
-	"""Aplica model.decision_function em lotes de batch_size linhas (resultado identico ao integral)."""
+	"""Aplica model.decision_function em lotes de batch_size linhas (resultado identico ao integral).
+
+	So as linhas distintas de X (comparacao byte a byte, depois do arredondamento em float32 do decision_function)
+	sao pontuadas e o resultado e expandido pelo inverso: o score de cada linha independe das demais.
+	"""
+	from models._neighbors_core import unique_rows
+
+	X = np.asarray(X, dtype=np.float32)
+	if X.ndim == 2:
+		X, inverse = unique_rows(X)
+	else:
+		inverse = None
 	n = int(X.shape[0])
 	if n == 0:
 		return np.empty((0,), dtype=np.float32)
@@ -247,7 +258,7 @@ def decision_function_batched(model: Any, X: np.ndarray, batch_size: int) -> np.
 	for start in range(0, n, step):
 		stop = min(start + step, n)
 		out[start:stop] = model.decision_function(X[start:stop])
-	return out
+	return out if inverse is None else out[inverse]
 
 
 __all__ = ["EIFTree", "ExtendedIsolationForest", "_c_factor", "decision_function_batched"]
