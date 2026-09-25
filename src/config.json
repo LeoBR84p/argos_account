@@ -2,9 +2,9 @@
   "_meta": {
     "generator": "convert_config2json.py",
     "source": "config.py",
-    "generated_at": "2026-09-25T14:38:59",
+    "generated_at": "2026-09-25T18:00:38",
     "description": "Parametros globais e por modelo extraidos de config.py",
-    "config_sha256": "42e88e3aadc38202e4c3297cfc42dbe917c646f2f3913e7e539f648fb8e3270e"
+    "config_sha256": "273ba823973abc997f08df2fea0700b52a954caee5c8bf25d29b818d4256f02b"
   },
   "globals": {
     "autoencoder_oov_train_rate": 0.01,
@@ -232,7 +232,7 @@
       "ZV"
     ],
     "embedding_dim": 10,
-    "end_score": "2026-04-30",
+    "end_score": "2026-06-30",
     "end_train": "2025-12-31",
     "feature_abs_clip": 1000000.0,
     "feature_history_lookback_days": 365,
@@ -245,7 +245,7 @@
     "phi_prior_errors": 1.0,
     "phi_prior_non_errors": 3.0,
     "random_seed": 67,
-    "start_score": "2026-04-01",
+    "start_score": "2026-01-01",
     "start_train": "2024-01-01",
     "tcn_oov_train_rate": 0.01,
     "test_holdout_months": 3,
@@ -272,7 +272,7 @@
       "weight_decay": 0.0005,
       "scheduler_factor": 0.3,
       "scheduler_patience": 3,
-      "early_stopping_patience": 10,
+      "early_stopping_patience": 6,
       "epochs": 100,
       "layer_dims": [
         16,
@@ -363,8 +363,6 @@
       "feature_columns": [
         "mont_mi_z",
         "tipo_doc_hot",
-        "sin_data",
-        "cos_data",
         "dias_ultimo",
         "e_primeiro",
         "log1p_var_median_3m"
@@ -433,9 +431,9 @@
       "zero_variance_epsilon": 1e-12
     },
     "ik": {
-      "embedding_dim": 10,
+      "embedding_dim": 7,
       "min_lancamentos": 30,
-      "n_estimators": 200,
+      "n_estimators": 2000,
       "psi": 0.0025,
       "psi_min": 16,
       "random_state": 67
@@ -474,6 +472,7 @@
       "parallel_batch_groups": 64,
       "random_state": 67,
       "scale_epsilon": 1e-12,
+      "scale_floor_frac": 0.05,
       "score_chunk_size": 2048,
       "size_buckets_enabled": true,
       "size_bucket_min_groups": 20,
@@ -540,7 +539,7 @@
       "learning_rate": 0.0007,
       "scheduler_factor": 0.3,
       "scheduler_patience": 2,
-      "patience": 3,
+      "patience": 5,
       "val_subset_windows": 500000,
       "weight_decay": 0.0,
       "gradient_clip": 1.0,
