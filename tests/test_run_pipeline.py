@@ -57,7 +57,8 @@ class TestHelpers(_Base):
     def test_resolve_models_unknown_raises(self) -> None:
         with self.assertRaises(ValueError):
             rp.resolve_models("lof,naoexiste")
-        self.assertEqual(rp.resolve_models(None, rescore=True), rp.CONTAMINATION_MODELS)
+        self.assertEqual(rp.resolve_models(None, contamination_only=True), rp.CONTAMINATION_MODELS)
+        self.assertEqual(rp.resolve_models("iqr,lof,autoencoder,knn", contamination_only=True), ["lof", "knn"])
         self.assertEqual(len(rp.resolve_models(None)), 15)
 
     def test_select_stages(self) -> None:
@@ -115,7 +116,7 @@ class TestRunModels(_Base):
 
     def test_check_model_inputs_reports_missing(self) -> None:
         with patch.object(rp, "PANEL_SCORE_PATH", self.tmp / "nao_existe.parquet"), patch.object(rp, "DICT_IQR_PATH", self.tmp / "x.json"), patch.object(rp, "PANEL_TRAIN_PATH", self.tmp / "t.parquet"):
-            problems = rp.check_model_inputs(["mcd"], score_only=False)
+            problems = rp.check_model_inputs(["mcd"])
         self.assertEqual(len(problems), 3)
 
 
@@ -247,7 +248,7 @@ class TestRodada4(_Base):
         self.assertEqual(len(payload["results"]), 3)
         self.assertIn("erro: RuntimeError", log_mock.call_args.kwargs["result"])
 
-    def test_full_score_only_skips_contamination_stages(self) -> None:
+    def test_full_score_only_skips_training_analysis_set_and_recalibrate(self) -> None:
         calls: list[str] = []
 
         def rec(name):
@@ -260,10 +261,10 @@ class TestRodada4(_Base):
 
         stages = {n: rp.Stage(n, rec(n)) for n in rp.STAGE_ORDER}
         self.cfg.score_only = True
-        results = rp.run_full(["models", "analyze_contamination", "set_contamination", "models_rescore", "probability"], stages, self.cfg)
-        self.assertEqual(calls, ["models", "probability"])
+        results = rp.run_full(rp.STAGE_ORDER, stages, self.cfg)
+        self.assertEqual(calls, ["ingestion", "features", "general_ledger", "score", "probability", "outcome_reader"])
         skipped = [r.name for r in results if r.skipped]
-        self.assertEqual(skipped, ["analyze_contamination", "set_contamination", "models_rescore"])
+        self.assertEqual(skipped, list(rp.SCORE_ONLY_SKIPPED_STAGES))
         self.assertTrue(all(r.ok for r in results))
 
     def test_set_contamination_requires_analysis_generated_in_this_run(self) -> None:
@@ -332,8 +333,34 @@ class TestTrainOnly(_Base):
     def test_parse_args_train_only_is_exclusive_with_score_only(self) -> None:
         self.assertTrue(rp.parse_args(["models", "--train-only"]).train_only)
         self.assertFalse(rp.parse_args(["models"]).train_only)
-        with patch("sys.stderr"), self.assertRaises(SystemExit):
-            rp.parse_args(["models", "--train-only", "--score-only"])
+        self.assertTrue(rp.parse_args(["models", "--recalibrate"]).recalibrate)
+        for argv in (
+            ["models", "--train-only", "--score-only"],
+            ["models", "--recalibrate", "--score-only"],
+            ["models", "--recalibrate", "--train-only"],
+            ["full", "--recalibrate"],
+        ):
+            with patch("sys.stderr"), self.assertRaises(SystemExit):
+                rp.parse_args(argv)
+
+    def test_models_mode_recalibrate_runs_contamination_models_cheaply(self) -> None:
+        """models --recalibrate: so os 12 com contamination, --recalibrate, workers x threads processos de 1 thread."""
+        names = list(rp.CONTAMINATION_MODELS)
+        fake = {n: (self.rel, float(i)) for i, n in enumerate([*names, "iqr", "autoencoder"])}
+        with (
+            patch.object(rp, "MODEL_SCRIPTS", fake),
+            patch.object(rp, "LOG_DIR", self.tmp / "log"),
+            patch.object(rp, "log_execution_event"),
+        ):
+            rc = rp.main(["models", "--recalibrate", "--workers", "2", "--threads-per-worker", "2"])
+        self.assertEqual(rc, 0)
+        payload = json.loads(next((self.tmp / "log").rglob("summary.json")).read_text(encoding="utf-8"))
+        self.assertTrue(payload["recalibrate"])
+        self.assertEqual(sorted(r["name"] for r in payload["results"]), sorted(names))
+        self.assertTrue(all(r["args"] == ["--recalibrate"] for r in payload["results"]))
+        for r in payload["results"]:
+            self.assertIn("n_jobs=1", Path(r["log"]).read_text(encoding="utf-8"))
+        self.assertEqual(rp.check_model_inputs(names, "recalibrate"), [])
 
     def test_run_models_passes_train_only_to_children(self) -> None:
         names = ["a", "b"]
@@ -344,7 +371,7 @@ class TestTrainOnly(_Base):
         for r in results:
             self.assertEqual(r.args, ["--train-only"])
             self.assertIn("args=--train-only", r.log_path.read_text(encoding="utf-8"))
-        self.assertEqual(check_mock.call_args.args[1:], (False, True))
+        self.assertEqual(check_mock.call_args.args[1:], ("train",))
 
     def test_check_model_inputs_requires_score_panel_only_with_score(self) -> None:
         score = self.tmp / "painel_score.parquet"
@@ -357,38 +384,97 @@ class TestTrainOnly(_Base):
             patch.object(rp, "DICT_ACCOUNT_IK_PATH", present),
             patch.object(rp, "DICT_UNIT_IK_PATH", present),
         ):
-            self.assertEqual(rp.check_model_inputs(["mcd", "lof", "iqr"], score_only=False, train_only=True), [])
-            self.assertEqual(rp.check_model_inputs(["iqr"], score_only=False, train_only=True), [])
-            for kwargs in ({"score_only": False}, {"score_only": True}):
-                problems = rp.check_model_inputs(["mcd"], **kwargs)
+            self.assertEqual(rp.check_model_inputs(["mcd", "lof", "iqr"], "train"), [])
+            self.assertEqual(rp.check_model_inputs(["iqr"], "train"), [])
+            for mode in ("default", "score"):
+                problems = rp.check_model_inputs(["mcd"], mode)
                 self.assertEqual(len(problems), 1)
                 self.assertIn(str(score), problems[0])
         with patch.object(rp, "DICT_IQR_PATH", self.tmp / "x.json"), patch.object(rp, "PANEL_TRAIN_PATH", self.tmp / "t.parquet"):
-            self.assertEqual(len(rp.check_model_inputs(["mcd"], score_only=False, train_only=True)), 2)
-            self.assertEqual(rp.check_model_inputs(["iqr"], score_only=False, train_only=True), [])
+            self.assertEqual(len(rp.check_model_inputs(["mcd"], "train")), 2)
+            self.assertEqual(rp.check_model_inputs(["iqr"], "train"), [])
+        with self.assertRaises(ValueError):
+            rp.check_model_inputs(["mcd"], "rescore")
 
     def test_stages_require_score_panel_only_when_scoring(self) -> None:
-        stages = rp.build_stages(self.cfg, models_spec=None, decisions_embedding=None, decisions_contamination=None)
-        self.assertIn(rp.PANEL_SCORE_PATH, stages["models"].requires)
-        self.assertIn(rp.PANEL_SCORE_PATH, stages["models_rescore"].requires)
-        # analyze_contamination le painel_train + painel_test (nao o painel_score), em qualquer modo
-        self.assertEqual(stages["analyze_contamination"].requires, [rp.PANEL_TRAIN_PATH, rp.PANEL_TEST_PATH])
-        self.cfg.train_only = True
-        stages = rp.build_stages(self.cfg, models_spec=None, decisions_embedding=None, decisions_contamination=None)
-        for name, stage in stages.items():
-            self.assertNotIn(rp.PANEL_SCORE_PATH, stage.requires, name)
-        self.assertIn(rp.DICT_IQR_PATH, stages["models"].requires)
+        for train_only in (False, True):
+            self.cfg.train_only = train_only
+            stages = rp.build_stages(self.cfg, models_spec=None, decisions_embedding=None, decisions_contamination=None)
+            # so a etapa score exige painel_score; treino, analise e recalibrate nao, em qualquer modo
+            for name, stage in stages.items():
+                if name != "score":
+                    self.assertNotIn(rp.PANEL_SCORE_PATH, stage.requires, name)
+            self.assertIn(rp.PANEL_SCORE_PATH, stages["score"].requires)
+            self.assertIn(rp.RAW_LEDGER_PATH, stages["score"].requires)  # benford --score-only le o razao bruto
+            self.assertEqual(stages["models"].requires, [rp.PANEL_TRAIN_PATH, rp.PANEL_TEST_PATH, rp.DICT_IQR_PATH, rp.RULER_PATH])
+            # analyze_contamination e recalibrate leem so os artefatos dos modelos (nenhum painel)
+            self.assertEqual(stages["analyze_contamination"].requires, [])
+            self.assertEqual(stages["recalibrate"].requires, [])
 
-    def test_benford_stage_receives_mode_flag(self) -> None:
-        for score_only, train_only, expected in ((False, False, []), (True, False, ["--score-only"]), (False, True, ["--train-only"])):
+    def test_stage_order_follows_train_analyze_recalibrate_score_flow(self) -> None:
+        order = rp.STAGE_ORDER
+        self.assertNotIn("models_rescore", order)
+        expected = ["benford", "models", "analyze_contamination", "set_contamination", "recalibrate", "score", "probability", "outcome_reader"]
+        self.assertEqual(order[order.index("benford"):], expected)
+        self.assertLess(order.index("general_ledger"), order.index("benford"))
+        self.assertLess(order.index("train_embedding_ik"), order.index("models"))
+
+    def test_full_stages_pass_mode_flags_to_children(self) -> None:
+        """full: benford/models treinam (--train-only), recalibrate so os 12 com --recalibrate, score --score-only + benford."""
+        now = rp.datetime.now()
+        for score_only, train_only in ((False, False), (True, False), (False, True)):
             self.cfg.score_only, self.cfg.train_only = score_only, train_only
             stages = rp.build_stages(self.cfg, models_spec=None, decisions_embedding=None, decisions_contamination=None)
-            now = rp.datetime.now()
             with patch.object(rp, "run_script", return_value=rp.RunResult("benford", "x", [], 0, now, now, self.tmp / "b.log")) as run_mock:
                 stages["benford"].run(self.cfg)
-            self.assertEqual(run_mock.call_args.args[:3], ("benford", "src/models/_benford.py", expected))
+            self.assertEqual(run_mock.call_args.args[:3], ("benford", "src/models/_benford.py", ["--train-only"]))
 
-    def test_full_train_only_skips_score_consumers_and_runs_contamination(self) -> None:
+        self.cfg.score_only = self.cfg.train_only = False
+        calls: list[tuple[str, list[str], int]] = []
+
+        def _fake_run_script(name, script, args, threads, cfg):
+            calls.append((name, list(args), threads))
+            return rp.RunResult(name, script, list(args), 0, now, now, self.tmp / f"{name}.log")
+
+        stages = rp.build_stages(self.cfg, models_spec=None, decisions_embedding=None, decisions_contamination=None)
+        with patch.object(rp, "run_script", side_effect=_fake_run_script), patch.object(rp, "check_model_inputs", return_value=[]) as check_mock:
+            stages["models"].run(self.cfg)
+            self.assertEqual(check_mock.call_args.args[1], "train")
+            models_calls, calls[:] = list(calls), []
+            stages["recalibrate"].run(self.cfg)
+            recal_calls, calls[:] = list(calls), []
+            stages["score"].run(self.cfg)
+            score_calls = list(calls)
+        self.assertEqual(sorted(n for n, _, _ in models_calls), sorted(rp.MODEL_SCRIPTS))
+        self.assertTrue(all(a == ["--train-only"] for _, a, _ in models_calls))
+        self.assertEqual(sorted(n for n, _, _ in recal_calls), sorted(rp.CONTAMINATION_MODELS))
+        self.assertTrue(all(a == ["--recalibrate"] and t == 1 for _, a, t in recal_calls))
+        self.assertEqual(sorted(n for n, _, _ in score_calls), sorted([*rp.MODEL_SCRIPTS, "benford_score"]))
+        self.assertTrue(all(a == ["--score-only"] for _, a, _ in score_calls))
+        self.assertEqual(score_calls[-1][0], "benford_score")
+
+    def test_recalibrate_stage_skips_when_models_spec_has_no_contamination_model(self) -> None:
+        stages = rp.build_stages(self.cfg, models_spec="iqr,autoencoder", decisions_embedding=None, decisions_contamination=None)
+        with patch.object(rp, "run_script") as run_mock:
+            results = stages["recalibrate"].run(self.cfg)
+        run_mock.assert_not_called()
+        self.assertTrue(results[0].skipped and results[0].ok)
+
+    def test_score_stage_stops_before_benford_when_a_model_fails(self) -> None:
+        now = rp.datetime.now()
+
+        def _fake_run_script(name, script, args, threads, cfg):
+            return rp.RunResult(name, script, list(args), 1 if name == "mcd" else 0, now, now, self.tmp / f"{name}.log")
+
+        stages = rp.build_stages(self.cfg, models_spec="mcd", decisions_embedding=None, decisions_contamination=None)
+        with patch.object(rp, "run_script", side_effect=_fake_run_script), patch.object(rp, "check_model_inputs", return_value=[]):
+            results = stages["score"].run(self.cfg)
+            self.assertEqual([r.name for r in results], ["mcd"])
+            self.cfg.continue_on_error = True
+            results = stages["score"].run(self.cfg)
+        self.assertEqual([r.name for r in results], ["mcd", "benford_score"])
+
+    def test_full_train_only_runs_until_recalibrate_and_skips_score(self) -> None:
         calls: list[str] = []
 
         def rec(name):
@@ -399,12 +485,12 @@ class TestTrainOnly(_Base):
 
             return _run
 
-        stages = {n: rp.Stage(n, rec(n), requires=[self.tmp / "painel_score_ausente.parquet"] if n == "probability" else []) for n in rp.STAGE_ORDER}
+        stages = {n: rp.Stage(n, rec(n), requires=[self.tmp / "painel_score_ausente.parquet"] if n in {"score", "probability"} else []) for n in rp.STAGE_ORDER}
         self.cfg.train_only = True
-        names = ["benford", "models", "analyze_contamination", "set_contamination", "models_rescore", "probability", "outcome_reader"]
+        names = ["benford", "models", "analyze_contamination", "set_contamination", "recalibrate", "score", "probability", "outcome_reader"]
         results = rp.run_full(names, stages, self.cfg)
-        self.assertEqual(calls, ["benford", "models", "analyze_contamination", "set_contamination", "models_rescore"])
-        self.assertEqual([r.name for r in results if r.skipped], ["probability", "outcome_reader"])
+        self.assertEqual(calls, ["benford", "models", "analyze_contamination", "set_contamination", "recalibrate"])
+        self.assertEqual([r.name for r in results if r.skipped], ["score", "probability", "outcome_reader"])
         self.assertTrue(all(r.ok for r in results))
 
     def test_main_models_train_only_records_mode_in_summary(self) -> None:

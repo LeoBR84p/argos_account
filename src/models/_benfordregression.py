@@ -4,6 +4,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 import json
+import os
 import sys
 
 _THIS = Path(__file__).resolve()
@@ -89,6 +90,14 @@ OOF_N_SPLITS = 5
 SCORE_ONLY_SCHEMA_VERSION = 2
 _BRL_TRANSLATION = str.maketrans({",": ".", ".": ","})
 HOLDOUT_METHOD = "modelo auxiliar ajustado so no painel_train; painel_test = ultimos TEST_HOLDOUT_MONTHS meses"
+RETRAIN_HINT = "Reexecute o treino: python src/models/_benfordregression.py"
+# MADs por grupo persistidos para --recalibrate (recalcula threshold_1d/2d/final sem retreino).
+RECALIBRATION_SCHEMA_VERSION = 1
+RECALIBRATION_RULE = (
+	"t1 = quantil 1-contamination de reference['mad_1d'], t2 = idem de reference['mad_2d'] (MAD de residuos K-fold do "
+	"dataset de ajuste; dentro da amostra se oof = False); threshold_final = quantil 1-contamination de "
+	"mean(mad_1d / t1, mad_2d / t2); atipico_degree = degree / threshold_final; maior = mais atipico"
+)
 REGRESSOR_NAMES = ("ridge", "random_forest")
 
 KEY_COLUMNS = [
@@ -134,14 +143,18 @@ SCORE_GROUP_COLUMNS = [
 ]
 
 
-def main(score_only: bool = False, train_only: bool = False) -> None:
+def main(score_only: bool = False, train_only: bool = False, recalibrate: bool = False) -> None:
 	"""Padrao: treino (painel_train + painel_test) e depois score do painel_score.
 
 	`score_only` pontua com o artefato existente; `train_only` so treina e persiste o artefato (nao le
-	painel_score). `train_only` seguido de `score_only` equivale a execucao padrao.
+	painel_score). `train_only` seguido de `score_only` equivale a execucao padrao. `recalibrate` recalcula os
+	thresholds do artefato com a contamination do config (sem retreino, sem ler paineis).
 	"""
-	if score_only and train_only:
-		raise ValueError("score_only e train_only sao mutuamente exclusivos")
+	if sum(bool(flag) for flag in (score_only, train_only, recalibrate)) > 1:
+		raise ValueError("score_only, train_only e recalibrate sao mutuamente exclusivos")
+	if recalibrate:
+		recalibrate_pipeline()
+		return
 	if score_only:
 		score_pipeline()
 		return
@@ -277,8 +290,9 @@ def train_pipeline() -> None:
 		pbar.update(1)
 
 		step_start = datetime.now()
+		holdout_mads: dict[str, np.ndarray] | None = None
 		if HOLDOUT_DIAGNOSTICS:
-			holdout = _compute_holdout_diagnostics(
+			holdout, holdout_mads = _compute_holdout_diagnostics(
 				aux_1d=aux_1d,
 				aux_1d_name=model_1d_name,
 				aux_2d=aux_2d,
@@ -318,6 +332,7 @@ def train_pipeline() -> None:
 			periods_map=periods_map,
 			fallback_dict=fallback_dict,
 			training_meta=training_meta,
+			recalibration=_build_recalibration(thresholds, holdout_mads),
 		)
 		_log_step(7, "persistir modelo", step_start, f"modelo={MODEL_PATH.name}; meta={MODEL_META_PATH.name}")
 		pbar.update(1)
@@ -433,6 +448,113 @@ def score_pipeline() -> None:
 	print(f"Parquet salvo: {OUTPUT_PARQUET_PATH}")
 	print(f"Total de registros atipicos: {len(result_df):,}")
 	print(f"Score (artefato: {MODEL_PATH}; treinado em {meta.get('created_at')})")
+
+
+def recalibrate_pipeline() -> None:
+	"""Recalcula threshold_1d/2d/final (e o bloco holdout) com a BENFORDREGRESSION_CONTAMINATION do config, sem retreinar.
+
+	Le so o artefato (payload + meta; nenhum painel), aplica _thresholds_from_mads aos MADs por grupo persistidos no
+	treino e regrava payload e meta atomicamente. Contamination igual a do artefato: no-op.
+	"""
+	logger = get_general_logger(__file__)
+	step_start = datetime.now()
+	process_step = "recalibrate - recalcular thresholds com a contamination do config"
+	for path in [MODEL_PATH, MODEL_META_PATH]:
+		if not path.exists():
+			raise FileNotFoundError(f"Arquivo nao encontrado: {path}")
+	payload = dict(joblib.load(MODEL_PATH))
+	recalibration = payload.get("recalibration")
+	if not isinstance(recalibration, dict) or recalibration.get("schema_version") != RECALIBRATION_SCHEMA_VERSION:
+		found = recalibration.get("schema_version") if isinstance(recalibration, dict) else None
+		message = (
+			f"Artefato {MODEL_PATH} sem dados de recalibracao (recalibration.schema_version={found}, exigido "
+			f"{RECALIBRATION_SCHEMA_VERSION}). {RETRAIN_HINT}"
+		)
+		_report_problem(f"ERRO: {message}", process_step=process_step, is_error=True)
+		raise RuntimeError(message)
+	with open(MODEL_META_PATH, "r", encoding="utf-8-sig") as fp:
+		meta = json.load(fp)
+	old_contamination = float(payload["contamination"])
+	new_contamination = float(BENFORDREGRESSION_CONTAMINATION)
+	old_threshold = float(payload["threshold_final"])
+	if new_contamination == old_contamination:
+		print(
+			f"Recalibracao: contamination do config ({new_contamination}) igual a do artefato; nada a recalibrar "
+			f"(threshold_final={old_threshold:.6f})"
+		)
+		log_execution_event(logger, executed_file=__file__, process_step=process_step, start_time=step_start, end_time=datetime.now(), result={"status": "no-op", "contamination": new_contamination, "threshold_final": old_threshold})
+		return
+
+	reference = recalibration["reference"]
+	thresholds = {
+		**_thresholds_from_mads(reference["mad_1d"], reference["mad_2d"], new_contamination),
+		"oof": bool(recalibration["oof"]),
+		"n_splits": int(recalibration["n_splits"]),
+	}
+	if recalibration.get("holdout") is not None:
+		holdout = _holdout_from_mads(recalibration["holdout"], new_contamination)
+	else:
+		holdout = {**dict(meta.get("holdout_diagnostics") or {}), "contamination": new_contamination}
+	_require_finite(
+		{
+			"threshold_1d": thresholds["threshold_1d"],
+			"threshold_2d": thresholds["threshold_2d"],
+			"threshold_final": thresholds["threshold_final"],
+			**_holdout_finite_values(holdout),
+		}
+	)
+	payload["threshold_1d"] = float(thresholds["threshold_1d"])
+	payload["threshold_2d"] = float(thresholds["threshold_2d"])
+	payload["threshold_final"] = float(thresholds["threshold_final"])
+	payload["contamination"] = new_contamination
+	recalibrated_at = datetime.now().isoformat(timespec="seconds")
+	meta.update(_threshold_meta(thresholds, holdout))
+	meta.setdefault("parameters", {})["contamination"] = new_contamination
+	meta["recalibrated_at"] = recalibrated_at
+	meta["recalibration_history"] = list(meta.get("recalibration_history") or []) + [
+		{
+			"at": recalibrated_at,
+			"contamination_anterior": old_contamination,
+			"threshold_anterior": old_threshold,
+			"contamination_nova": new_contamination,
+			"threshold_novo": float(thresholds["threshold_final"]),
+			"threshold_1d_novo": float(thresholds["threshold_1d"]),
+			"threshold_2d_novo": float(thresholds["threshold_2d"]),
+		}
+	]
+	_atomic_write_artifacts(payload, meta)
+	result = {
+		"status": "recalibrado",
+		"contamination_anterior": old_contamination,
+		"contamination_nova": new_contamination,
+		"threshold_anterior": old_threshold,
+		"threshold_novo": float(thresholds["threshold_final"]),
+		"threshold_1d_novo": float(thresholds["threshold_1d"]),
+		"threshold_2d_novo": float(thresholds["threshold_2d"]),
+		"holdout_recalculado": recalibration.get("holdout") is not None,
+	}
+	log_execution_event(logger, executed_file=__file__, process_step=process_step, start_time=step_start, end_time=datetime.now(), result=result)
+	print(
+		f"Recalibrado: contamination {old_contamination} -> {new_contamination}; threshold_final {old_threshold:.6f} -> "
+		f"{thresholds['threshold_final']:.6f}; threshold_1d={thresholds['threshold_1d']:.6f}; "
+		f"threshold_2d={thresholds['threshold_2d']:.6f} ({MODEL_PATH})"
+	)
+
+
+def _atomic_write_artifacts(payload: dict[str, Any], meta: dict[str, Any]) -> None:
+	"""Regrava payload e meta via arquivo temporario + os.replace (nunca deixa arquivo parcial)."""
+	tmp_model = MODEL_PATH.with_name(MODEL_PATH.name + ".tmp")
+	tmp_meta = MODEL_META_PATH.with_name(MODEL_META_PATH.name + ".tmp")
+	try:
+		joblib.dump(payload, tmp_model, compress="lz4")  # type: ignore[arg-type]
+		with open(tmp_meta, "w", encoding="utf-8") as fp:
+			json.dump(meta, fp, ensure_ascii=True, indent=2, allow_nan=False)
+		os.replace(tmp_model, MODEL_PATH)
+		os.replace(tmp_meta, MODEL_META_PATH)
+	finally:
+		for tmp in (tmp_model, tmp_meta):
+			if tmp.exists():
+				tmp.unlink()
 
 
 def _report_problem(message: str, *, process_step: str, is_error: bool) -> None:
@@ -619,16 +741,21 @@ def _extract_leading_digits(values: np.ndarray) -> tuple[np.ndarray, np.ndarray]
 	significativos e a mantissa sem ponto e sem zeros a esquerda; o expoente nao altera os digitos. O sinal
 	e ignorado. Valor com um unico digito significativo tem segundo digito 0 (ex.: 5 -> (5, 0); 0.0045 ->
 	(4, 5)). Invalidos (NaN, inf, zero) recebem -1 nas duas posicoes.
+
+	Em lotes de BENFORDREGRESSION_DIGIT_BATCH_ROWS linhas quando o valor e positivo e menor que o numero de
+	valores; BENFORDREGRESSION_DIGIT_BATCH_ROWS <= 0 desativa os lotes (passada unica). O resultado nao depende
+	do lote (cada valor e processado de forma independente).
 	"""
 	vals = np.asarray(values, dtype=np.float64).reshape(-1)
 	if vals.size == 0:
 		return np.empty((0,), dtype=np.int64), np.empty((0,), dtype=np.int64)
 	# Em lotes: as strings intermediarias ocupam ~170 bytes/linha (20M linhas -> >3 GB de uma vez).
-	if vals.size > BENFORDREGRESSION_DIGIT_BATCH_ROWS:
+	batch = int(BENFORDREGRESSION_DIGIT_BATCH_ROWS)
+	if batch > 0 and vals.size > batch:
 		d1 = np.empty(vals.size, dtype=np.int64)
 		d2 = np.empty(vals.size, dtype=np.int64)
-		for start in range(0, vals.size, BENFORDREGRESSION_DIGIT_BATCH_ROWS):
-			stop = start + BENFORDREGRESSION_DIGIT_BATCH_ROWS
+		for start in range(0, vals.size, batch):
+			stop = min(start + batch, vals.size)
 			d1[start:stop], d2[start:stop] = _extract_leading_digits(vals[start:stop])
 		return d1, d2
 	finite = np.isfinite(vals)
@@ -1017,18 +1144,28 @@ def _compute_decision_thresholds(
 			)
 			for test_name, model, model_name in (("1d", model_1d, model_1d_name), ("2d", model_2d, model_2d_name))
 		)
-	threshold_1d = _quantile_threshold(mad_1d, BENFORDREGRESSION_CONTAMINATION)
-	threshold_2d = _quantile_threshold(mad_2d, BENFORDREGRESSION_CONTAMINATION)
+	return {
+		**_thresholds_from_mads(mad_1d, mad_2d, BENFORDREGRESSION_CONTAMINATION),
+		"oof": oof is not None,
+		"n_splits": int(n_splits),
+		# MADs por grupo de onde saem os thresholds (persistidos no bloco recalibration do payload).
+		"mad_1d": np.asarray(mad_1d, dtype=np.float64),
+		"mad_2d": np.asarray(mad_2d, dtype=np.float64),
+	}
+
+
+def _thresholds_from_mads(mad_1d: np.ndarray, mad_2d: np.ndarray, contamination: float) -> dict[str, Any]:
+	"""threshold_1d/2d/final, n_groups e oof_anomaly_rate a partir dos MADs por grupo (treino e --recalibrate)."""
+	threshold_1d = _quantile_threshold(mad_1d, contamination)
+	threshold_2d = _quantile_threshold(mad_2d, contamination)
 	degree = _combined_degree(mad_1d, mad_2d, threshold_1d, threshold_2d)
-	threshold_final = _quantile_threshold(degree, BENFORDREGRESSION_CONTAMINATION)
+	threshold_final = _quantile_threshold(degree, contamination)
 	finite = np.isfinite(degree)
 	oof_anomaly_rate = float((degree[finite] > max(threshold_final, 1e-12)).mean()) if np.any(finite) else 0.0
 	return {
 		"threshold_1d": float(threshold_1d),
 		"threshold_2d": float(threshold_2d),
 		"threshold_final": float(threshold_final),
-		"oof": oof is not None,
-		"n_splits": int(n_splits),
 		"n_groups": int(len(degree)),
 		"oof_anomaly_rate": oof_anomaly_rate,
 	}
@@ -1042,15 +1179,17 @@ def _compute_holdout_diagnostics(
 	aux_2d_name: str,
 	selection_train_dataset: dict[str, Any],
 	selection_test_dataset: dict[str, Any],
-) -> dict[str, Any]:
+) -> tuple[dict[str, Any], dict[str, np.ndarray] | None]:
 	"""Diagnostico fora da amostra com os modelos da selecao (tipo escolhido, ajustado SO no painel_train).
 
 	Os thresholds do auxiliar seguem a mesma regra do modelo final (_compute_decision_thresholds: K-fold no
 	painel_train); o painel_test e pontuado pelos auxiliares (sem ajuste extra de regressores). Com
 	fallback_mean, as frequencias de fallback vem so do painel_train. Os auxiliares sao descartados pelo pipeline.
+	Devolve (bloco, MADs do auxiliar para o --recalibrate: aux_mad_1d/2d K-fold no painel_train e test_mad_1d/2d no
+	painel_test; None se o painel_train nao tem grupos).
 	"""
 	if len(selection_train_dataset["X_df"]) == 0:
-		return _holdout_diagnostics_block(enabled=True, n_test=int(len(selection_test_dataset["X_df"])))
+		return _holdout_diagnostics_block(enabled=True, n_test=int(len(selection_test_dataset["X_df"]))), None
 	fallback_train_only = _build_fallback_dict(selection_train_dataset["keys_df"], selection_train_dataset["y_1d"], selection_train_dataset["y_2d"])
 	aux = _compute_decision_thresholds(
 		selection_train_dataset,
@@ -1060,10 +1199,6 @@ def _compute_holdout_diagnostics(
 		model_2d_name=aux_2d_name,
 		fallback_dict=fallback_train_only,
 	)
-	threshold_train_only = {"1d": aux["threshold_1d"], "2d": aux["threshold_2d"], "final": aux["threshold_final"]}
-	n_test = int(len(selection_test_dataset["X_df"]))
-	if n_test == 0:
-		return _holdout_diagnostics_block(enabled=True, threshold_train_only=threshold_train_only, n_test=0)
 	models = {"1d": (aux_1d, aux_1d_name), "2d": (aux_2d, aux_2d_name)}
 	mad_test = {
 		test_name: np.asarray(
@@ -1080,12 +1215,29 @@ def _compute_holdout_diagnostics(
 		)
 		for test_name in ("1d", "2d")
 	}
+	holdout_mads = {
+		"aux_mad_1d": np.asarray(aux["mad_1d"], dtype=np.float64),
+		"aux_mad_2d": np.asarray(aux["mad_2d"], dtype=np.float64),
+		"test_mad_1d": mad_test["1d"],
+		"test_mad_2d": mad_test["2d"],
+	}
+	return _holdout_from_mads(holdout_mads, BENFORDREGRESSION_CONTAMINATION), holdout_mads
+
+
+def _holdout_from_mads(holdout_mads: dict[str, np.ndarray], contamination: float) -> dict[str, Any]:
+	"""Bloco holdout_diagnostics a partir dos MADs do auxiliar (treino e --recalibrate usam esta mesma funcao)."""
+	aux = _thresholds_from_mads(holdout_mads["aux_mad_1d"], holdout_mads["aux_mad_2d"], contamination)
+	threshold_train_only = {"1d": aux["threshold_1d"], "2d": aux["threshold_2d"], "final": aux["threshold_final"]}
+	mad_test = {"1d": np.asarray(holdout_mads["test_mad_1d"], dtype=np.float64), "2d": np.asarray(holdout_mads["test_mad_2d"], dtype=np.float64)}
+	n_test = int(len(mad_test["1d"]))
+	if n_test == 0:
+		return _holdout_diagnostics_block(enabled=True, threshold_train_only=threshold_train_only, n_test=0)
 	# Mesma regra de decisao de _score_groups: mean(mad_1d/t1, mad_2d/t2) > threshold_final.
 	degree_test = _combined_degree(mad_test["1d"], mad_test["2d"], aux["threshold_1d"], aux["threshold_2d"])
 	threshold_test_calibrated = {
-		"1d": _quantile_threshold(mad_test["1d"], BENFORDREGRESSION_CONTAMINATION),
-		"2d": _quantile_threshold(mad_test["2d"], BENFORDREGRESSION_CONTAMINATION),
-		"final": _quantile_threshold(degree_test, BENFORDREGRESSION_CONTAMINATION),
+		"1d": _quantile_threshold(mad_test["1d"], contamination),
+		"2d": _quantile_threshold(mad_test["2d"], contamination),
+		"final": _quantile_threshold(degree_test, contamination),
 	}
 	finite = np.isfinite(degree_test)
 	anomaly_rate_test = float((degree_test[finite] > max(aux["threshold_final"], 1e-12)).mean()) if np.any(finite) else None
@@ -1096,6 +1248,22 @@ def _compute_holdout_diagnostics(
 		anomaly_rate_test=anomaly_rate_test,
 		n_test=n_test,
 	)
+
+
+def _build_recalibration(thresholds: dict[str, Any], holdout_mads: dict[str, np.ndarray] | None) -> dict[str, Any]:
+	"""Bloco `recalibration` do payload: MADs por grupo (float64) de onde saem threshold_1d/2d/final e o holdout."""
+	return {
+		"schema_version": RECALIBRATION_SCHEMA_VERSION,
+		"degree_orientation": "maior = mais atipico",
+		"reference": {
+			"mad_1d": np.asarray(thresholds["mad_1d"], dtype=np.float64),
+			"mad_2d": np.asarray(thresholds["mad_2d"], dtype=np.float64),
+		},
+		"rule": RECALIBRATION_RULE,
+		"holdout": None if holdout_mads is None else {key: np.asarray(value, dtype=np.float64) for key, value in holdout_mads.items()},
+		"oof": bool(thresholds["oof"]),
+		"n_splits": int(thresholds["n_splits"]),
+	}
 
 
 def _predict_fallback_freq(
@@ -1557,6 +1725,7 @@ def _persist_model(
 	periods_map: dict[tuple[str, str], int],
 	fallback_dict: dict[str, Any],
 	training_meta: dict[str, Any],
+	recalibration: dict[str, Any] | None = None,
 ) -> None:
 	threshold_1d = float(thresholds["threshold_1d"])
 	threshold_2d = float(thresholds["threshold_2d"])
@@ -1595,7 +1764,11 @@ def _persist_model(
 		"global_avg": float(training_meta["global_avg"]),
 		"global_median": float(training_meta["global_median"]),
 		"reference_base_column": str(training_meta["reference_base_column"]),
+		"contamination": float(BENFORDREGRESSION_CONTAMINATION),
 	}
+	if recalibration is not None:
+		payload["recalibration"] = recalibration
+		payload["recalibration_schema_version"] = RECALIBRATION_SCHEMA_VERSION
 	joblib.dump(payload, MODEL_PATH, compress="lz4")  # type: ignore[arg-type]
 
 	meta = {
@@ -1640,30 +1813,7 @@ def _persist_model(
 		"r2_1d_rf": r2_1d_rf,
 		"r2_2d_ridge": r2_2d_ridge,
 		"r2_2d_rf": r2_2d_rf,
-		"threshold_1d": threshold_1d,
-		"threshold_2d": threshold_2d,
-		"threshold_final": threshold_final,
-		"threshold_calibration": {
-			"source": "residuos_kfold_fora_da_amostra" if bool(thresholds["oof"]) else "residuos_dentro_da_amostra_menos_de_2_grupos",
-			"n_splits": int(thresholds["n_splits"]),
-			"n_groups": int(thresholds["n_groups"]),
-			"oof_anomaly_rate": float(thresholds["oof_anomaly_rate"]),
-			"rule": (
-				"t1, t2 = quantil (1 - contamination) do MAD K-fold (cross_val_predict com o tipo de modelo escolhido; "
-				"fallback_mean com frequencias dos folds de ajuste); degree = mean(mad_1d / t1, mad_2d / t2); "
-				"threshold_final = quantil (1 - contamination) do degree K-fold; atipico_degree = degree / threshold_final; "
-				"atipico = atipico_degree > 1"
-			),
-		},
-		"holdout_diagnostics": holdout_diagnostics,
-		# Chaves top-level mantidas por compatibilidade (mesmos valores de holdout_diagnostics; None se desativado).
-		"threshold_test_calibrated_1d": _holdout_value(holdout_diagnostics, "threshold_test_calibrated", "1d"),
-		"threshold_test_calibrated_2d": _holdout_value(holdout_diagnostics, "threshold_test_calibrated", "2d"),
-		"threshold_delta_abs_1d": _holdout_value(holdout_diagnostics, "threshold_delta_abs", "1d"),
-		"threshold_delta_rel_1d": _holdout_value(holdout_diagnostics, "threshold_delta_rel", "1d"),
-		"threshold_delta_abs_2d": _holdout_value(holdout_diagnostics, "threshold_delta_abs", "2d"),
-		"threshold_delta_rel_2d": _holdout_value(holdout_diagnostics, "threshold_delta_rel", "2d"),
-		"threshold_stability_warning": holdout_diagnostics.get("threshold_stability_warning"),
+		**_threshold_meta(thresholds, holdout_diagnostics),
 		"train_groups": int(train_groups),
 		"selection_train_groups": None if selection_train_groups is None else int(selection_train_groups),
 		"test_groups": int(test_groups),
@@ -1695,9 +1845,43 @@ def _persist_model(
 			"que ruido geral de distribuicao"
 		),
 	}
+	if recalibration is not None:
+		meta["recalibration_schema_version"] = RECALIBRATION_SCHEMA_VERSION
+		meta["recalibration_rule"] = RECALIBRATION_RULE
 
 	with open(MODEL_META_PATH, "w", encoding="utf-8") as fp:
 		json.dump(meta, fp, ensure_ascii=True, indent=2, allow_nan=False)
+
+
+def _threshold_meta(thresholds: dict[str, Any], holdout_diagnostics: dict[str, Any]) -> dict[str, Any]:
+	"""Chaves do meta derivadas da contamination (thresholds, calibracao e holdout); treino e --recalibrate."""
+	return {
+		"contamination": float(BENFORDREGRESSION_CONTAMINATION),
+		"threshold_1d": float(thresholds["threshold_1d"]),
+		"threshold_2d": float(thresholds["threshold_2d"]),
+		"threshold_final": float(thresholds["threshold_final"]),
+		"threshold_calibration": {
+			"source": "residuos_kfold_fora_da_amostra" if bool(thresholds["oof"]) else "residuos_dentro_da_amostra_menos_de_2_grupos",
+			"n_splits": int(thresholds["n_splits"]),
+			"n_groups": int(thresholds["n_groups"]),
+			"oof_anomaly_rate": float(thresholds["oof_anomaly_rate"]),
+			"rule": (
+				"t1, t2 = quantil (1 - contamination) do MAD K-fold (cross_val_predict com o tipo de modelo escolhido; "
+				"fallback_mean com frequencias dos folds de ajuste); degree = mean(mad_1d / t1, mad_2d / t2); "
+				"threshold_final = quantil (1 - contamination) do degree K-fold; atipico_degree = degree / threshold_final; "
+				"atipico = atipico_degree > 1"
+			),
+		},
+		"holdout_diagnostics": holdout_diagnostics,
+		# Chaves top-level mantidas por compatibilidade (mesmos valores de holdout_diagnostics; None se desativado).
+		"threshold_test_calibrated_1d": _holdout_value(holdout_diagnostics, "threshold_test_calibrated", "1d"),
+		"threshold_test_calibrated_2d": _holdout_value(holdout_diagnostics, "threshold_test_calibrated", "2d"),
+		"threshold_delta_abs_1d": _holdout_value(holdout_diagnostics, "threshold_delta_abs", "1d"),
+		"threshold_delta_rel_1d": _holdout_value(holdout_diagnostics, "threshold_delta_rel", "1d"),
+		"threshold_delta_abs_2d": _holdout_value(holdout_diagnostics, "threshold_delta_abs", "2d"),
+		"threshold_delta_rel_2d": _holdout_value(holdout_diagnostics, "threshold_delta_rel", "2d"),
+		"threshold_stability_warning": holdout_diagnostics.get("threshold_stability_warning"),
+	}
 
 
 def _holdout_value(holdout_diagnostics: dict[str, Any], key: str, test_name: str) -> float | None:
@@ -1760,7 +1944,7 @@ def _format_brl_series(series: pd.Series) -> pd.Series:
 if __name__ == "__main__":
 	import argparse
 
-	parser = argparse.ArgumentParser(description='Pipeline BenfordRegression: treino + score (padrao), apenas treino com --train-only ou apenas score com --score-only.')
+	parser = argparse.ArgumentParser(description='Pipeline BenfordRegression: treino + score (padrao), apenas treino com --train-only, apenas score com --score-only ou recalibracao dos thresholds com --recalibrate.')
 	mode = parser.add_mutually_exclusive_group()
 	mode.add_argument(
 		"--score-only",
@@ -1772,5 +1956,10 @@ if __name__ == "__main__":
 		action="store_true",
 		help="Apenas treina e persiste o artefato (painel_train + painel_test); nao le painel_score.",
 	)
+	mode.add_argument(
+		"--recalibrate",
+		action="store_true",
+		help="Recalcula threshold_1d/2d/final do artefato com BENFORDREGRESSION_CONTAMINATION do config, sem retreinar nem ler paineis.",
+	)
 	args = parser.parse_args()
-	main(score_only=args.score_only, train_only=args.train_only)
+	main(score_only=args.score_only, train_only=args.train_only, recalibrate=args.recalibrate)

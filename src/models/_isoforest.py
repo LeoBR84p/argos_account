@@ -5,6 +5,7 @@ from pathlib import Path
 from typing import Any
 import hashlib
 import json
+import os
 import sys
 
 _THIS = Path(__file__).resolve()
@@ -65,6 +66,14 @@ OUTPUT_PARQUET_PATH = ISOFOREST_OUTPUT_PARQUET_PATH
 # 2: mont_mi_z em treino e score, sha256 dos dicionarios IK, contamination no payload e diagnostico fora da amostra.
 SCORE_ONLY_SCHEMA_VERSION = 2
 RETRAIN_HINT = "Reexecute o treino: python src/models/_isoforest.py"
+RECALIBRATE_HINT = "Para aplicar o valor do config sem retreinar: python src/models/_isoforest.py --recalibrate"
+# Graus de referencia persistidos para --recalibrate (recalcula offset_/threshold sem retreino).
+RECALIBRATION_SCHEMA_VERSION = 1
+RECALIBRATION_RULE = (
+    "offset_ = np.percentile(-reference['train_degree'], 100 * contamination) (mesma formula do "
+    "IsolationForest.fit do sklearn sobre score_samples do conjunto de ajuste); threshold_degree = -offset_; "
+    "atipico = atipico_degree > threshold_degree"
+)
 HOLDOUT_METHOD = "modelo auxiliar ajustado so no painel_train; painel_test = ultimos TEST_HOLDOUT_MONTHS meses"
 
 SCALAR_FEATURES = [
@@ -108,13 +117,17 @@ REQUIRED_COLUMNS = ["id", "emp", "no_doc", "tipo_doc", "no_conta_5d", "area_dept
 LOAD_COLUMNS = sorted(set(OUTPUT_COLUMNS + SCALAR_FEATURES))
 
 
-def main(score_only: bool = False, train_only: bool = False) -> None:
-    """Ponto de entrada: treino e depois score (padrao), apenas treino (--train-only) ou apenas score (--score-only).
+def main(score_only: bool = False, train_only: bool = False, recalibrate: bool = False) -> None:
+    """Ponto de entrada: treino e depois score (padrao), apenas treino (--train-only), apenas score (--score-only)
+    ou apenas recalibracao do threshold com a contamination do config (--recalibrate, sem retreino nem paineis).
 
     O treino nunca le o painel_score; o padrao equivale a --train-only seguido de --score-only.
     """
-    if score_only and train_only:
-        raise ValueError("score_only e train_only sao mutuamente exclusivos")
+    if sum(bool(flag) for flag in (score_only, train_only, recalibrate)) > 1:
+        raise ValueError("score_only, train_only e recalibrate sao mutuamente exclusivos")
+    if recalibrate:
+        recalibrate_pipeline()
+        return
     if score_only:
         score_pipeline()
         return
@@ -207,8 +220,9 @@ def train_pipeline() -> None:
 
         # Antes do ajuste final: a floresta auxiliar e descartada aqui, entao nunca ha duas florestas em memoria.
         step_start = datetime.now()
+        holdout_degrees: dict[str, np.ndarray] | None = None
         if HOLDOUT_DIAGNOSTICS:
-            holdout = _compute_holdout_diagnostics(
+            holdout, holdout_degrees = _compute_holdout_diagnostics(
                 _prepare_reference_keys(train_df),
                 _prepare_reference_keys(test_df),
                 account_dict,
@@ -233,7 +247,7 @@ def train_pipeline() -> None:
         pbar.update(1)
 
         step_start = datetime.now()
-        model, resolved_max_samples = _fit_isolation_forest(X_train)
+        model, resolved_max_samples, train_degree = _fit_isolation_forest(X_train)
         del X_train
         _log_step(7, "treinar isolation forest", step_start, f"max_samples_resolvido={resolved_max_samples}")
         pbar.update(1)
@@ -248,6 +262,7 @@ def train_pipeline() -> None:
             embedding_meta=embedding_meta,
             embedding_hashes=embedding_hashes,
             holdout_diagnostics=holdout,
+            recalibration=_build_recalibration(train_degree, holdout_degrees),
         )
         _log_step(8, "persistir modelo", step_start, f"modelo={MODEL_PATH}")
         pbar.update(1)
@@ -295,7 +310,7 @@ def score_pipeline() -> None:
                 (
                     f"ISOFOR_CONTAMINATION do config ({float(ISOFOR_CONTAMINATION)}) difere da contamination do artefato "
                     f"({artifact_contamination}); o threshold do artefato (calibrado com {artifact_contamination}) sera usado. "
-                    f"Para aplicar o valor do config: {RETRAIN_HINT}"
+                    f"{RECALIBRATE_HINT}"
                 ),
             )
         _log_step(
@@ -395,6 +410,108 @@ def score_pipeline() -> None:
     print(f"Parquet salvo: {OUTPUT_PARQUET_PATH}")
     print(f"Total de registros atipicos: {len(result_df):,}")
     print(f"Score (artefato: {MODEL_PATH}; treinado em {meta.get('created_at')})")
+
+
+def recalibrate_pipeline() -> None:
+    """Recalcula offset_/threshold_degree (e o bloco holdout) com a ISOFOR_CONTAMINATION do config, sem retreinar.
+
+    Le so o artefato (payload + meta; nenhum painel), aplica _offset_from_reference aos graus de referencia
+    persistidos no treino e regrava payload e meta atomicamente. Contamination igual a do artefato: no-op.
+    """
+    logger = get_general_logger(__file__)
+    step_start = datetime.now()
+    process_step = "recalibrate - recalcular threshold com a contamination do config"
+    for path in [MODEL_PATH, MODEL_META_PATH]:
+        if not path.exists():
+            raise FileNotFoundError(f"Arquivo nao encontrado: {path}")
+    try:
+        payload = _load_model_payload(MODEL_PATH)
+        recalibration = _require_recalibration(payload)
+    except (RuntimeError, ValueError) as exc:
+        _report_error(logger, process_step, exc)
+        raise
+    with open(MODEL_META_PATH, "r", encoding="utf-8-sig") as fp:
+        meta = json.load(fp)
+    old_contamination = float(payload["contamination"])
+    new_contamination = float(ISOFOR_CONTAMINATION)
+    old_threshold = float(payload["threshold_degree"])
+    if new_contamination == old_contamination:
+        message = f"contamination do config ({new_contamination}) igual a do artefato; nada a recalibrar (threshold_degree={old_threshold:.6f})"
+        print(f"Recalibracao: {message}")
+        log_execution_event(logger, executed_file=__file__, process_step=process_step, start_time=step_start, end_time=datetime.now(), result={"status": "no-op", "contamination": new_contamination, "threshold_degree": old_threshold})
+        return
+
+    offset = _offset_from_reference(recalibration["reference"]["train_degree"], new_contamination)
+    new_threshold = _require_finite("threshold_degree", -offset)
+    model = payload["model"]
+    model.offset_ = offset
+    model.set_params(contamination=new_contamination)
+    payload["threshold_degree"] = new_threshold
+    payload["contamination"] = new_contamination
+
+    if recalibration.get("holdout") is not None:
+        holdout = _holdout_from_degrees(recalibration["holdout"], new_contamination)
+        for key in ["threshold_train_only", "threshold_test_calibrated", "anomaly_rate_test", "threshold_delta_abs", "threshold_delta_rel"]:
+            if holdout.get(key) is not None:
+                holdout[key] = _require_finite(f"holdout_diagnostics.{key}", holdout[key])
+    else:
+        holdout = {**dict(meta.get("holdout_diagnostics") or {}), "contamination": new_contamination}
+    recalibrated_at = datetime.now().isoformat(timespec="seconds")
+    meta["threshold_degree"] = new_threshold
+    meta["contamination"] = new_contamination
+    meta.setdefault("parameters", {})["contamination"] = new_contamination
+    meta["holdout_diagnostics"] = holdout
+    meta["recalibrated_at"] = recalibrated_at
+    meta["recalibration_history"] = list(meta.get("recalibration_history") or []) + [
+        {
+            "at": recalibrated_at,
+            "contamination_anterior": old_contamination,
+            "threshold_anterior": old_threshold,
+            "contamination_nova": new_contamination,
+            "threshold_novo": new_threshold,
+        }
+    ]
+    _atomic_write_artifacts(payload, meta)
+    result = {
+        "status": "recalibrado",
+        "contamination_anterior": old_contamination,
+        "contamination_nova": new_contamination,
+        "threshold_anterior": old_threshold,
+        "threshold_novo": new_threshold,
+        "holdout_recalculado": recalibration.get("holdout") is not None,
+    }
+    log_execution_event(logger, executed_file=__file__, process_step=process_step, start_time=step_start, end_time=datetime.now(), result=result)
+    print(
+        f"Recalibrado: contamination {old_contamination} -> {new_contamination}; "
+        f"threshold_degree {old_threshold:.6f} -> {new_threshold:.6f} ({MODEL_PATH})"
+    )
+
+
+def _require_recalibration(payload: dict[str, Any]) -> dict[str, Any]:
+    recalibration = payload.get("recalibration")
+    if not isinstance(recalibration, dict) or recalibration.get("schema_version") != RECALIBRATION_SCHEMA_VERSION:
+        found = recalibration.get("schema_version") if isinstance(recalibration, dict) else None
+        raise RuntimeError(
+            f"Artefato {MODEL_PATH} sem dados de recalibracao (recalibration.schema_version={found}, exigido "
+            f"{RECALIBRATION_SCHEMA_VERSION}). {RETRAIN_HINT}"
+        )
+    return recalibration
+
+
+def _atomic_write_artifacts(payload: dict[str, Any], meta: dict[str, Any]) -> None:
+    """Regrava payload e meta via arquivo temporario + os.replace (nunca deixa arquivo parcial)."""
+    tmp_model = MODEL_PATH.with_name(MODEL_PATH.name + ".tmp")
+    tmp_meta = MODEL_META_PATH.with_name(MODEL_META_PATH.name + ".tmp")
+    try:
+        joblib.dump(payload, tmp_model, compress="lz4")  # type: ignore[arg-type]
+        with open(tmp_meta, "w", encoding="utf-8") as fp:
+            json.dump(meta, fp, ensure_ascii=True, indent=2, allow_nan=False)
+        os.replace(tmp_model, MODEL_PATH)
+        os.replace(tmp_meta, MODEL_META_PATH)
+    finally:
+        for tmp in (tmp_model, tmp_meta):
+            if tmp.exists():
+                tmp.unlink()
 
 
 def _load_panels() -> tuple[pd.DataFrame, pd.DataFrame]:
@@ -721,17 +838,36 @@ def _prepare_model_matrix(
     return matrix, feature_names, embedding_sizes
 
 
-def _fit_isolation_forest(X_train: np.ndarray) -> tuple[IsolationForest, int]:
+def _offset_from_reference(train_degree: np.ndarray, contamination: float) -> float:
+    """offset_ do IsolationForest a partir dos graus do conjunto de ajuste (atipico_degree = -score_samples).
+
+    Mesma formula do IsolationForest.fit do sklearn 1.7.2: np.percentile(score_samples(X), 100 * contamination);
+    -(-x) e exato em ponto flutuante, entao reproduz o offset_ bit a bit. Usada no treino e no --recalibrate.
+    """
+    scores = -np.asarray(train_degree, dtype=np.float64)
+    return float(np.percentile(scores, 100.0 * float(contamination)))
+
+
+def _fit_isolation_forest(X_train: np.ndarray) -> tuple[IsolationForest, int, np.ndarray]:
+    """Ajusta a floresta e devolve (modelo, max_samples resolvido, graus do conjunto de ajuste em float64).
+
+    O ajuste usa contamination="auto" (o sklearn nao pontua o treino) e o offset_ e definido aqui por
+    _offset_from_reference sobre os score_samples do mesmo X (identico ao fit com contamination numerica, sem
+    pontuar o treino duas vezes); os graus ficam no artefato para o --recalibrate.
+    """
     model = IsolationForest(
         n_estimators=ISOFOR_N_ESTIMATORS,
-        contamination=ISOFOR_CONTAMINATION,
+        contamination="auto",
         max_samples=ISOFOR_MAX_SAMPLES,
         bootstrap=ISOFOR_BOOTSTRAP,
         random_state=ISOFOR_RANDOM_STATE,
         n_jobs=ISOFOR_N_JOBS,
     )
     model.fit(X_train)
-    return model, int(model.max_samples_)
+    train_degree = -_score_samples_batched(model, X_train, ISOFOR_SCORE_BATCH_SIZE, ISOFOR_N_JOBS)
+    model.offset_ = _offset_from_reference(train_degree, ISOFOR_CONTAMINATION)
+    model.set_params(contamination=float(ISOFOR_CONTAMINATION))
+    return model, int(model.max_samples_), train_degree
 
 
 def _score_samples_batched(model: Any, X: np.ndarray, batch_size: int, n_jobs: int) -> np.ndarray:
@@ -822,17 +958,27 @@ def _format_holdout_log(holdout: dict[str, Any]) -> str:
     return "; ".join(parts)
 
 
-def _summarize_holdout_scores(scored: pd.DataFrame) -> tuple[float | None, int, float | None]:
-    """(quantil 1-contamination dos graus finitos, n de graus finitos, fracao com atipico = 1 entre eles)."""
-    degrees = pd.to_numeric(scored["atipico_degree"], errors="coerce").to_numpy(dtype=np.float64)
-    finite = np.isfinite(degrees)
-    n_test = int(finite.sum())
+def _holdout_from_degrees(holdout_degrees: dict[str, np.ndarray], contamination: float) -> dict[str, Any]:
+    """Bloco holdout_diagnostics a partir dos graus do auxiliar (treino e recalibracao usam esta mesma funcao).
+
+    threshold_train_only = -offset_ do auxiliar (_offset_from_reference sobre aux_train_degree); test_degree = graus
+    do painel_test pelo auxiliar (float32, como atipico_degree): threshold_test_calibrated = quantil 1-contamination
+    dos finitos e anomaly_rate_test = fracao dos finitos com grau > threshold_train_only.
+    """
+    threshold_train_only = -_offset_from_reference(holdout_degrees["aux_train_degree"], contamination)
+    degrees = np.asarray(holdout_degrees["test_degree"], dtype=np.float64)
+    degrees = degrees[np.isfinite(degrees)]
+    n_test = int(degrees.size)
     if n_test == 0:
-        return None, 0, None
-    quantile = min(max(1.0 - float(ISOFOR_CONTAMINATION), 0.0), 1.0)
-    threshold_test_calibrated = float(np.quantile(degrees[finite], q=quantile))
-    flags = pd.to_numeric(scored["atipico"], errors="coerce").fillna(0).to_numpy(dtype=np.int64)
-    return threshold_test_calibrated, n_test, float((flags[finite] == 1).mean())
+        return _holdout_diagnostics_block(enabled=True, threshold_train_only=threshold_train_only, n_test=0)
+    quantile = min(max(1.0 - float(contamination), 0.0), 1.0)
+    return _holdout_diagnostics_block(
+        enabled=True,
+        threshold_train_only=threshold_train_only,
+        threshold_test_calibrated=float(np.quantile(degrees, q=quantile)),
+        anomaly_rate_test=float((degrees > threshold_train_only).mean()),
+        n_test=n_test,
+    )
 
 
 def _compute_holdout_diagnostics(
@@ -840,30 +986,39 @@ def _compute_holdout_diagnostics(
     test_df: pd.DataFrame,
     account_dict: dict[str, Any],
     unit_dict: dict[str, Any],
-) -> dict[str, Any]:
+) -> tuple[dict[str, Any], dict[str, np.ndarray] | None]:
     """Ajusta uma floresta auxiliar SO no painel_train (mesmos parametros, cap e preparo) e mede o painel_test.
 
     threshold_train_only = -offset_ da floresta auxiliar; o painel_test e pontuado por _predict_isolation_forest
     (fora da amostra). A auxiliar e descartada; o modelo final (train+test) e o threshold nao dependem dela.
-    painel_train vazio: diagnostico pulado (skipped_reason), sem abortar o treino.
+    Devolve (bloco, graus do auxiliar para o --recalibrate: aux_train_degree float64 e test_degree float32).
+    painel_train vazio: diagnostico pulado (skipped_reason, graus None), sem abortar o treino.
     """
     aux_fit_df = _downsample_training_frame(train_df)
     if len(aux_fit_df) == 0:
-        return _holdout_diagnostics_block(enabled=True, skipped_reason="painel_train vazio; diagnostico fora da amostra nao calculado")
+        return _holdout_diagnostics_block(enabled=True, skipped_reason="painel_train vazio; diagnostico fora da amostra nao calculado"), None
     X_aux, _, _ = _prepare_model_matrix(aux_fit_df, account_dict, unit_dict)
     del aux_fit_df
-    aux_model, _ = _fit_isolation_forest(X_aux)
+    aux_model, _, aux_train_degree = _fit_isolation_forest(X_aux)
     del X_aux
-    scored, threshold_train_only = _predict_isolation_forest(aux_model, test_df, account_dict, unit_dict)
+    scored, _ = _predict_isolation_forest(aux_model, test_df, account_dict, unit_dict)
     del aux_model
-    threshold_test_calibrated, n_test, anomaly_rate_test = _summarize_holdout_scores(scored)
-    return _holdout_diagnostics_block(
-        enabled=True,
-        threshold_train_only=threshold_train_only,
-        threshold_test_calibrated=threshold_test_calibrated,
-        anomaly_rate_test=anomaly_rate_test,
-        n_test=n_test,
-    )
+    holdout_degrees = {
+        "aux_train_degree": np.asarray(aux_train_degree, dtype=np.float64),
+        "test_degree": pd.to_numeric(scored["atipico_degree"], errors="coerce").to_numpy(dtype=np.float32),
+    }
+    return _holdout_from_degrees(holdout_degrees, ISOFOR_CONTAMINATION), holdout_degrees
+
+
+def _build_recalibration(train_degree: np.ndarray, holdout_degrees: dict[str, np.ndarray] | None) -> dict[str, Any]:
+    """Bloco `recalibration` do payload: graus de referencia (float64, reproduzem offset_ exatamente) e do auxiliar."""
+    return {
+        "schema_version": RECALIBRATION_SCHEMA_VERSION,
+        "degree_orientation": "maior = mais atipico",
+        "reference": {"train_degree": np.asarray(train_degree, dtype=np.float64)},
+        "rule": RECALIBRATION_RULE,
+        "holdout": None if holdout_degrees is None else dict(holdout_degrees),
+    }
 
 
 def _compute_degree_stats(values: np.ndarray) -> dict[str, float]:
@@ -1020,6 +1175,7 @@ def _persist_model(
     embedding_meta: dict[str, Any],
     embedding_hashes: dict[str, str],
     holdout_diagnostics: dict[str, Any],
+    recalibration: dict[str, Any] | None = None,
 ) -> None:
     MODEL_ARTIFACTS_DIR.mkdir(parents=True, exist_ok=True)
     threshold_degree = _require_finite("threshold_degree", -model.offset_)
@@ -1049,6 +1205,9 @@ def _persist_model(
             "unit_dim": embedding_meta["unit_dim"],
         },
     }
+    if recalibration is not None:
+        payload["recalibration"] = recalibration
+        payload["recalibration_schema_version"] = RECALIBRATION_SCHEMA_VERSION
     joblib.dump(payload, MODEL_PATH, compress="lz4")  # type: ignore[arg-type]
 
     meta = {
@@ -1102,6 +1261,7 @@ def _persist_model(
             "end": training_meta["training_period_end"],
         },
         "threshold_degree": threshold_degree,
+        "contamination": float(ISOFOR_CONTAMINATION),
         "global_avg": global_avg,
         "global_median": global_median,
         "reference_base_column": REFERENCE_BASE_COLUMN,
@@ -1109,6 +1269,9 @@ def _persist_model(
         "anomaly_degree_definition": "-score_samples",
         "output_filter": "apenas registros com atipico = 1",
     }
+    if recalibration is not None:
+        meta["recalibration_schema_version"] = RECALIBRATION_SCHEMA_VERSION
+        meta["recalibration_rule"] = RECALIBRATION_RULE
     with open(MODEL_META_PATH, "w", encoding="utf-8") as fp:
         json.dump(meta, fp, ensure_ascii=True, indent=2, allow_nan=False)
 
@@ -1148,7 +1311,7 @@ def _format_brl_series(series: pd.Series) -> pd.Series:
 if __name__ == "__main__":
     import argparse
 
-    parser = argparse.ArgumentParser(description="Isolation Forest: treino e score (padrao), apenas treino com --train-only ou apenas score com --score-only.")
+    parser = argparse.ArgumentParser(description="Isolation Forest: treino e score (padrao), apenas treino com --train-only, apenas score com --score-only ou recalibracao do threshold com --recalibrate.")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument(
         "--score-only",
@@ -1160,5 +1323,10 @@ if __name__ == "__main__":
         action="store_true",
         help="Treina e persiste o artefato em model_artifacts/, sem ler o painel_score nem gravar saidas.",
     )
+    mode.add_argument(
+        "--recalibrate",
+        action="store_true",
+        help="Recalcula offset_/threshold do artefato com ISOFOR_CONTAMINATION do config, sem retreinar nem ler paineis.",
+    )
     args = parser.parse_args()
-    main(score_only=args.score_only, train_only=args.train_only)
+    main(score_only=args.score_only, train_only=args.train_only, recalibrate=args.recalibrate)

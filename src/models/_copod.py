@@ -4,6 +4,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 import json
+import os
 import sys
 
 _THIS = Path(__file__).resolve()
@@ -66,6 +67,15 @@ SCORE_ONLY_SCHEMA_VERSION = 3
 IMPLEMENTATION_NOTE = "EcdfOutlierScorer (ECDF do treino, searchsorted)"
 BRL_TRANSLATION = str.maketrans({",": ".", ".": ","})
 AMOUNT_COLUMNS = ["mont_mi", "mont_mi_z"]
+# --recalibrate: chave `recalibration` do payload (graus de referencia persistidos no treino); outra versao exige retreino.
+RECALIBRATION_SCHEMA_VERSION = 1
+RECALIBRATION_RULE = (
+	"threshold_degree = np.percentile(reference['train'], 100 * (1 - contamination)) (interpolacao linear; "
+	"reference['train'] = decision_scores_ do modelo final, float64, mesma orientacao de atipico_degree). "
+	"holdout: threshold_train_only = mesma regra em holdout['train'] (graus de treino do auxiliar); "
+	"threshold_test_calibrated = np.quantile(graus finitos de holdout['test'], 1 - contamination); "
+	"anomaly_rate_test = fracao de holdout['test'] > threshold_train_only"
+)
 AMOUNT_CONTRACT_NOTE = (
 	"mont_mi_z = (mont_mi bruto - media) / desvio da regua (winsorizado do painel_train), mesma coluna no treino e "
 	"no score: o modelo ve as caudas naturais no treino e contamination fica calibrada na escala do score. "
@@ -123,14 +133,18 @@ LOAD_COLUMNS = sorted(
 )
 
 
-def main(score_only: bool = False, train_only: bool = False) -> None:
+def main(score_only: bool = False, train_only: bool = False, recalibrate: bool = False) -> None:
 	"""Padrao: treino (painel_train + painel_test) e depois score do painel_score.
 
 	`score_only` pontua com o artefato existente; `train_only` so treina e persiste o artefato (nao le
-	painel_score). `train_only` seguido de `score_only` equivale a execucao padrao.
+	painel_score). `train_only` seguido de `score_only` equivale a execucao padrao. `recalibrate` recalcula o
+	limite com a contamination atual do config, sem retreino e sem ler paineis (recalibrate_pipeline).
 	"""
-	if score_only and train_only:
-		raise ValueError("score_only e train_only sao mutuamente exclusivos")
+	if int(bool(score_only)) + int(bool(train_only)) + int(bool(recalibrate)) > 1:
+		raise ValueError("score_only, train_only e recalibrate sao mutuamente exclusivos")
+	if recalibrate:
+		recalibrate_pipeline()
+		return
 	if score_only:
 		score_pipeline()
 		return
@@ -207,7 +221,9 @@ def train_pipeline() -> None:
 		step_start = datetime.now()
 		model = _fit_copod(X_train)
 		del X_train
-		threshold_train_model = float(getattr(model, "threshold_", 0.0))
+		# limite pela funcao compartilhada com o --recalibrate (mesma regra do fit: percentil dos graus do treino)
+		threshold_train_model = _threshold_from_reference(model.decision_scores_, COPOD_CONTAMINATION)
+		model.threshold_ = threshold_train_model
 		_log_step(
 			5,
 			"treinar copod",
@@ -221,8 +237,9 @@ def train_pipeline() -> None:
 		pbar.update(1)
 
 		step_start = datetime.now()
+		holdout_reference: dict[str, np.ndarray] | None = None
 		if holdout_train_df is not None:
-			holdout = _compute_holdout_diagnostics(holdout_train_df, test_df)
+			holdout, holdout_reference = _compute_holdout_diagnostics(holdout_train_df, test_df)
 		else:
 			holdout = _build_holdout_diagnostics(enabled=False)
 		del holdout_train_df, test_df
@@ -241,6 +258,7 @@ def train_pipeline() -> None:
 			threshold_train_model=threshold_train_model,
 			holdout=holdout,
 			train_rows_after_downsampling=train_rows_fit,
+			holdout_reference=holdout_reference,
 		)
 		_log_step(
 			7,
@@ -278,6 +296,7 @@ def score_pipeline() -> None:
 		excluded_features = list(payload.get("excluded_features", []))
 		threshold_degree = float(payload["threshold_degree"])
 		model.threshold_ = threshold_degree
+		_warn_contamination_divergence(logger, meta, payload)
 		_log_step(
 			1,
 			"carregar artefato",
@@ -351,6 +370,169 @@ def score_pipeline() -> None:
 	print(f"Parquet salvo: {OUTPUT_PARQUET_PATH}")
 	print(f"Total de registros atipicos: {len(result_df):,}")
 	print(f"Score (artefato: {MODEL_PATH}; treinado em {meta.get('created_at')})")
+
+
+def recalibrate_pipeline() -> None:
+	"""--recalibrate: recalcula threshold_degree (e holdout_diagnostics) com a contamination ATUAL do config a partir
+	dos graus de referencia persistidos no treino (payload["recalibration"]), com as mesmas funcoes do treino.
+
+	Nao retreina, nao le paineis, nao pontua e nao escreve output. Regrava payload e meta atomicamente (arquivo
+	temporario + os.replace) e acrescenta a mudanca em meta["recalibration_history"]. Contamination igual a do
+	artefato: nada muda (no-op com mensagem).
+	"""
+	logger = get_general_logger(__file__)
+	start_time = datetime.now()
+	meta, payload = _load_recalibration_artifacts()
+	recalibration = payload["recalibration"]
+	contamination_old = float(_artifact_contamination(meta, payload))
+	threshold_old = float(payload["threshold_degree"])
+	contamination_new = float(COPOD_CONTAMINATION)
+	event: dict[str, Any] = {
+		"evento": "recalibrate",
+		"modelo": "copod",
+		"contamination_anterior": contamination_old,
+		"threshold_anterior": threshold_old,
+		"contamination_nova": contamination_new,
+	}
+	if contamination_new == contamination_old:
+		event.update({"evento": "recalibrate_noop", "threshold_novo": threshold_old})
+		_log_recalibration(logger, start_time, event)
+		print(
+			f"Recalibracao COPOD: contamination do config ({contamination_new}) igual a do artefato; nada a recalibrar "
+			f"(threshold_degree={threshold_old:.6f})"
+		)
+		return
+	if not (0.0 < contamination_new < 0.5):
+		raise ValueError(f"COPOD_CONTAMINATION fora de (0, 0.5): {contamination_new}")
+
+	threshold_new = _threshold_from_reference(recalibration["reference"]["train"], contamination_new)
+	holdout = _recalibrate_holdout(recalibration.get("holdout"), meta.get("holdout_diagnostics") or {})
+	_require_finite(
+		{
+			"threshold_degree": threshold_new,
+			"threshold_train_only": holdout.get("threshold_train_only"),
+			"threshold_test_calibrated": holdout.get("threshold_test_calibrated"),
+			"anomaly_rate_test": holdout.get("anomaly_rate_test"),
+			"threshold_delta_abs": holdout.get("threshold_delta_abs"),
+			"threshold_delta_rel": holdout.get("threshold_delta_rel"),
+		}
+	)
+	recalibrated_at = datetime.now().isoformat(timespec="seconds")
+	model = payload["model"]
+	model.threshold_ = threshold_new
+	model.contamination = contamination_new
+	payload["threshold_degree"] = threshold_new
+	payload["contamination"] = contamination_new
+	meta["threshold_degree"] = threshold_new
+	meta["contamination"] = contamination_new
+	meta.setdefault("parameters", {})["contamination"] = contamination_new
+	meta["holdout_diagnostics"] = holdout
+	meta["recalibrated_at"] = recalibrated_at
+	history = list(meta.get("recalibration_history") or [])
+	history.append(
+		{
+			"at": recalibrated_at,
+			"contamination_anterior": contamination_old,
+			"threshold_anterior": threshold_old,
+			"contamination_nova": contamination_new,
+			"threshold_novo": threshold_new,
+		}
+	)
+	meta["recalibration_history"] = history
+	_write_atomic(MODEL_PATH, lambda path: joblib.dump(payload, path, compress="lz4"))  # type: ignore[arg-type]
+	_write_atomic(
+		MODEL_META_PATH,
+		lambda path: path.write_text(json.dumps(meta, ensure_ascii=True, indent=2, allow_nan=False), encoding="utf-8"),
+	)
+	event["threshold_novo"] = threshold_new
+	_log_recalibration(logger, start_time, event)
+	print(
+		f"Recalibracao COPOD (sem retreino): contamination {contamination_old} -> {contamination_new}; "
+		f"threshold_degree {threshold_old:.6f} -> {threshold_new:.6f}"
+	)
+	print(f"Artefato regravado: {MODEL_PATH}; {MODEL_META_PATH}")
+
+
+def _load_recalibration_artifacts() -> tuple[dict[str, Any], dict[str, Any]]:
+	"""Meta e payload do artefato (sem painel_score nem dict_iqr); sem `recalibration` compativel -> RuntimeError."""
+	for path in [MODEL_PATH, MODEL_META_PATH]:
+		if not path.exists():
+			raise FileNotFoundError(f"Arquivo nao encontrado: {path}")
+	with open(MODEL_META_PATH, "r", encoding="utf-8-sig") as fp:
+		meta = json.load(fp)
+	payload = joblib.load(MODEL_PATH)
+	recalibration = payload.get("recalibration") if isinstance(payload, dict) else None
+	if (
+		not isinstance(recalibration, dict)
+		or int(recalibration.get("schema_version", 0) or 0) != RECALIBRATION_SCHEMA_VERSION
+		or "train" not in (recalibration.get("reference") or {})
+		or "threshold_degree" not in payload
+	):
+		raise RuntimeError(
+			f"Artefato {MODEL_PATH} sem suporte a --recalibrate (chave recalibration ausente ou "
+			f"recalibration_schema_version diferente de {RECALIBRATION_SCHEMA_VERSION}). "
+			"Reexecute o treino: python src/models/_copod.py --train-only"
+		)
+	return meta, payload
+
+
+def _artifact_contamination(meta: dict[str, Any], payload: dict[str, Any]) -> float | None:
+	value = payload.get("contamination")
+	if value is None:
+		value = (meta.get("parameters") or {}).get("contamination")
+	return None if value is None else float(value)
+
+
+def _warn_contamination_divergence(logger: Any, meta: dict[str, Any], payload: dict[str, Any]) -> None:
+	"""Score-only: aviso quando a contamination do config difere da do artefato (o score usa o limite do artefato)."""
+	artifact_contamination = _artifact_contamination(meta, payload)
+	if artifact_contamination is None or artifact_contamination == float(COPOD_CONTAMINATION):
+		return
+	message = (
+		f"COPOD_CONTAMINATION do config ({float(COPOD_CONTAMINATION)}) difere da contamination do artefato "
+		f"({artifact_contamination}); o score usa o threshold_degree do artefato. Recalibre sem retreino: "
+		"python src/models/_copod.py --recalibrate"
+	)
+	print(f"AVISO [{Path(__file__).name}]: {message}")
+	now = datetime.now()
+	log_execution_event(
+		logger,
+		executed_file=__file__,
+		process_step="aviso - contamination_divergente",
+		start_time=now,
+		end_time=now,
+		result=json.dumps(
+			{
+				"level": "WARNING",
+				"evento": "contamination_divergente",
+				"mensagem": message,
+				"contamination_config": float(COPOD_CONTAMINATION),
+				"contamination_artefato": artifact_contamination,
+			},
+			ensure_ascii=True,
+		),
+	)
+
+
+def _log_recalibration(logger: Any, start_time: datetime, event: dict[str, Any]) -> None:
+	log_execution_event(
+		logger,
+		executed_file=__file__,
+		process_step="recalibrate - recalcular limite sem retreino",
+		start_time=start_time,
+		end_time=datetime.now(),
+		result=json.dumps(event, ensure_ascii=True),
+	)
+
+
+def _write_atomic(path: Path, writer: Any) -> None:
+	"""Grava em arquivo temporario no mesmo diretorio e troca com os.replace (o artefato nunca fica pela metade)."""
+	tmp_path = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+	try:
+		writer(tmp_path)
+		os.replace(tmp_path, path)
+	finally:
+		tmp_path.unlink(missing_ok=True)
 
 
 def _load_score_artifacts() -> tuple[dict[str, Any], dict[str, Any]]:
@@ -601,17 +783,28 @@ def _fit_copod(X_train: np.ndarray) -> EcdfOutlierScorer:
 	return model
 
 
+def _threshold_from_reference(reference: Any, contamination: float) -> float:
+	"""Limite de decisao = percentil 100 * (1 - contamination) dos graus de referencia (mesma regra do fit do
+	EcdfOutlierScorer). Formula unica do limite: modelo final e auxiliar no treino e --recalibrate."""
+	return float(np.percentile(np.asarray(reference, dtype=np.float64), 100.0 * (1.0 - float(contamination))))
+
+
+def _decision_degrees(model: Any, X: np.ndarray) -> np.ndarray:
+	"""Graus float64 (decision_function) em lotes de COPOD_SCORE_BATCH_SIZE."""
+	n_rows = X.shape[0]
+	degree = np.empty(n_rows, dtype=np.float64)
+	for start in tqdm(range(0, n_rows, COPOD_SCORE_BATCH_SIZE), desc="Aplicando score", unit="lote", leave=False):
+		stop = min(start + COPOD_SCORE_BATCH_SIZE, n_rows)
+		degree[start:stop] = np.asarray(model.decision_function(X[start:stop]), dtype=np.float64)
+	return degree
+
+
 def _score_copod(model: Any, score_df: pd.DataFrame, active_features: list[str]) -> tuple[pd.DataFrame, float]:
 	# ECDF fixada no treino: o score nao depende do lote. Matriz montada uma vez e fatiada por lote;
 	# colunas atribuidas in place (sem copia do painel).
-	n_rows = len(score_df)
 	X_score, _ = _prepare_scalar_matrix(score_df, selected_features=active_features)
 	threshold_degree = float(getattr(model, "threshold_", 0.0))
-	degree = np.empty(n_rows, dtype=np.float64)
-
-	for start in tqdm(range(0, n_rows, COPOD_SCORE_BATCH_SIZE), desc="Aplicando score", unit="lote", leave=False):
-		stop = min(start + COPOD_SCORE_BATCH_SIZE, n_rows)
-		degree[start:stop] = np.asarray(model.decision_function(X_score[start:stop]), dtype=np.float64)
+	degree = _decision_degrees(model, X_score)
 
 	# comparacao em float64 antes do cast da saida para float32
 	score_df["atipico"] = (degree > threshold_degree).astype(np.int8)
@@ -662,29 +855,38 @@ def _build_holdout_diagnostics(
 	}
 
 
-def _score_holdout_test(model: Any, test_df: pd.DataFrame, active_features: list[str]) -> tuple[float | None, float | None]:
-	"""Graus do painel_test pelo modelo auxiliar (mesma funcao de score do modelo final).
-
-	Retorna (threshold_test_calibrated, anomaly_rate_test): quantil (1 - contamination) dos graus finitos e
-	fracao do painel_test com grau > threshold do auxiliar (NaN nunca conta como atipico).
-	"""
+def _score_holdout_test(model: Any, test_df: pd.DataFrame, active_features: list[str]) -> np.ndarray:
+	"""Graus float64 do painel_test pelo modelo auxiliar (mesma funcao de score do modelo final); o painel nao e alterado."""
 	if len(test_df) == 0:
-		return None, None
-	# copia rasa: as colunas atipico/atipico_degree nao vazam para o painel_test do chamador
-	scored, _ = _score_copod(model, test_df.copy(deep=False), active_features)
-	anomaly_rate_test = float(np.mean(scored["atipico"].to_numpy(dtype=np.float64, copy=False)))
-	degree = scored["atipico_degree"].to_numpy(dtype=np.float64, copy=False)
-	degree = degree[np.isfinite(degree)]
+		return np.empty(0, dtype=np.float64)
+	X_test, _ = _prepare_scalar_matrix(test_df, selected_features=active_features)
+	return _decision_degrees(model, X_test)
+
+
+def _summarize_holdout_test(degree: Any, threshold_reference: float) -> tuple[float | None, float | None]:
+	"""(threshold_test_calibrated, anomaly_rate_test) dos graus float64 do painel_test pelo auxiliar: quantil
+	(1 - contamination) dos graus finitos e fracao do painel_test com grau > threshold_reference (threshold do
+	auxiliar; NaN nunca conta como atipico). Compartilhada pelo treino e pelo --recalibrate.
+	"""
+	degree = np.asarray(degree, dtype=np.float64)
 	if degree.size == 0:
+		return None, None
+	anomaly_rate_test = float(np.mean(degree > float(threshold_reference)))
+	finite = degree[np.isfinite(degree)]
+	if finite.size == 0:
 		return None, anomaly_rate_test
 	quantile = min(max(1.0 - float(COPOD_CONTAMINATION), 0.0), 1.0)
-	return float(np.quantile(degree, q=quantile)), anomaly_rate_test
+	return float(np.quantile(finite, q=quantile)), anomaly_rate_test
 
 
-def _compute_holdout_diagnostics(train_df: pd.DataFrame, test_df: pd.DataFrame) -> dict[str, Any]:
+def _compute_holdout_diagnostics(
+	train_df: pd.DataFrame, test_df: pd.DataFrame
+) -> tuple[dict[str, Any], dict[str, np.ndarray] | None]:
 	"""Ajusta um COPOD auxiliar SO no painel_train (mesmo preparo, cap e selecao de features do modelo final)
 	e mede no painel_test (ultimos TEST_HOLDOUT_MONTHS meses) a estabilidade do threshold e a taxa de alertas
 	fora da amostra. O auxiliar e descartado; o modelo final e o threshold de decisao nao mudam.
+
+	Devolve (bloco holdout_diagnostics, graus do auxiliar {"train", "test"} para o --recalibrate ou None).
 	"""
 	n_test = int(len(test_df))
 	train_prepared = _prepare_reference_keys(train_df)
@@ -695,18 +897,51 @@ def _compute_holdout_diagnostics(train_df: pd.DataFrame, test_df: pd.DataFrame) 
 	X_aux, aux_active_features, _, _, _ = _select_active_features(X_all, feature_names)
 	del X_all
 	if X_aux.shape[0] == 0 or X_aux.shape[1] == 0:
-		return _build_holdout_diagnostics(enabled=True, n_test=n_test)
+		return _build_holdout_diagnostics(enabled=True, n_test=n_test), None
 	aux_model = _fit_copod(X_aux)
 	del X_aux
-	threshold_train_only = float(getattr(aux_model, "threshold_", 0.0))
-	threshold_test_calibrated, anomaly_rate_test = _score_holdout_test(aux_model, test_df, aux_active_features)
-	return _build_holdout_diagnostics(
+	aux_train_degree = np.asarray(aux_model.decision_scores_, dtype=np.float64)
+	threshold_train_only = _threshold_from_reference(aux_train_degree, COPOD_CONTAMINATION)
+	test_degree = _score_holdout_test(aux_model, test_df, aux_active_features)
+	threshold_test_calibrated, anomaly_rate_test = _summarize_holdout_test(test_degree, threshold_train_only)
+	holdout = _build_holdout_diagnostics(
 		enabled=True,
 		threshold_train_only=threshold_train_only,
 		threshold_test_calibrated=threshold_test_calibrated,
 		anomaly_rate_test=anomaly_rate_test,
 		n_test=n_test,
 	)
+	return holdout, {"train": aux_train_degree, "test": test_degree}
+
+
+def _recalibrate_holdout(holdout_reference: dict[str, Any] | None, previous: dict[str, Any]) -> dict[str, Any]:
+	"""Bloco holdout_diagnostics com a contamination atual, a partir dos graus persistidos do auxiliar (mesmas funcoes
+	do treino). Sem graus (diagnostico desativado ou auxiliar nao ajustado) so os campos de configuracao mudam."""
+	if not holdout_reference:
+		return _build_holdout_diagnostics(enabled=bool(previous.get("enabled", False)), n_test=previous.get("n_test"))
+	threshold_train_only = _threshold_from_reference(holdout_reference["train"], COPOD_CONTAMINATION)
+	threshold_test_calibrated, anomaly_rate_test = _summarize_holdout_test(holdout_reference["test"], threshold_train_only)
+	return _build_holdout_diagnostics(
+		enabled=True,
+		threshold_train_only=threshold_train_only,
+		threshold_test_calibrated=threshold_test_calibrated,
+		anomaly_rate_test=anomaly_rate_test,
+		n_test=previous.get("n_test"),
+	)
+
+
+def _build_recalibration(reference_train: Any, holdout_reference: dict[str, Any] | None) -> dict[str, Any]:
+	"""Bloco `recalibration` do payload: graus (orientacao de atipico_degree) de onde saem os limites. float64: o
+	limite do treino e o percentil dos graus float64 e so assim o --recalibrate o reproduz exatamente."""
+	return {
+		"schema_version": RECALIBRATION_SCHEMA_VERSION,
+		"degree_orientation": "maior = mais atipico",
+		"reference": {"train": np.asarray(reference_train, dtype=np.float64)},
+		"rule": RECALIBRATION_RULE,
+		"holdout": None
+		if holdout_reference is None
+		else {name: np.asarray(values, dtype=np.float64) for name, values in holdout_reference.items()},
+	}
 
 
 def _format_holdout_log(holdout: dict[str, Any]) -> str:
@@ -847,7 +1082,10 @@ def _persist_model(
 	threshold_train_model: float,
 	holdout: dict[str, Any],
 	train_rows_after_downsampling: int,
+	holdout_reference: dict[str, np.ndarray] | None = None,
 ) -> None:
+	"""Payload joblib + meta. `recalibration` guarda model.decision_scores_ (limite do treino) e os graus do
+	auxiliar (holdout_reference) para o --recalibrate."""
 	MODEL_ARTIFACTS_DIR.mkdir(parents=True, exist_ok=True)
 	threshold_degree = float(threshold_train_model)
 	holdout = dict(holdout)
@@ -875,10 +1113,13 @@ def _persist_model(
 		"scoring_mode": "batched",
 		"score_batch_size": int(COPOD_SCORE_BATCH_SIZE),
 		"threshold_degree": threshold_degree,
+		"contamination": float(COPOD_CONTAMINATION),
 		"score_only_schema_version": SCORE_ONLY_SCHEMA_VERSION,
 		"global_avg": global_avg,
 		"global_median": global_median,
 		"implementation": IMPLEMENTATION_NOTE,
+		"recalibration_schema_version": RECALIBRATION_SCHEMA_VERSION,
+		"recalibration": _build_recalibration(model.decision_scores_, holdout_reference),
 	}
 	joblib.dump(payload, MODEL_PATH, compress="lz4")  # type: ignore[arg-type]
 
@@ -886,7 +1127,9 @@ def _persist_model(
 		"model_type": "COPOD",
 		"created_at": datetime.now().isoformat(timespec="seconds"),
 		"score_only_schema_version": SCORE_ONLY_SCHEMA_VERSION,
+		"recalibration_schema_version": RECALIBRATION_SCHEMA_VERSION,
 		"threshold_degree": threshold_degree,
+		"contamination": float(COPOD_CONTAMINATION),
 		"global_avg": global_avg,
 		"global_median": global_median,
 		"implementation": IMPLEMENTATION_NOTE,
@@ -974,7 +1217,7 @@ def _save_csv_brl(df: pd.DataFrame, path: Path) -> None:
 if __name__ == "__main__":
 	import argparse
 
-	parser = argparse.ArgumentParser(description="Treina e pontua o COPOD (padrao), apenas treina (--train-only) ou apenas pontua painel_score com o artefato treinado (--score-only).")
+	parser = argparse.ArgumentParser(description="Treina e pontua o COPOD (padrao), apenas treina (--train-only), apenas pontua painel_score com o artefato treinado (--score-only) ou recalibra o limite com a contamination do config sem retreino (--recalibrate).")
 	mode = parser.add_mutually_exclusive_group()
 	mode.add_argument(
 		"--score-only",
@@ -986,5 +1229,10 @@ if __name__ == "__main__":
 		action="store_true",
 		help="Apenas treina e persiste o artefato (painel_train + painel_test); nao le painel_score.",
 	)
+	mode.add_argument(
+		"--recalibrate",
+		action="store_true",
+		help="Recalcula threshold_degree com COPOD_CONTAMINATION atual a partir dos graus de referencia do treino; nao retreina, nao le paineis, nao pontua.",
+	)
 	args = parser.parse_args()
-	main(score_only=args.score_only, train_only=args.train_only)
+	main(score_only=args.score_only, train_only=args.train_only, recalibrate=args.recalibrate)

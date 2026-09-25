@@ -1,3 +1,8 @@
+"""Analise de contamination (cotovelo) de um unico modelo, sobre a distribuicao de referencia persistida no treino.
+
+Mesma fonte e mesmo metodo do analyze_contamination completo (payload['recalibration']['reference']); nenhum
+painel e lido. Artefato sem `recalibration` -> erro pedindo retreino.
+"""
 from __future__ import annotations
 
 import argparse
@@ -7,9 +12,6 @@ from pathlib import Path
 from typing import Any, Callable
 
 import numpy as np
-import pandas as pd
-import pyarrow as pa
-import pyarrow.parquet as pq
 
 import analyze_contamination as ac
 from helpers import get_general_logger, log_execution_event
@@ -23,7 +25,7 @@ def _available_models() -> list[str]:
 
 
 def _print_model_menu(models: list[str]) -> None:
-	print("Selecione um modelo para analise de contamination (prefilter desativado):")
+	print("Selecione um modelo para analise de contamination (distribuicao de referencia do treino):")
 	for idx, name in enumerate(models, start=1):
 		print(f"  {idx:02d}. {name}")
 
@@ -65,62 +67,24 @@ def _build_single_model_analysis(
 	*,
 	model_name: str,
 	model_data: dict[str, Any],
-	n_records_scored: int,
 	timestamp: str,
-	source_info: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
 	scores = np.asarray(model_data.get("scores", np.array([], dtype=np.float64)), dtype=np.float64)
 	elbow = ac.compute_elbow_candidates(scores)
 	# Curva reaproveitada pelo HTML (mesmo padrao de analyze_contamination._compute_elbow_analysis).
 	model_data["curve"] = elbow.get("curve")
-	threshold_current = model_data.get("threshold_current")
-
-	analysis: dict[str, Any] = {
+	return {
 		"generated_at": datetime.now().isoformat(timespec="seconds"),
 		"timestamp": timestamp,
 		"analysis_mode": "single_model",
 		"selected_model": model_name,
-		# Fonte = dados de ajuste (painel_train + painel_test), como no analyze_contamination completo.
-		**ac._source_fields(source_info, n_records_scored),
-		"n_records_scored": int(n_records_scored),
+		# Fonte = distribuicao de referencia persistida no treino, como no analyze_contamination completo.
+		**ac._source_fields(),
 		"method": ac.METHOD_NAME,
 		"method_description": ac.METHOD_DESCRIPTION,
 		"method_note": "Heuristica de apoio a decisao humana; nao e calibracao automatica.",
-		"prefilter": {
-			"enabled": False,
-			"top_fraction": 1.0,
-			"full_models": [model_name],
-			"candidate_models": [],
-			"candidate_count": int(n_records_scored),
-			"candidate_fraction": 1.0,
-			"candidate_mode": "full",
-			"reason": "single_model_no_prefilter",
-		},
-		"models": {
-			model_name: {
-				"contamination_current": float(ac.CONTAMINATION_CURRENT[model_name]),
-				"score_source": model_data.get("score_source", "unknown"),
-				"score_signal": model_data.get("score_signal", "normalizado: maior = mais anomalo"),
-				"threshold_current": None if threshold_current is None else float(threshold_current),
-				"threshold_current_source": model_data.get("threshold_current_source", "indisponivel"),
-				"scores_stats": elbow["scores_stats"],
-				"delta_stats": elbow["delta_stats"],
-				"candidates": elbow["candidates"],
-				"fallback_used_central": bool(elbow["candidates"].get("central", {}).get("fallback_used", False)),
-				"copod_proxy": bool(model_data.get("copod_proxy", False)),
-				"requires_retrain_if_changed": True,
-			},
-		},
+		"models": {model_name: ac._model_analysis_block(model_name, model_data, elbow)},
 	}
-	if model_data.get("kde_self_inclusion_note"):
-		analysis["models"][model_name]["kde_self_inclusion_note"] = model_data["kde_self_inclusion_note"]
-	if not model_data.get("aligned", False):
-		model_block = analysis["models"][model_name]
-		model_block["included_in_scores_parquet"] = False
-		model_block["n_scores_analyzed"] = int(scores.shape[0])
-		if model_data.get("copod_proxy_note"):
-			model_block["copod_proxy_note"] = model_data["copod_proxy_note"]
-	return analysis
 
 
 def _build_single_decisions_template(analysis: dict[str, Any], model_name: str, analysis_file_name: str) -> dict[str, Any]:
@@ -162,19 +126,10 @@ def _build_single_decisions_template(analysis: dict[str, Any], model_name: str, 
 	}
 
 
-def _save_single_scores_parquet(score_df: pd.DataFrame, model_name: str, scores: np.ndarray, timestamp: str) -> Path:
-	output_path = OUTPUT_DIR / f"scores_raw_single_{model_name}_{timestamp}.parquet"
-	out = score_df[ac._scores_frame_key_columns(score_df)].copy()
-	out[f"score_{model_name}"] = np.asarray(scores, dtype=np.float32)
-	table = pa.Table.from_pandas(out, preserve_index=False)
-	pq.write_table(table, output_path, compression="snappy")
-	return output_path
-
-
 def _save_single_analysis_json(analysis: dict[str, Any], model_name: str, timestamp: str) -> Path:
 	output_path = OUTPUT_DIR / f"contamination_elbow_analysis_single_{model_name}_{timestamp}.json"
 	with open(output_path, "w", encoding="utf-8") as fp:
-		json.dump(analysis, fp, indent=2, ensure_ascii=True)
+		json.dump(analysis, fp, indent=2, ensure_ascii=True, allow_nan=False)
 	return output_path
 
 
@@ -196,16 +151,15 @@ def _generate_single_html_report(analysis: dict[str, Any], model_name: str, mode
 	image_b64 = ac._plot_model_panel(
 		model_name=model_name,
 		scores=score_array,
-		contamination_current=float(model_info.get("contamination_current", 0.0025)),
+		contamination_current=float(model_info.get("contamination_artifact") or model_info.get("contamination_current", 0.0025)),
 		model_analysis=model_info,
 		current_threshold=None if threshold_current is None else float(threshold_current),
 		curve=curve,
 	)
 	top_table = ac._build_top_percentiles_table(score_array, top_n=20, curve=curve)
 	threshold_text = "n/a" if threshold_current is None else f"{float(threshold_current):.6g}"
-	note_html = ""
-	if model_info.get("kde_self_inclusion_note"):
-		note_html = f"<p class=\"note\"><strong>Aproximacao:</strong> {ac.html_lib.escape(str(model_info['kde_self_inclusion_note']))}</p>"
+	note_html = ac._model_notes_html(model_info)
+	n_ref = (model_info.get("scores_stats") or {}).get("n", "n/a")
 
 	cands = model_info.get("candidates", {})
 	def _fmt(label: str) -> str:
@@ -248,8 +202,6 @@ def _generate_single_html_report(analysis: dict[str, Any], model_name: str, mode
 	<p><strong>Generated at:</strong> {analysis['generated_at']}</p>
 	<p><strong>Selected model:</strong> {model_name}</p>
 	{ac._source_html(analysis)}
-	<p><strong>Records scored:</strong> {analysis['n_records_scored']}</p>
-	<p><strong>Prefilter enabled:</strong> False</p>
   </div>
 
   <h2>Executive Summary</h2>
@@ -258,6 +210,7 @@ def _generate_single_html_report(analysis: dict[str, Any], model_name: str, mode
 	  <tr>
 		<th>Model</th>
 		<th>Current</th>
+		<th>n (reference)</th>
 		<th>Conservador</th>
 		<th>Central</th>
 		<th>Agressivo</th>
@@ -267,6 +220,7 @@ def _generate_single_html_report(analysis: dict[str, Any], model_name: str, mode
 	  <tr>
 		<td>{model_name}</td>
 		<td>{float(model_info.get('contamination_current', np.nan)):.6f}</td>
+		<td>{n_ref}</td>
 		<td>{_fmt('conservador')}</td>
 		<td>{_fmt('central')}</td>
 		<td>{_fmt('agressivo')}</td>
@@ -276,9 +230,9 @@ def _generate_single_html_report(analysis: dict[str, Any], model_name: str, mode
 
   <section class=\"panel\">
 	<h3>{model_name}</h3>
-	<p><strong>Fonte:</strong> {model_info.get('score_source', 'n/a')}</p>
-	<p><strong>Sinal:</strong> {model_info.get('score_signal', 'n/a')}</p>
-	<p><strong>Threshold atual:</strong> {threshold_text} ({model_info.get('threshold_current_source', 'n/a')})</p>
+	<p><strong>Fonte:</strong> {ac.html_lib.escape(str(model_info.get('score_source', 'n/a')))}</p>
+	<p><strong>Sinal:</strong> {ac.html_lib.escape(str(model_info.get('score_signal', 'n/a')))}</p>
+	<p><strong>Threshold atual:</strong> {threshold_text} ({ac.html_lib.escape(str(model_info.get('threshold_current_source', 'n/a')))})</p>
 	{note_html}
 	<img alt=\"panel-{model_name}\" src=\"data:image/png;base64,{image_b64}\" />
 	<h4>Top-20 percentis</h4>
@@ -299,139 +253,64 @@ def main(logger: Any | None = None, model_name: str | None = None) -> None:
 	models = _available_models()
 	selected_model = _select_model(models, model_name)
 	timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-	total_steps = 8
+	total_steps = 4
 
 	with ac.tqdm(total=total_steps, desc=f"Analyze Single ({selected_model})", unit="etapa") as pbar:
 		step_start = datetime.now()
-		ac._validate_inputs()
+		ac._validate_inputs([selected_model])
 		pbar.update(1)
 		log_execution_event(
 			active_logger,
 			executed_file=__file__,
-			process_step="1/8 - validar inputs",
+			process_step="1/4 - validar inputs (artefato do modelo)",
 			start_time=step_start,
 			end_time=datetime.now(),
 			result=f"inputs_ok; model={selected_model}",
 		)
 
 		step_start = datetime.now()
-		# Dados de ajuste do modelo final (painel_train + painel_test, amostrados por unidade); nunca o painel_score.
-		score_df, source_info = ac._load_fit_panel()
-		sampling = source_info["sampling"]
+		# Distribuicao de referencia persistida no treino (sem recalibration -> RecalibrationMissingError).
+		model_data = ac._collect_reference(selected_model)
 		pbar.update(1)
 		log_execution_event(
 			active_logger,
 			executed_file=__file__,
-			process_step=f"2/8 - carregar, preparar e amostrar {ac.FIT_DATA_LABEL} (dados de ajuste)",
+			process_step=f"2/4 - ler distribuicao de referencia {selected_model}",
 			start_time=step_start,
 			end_time=datetime.now(),
 			result=(
-				f"rows_total={source_info['rows_total']}; rows_analyzed={source_info['rows_analyzed']}; "
-				f"sampling_applied={sampling['applied']}; max_rows={sampling['max_rows']}; seed={sampling['seed']}"
+				f"ok; reference={model_data['reference_key']}; n={int(np.asarray(model_data['scores']).size)}; "
+				f"contamination_artifact={model_data['contamination_artifact']:g}"
 			),
 		)
 
 		step_start = datetime.now()
-		# Mesmos dicionarios IK dos modelos com embeddings (isoforest/eif/knn/lof).
-		account_dict = ac._load_embedding_dict(ac.DICT_ACCOUNT_IK_PATH)
-		unit_dict = ac._load_embedding_dict(ac.DICT_UNIT_IK_PATH)
-		pbar.update(1)
-		log_execution_event(
-			active_logger,
-			executed_file=__file__,
-			process_step="3/8 - carregar dicionarios de embedding IK",
-			start_time=step_start,
-			end_time=datetime.now(),
-			result=f"account_dim={account_dict['embedding_dim']}; unit_dim={unit_dict['embedding_dim']}",
-		)
-
-		step_start = datetime.now()
-		precomputed, cache_status = ac._load_or_build_precomputed_matrices(score_df, account_dict, unit_dict)
-		pbar.update(1)
-		log_execution_event(
-			active_logger,
-			executed_file=__file__,
-			process_step="4/8 - preparar matrizes precomputadas",
-			start_time=step_start,
-			end_time=datetime.now(),
-			result=cache_status,
-		)
-
-		step_start = datetime.now()
-		model_data = ac._collect_scores(
-			selected_model,
-			score_df,
-			account_dict,
-			unit_dict,
-			precomputed=precomputed,
-		)
-		all_scores = {selected_model: model_data}
-		pbar.update(1)
-		log_execution_event(
-			active_logger,
-			executed_file=__file__,
-			process_step=f"5/8 - coletar scores {selected_model}",
-			start_time=step_start,
-			end_time=datetime.now(),
-			result=f"ok; score_source={model_data.get('score_source', 'unknown')}; prefilter=False",
-		)
-
-		step_start = datetime.now()
-		scores_path: Path | None = None
-		if model_data.get("aligned", False):
-			scores_path = _save_single_scores_parquet(score_df, selected_model, np.asarray(model_data["scores"], dtype=np.float64), timestamp)
-			scores_result = f"path={scores_path.name}"
-		else:
-			# COPOD: decision_scores_ da amostra de ajuste do proprio modelo (tamanho do seu cap de treino, nao das
-			# linhas analisadas); nao ha coluna por registro alinhavel (mesmo criterio do analyze_contamination completo).
-			n_proxy = int(np.asarray(model_data.get("scores", [])).shape[0])
-			scores_result = f"sem parquet por registro: scores nao alinhados as linhas analisadas (amostra de ajuste do modelo, n={n_proxy})"
-			print(f"AVISO: {selected_model}: {scores_result}.")
-		pbar.update(1)
-		log_execution_event(
-			active_logger,
-			executed_file=__file__,
-			process_step="6/8 - persistir scores_raw",
-			start_time=step_start,
-			end_time=datetime.now(),
-			result=scores_result,
-		)
-
-		step_start = datetime.now()
-		analysis = _build_single_model_analysis(
-			model_name=selected_model,
-			model_data=model_data,
-			n_records_scored=len(score_df),
-			timestamp=timestamp,
-			source_info=source_info,
-		)
+		analysis = _build_single_model_analysis(model_name=selected_model, model_data=model_data, timestamp=timestamp)
 		analysis_path = _save_single_analysis_json(analysis, selected_model, timestamp)
 		decisions_path = _save_single_decisions_template(analysis, selected_model, timestamp)
 		pbar.update(1)
 		log_execution_event(
 			active_logger,
 			executed_file=__file__,
-			process_step="7/8 - persistir analise e template",
+			process_step="3/4 - calcular elbow e persistir analise e template",
 			start_time=step_start,
 			end_time=datetime.now(),
 			result=f"analysis={analysis_path.name}; template={decisions_path.name}",
 		)
 
 		step_start = datetime.now()
-		html_path = _generate_single_html_report(analysis, selected_model, all_scores[selected_model], timestamp)
+		html_path = _generate_single_html_report(analysis, selected_model, model_data, timestamp)
 		pbar.update(1)
 		log_execution_event(
 			active_logger,
 			executed_file=__file__,
-			process_step="8/8 - persistir html report",
+			process_step="4/4 - persistir html report",
 			start_time=step_start,
 			end_time=datetime.now(),
 			result=f"path={html_path.name}",
 		)
 
 	print("\nArtifacts generated:")
-	if scores_path is not None:
-		print(f"  - {scores_path}")
 	print(f"  - {analysis_path}")
 	print(f"  - {decisions_path}")
 	print(f"  - {html_path}")
@@ -439,13 +318,13 @@ def main(logger: Any | None = None, model_name: str | None = None) -> None:
 
 def _parse_args() -> argparse.Namespace:
 	parser = argparse.ArgumentParser(
-		description="Analisa contamination para um unico modelo, sem prefilter."
+		description="Analisa contamination de um unico modelo na distribuicao de referencia persistida no treino."
 	)
 	parser.add_argument(
 		"--model",
 		type=str,
 		default=None,
-		help="Nome do modelo (ex: kdeadaptive) ou indice da lista (ex: 11).",
+		help="Nome do modelo (ex: kdeadaptive) ou indice da lista (ex: 12).",
 	)
 	return parser.parse_args()
 

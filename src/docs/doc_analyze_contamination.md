@@ -1,77 +1,41 @@
 ﻿# doc_analyze_contamination.md
 
-Última versão em: 23/09/2026
+Última versão em: 25/09/2026
 
 ## 1. Identificação
 
 - **Arquivo:** src/analyze_contamination.py
 - **Tipo:** Análise de candidatos de contamination por heurística de cotovelos
-- **Execução típica:** 91 min conforme último benchmark.
+- **Execução típica:** segundos a poucos minutos (so carrega os 12 artefatos; nenhum painel e lido e nada e repontuado).
 
 ## 2. Objetivo
 
-Gerar recomendacoes assistidas (conservador/central/agressivo) de contamination para os detectores, sem alteracao automática de config.
+Gerar recomendacoes assistidas (conservador/central/agressivo) de contamination para os 12 detectores com contamination, sem alteracao automática de config.
 
-**Fonte dos graus: dados de ajuste, nunca o painel_score.** Contamination e um hiperparametro de treino: no pyod e a fracao de outliers nos dados de treino, e o threshold e o quantil `1 - contamination` dos graus de treino. O cotovelo e procurado nessa mesma distribuicao: os graus de cada modelo sobre `painel_train + painel_test` (os dados de ajuste do modelo final, na ordem do concat dos modelos). O painel_score nao e lido (nem precisa existir); antes, a escolha dependia do periodo de score, que depois era retreinado com o valor escolhido (models_rescore).
+**Fonte dos graus: a distribuicao de referencia persistida no treino** (`source = "distribuicao de referencia persistida no treino"`). Em nenhum modelo a contamination entra no ajuste: ela so define o limite de decisao, que e o quantil `1 - contamination` de uma distribuicao de graus de referencia (graus de treino; no KDEAdaptive, unidades do painel_test sob o KDE auxiliar; na BenfordRegression, degree K-fold). Cada modelo grava essa distribuicao no payload (`payload["recalibration"]["reference"]`, schema 1, orientacao de atipico_degree: maior = mais atipico) e o modo `--recalibrate` do modelo recalcula o limite a partir dela. O cotovelo e procurado exatamente nessa distribuicao: a contamination escolhida aqui e aplicada com set_contamination + `<modelo> --recalibrate` (sem retreino) e depois `--score-only`.
+
+Antes, a analise recarregava painel_train + painel_test, reconstruia as matrizes (dicionarios IK, scalers, cache `.npz`, amostragem por unidade, prefilter) e repontuava tudo com cada modelo, e a contamination escolhida exigia retreinar (models_rescore). Isso foi removido.
 
 ## 3. Metodologia
 
-1. Carrega painel_train + painel_test (coluna `source_panel` com a origem de cada linha), amostra por unidade quando excede `CONTAMINATION_ANALYSIS_MAX_ROWS` (secao 3.0) e carrega os dicionarios IK (`dict_account_ik.json`/`dict_unit_ik.json`, os mesmos do treino de isoforest/eif/knn/lof) e os artefatos de todos os modelos. Os dicionarios do autoencoder nao sao usados nem exigidos.
-2. Monta as matrizes com o contrato de features atual: montante em `mont_mi_z` (sem fallback para `mont_mi_wz`; ausente -> erro pedindo regenerar os paineis).
-3. Aplica, por modelo, a mesma transformacao do treino: `feature_scaler` (StandardScaler nas colunas de `scaled_feature_names`) quando o payload o tiver (kNN/LOF/EIF/FastABOD); LOF legado sem `feature_scaler` usa o RobustScaler antigo (chave `scaler`) em `log1p_var_median_3m`; ECOD/HBOS usam `active_features`/`active_mask`; MCD/GMM usam as colunas de `scalar_features` (ou `feature_names`) do payload (so as continuas). Embeddings nunca sao escalados. Dimensao dos dicionarios IK diferente de `embedding_sizes` do treino, ou sha256 do arquivo diferente de `embedding_dict_sha256` do payload, -> erro pedindo retreino (o modelo aparece com `error` na analise).
-4. Executa prefilter opcional em dois blocos:
-    - bloco full (modelos rápidos) no painel completo;
-    - bloco candidato (modelos lentos) apenas na mascara candidata.
-5. Gera scores normalizados no sentido "maior = mais anomalo".
-6. Detecta o cotovelo pelo primeiro pico proeminente do log(delta) entre percentis da cauda (secao 3.2).
-7. Produz candidatos de contamination por modelo.
+1. Valida que os 12 artefatos (`model_artifacts/<modelo>.joblib`) existem.
+2. Para cada modelo (um por vez; o payload e liberado em seguida), le `payload["recalibration"]`:
+    - sem a chave, com `schema_version` diferente de 1, sem `reference` ou com `reference` nao numerico -> `RecalibrationMissingError` (subclasse de RuntimeError) pedindo retreino (`python src/models/_<modelo>.py --train-only`). Os modelos sem recalibration sao reunidos num unico erro, antes de qualquer relatorio. Artefato legado com classes em `__main__` (EIF antigo) tambem pede retreino;
+    - outras falhas (ex.: arquivo corrompido) ficam registradas por modelo (`error` no JSON/HTML) e o restante segue.
+3. Escolhe a distribuicao analisada (secao 3.1) e a contamination do artefato (`payload.contamination`, senao `meta.contamination`, `recalibration.contamination`, `meta.parameters.contamination`, senao o config).
+4. `threshold_current` = quantil `1 - c` da distribuicao analisada, com c = contamination do artefato (reproduz o limite gravado no treino ou no ultimo `--recalibrate`).
+5. Detecta o cotovelo pelo primeiro pico proeminente do log(delta) entre percentis da cauda (secao 3.2) e produz os candidatos.
+6. Se o config difere da contamination do artefato, o bloco do modelo recebe `artifact_config_mismatch_note` (rodar `--recalibrate` antes do `--score-only`).
 
-### 3.0 Fonte e amostragem
+### 3.1 Distribuicao analisada (a que define o limite final)
 
-- Fonte: `painel_train.parquet` + `painel_test.parquet` (`paths.PANEL_TRAIN_PATH`/`PANEL_TEST_PATH`), concatenados nessa ordem. Sem coluna `id`, o id e a posicao no concat (estavel sob a amostragem).
-- Limite: `CONTAMINATION_ANALYSIS_MAX_ROWS = 1_000_000` (config.py; `<= 0` desativa). Mesmo valor do cap de treino de isoforest/eif/lof/ecod/hbos/copod (`*_TRAINING_ROWS_CAP`): a curva tem a resolucao da amostra em que esses modelos calcularam o threshold (100 linhas por passo de 0.01 p.p.; ver secao 3.2) e a matriz (1M x 27 float32, ~108 MB) cabe na memoria usada no treino.
-- Amostragem deterministica por **unidades inteiras** `(no_conta_5d, area_depto, mes de data_lancto)` (linhas sem data: unidade `sem_data`): unidades em ordem de `np.random.RandomState(RANDOM_SEED).permutation`, incluidas enquanto couberem no limite. kdeadaptive e benfordregression atribuem a cada linha o grau da sua unidade, calculado com todas as linhas dela; com unidades inteiras, o grau de cada linha amostrada e igual ao do painel completo (amostrar linhas soltas mudaria os graus e deixaria grupos Benford abaixo do minimo). Para os modelos por linha a amostra por unidades nao e viesada. Os codigos das unidades saem das chaves ordenadas: o resultado depende do conteudo, nao da ordem das linhas.
-- A amostra e tomada antes do preparo das chaves (`_prepare_reference_keys`), para nao duplicar o painel completo em memoria.
-- Funcoes de score validadas nos dados de ajuste: as mesmas colunas do painel_score (os modelos ja validam o mesmo contrato nos tres paineis); kdeadaptive recebe `data_lancto` datetime e pontua por (conta, area, mes); benfordregression usa `mont_mi`, `mont_mi_z`, `data_lancto` e `tipo_doc_hot`.
-- **Aproximacao do kdeadaptive:** `score_rows_atipico_degree` nao aplica leave-one-out; nos dados de ajuste, as linhas que sao kernels do proprio grupo (ate `KDEADAPTIVE_TRAIN_CAP_PER_ACCOUNT` por conta) entram na propria densidade, o que reduz o grau das unidades pequenas. O threshold do modulo e calibrado no painel_test sob o KDE auxiliar (leave-one-out do modelo final so como fallback). O JSON/HTML marcam o modelo com `kde_self_inclusion_note`.
-- COPOD continua usando `decision_scores_` da propria amostra de ajuste (a distribuicao exata do seu threshold).
+- Uma unica distribuicao em `reference` (ecod, copod, hbos, mcd, gmm, fastabod: `train`; isoforest, eif, knn, lof: `train_degree`) -> ela.
+- Varias: a nomeada por `recalibration.primary_reference` (ou `reference_primary`, `threshold_reference`, `primary`), quando existir.
+- **kdeadaptive** (mesma regra de `threshold_source` do modulo, ver `recalibration.rule`): `reference.holdout_score_raw` das unidades com modelo proprio (`~holdout_is_fallback`, finitas) quando ha >= `KDEADAPTIVE_SIZE_BUCKET_MIN_GROUPS` delas (`threshold_source = holdout_painel_test`); senao `reference.loo_score_raw` das unidades com modelo (`~loo_is_fallback`; todas, se nenhuma), o leave-one-out do modelo final (`loo_in_sample`). E a distribuicao do `threshold` principal; `threshold_global` e `thresholds_by_size` sao variantes por fallback/faixa de n_obs do mesmo score_raw.
+- **benfordregression**: o degree K-fold final (primeira chave presente entre `final`, `threshold_final`, `degree`, `degree_oof`, `degree_final`, `oof_degree`); sem ele, reconstruido dos MADs 1d/2d (chaves com `1d`/`2d`) pela regra do modulo: `degree = mean(mad_1d/t1, mad_2d/t2)`, `t1/t2` = quantil `1 - c` (c do artefato), via `models._benfordregression._combined_degree`/`_quantile_threshold`. `threshold_final` e o quantil `1 - c` desse degree.
+- Sem nenhum desses: a primeira chave de `reference` (registrado em `reference_selection`).
 
-### 3.1 Grupos de modelos (A, B, C)
-
-O processamento de score e organizado em tres grupos para controlar concorrencia e custo computacional durante a coleta de sinais:
-
-- **Grupo A** (cap de paralelismo 3): `ecod`, `hbos`, `fastabod`, `mcd`, `gmm`.
-- **Grupo B** (cap de paralelismo 1): `isoforest`, `eif`, `lof`, `knn`.
-- **Grupo C** (cap de paralelismo 2): `copod`, `kdeadaptive`, `benfordregression`.
-
-### 3.1.1 Prefilter de candidatos (implementado)
-
-Objetivo: reduzir custo dos modelos mais lentos mantendo compatibilidade com o restante do pipeline.
-
-Constantes operacionais:
-
-- `PREFILTER_FULL_MODELS = [ecod, gmm, hbos, mcd, isoforest, eif]`
-- `PREFILTER_CANDIDATE_MODELS = [fastabod, lof, knn]` (kdeadaptive e benfordregression pontuam por grupo e recebem sempre o painel completo)
-- `PREFILTER_TOP_FRACTION = 0.10`
-- guardrails de cobertura: mínimo `5%` e maximo `35%` (fora disso, fallback para full)
-
-Detalhes:
-
-- A mascara candidata usa uniao dos top-k scores dos modelos full (`k = top_fraction * n_total` por modelo).
-- `copod` fica fora do bloco candidato por usar proxy de treino (`decision_scores_`) e nao score alinhado por registro.
-- Modelos candidatos sao expandidos de volta para `n_total` com piso seguro por modelo (nao usa `0.0` fixo).
-
-Flags de execução:
-
-- `ANALYZE_CONTAMINATION_PREFILTER_ENABLED` (default `1`)
-- `ANALYZE_CONTAMINATION_PREFILTER_TOP_FRACTION` (default `0.10`)
-
-Racional da divisao:
-
-- balancear tempo total de execução por grupo;
-- evitar sobrecarga de memoria/CPU em modelos mais pesados;
-- manter previsibilidade operacional quando `ANALYZE_CONTAMINATION_PARALLEL_WORKERS` esta em `auto`;
-- com mais de um worker, `threadpool_limits` limita cada worker a `N_JOBS // workers` threads BLAS/OpenMP (minimo 1), mantendo o total em `N_JOBS`.
+O JSON registra `reference_key`, `reference_selection`, `reference_keys` (nome -> n), `rule`, `holdout_keys` (graus do auxiliar persistidos para diagnostico) e `artifact_path`.
 
 ### 3.2 Racional do elbow (contamination)
 
@@ -102,56 +66,48 @@ Guardrails operacionais:
 
 Observacoes importantes:
 
-- COPOD usa decision_scores_ da sua amostra de ajuste (nao alinhado por registro no score parquet).
-- kdeadaptive/benfordregression usam o atipico_degree real do modulo (limiar 1.0), via `score_rows_atipico_degree` de cada modulo: pontuam por (conta, area, MES) e cada lancamento herda o grau da unidade do seu mes. Ambos exigem `mont_mi` e `mont_mi_z` nos paineis de ajuste.
+- O metodo e invariante a deslocamento e escala: a escala da distribuicao persistida (decision score, -score_samples, score_raw do KDE, degree Benford) nao muda os candidatos.
 - O resultado e suporte a decisão humana, nao auto-calibração.
 
 ## 4. Entradas
 
 | Fonte | Conteúdo |
 | --- | --- |
-| painel_train.parquet + painel_test.parquet | dados de ajuste do modelo final (fonte dos graus; amostrados por unidade acima de `CONTAMINATION_ANALYSIS_MAX_ROWS`). O painel_score nao e lido |
-| dict_account_ik.json + dict_unit_ik.json | embeddings IK dos modelos isoforest/eif/knn/lof (obrigatorios) |
-| artefatos de modelos (joblib/pt/meta) | scoring por detector |
+| model_artifacts/<modelo>.joblib (12 modelos) | `payload["recalibration"]` (reference, rule, holdout) e contamination do artefato |
+| model_artifacts/<modelo>_meta.json | fallback da contamination do artefato |
+
+Nao le painel_train, painel_test, painel_score nem os dicionarios IK.
 
 ## 5. Saídas
 
 | Arquivo | Formato | Conteúdo |
 | --- | --- | --- |
-| output/analyze/scores_raw_{timestamp}.parquet | Parquet snappy | id, no_conta_5d, area_depto, source_panel e colunas score_{modelo} alinhadas as linhas analisadas (exceto COPOD) |
-| output/analyze/contamination_elbow_analysis_{timestamp}.json | JSON | candidatos por modelo, estatísticas e metadados; fonte em `source`, `source_panels` (nome, caminho, linhas, linhas analisadas), `source_rows_total`, `source_rows_analyzed` e `sampling` (applied, max_rows, seed, metodo, linhas e unidades totais/amostradas) |
-| output/analyze/contamination_decisions_template_{timestamp}.json | JSON | template para set_contamination.py |
-| output/analyze/contamination_elbow_report_{timestamp}.html | HTML | relatorio visual dos cotovelos/histogramas + fonte (paineis, linhas, amostragem) + resumo operacional do prefilter |
+| output/analyze/contamination_elbow_analysis_{timestamp}.json | JSON | `source`, `source_note`, `recalibration_schema_version`, metodo e, por modelo: contamination (config e artefato), distribuicao analisada, regra, threshold atual, estatisticas, `delta_stats`, candidatos, `requires_retrain_if_changed = false` e `apply_with` (`--recalibrate`, depois `--score-only`) |
+| output/analyze/contamination_decisions_template_{timestamp}.json | JSON | template para set_contamination.py (contamination_new = candidato central; vazio em fallback) |
+| output/analyze/contamination_elbow_report_{timestamp}.html | HTML | resumo (com n da referencia), histograma/curva/log(delta) por modelo, regra, distribuicoes, contamination do artefato e aviso de recalibracao pendente |
+
+O antigo `scores_raw_{timestamp}.parquet` (scores alinhados as linhas dos paineis) deixou de existir: a distribuicao de referencia nao e alinhada a linhas.
 
 ## 6. Pipeline técnico
 
-1. Validar inputs.
-2. Carregar painel_train + painel_test, amostrar por unidade e preparar; carregar os dicionarios IK.
-3. Carregar/construir matrizes precomputadas SEM escala (cache `.npz`). A chave do cache inclui painel_train e painel_test (caminho, tamanho, mtime), `CONTAMINATION_ANALYSIS_MAX_ROWS`, `RANDOM_SEED`, o sha256 do conteudo dos dicionarios IK, `FEATURE_ABS_CLIP` e o schema (`v3`: fonte = dados de ajuste; `v2` era painel_score). Com `ANALYZE_CONTAMINATION_DISABLE_CACHE=1` a chave nem e calculada. Os scalers de cada modelo sao aplicados depois, sobre uma copia.
-4. Coletar scores por grupos de modelos (A, B, C), com prefilter em dois blocos quando habilitado.
-5. Montar parquet de scores alinhados.
-6. Calcular análise de cotovelo por modelo.
-7. Salvar JSON de análise e template de decisão.
-8. Gerar HTML de apoio.
-
-Observacao operacional:
-
-- O progresso detalhado e registrado em 21 etapas numeradas no pipeline log.
+1. Validar artefatos.
+2. Ler a distribuicao de referencia de cada modelo (etapas 2 a 13).
+3. Calcular análise de cotovelo por modelo.
+4. Salvar JSON de análise, template de decisão e HTML.
 
 ## 7. Governança
 
-- Nao altera config.py.
-- Mudancas so devem ser aplicadas por src/set_contamination.py com JSON aprovado.
+- Nao altera config.py nem os artefatos.
+- Mudancas so devem ser aplicadas por src/set_contamination.py com JSON aprovado; depois `python src/run_pipeline.py models --recalibrate` (ou `<modelo> --recalibrate`) e `--score-only`, sem retreino.
 
 ## 8. Logging
 
-- Log estruturado por etapa (1/21 ate 21/21), incluindo cada modelo coletado.
-- Evento adicional de resumo: `prefilter - resumo` com cobertura de candidatos.
-- Evento final agregado permanece: `analyze_contamination - pipeline completo`.
+- Log estruturado por etapa (1/17 ate 17/17), incluindo a leitura de cada modelo (reference usada, n e contamination do artefato).
+- Evento final agregado: `analyze_contamination - pipeline completo`.
 - Em falha, resultado inclui tipo de erro e traceback.
 
 ## 9. Testes disponiveis
 
 | Arquivo de teste | Número de testes | O que cobre |
 | --- | --- | --- |
-| tests/test_analyze_contamination.py | 85 | normalização, contrato mont_mi_z, dicionarios IK, scalers persistidos, score por grupo, cache (chave pelos paineis de ajuste, amostragem e schema v3), fonte = painel_train + painel_test sem painel_score (main ponta a ponta com paineis sinteticos), amostragem deterministica por unidades inteiras, kdeadaptive na amostra = painel completo, cotovelos calibrados (normal pura, 1%, 0.3%), templates e paralelismo |
+| tests/test_analyze_contamination.py | 33 | fonte = recalibration.reference (sem paineis, IK, matrizes ou cache; main ponta a ponta com payloads sinteticos), erro pedindo retreino (sem recalibration, schema errado, reference vazio/nao numerico, artefato legado), threshold atual = quantil da contamination do artefato, ordem das fontes da contamination, aviso config x artefato, escolha da distribuicao (unica, indicada, KDE holdout/leave-one-out, Benford final e reconstruido de 1d/2d), erros por modelo, cotovelos calibrados (normal pura, 1%, 0.3%, empates, invariancia), template, JSON estrito e HTML |

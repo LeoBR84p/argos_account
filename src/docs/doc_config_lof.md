@@ -106,10 +106,21 @@ Este grupo controla o detector LOF com inferencia novelty, incluindo vizinhanca,
 **Referência (ABNT):**
 > SCIKIT-LEARN DEVELOPERS. Controlling randomness. scikit-learn, 2025. Disponivel em: <https://scikit-learn.org/stable/common_pitfalls.html#controlling-randomness>. Acesso em: 15 mar. 2026.
 
+#### LOF_HOLDOUT_TRAIN_CAP = 200000 e LOF_HOLDOUT_TEST_SAMPLE = 250000
+
+**Intuição:** tamanho das amostras do diagnostico fora da amostra: linhas do painel_train no ajuste do LOF auxiliar e linhas do painel_test pontuadas por ele (amostra estratificada por periodo/no_conta_1d com LOF_RANDOM_STATE; <= 0 = sem amostragem).
+**Efeito de aumentar:** diagnostico mais preciso (threshold_test_calibrated/anomaly_rate_test), custo quadratico maior (o brute compara cada linha pontuada com todas as de ajuste).
+**Efeito de diminuir:** treino mais rapido, diagnostico mais ruidoso.
+**Premissa subjacente:** e so diagnostico; modelo final, threshold de decisao e score nao dependem destes valores. Na base real o diagnostico com o painel inteiro (1M x 2,5M) levava ~2h50 do treino.
+**Referência (ABNT):**
+> Decisão de dominio - custo computacional do diagnostico fora da amostra.
+
 ### Como modificar com segurança
 
-- LOF_N_NEIGHBORS, LOF_CONTAMINATION, LOF_NOVELTY, LOF_METRIC, LOF_P, LOF_ALGORITHM, LOF_N_JOBS, LOF_LEAF_SIZE: requer retreino de src/models/_lof.py.
+- LOF_N_NEIGHBORS, LOF_NOVELTY, LOF_METRIC, LOF_P, LOF_ALGORITHM, LOF_N_JOBS, LOF_LEAF_SIZE: requer retreino de src/models/_lof.py.
 - LOF_TRAINING_ROWS_CAP: altera população de ajuste e pode mudar threshold/score.
 - LOF_SCORE_BATCH_SIZE: altera estrategia de inferencia, requer reexecucao para novas saídas.
 - LOF_RANDOM_STATE: altera amostragem sob cap e pode alterar threshold.
+- LOF_CONTAMINATION: nao entra no ajuste; aplicar com `python src/models/_lof.py --recalibrate` (sem retreino) antes do `--score-only`.
+- LOF_HOLDOUT_TRAIN_CAP / LOF_HOLDOUT_TEST_SAMPLE: so mudam o bloco holdout_diagnostics do meta (e o tempo de treino); modelo final, threshold e score nao mudam.
 - Fluxo de contamination recomendado: executar inicialmente com 0,25% (0.0025), rodar src/analyze_contamination.py, aplicar em src/set_contamination.py (elbow) e reexecutar src/models/_lof.py.

@@ -4,6 +4,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 import json
+import os
 import sys
 
 _THIS = Path(__file__).resolve()
@@ -124,16 +125,30 @@ LOAD_COLUMNS = sorted(
 )
 _BRL_TRANSLATION = str.maketrans({",": ".", ".": ","})
 HOLDOUT_METHOD_NOTE = "modelo auxiliar ajustado so no painel_train; painel_test = ultimos TEST_HOLDOUT_MONTHS meses"
+# --recalibrate: chave `recalibration` do payload (graus de referencia persistidos no treino); outra versao exige retreino.
+RECALIBRATION_SCHEMA_VERSION = 1
+RECALIBRATION_RULE = (
+	"threshold_degree = np.percentile(reference['train'], 100 * (1 - contamination)) (interpolacao linear; "
+	"reference['train'] = decision_scores_ do modelo final (variancia ABOF negada do treino, features pelo "
+	"feature_scaler), float64, mesma orientacao de atipico_degree). holdout: threshold_train_only = mesma regra em "
+	"holdout['train'] (graus de treino do auxiliar, com o scaler proprio do auxiliar); threshold_test_calibrated = "
+	"np.quantile(graus finitos de holdout['test'], 1 - contamination) (painel_test pelo auxiliar e seu scaler); "
+	"anomaly_rate_test = fracao de holdout['test'] > threshold_train_only"
+)
 
 
-def main(score_only: bool = False, train_only: bool = False) -> None:
+def main(score_only: bool = False, train_only: bool = False, recalibrate: bool = False) -> None:
 	"""Padrao: treino (painel_train + painel_test) e depois score do painel_score.
 
 	`score_only` pontua com o artefato existente; `train_only` so treina e persiste o artefato (nao le
-	painel_score). `train_only` seguido de `score_only` equivale a execucao padrao.
+	painel_score). `train_only` seguido de `score_only` equivale a execucao padrao. `recalibrate` recalcula o
+	limite com a contamination atual do config, sem retreino e sem ler paineis (recalibrate_pipeline).
 	"""
-	if score_only and train_only:
-		raise ValueError("score_only e train_only sao mutuamente exclusivos")
+	if int(bool(score_only)) + int(bool(train_only)) + int(bool(recalibrate)) > 1:
+		raise ValueError("score_only, train_only e recalibrate sao mutuamente exclusivos")
+	if recalibrate:
+		recalibrate_pipeline()
+		return
 	if score_only:
 		score_pipeline()
 		return
@@ -194,7 +209,9 @@ def train_pipeline() -> None:
 		scaler = _fit_feature_scaler(X_train)
 		model = _fit_fabod(scaler.transform(X_train))
 		del X_train
-		threshold_train_model = float(getattr(model, "threshold_", 0.0))
+		# limite pela funcao compartilhada com o --recalibrate (mesma regra do fit: percentil dos graus do treino)
+		threshold_train_model = _threshold_from_reference(model.decision_scores_, FABOD_CONTAMINATION)
+		model.threshold_ = threshold_train_model
 		_require_finite("threshold_train_model", threshold_train_model)
 		n_duplicates_removed = int(getattr(model, "n_duplicates_removed_", 0))
 		_log_step(
@@ -210,8 +227,9 @@ def train_pipeline() -> None:
 		pbar.update(1)
 
 		step_start = datetime.now()
+		holdout_reference: dict[str, np.ndarray] | None = None
 		if holdout_train_df is not None:
-			holdout = _compute_holdout_diagnostics(holdout_train_df, test_df)
+			holdout, holdout_reference = _compute_holdout_diagnostics(holdout_train_df, test_df)
 		else:
 			holdout = _build_holdout_diagnostics(enabled=False)
 		del holdout_train_df, test_df
@@ -225,6 +243,7 @@ def train_pipeline() -> None:
 			feature_names=feature_names,
 			training_meta=training_meta,
 			holdout=holdout,
+			holdout_reference=holdout_reference,
 		)
 		_log_step(6, "persistir modelo", step_start, f"threshold_degree={threshold_train_model:.6f}")
 		pbar.update(1)
@@ -254,6 +273,7 @@ def score_pipeline() -> None:
 		model = payload["model"]
 		scaler = payload["feature_scaler"]
 		threshold_degree = float(payload["threshold_degree"])
+		_warn_contamination_divergence(meta, payload)
 		_log_step(
 			1,
 			"carregar artefato treinado",
@@ -338,6 +358,148 @@ def score_pipeline() -> None:
 	print(f"Parquet salvo: {OUTPUT_PARQUET_PATH}")
 	print(f"Total de registros atipicos: {len(result_df):,}")
 	print(f"Score (artefato: {MODEL_PATH}; treinado em {meta.get('created_at')})")
+
+
+def recalibrate_pipeline() -> None:
+	"""--recalibrate: recalcula threshold_degree (e holdout_diagnostics) com a contamination ATUAL do config a partir
+	dos graus de referencia persistidos no treino (payload["recalibration"]), com as mesmas funcoes do treino.
+
+	Nao retreina, nao le paineis, nao pontua e nao escreve output. Regrava payload e meta atomicamente (arquivo
+	temporario + os.replace) e acrescenta a mudanca em meta["recalibration_history"]. Contamination igual a do
+	artefato: nada muda (no-op com mensagem).
+	"""
+	logger = get_general_logger(__file__)
+	start_time = datetime.now()
+	meta, payload = _load_recalibration_artifacts()
+	recalibration = payload["recalibration"]
+	contamination_old = float(_artifact_contamination(meta, payload))
+	threshold_old = float(payload["threshold_degree"])
+	contamination_new = float(FABOD_CONTAMINATION)
+	event: dict[str, Any] = {
+		"evento": "recalibrate",
+		"modelo": "fastabod",
+		"contamination_anterior": contamination_old,
+		"threshold_anterior": threshold_old,
+		"contamination_nova": contamination_new,
+	}
+	if contamination_new == contamination_old:
+		event.update({"evento": "recalibrate_noop", "threshold_novo": threshold_old})
+		_log_recalibration(logger, start_time, event)
+		print(
+			f"Recalibracao FastABOD: contamination do config ({contamination_new}) igual a do artefato; nada a recalibrar "
+			f"(threshold_degree={threshold_old:.6f})"
+		)
+		return
+	if not (0.0 < contamination_new <= 0.5):
+		raise ValueError(f"FABOD_CONTAMINATION fora de (0, 0.5]: {contamination_new}")
+
+	threshold_new = _require_finite(
+		"threshold_degree", _threshold_from_reference(recalibration["reference"]["train"], contamination_new)
+	)
+	holdout = _recalibrate_holdout(recalibration.get("holdout"), meta.get("holdout_diagnostics") or {})
+	for key in ["threshold_train_only", "threshold_test_calibrated", "anomaly_rate_test", "threshold_delta_abs", "threshold_delta_rel"]:
+		if holdout.get(key) is not None:
+			holdout[key] = _require_finite(key, holdout[key])
+	recalibrated_at = datetime.now().isoformat(timespec="seconds")
+	model = payload["model"]
+	model.threshold_ = threshold_new
+	model.contamination = contamination_new
+	payload["threshold_degree"] = threshold_new
+	payload["contamination"] = contamination_new
+	meta["threshold_degree"] = threshold_new
+	meta["contamination"] = contamination_new
+	meta.setdefault("parameters", {})["contamination"] = contamination_new
+	meta["holdout_diagnostics"] = holdout
+	meta["recalibrated_at"] = recalibrated_at
+	history = list(meta.get("recalibration_history") or [])
+	history.append(
+		{
+			"at": recalibrated_at,
+			"contamination_anterior": contamination_old,
+			"threshold_anterior": threshold_old,
+			"contamination_nova": contamination_new,
+			"threshold_novo": threshold_new,
+		}
+	)
+	meta["recalibration_history"] = history
+	_write_atomic(MODEL_PATH, lambda path: joblib.dump(payload, path, compress=("lz4", 3)))  # type: ignore[arg-type]
+	_write_atomic(
+		MODEL_META_PATH,
+		lambda path: path.write_text(json.dumps(meta, ensure_ascii=True, indent=2, allow_nan=False), encoding="utf-8"),
+	)
+	event["threshold_novo"] = threshold_new
+	_log_recalibration(logger, start_time, event)
+	print(
+		f"Recalibracao FastABOD (sem retreino): contamination {contamination_old} -> {contamination_new}; "
+		f"threshold_degree {threshold_old:.6f} -> {threshold_new:.6f}"
+	)
+	print(f"Artefato regravado: {MODEL_PATH}; {MODEL_META_PATH}")
+
+
+def _load_recalibration_artifacts() -> tuple[dict[str, Any], dict[str, Any]]:
+	"""Meta e payload do artefato (sem painel_score nem dict_iqr); sem `recalibration` compativel -> RuntimeError."""
+	for path in [MODEL_PATH, MODEL_META_PATH]:
+		if not path.exists():
+			raise FileNotFoundError(f"Arquivo nao encontrado: {path}")
+	with open(MODEL_META_PATH, "r", encoding="utf-8-sig") as fp:
+		meta = json.load(fp)
+	payload = joblib.load(MODEL_PATH)
+	recalibration = payload.get("recalibration") if isinstance(payload, dict) else None
+	if (
+		not isinstance(recalibration, dict)
+		or int(recalibration.get("schema_version", 0) or 0) != RECALIBRATION_SCHEMA_VERSION
+		or "train" not in (recalibration.get("reference") or {})
+		or "threshold_degree" not in payload
+	):
+		raise RuntimeError(
+			f"Artefato {MODEL_PATH} sem suporte a --recalibrate (chave recalibration ausente ou "
+			f"recalibration_schema_version diferente de {RECALIBRATION_SCHEMA_VERSION}). {_retrain_hint()} --train-only"
+		)
+	return meta, payload
+
+
+def _artifact_contamination(meta: dict[str, Any], payload: dict[str, Any]) -> float | None:
+	value = payload.get("contamination")
+	if value is None:
+		value = (meta.get("parameters") or {}).get("contamination")
+	return None if value is None else float(value)
+
+
+def _warn_contamination_divergence(meta: dict[str, Any], payload: dict[str, Any]) -> None:
+	"""Score-only: aviso quando a contamination do config difere da do artefato (o score usa o limite do artefato)."""
+	artifact_contamination = _artifact_contamination(meta, payload)
+	if artifact_contamination is None or artifact_contamination == float(FABOD_CONTAMINATION):
+		return
+	_warn_event(
+		"contamination_divergente",
+		(
+			f"FABOD_CONTAMINATION do config ({float(FABOD_CONTAMINATION)}) difere da contamination do artefato "
+			f"({artifact_contamination}); o score usa o threshold_degree do artefato. Recalibre sem retreino: "
+			f"python src/models/{Path(__file__).name} --recalibrate"
+		),
+		{"contamination_config": float(FABOD_CONTAMINATION), "contamination_artefato": artifact_contamination},
+	)
+
+
+def _log_recalibration(logger: Any, start_time: datetime, event: dict[str, Any]) -> None:
+	log_execution_event(
+		logger,
+		executed_file=__file__,
+		process_step="recalibrate - recalcular limite sem retreino",
+		start_time=start_time,
+		end_time=datetime.now(),
+		result=json.dumps(event, ensure_ascii=True),
+	)
+
+
+def _write_atomic(path: Path, writer: Any) -> None:
+	"""Grava em arquivo temporario no mesmo diretorio e troca com os.replace (o artefato nunca fica pela metade)."""
+	tmp_path = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+	try:
+		writer(tmp_path)
+		os.replace(tmp_path, path)
+	finally:
+		tmp_path.unlink(missing_ok=True)
 
 
 def _load_panels() -> tuple[pd.DataFrame, pd.DataFrame]:
@@ -593,7 +755,7 @@ def _fit_feature_scaler(X_train: np.ndarray) -> StandardScaler:
 
 	Coluna de desvio 0 recebe escala 1 (regra do sklearn), ficando apenas centrada. Com as 7 colunas de
 	FEATURE_NAMES, PASSTHROUGH_FEATURES (mont_mi_z) vira identidade (mean_=0, scale_=1, var_=1): o contrato do
-	payload (scaler com 7 colunas) e mantido e analyze_contamination aplica o mesmo transform.
+	payload (scaler com 7 colunas) e mantido; o score-only aplica o mesmo transform.
 	"""
 	X_arr = np.asarray(X_train, dtype=np.float64)
 	scaler = StandardScaler().fit(X_arr)
@@ -617,6 +779,12 @@ def _warn_nan_scores(score_nan_rows: int) -> None:
 			f"{score_nan_rows} linhas com score NaN (menos de 2 pares validos de vizinhos); atipico=0",
 			{"score_nan_rows": int(score_nan_rows)},
 		)
+
+
+def _threshold_from_reference(reference: Any, contamination: float) -> float:
+	"""Limite de decisao = percentil 100 * (1 - contamination) dos graus de referencia (mesma regra do
+	fit do AbodVectorized). Formula unica do limite: modelo final e auxiliar no treino e --recalibrate."""
+	return float(np.percentile(np.asarray(reference, dtype=np.float64), 100.0 * (1.0 - float(contamination))))
 
 
 def _fit_fabod(X_train: np.ndarray) -> AbodVectorized:
@@ -671,26 +839,26 @@ def _predict_fabod(
 	return score_df
 
 
-def _calibrate_threshold_test(
-	model: Any,
-	scaler: StandardScaler,
-	test_df: pd.DataFrame,
-	threshold_reference: float,
-) -> tuple[float | None, int, float | None]:
-	"""Graus do painel_test pelo modelo auxiliar (mesma funcao de score do modelo final).
-
-	Retorna (threshold_test_calibrated, n_test_scored, anomaly_rate_test): quantil (1 - contamination) dos
-	graus finitos, quantidade de graus finitos e fracao do painel_test com grau > threshold_reference (threshold
-	do modelo auxiliar; NaN nunca conta como atipico).
-	"""
+def _holdout_test_scores(model: Any, scaler: StandardScaler, test_df: pd.DataFrame) -> np.ndarray:
+	"""Graus float64 do painel_test pelo modelo auxiliar e seu scaler (mesma funcao de score do modelo final)."""
 	if len(test_df) == 0:
-		return None, 0, None
-
+		return np.empty(0, dtype=np.float64)
 	X_raw, _ = _prepare_scalar_matrix(test_df)
 	X_test = _scale_features(scaler, X_raw)
 	del X_raw
-	scores = _decision_scores_batched(model, X_test, int(FABOD_SCORE_BATCH_SIZE), progress=False)
-	del X_test
+	return _decision_scores_batched(model, X_test, int(FABOD_SCORE_BATCH_SIZE), progress=False)
+
+
+def _calibrate_threshold_test(scores: Any, threshold_reference: float) -> tuple[float | None, int, float | None]:
+	"""Resumo dos graus do painel_test pelo modelo auxiliar; compartilhado pelo treino e pelo --recalibrate.
+
+	Retorna (threshold_test_calibrated, n_test_scored, anomaly_rate_test): quantil (1 - contamination) dos
+	graus finitos, quantidade de graus finitos e fracao do painel_test com grau > threshold_reference (threshold
+	do modelo auxiliar; NaN nunca conta como atipico). Sem graus -> (None, 0, None).
+	"""
+	scores = np.asarray(scores, dtype=np.float64)
+	if scores.size == 0:
+		return None, 0, None
 	# comparacao em float64, mesma regra do score; NaN > t e False
 	anomaly_rate_test = float((scores > float(threshold_reference)).mean())
 	finite_scores = scores[np.isfinite(scores)]
@@ -703,10 +871,15 @@ def _calibrate_threshold_test(
 	return threshold_test, n_test_scored, anomaly_rate_test
 
 
-def _compute_holdout_diagnostics(train_df: pd.DataFrame, test_df: pd.DataFrame) -> dict[str, Any]:
+def _compute_holdout_diagnostics(
+	train_df: pd.DataFrame, test_df: pd.DataFrame
+) -> tuple[dict[str, Any], dict[str, np.ndarray] | None]:
 	"""Ajusta um FastABOD auxiliar SO no painel_train (mesmos parametros, cap e preparo do modelo final) e mede no
 	painel_test (ultimos TEST_HOLDOUT_MONTHS meses) a estabilidade do threshold e a taxa de alertas fora da
 	amostra. O auxiliar e descartado; o modelo final e o threshold de decisao nao mudam.
+
+	Devolve (bloco holdout_diagnostics, graus do auxiliar {"train", "test"} para o --recalibrate ou None). Os graus
+	ja saem do auxiliar com o scaler proprio dele: o --recalibrate nao precisa de nenhum scaler.
 	"""
 	n_test = int(len(test_df))
 	train_prepared = _prepare_reference_keys(train_df)
@@ -715,16 +888,16 @@ def _compute_holdout_diagnostics(train_df: pd.DataFrame, test_df: pd.DataFrame) 
 	X_aux, _ = _prepare_scalar_matrix(train_fit_df)
 	del train_fit_df
 	if X_aux.shape[0] == 0:
-		return _build_holdout_diagnostics(enabled=True, n_test=n_test)
+		return _build_holdout_diagnostics(enabled=True, n_test=n_test), None
 	# scaler proprio do auxiliar, ajustado so no painel_train
 	aux_scaler = _fit_feature_scaler(X_aux)
 	aux_model = _fit_fabod(_scale_features(aux_scaler, X_aux))
 	del X_aux
-	threshold_train_only = float(getattr(aux_model, "threshold_", 0.0))
-	threshold_test_calibrated, n_test_scored, anomaly_rate_test = _calibrate_threshold_test(
-		aux_model, aux_scaler, test_df, threshold_train_only
-	)
-	return _build_holdout_diagnostics(
+	aux_train_degree = np.asarray(aux_model.decision_scores_, dtype=np.float64)
+	threshold_train_only = _threshold_from_reference(aux_train_degree, FABOD_CONTAMINATION)
+	test_degree = _holdout_test_scores(aux_model, aux_scaler, test_df)
+	threshold_test_calibrated, n_test_scored, anomaly_rate_test = _calibrate_threshold_test(test_degree, threshold_train_only)
+	holdout = _build_holdout_diagnostics(
 		enabled=True,
 		threshold_train_only=threshold_train_only,
 		threshold_test_calibrated=threshold_test_calibrated,
@@ -732,6 +905,40 @@ def _compute_holdout_diagnostics(train_df: pd.DataFrame, test_df: pd.DataFrame) 
 		n_test=n_test,
 		n_test_scored=n_test_scored,
 	)
+	return holdout, {"train": aux_train_degree, "test": test_degree}
+
+
+def _recalibrate_holdout(holdout_reference: dict[str, Any] | None, previous: dict[str, Any]) -> dict[str, Any]:
+	"""Bloco holdout_diagnostics com a contamination atual, a partir dos graus persistidos do auxiliar (mesmas funcoes
+	do treino). Sem graus (diagnostico desativado ou auxiliar nao ajustado) so os campos de configuracao mudam."""
+	if not holdout_reference:
+		return _build_holdout_diagnostics(enabled=bool(previous.get("enabled", False)), n_test=previous.get("n_test"))
+	threshold_train_only = _threshold_from_reference(holdout_reference["train"], FABOD_CONTAMINATION)
+	threshold_test_calibrated, n_test_scored, anomaly_rate_test = _calibrate_threshold_test(
+		holdout_reference["test"], threshold_train_only
+	)
+	return _build_holdout_diagnostics(
+		enabled=True,
+		threshold_train_only=threshold_train_only,
+		threshold_test_calibrated=threshold_test_calibrated,
+		anomaly_rate_test=anomaly_rate_test,
+		n_test=previous.get("n_test"),
+		n_test_scored=n_test_scored,
+	)
+
+
+def _build_recalibration(reference_train: Any, holdout_reference: dict[str, Any] | None) -> dict[str, Any]:
+	"""Bloco `recalibration` do payload: graus (orientacao de atipico_degree) de onde saem os limites. float64: o
+	limite do treino e o percentil dos graus float64 e so assim o --recalibrate o reproduz exatamente."""
+	return {
+		"schema_version": RECALIBRATION_SCHEMA_VERSION,
+		"degree_orientation": "maior = mais atipico",
+		"reference": {"train": np.asarray(reference_train, dtype=np.float64)},
+		"rule": RECALIBRATION_RULE,
+		"holdout": None
+		if holdout_reference is None
+		else {name: np.asarray(values, dtype=np.float64) for name, values in holdout_reference.items()},
+	}
 
 
 def _build_holdout_diagnostics(
@@ -908,7 +1115,10 @@ def _persist_model(
 	feature_names: list[str],
 	training_meta: dict[str, Any],
 	holdout: dict[str, Any],
+	holdout_reference: dict[str, np.ndarray] | None = None,
 ) -> None:
+	"""Payload joblib + meta. `recalibration` guarda model.decision_scores_ (limite do treino) e os graus do
+	auxiliar (holdout_reference, ja no scaler proprio do auxiliar) para o --recalibrate."""
 	MODEL_ARTIFACTS_DIR.mkdir(parents=True, exist_ok=True)
 	global_avg = _require_finite("global_avg", training_meta["global_avg"])
 	global_median = _require_finite("global_median", training_meta["global_median"])
@@ -924,13 +1134,16 @@ def _persist_model(
 	payload = {
 		"model": model,
 		"feature_names": feature_names,
-		# lido tambem por analyze_contamination: X_modelo = feature_scaler.transform(X[:, scaled_feature_names])
+		# score-only: X_modelo = feature_scaler.transform(X[:, scaled_feature_names])
 		"feature_scaler": scaler,
 		"scaled_feature_names": list(feature_names),
 		"score_only_schema_version": SCORE_ONLY_SCHEMA_VERSION,
 		"global_avg": global_avg,
 		"global_median": global_median,
 		"threshold_degree": threshold_degree,
+		"contamination": float(FABOD_CONTAMINATION),
+		"recalibration_schema_version": RECALIBRATION_SCHEMA_VERSION,
+		"recalibration": _build_recalibration(model.decision_scores_, holdout_reference),
 	}
 	joblib.dump(payload, MODEL_PATH, compress=("lz4", 3))  # type: ignore[arg-type]
 
@@ -975,6 +1188,8 @@ def _persist_model(
 			"passthrough_note": PASSTHROUGH_NOTE,
 		},
 		"score_only_schema_version": SCORE_ONLY_SCHEMA_VERSION,
+		"recalibration_schema_version": RECALIBRATION_SCHEMA_VERSION,
+		"contamination": float(FABOD_CONTAMINATION),
 		"global_avg": global_avg,
 		"global_median": global_median,
 		"amount_contract": AMOUNT_CONTRACT_NOTE,
@@ -1030,7 +1245,7 @@ def _save_csv_brl(df: pd.DataFrame, path: Path) -> None:
 if __name__ == "__main__":
 	import argparse
 
-	parser = argparse.ArgumentParser(description="Pipeline FastABOD: treino + score (padrao), apenas treino (--train-only) ou apenas score do painel_score (--score-only).")
+	parser = argparse.ArgumentParser(description="Pipeline FastABOD: treino + score (padrao), apenas treino (--train-only), apenas score do painel_score (--score-only) ou recalibracao do limite com a contamination do config sem retreino (--recalibrate).")
 	mode = parser.add_mutually_exclusive_group()
 	mode.add_argument(
 		"--score-only",
@@ -1042,5 +1257,10 @@ if __name__ == "__main__":
 		action="store_true",
 		help="Apenas treina e persiste o artefato (painel_train + painel_test); nao le painel_score.",
 	)
+	mode.add_argument(
+		"--recalibrate",
+		action="store_true",
+		help="Recalcula threshold_degree com FABOD_CONTAMINATION atual a partir dos graus de referencia do treino; nao retreina, nao le paineis, nao pontua.",
+	)
 	args = parser.parse_args()
-	main(score_only=args.score_only, train_only=args.train_only)
+	main(score_only=args.score_only, train_only=args.train_only, recalibrate=args.recalibrate)

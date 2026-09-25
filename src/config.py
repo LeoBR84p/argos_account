@@ -115,14 +115,8 @@ IQR_MIN_GROUP_N = 5
 # seed canônica do projeto
 RANDOM_SEED = 67
 
-# analyze_contamination: o cotovelo e procurado nos graus dos DADOS DE AJUSTE dos modelos (painel_train +
-# painel_test), nunca no painel_score: no pyod, contamination e a fracao de outliers do treino e o threshold
-# e o quantil 1-contamination dos graus de treino. Acima deste numero de linhas, amostram-se unidades
-# (no_conta_5d, area_depto, mes) inteiras com RANDOM_SEED (kdeadaptive/benfordregression pontuam por unidade).
-# 1_000_000 = cap de treino de isoforest/eif/lof/ecod/hbos/copod (*_TRAINING_ROWS_CAP): a curva tem a mesma
-# resolucao da amostra em que esses modelos calcularam o threshold (100 linhas por passo de 0.01 p.p.) e a
-# matriz (1M x 27 float32 ~ 108 MB) cabe na memoria de trabalho usada no treino. <= 0 desativa a amostragem.
-CONTAMINATION_ANALYSIS_MAX_ROWS = 1_000_000
+# analyze_contamination: o cotovelo e procurado na distribuicao de referencia persistida no treino de cada
+# modelo (payload['recalibration']['reference']), a mesma de onde sai o limite; nunca no painel_score.
 
 # ensemble de modelos
 # numero minimo de modelos votantes (de 15 detectores, GMM incluido) exigido pelo outcome_reader;
@@ -189,6 +183,8 @@ KNN_SCORE_BATCH_SIZE = 250_000
 KNN_TRAINING_ROWS_CAP = 200_000
 KNN_RANDOM_STATE = RANDOM_SEED
 KNN_THRESHOLD_STABILITY_ALERT = 0.10
+# Diagnostico fora da amostra: amostra do painel_test pontuada pelo auxiliar (so diagnostico).
+KNN_HOLDOUT_TEST_SAMPLE = 250_000
 
 # FastABOD (Fast Angle-Based Outlier Detection)
 FABOD_CONTAMINATION = 0.0085
@@ -246,6 +242,9 @@ LOF_TRAINING_ROWS_CAP = 1_000_000
 LOF_SCORE_BATCH_SIZE = 250_000
 LOF_RANDOM_STATE = RANDOM_SEED
 LOF_THRESHOLD_STABILITY_ALERT = 0.10
+# Diagnostico fora da amostra (so diagnostico; nao afeta modelo final nem score): amostras do auxiliar.
+LOF_HOLDOUT_TRAIN_CAP = 200_000
+LOF_HOLDOUT_TEST_SAMPLE = 250_000
 
 # ECOD (Empirical Cumulative Distribution Outlier Detection)
 ECOD_CONTAMINATION = 0.0111
@@ -293,7 +292,7 @@ BENFORDREGRESSION_RF_MAX_DEPTH = 8
 BENFORDREGRESSION_RF_MIN_SAMPLES_LEAF = 5
 BENFORDREGRESSION_RANDOM_STATE = RANDOM_SEED
 BENFORDREGRESSION_THRESHOLD_STABILITY_ALERT = 0.10
-# Linhas por lote na extracao de digitos (strings intermediarias ~170 bytes/linha).
+# Linhas por lote na extracao de digitos (strings intermediarias ~170 bytes/linha); <= 0 desativa os lotes.
 BENFORDREGRESSION_DIGIT_BATCH_ROWS = 500_000
 # BENFORDREGRESSION_SCORE_BATCH_SIZE: nao aplicavel. Scoring por grupos agregados.
 
@@ -387,7 +386,9 @@ class TcnAutoencoderConfig:
 
     # Training
     batch_size: int = 3072
-    epochs: int = 80
+    epochs: int = 20
+    # Janelas de treino sorteadas por epoca (semente random_state + epoca); <= 0 usa todas.
+    train_windows_per_epoch: int = 2_000_000
     learning_rate: float = 7e-4
     scheduler_factor: float = AUTOENCODER_CONFIG.scheduler_factor
     scheduler_patience: int = 2

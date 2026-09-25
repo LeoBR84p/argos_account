@@ -15,7 +15,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 from tqdm import tqdm
 
-from config import IQR_MIN_GROUP_N
+from config import IQR_MIN_GROUP_N, IQR_MULTIPLIER
 from helpers import get_general_logger, log_execution_event
 from paths import DICT_IQR_PATH, IQR_OUTPUT_CSV_PATH, IQR_OUTPUT_PARQUET_PATH, OUTPUT_DIR, PANEL_SCORE_PATH
 
@@ -24,7 +24,7 @@ LEVEL_FALLBACK_1D = "fallback_no_conta_1d"
 LEVEL_NO_MATCH = "no_match"
 
 
-def main(score_only: bool = False, train_only: bool = False) -> None:
+def main(score_only: bool = False, train_only: bool = False, recalibrate: bool = False) -> None:
 	"""Gera arquivo de atipicos por IQR com base no dicionario do treino.
 
 	O IQR nao possui etapa de treino neste modulo: os limites vem de dict_iqr.json
@@ -32,15 +32,19 @@ def main(score_only: bool = False, train_only: bool = False) -> None:
 	`score_only` e aceito apenas por paridade de CLI com os demais modelos e nao altera o
 	comportamento, e `train_only` e um no-op (so registra a mensagem; nao le painel_score nem
 	grava saida): o "treino" do IQR e o dict_iqr.json de features.py. `train_only` seguido de
-	`score_only` equivale a execucao padrao.
+	`score_only` equivale a execucao padrao. `recalibrate` tambem e no-op por paridade: o IQR nao usa
+	contamination (o limite e Q1/Q3 -/+ IQR_MULTIPLIER * IQR do dict_iqr.json).
 
 	Nivel usado por linha (coluna iqr_nivel): par (no_conta_5d, area_depto, sign) com
 	n >= IQR_MIN_GROUP_N; senao fallback (no_conta_1d, sign) com n >= IQR_MIN_GROUP_N; senao
 	no_match (sem limites; nunca atipico). Com n muito pequeno o IQR e ~0 e qualquer valor
 	diferente viraria atipico. As contagens por nivel sao impressas e registradas no log.
 	"""
-	if score_only and train_only:
-		raise ValueError("score_only e train_only sao mutuamente exclusivos")
+	if sum(bool(flag) for flag in (score_only, train_only, recalibrate)) > 1:
+		raise ValueError("score_only, train_only e recalibrate sao mutuamente exclusivos")
+	if recalibrate:
+		_recalibrate_noop()
+		return
 	logger = get_general_logger(__file__)
 	if train_only:
 		now = datetime.now()
@@ -347,6 +351,25 @@ def _format_brl_number(value: Any) -> str:
 	return us.replace(",", "_").replace(".", ",").replace("_", ".")
 
 
+def _recalibrate_noop() -> None:
+	"""--recalibrate por paridade com os modelos com contamination: IQR nao usa contamination, entao so
+	imprime a mensagem e registra o evento JSON; nao le paineis nem artefatos e nao grava nada."""
+	now = datetime.now()
+	message = (
+		f"IQR nao usa contamination (limite: Q1 - k*IQR e Q3 + k*IQR por grupo, gravados em dict_iqr.json por src/features.py, "
+		f"k = IQR_MULTIPLIER = {IQR_MULTIPLIER:g}); nada a fazer."
+	)
+	log_execution_event(
+		get_general_logger(__file__),
+		executed_file=__file__,
+		process_step="recalibrate - sem contamination (no-op)",
+		start_time=now,
+		end_time=now,
+		result=message,
+	)
+	print(f"Modo: recalibrate. {message}")
+
+
 if __name__ == "__main__":
 	import argparse
 
@@ -362,5 +385,10 @@ if __name__ == "__main__":
 		action="store_true",
 		help="No-op por paridade com os demais modelos: o IQR nao treina (dict_iqr.json vem de features.py); nao le painel_score.",
 	)
+	mode.add_argument(
+		"--recalibrate",
+		action="store_true",
+		help="No-op por paridade com os modelos com contamination: o IQR nao usa contamination (limite = IQR_MULTIPLIER); nao le paineis nem artefatos.",
+	)
 	args = parser.parse_args()
-	main(score_only=args.score_only, train_only=args.train_only)
+	main(score_only=args.score_only, train_only=args.train_only, recalibrate=args.recalibrate)

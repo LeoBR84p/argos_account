@@ -303,13 +303,17 @@ class TestMCD(unittest.TestCase):
                 return decisions[: len(X)]
 
         with patch("models._mcd.MCD_CONTAMINATION", 0.25):
-            threshold, n_test, rate = mcd._calibrate_threshold_test(Model(), test_df, 2.0)
+            scores = mcd._holdout_test_scores(Model(), test_df)
+            threshold, n_test, rate = mcd._calibrate_threshold_test(scores, 2.0)
+        np.testing.assert_array_equal(scores, decisions)
         finite = decisions[np.isfinite(decisions)]
         self.assertEqual(n_test, int(finite.size))
         self.assertAlmostEqual(threshold, float(np.quantile(finite, 0.75)), places=10)
         # fracao sobre todo o painel_test; NaN nunca conta como atipico
         self.assertAlmostEqual(rate, float(np.sum(finite > 2.0)) / len(decisions), places=10)
-        self.assertEqual(mcd._calibrate_threshold_test(Model(), test_df.iloc[0:0], 2.0), (None, 0, None))
+        empty = mcd._holdout_test_scores(Model(), test_df.iloc[0:0])
+        self.assertEqual(empty.size, 0)
+        self.assertEqual(mcd._calibrate_threshold_test(empty, 2.0), (None, 0, None))
 
     def test_build_holdout_diagnostics_disabled_is_null(self):
         """HOLDOUT_DIAGNOSTICS=False: bloco com enabled=False e diagnosticos nulos."""
@@ -741,6 +745,160 @@ class TestMCDHoldoutDiagnostics(unittest.TestCase):
         self.assertEqual(meta_on["threshold_degree"], meta_off["threshold_degree"])
         self.assertGreater(len(out_on), 0)
         pd.testing.assert_frame_equal(out_on, out_off)
+
+
+_RECAL_C0 = 0.05
+_RECAL_C1 = 0.2
+
+
+def _recal_write_inputs(tmp: Path) -> None:
+    _holdout_panel(_HOLDOUT_N_TRAIN, 1, "2024-01-01", 270).to_parquet(tmp / "train.parquet", index=False)
+    _holdout_panel(_HOLDOUT_N_TEST, 2, "2024-10-01", 90, z_shift=_HOLDOUT_TEST_SHIFT).to_parquet(tmp / "test.parquet", index=False)
+    score = _holdout_panel(60, 3, "2025-01-01", 90)
+    score.loc[score.index[:5], "mont_mi_z"] = 500.0
+    score.to_parquet(tmp / "score.parquet", index=False)
+    (tmp / "dict_iqr.json").write_text(json.dumps(_HOLDOUT_IQR_PAYLOAD), encoding="utf-8")
+
+
+def _recal_run(tmp: Path, contamination: float, **mode) -> str:
+    """main(**mode) real com artefatos em tmp e MCD_CONTAMINATION = contamination; devolve o stdout."""
+    null_logger = logging.getLogger("mcd_recalibrate_test")
+    null_logger.addHandler(logging.NullHandler())
+    null_logger.propagate = False
+    buffer = io.StringIO()
+    with ExitStack() as stack:
+        for target, value in [
+            ("TRAIN_PATH", tmp / "train.parquet"), ("TEST_PATH", tmp / "test.parquet"), ("SCORE_PATH", tmp / "score.parquet"),
+            ("DICT_IQR_PATH", tmp / "dict_iqr.json"), ("MODEL_PATH", tmp / "model.joblib"), ("MODEL_META_PATH", tmp / "meta.json"),
+            ("OUTPUT_CSV_PATH", tmp / "out.csv"), ("OUTPUT_PARQUET_PATH", tmp / "out.parquet"), ("MODEL_ARTIFACTS_DIR", tmp),
+            ("OUTPUT_DIR", tmp), ("HOLDOUT_DIAGNOSTICS", True), ("MCD_CONTAMINATION", contamination),
+        ]:
+            stack.enter_context(patch.object(mcd, target, value))
+        stack.enter_context(patch.object(mcd, "get_general_logger", return_value=null_logger))
+        stack.enter_context(patch.object(mcd, "get_drift_logger", return_value=null_logger))
+        stack.enter_context(redirect_stdout(buffer))
+        mcd.main(**mode)
+    return buffer.getvalue()
+
+
+def _recal_meta(tmp: Path) -> dict:
+    return json.loads((tmp / "meta.json").read_text(encoding="utf-8"))
+
+
+class TestMCDRecalibrate(unittest.TestCase):
+    def test_training_persists_reference_that_reproduces_threshold(self):
+        """recalibration no payload: reference['train'] reproduz exatamente o threshold do treino (e o holdout)."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            _recal_write_inputs(tmp)
+            _recal_run(tmp, _RECAL_C0, train_only=True)
+            payload = mcd.joblib.load(tmp / "model.joblib")
+            meta = _recal_meta(tmp)
+        recalibration = payload["recalibration"]
+        self.assertEqual(payload["recalibration_schema_version"], 1)
+        self.assertEqual(meta["recalibration_schema_version"], 1)
+        self.assertEqual(recalibration["schema_version"], 1)
+        self.assertEqual(recalibration["degree_orientation"], "maior = mais atipico")
+        self.assertIn("percentile", recalibration["rule"])
+        reference = recalibration["reference"]["train"]
+        self.assertEqual(reference.dtype, np.float64)
+        self.assertEqual(reference.shape[0], _HOLDOUT_N_TRAIN + _HOLDOUT_N_TEST)
+        self.assertEqual(mcd._threshold_from_reference(reference, _RECAL_C0), payload["threshold_degree"])
+        self.assertEqual(payload["threshold_degree"], meta["threshold_degree"])
+        self.assertEqual(payload["contamination"], _RECAL_C0)
+        self.assertEqual(meta["contamination"], _RECAL_C0)
+        self.assertEqual(recalibration["holdout"]["train"].shape[0], _HOLDOUT_N_TRAIN)
+        self.assertEqual(recalibration["holdout"]["test"].shape[0], _HOLDOUT_N_TEST)
+        with patch.object(mcd, "MCD_CONTAMINATION", _RECAL_C0):
+            rebuilt = mcd._recalibrate_holdout(recalibration["holdout"], meta["holdout_diagnostics"])
+        self.assertEqual(rebuilt, meta["holdout_diagnostics"])
+
+    def test_recalibrate_equals_training_from_scratch(self):
+        """treino(c0) + --recalibrate(c1) == treino(c1): mesmo limite, mesmo holdout e mesmo output do score-only."""
+        with tempfile.TemporaryDirectory() as dir_a, tempfile.TemporaryDirectory() as dir_b:
+            tmp_a, tmp_b = Path(dir_a), Path(dir_b)
+            _recal_write_inputs(tmp_a)
+            _recal_write_inputs(tmp_b)
+            _recal_run(tmp_a, _RECAL_C0, train_only=True)
+            warned = _recal_run(tmp_a, _RECAL_C1, score_only=True)
+            self.assertIn("--recalibrate", warned)
+            threshold_c0 = _recal_meta(tmp_a)["threshold_degree"]
+            printed = _recal_run(tmp_a, _RECAL_C1, recalibrate=True)
+            self.assertIn("Recalibracao MCD", printed)
+            after = _recal_run(tmp_a, _RECAL_C1, score_only=True)
+            self.assertNotIn("AVISO", after)
+            out_a = pd.read_parquet(tmp_a / "out.parquet")
+            payload_a, meta_a = mcd.joblib.load(tmp_a / "model.joblib"), _recal_meta(tmp_a)
+            _recal_run(tmp_b, _RECAL_C1, train_only=True)
+            _recal_run(tmp_b, _RECAL_C1, score_only=True)
+            out_b = pd.read_parquet(tmp_b / "out.parquet")
+            payload_b, meta_b = mcd.joblib.load(tmp_b / "model.joblib"), _recal_meta(tmp_b)
+        self.assertNotEqual(threshold_c0, meta_a["threshold_degree"])
+        self.assertEqual(payload_a["threshold_degree"], payload_b["threshold_degree"])
+        self.assertEqual(meta_a["threshold_degree"], meta_b["threshold_degree"])
+        self.assertEqual(payload_a["model"].threshold_, payload_b["model"].threshold_)
+        self.assertEqual(meta_a["parameters"]["contamination"], _RECAL_C1)
+        self.assertEqual(meta_a["contamination"], _RECAL_C1)
+        self.assertEqual(payload_a["contamination"], _RECAL_C1)
+        self.assertEqual(meta_a["holdout_diagnostics"], meta_b["holdout_diagnostics"])
+        self.assertGreater(len(out_a), 0)
+        pd.testing.assert_frame_equal(out_a, out_b)
+        history = meta_a["recalibration_history"]
+        self.assertEqual(len(history), 1)
+        self.assertEqual(history[0]["contamination_anterior"], _RECAL_C0)
+        self.assertEqual(history[0]["threshold_anterior"], threshold_c0)
+        self.assertEqual(history[0]["contamination_nova"], _RECAL_C1)
+        self.assertEqual(history[0]["threshold_novo"], meta_b["threshold_degree"])
+        self.assertEqual(meta_a["recalibrated_at"], history[0]["at"])
+
+    def test_recalibrate_does_not_read_panels(self):
+        """--recalibrate sem painel_train/test/score (nem dict_iqr) presentes: so o artefato e lido."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            _recal_write_inputs(tmp)
+            _recal_run(tmp, _RECAL_C0, train_only=True)
+            for name in ["train.parquet", "test.parquet", "score.parquet", "dict_iqr.json"]:
+                (tmp / name).unlink()
+            with patch.object(mcd, "_read_panel", side_effect=AssertionError("painel lido no --recalibrate")):
+                _recal_run(tmp, _RECAL_C1, recalibrate=True)
+            self.assertFalse((tmp / "out.parquet").exists())
+            self.assertEqual([p.name for p in tmp.iterdir() if p.name.endswith(".tmp")], [])
+            meta = _recal_meta(tmp)
+        self.assertEqual(meta["parameters"]["contamination"], _RECAL_C1)
+
+    def test_recalibrate_without_recalibration_raises(self):
+        """Artefato sem `recalibration` (ou com outro schema) -> RuntimeError pedindo retreino."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            _recal_write_inputs(tmp)
+            _recal_run(tmp, _RECAL_C0, train_only=True)
+            payload = mcd.joblib.load(tmp / "model.joblib")
+            payload["recalibration"]["schema_version"] = 99
+            mcd.joblib.dump(payload, tmp / "model.joblib")
+            with self.assertRaises(RuntimeError) as ctx:
+                _recal_run(tmp, _RECAL_C1, recalibrate=True)
+            self.assertIn("Reexecute o treino", str(ctx.exception))
+            payload.pop("recalibration")
+            mcd.joblib.dump(payload, tmp / "model.joblib")
+            with self.assertRaises(RuntimeError):
+                _recal_run(tmp, _RECAL_C1, recalibrate=True)
+
+    def test_recalibrate_noop_when_contamination_unchanged(self):
+        """Contamination do config igual a do artefato: nada e regravado."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            _recal_write_inputs(tmp)
+            _recal_run(tmp, _RECAL_C0, train_only=True)
+            before = {name: (tmp / name).read_bytes() for name in ["model.joblib", "meta.json"]}
+            printed = _recal_run(tmp, _RECAL_C0, recalibrate=True)
+            after = {name: (tmp / name).read_bytes() for name in ["model.joblib", "meta.json"]}
+        self.assertIn("nada a recalibrar", printed)
+        self.assertEqual(before, after)
+
+    def test_main_rejects_recalibrate_with_other_modes(self):
+        for kwargs in ({"recalibrate": True, "score_only": True}, {"recalibrate": True, "train_only": True}):
+            with self.assertRaises(ValueError):
+                mcd.main(**kwargs)
 
 
 if __name__ == "__main__":

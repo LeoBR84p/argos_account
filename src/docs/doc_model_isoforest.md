@@ -166,7 +166,7 @@ Score (`score_pipeline`, 6 etapas, secao 13): monta a matriz do score uma vez e 
 1. Execução inicial do modelo com o contamination vigente em config.py (hoje 0.0054).
 2. Execução de src/analyze_contamination.py para inspecao da curva e ponto de elbow.
 3. Aplicacao do novo valor com src/set_contamination.py.
-4. Reexecucao de src/models/_isoforest.py com contamination atualizado.
+4. `python src/models/_isoforest.py --recalibrate`: recalcula `offset_`/`threshold_degree` do artefato com o contamination atualizado, sem retreino (secao 14); depois `--score-only`.
 
 ### 9.2 Matemática e estatística
 
@@ -193,7 +193,7 @@ $$
 
 ### 9.4 Threshold
 
-- **Fonte:** model.offset_ (scikit-learn), convertido para degree como threshold_degree = -offset_.
+- **Fonte:** model.offset_ (scikit-learn), convertido para degree como threshold_degree = -offset_. O ajuste usa `contamination="auto"` (o sklearn nao pontua o treino) e `_fit_isolation_forest` define `offset_ = np.percentile(score_samples(X_ajuste), 100 * contamination)` (`_offset_from_reference`), a mesma formula do `IsolationForest.fit` do sklearn 1.7.2, com o mesmo custo (uma passada de score no conjunto de ajuste); o offset_ e identico ao do fit com contamination numerica (teste).
 - **Contaminação de referência:** ISOFOR_CONTAMINATION (hoje 0.0054; sujeito a recalibracao via analyze_contamination.py e set_contamination.py com base em elbow).
 - **Persistência:** threshold_degree gravado no joblib e no meta; o modo score-only usa esse valor sem recalcular.
 
@@ -241,7 +241,7 @@ $$
 
 | Arquivo de teste | Número de testes | O que cobrem |
 | --- | --- | --- |
-| tests/test_isoforest.py | 39 | modos de execucao (padrao = treino e depois score; `train_only` treina sem painel_score e sem gravar saida nem referencia ao score no meta; `train_only` + `score_only` identico ao padrao em runtime sintetico), normalização, embeddings, downsample (estratos com data invalida/conta nula), estatísticas, referências (sign nulo para mont_mi NaN, conta nula), contrato mont_mi_z sem fallback, formatacao, diagnostico fora da amostra (auxiliar so no painel_train, flag False, painel_train vazio pulado com aviso, score identico com a flag), persistência/score-only (schema 2, hashes, threshold do artefato, rejeição de NaN), treino real + score-only em runtime sintetico (aviso e drift log de contamination, troca de dict IK -> RuntimeError, score vazio) e equivalência numérica das otimizações com a implementação anterior (downsample, embeddings, matriz, score em lotes, CSV BRL) |
+| tests/test_isoforest.py | 44 | modos de execucao (padrao = treino e depois score; `train_only` treina sem painel_score e sem gravar saida nem referencia ao score no meta; `train_only` + `score_only` identico ao padrao em runtime sintetico), normalização, embeddings, downsample (estratos com data invalida/conta nula), estatísticas, referências (sign nulo para mont_mi NaN, conta nula), contrato mont_mi_z sem fallback, formatacao, diagnostico fora da amostra (auxiliar so no painel_train, flag False, painel_train vazio pulado com aviso, score identico com a flag), persistência/score-only (schema 2, hashes, threshold do artefato, rejeição de NaN), treino real + score-only em runtime sintetico (aviso e drift log de contamination, troca de dict IK -> RuntimeError, score vazio) e equivalência numérica das otimizações com a implementação anterior (downsample, embeddings, matriz, score em lotes, CSV BRL); recalibracao sem retreino (`--recalibrate`: limites exatos, igual ao treino do zero, sem paineis, sem `recalibration` -> erro, no-op) |
 
 ### 12.1 Como monitorar o desempenho do modelo
 
@@ -265,9 +265,19 @@ O treino nunca le o painel_score nem grava no payload/meta nada derivado dele (o
 1. Verifica `isoforest.joblib`, `isoforest_meta.json`, `dict_iqr.json`, `painel_score.parquet` e os dicionarios IK (ausente -> `FileNotFoundError`).
 2. Exige `score_only_schema_version >= 2` e `global_avg`, `global_median`, `threshold_degree` no meta e `embedding_dict_sha256`, `contamination` no payload; artefato anterior -> `RuntimeError` pedindo retreino (`python src/models/_isoforest.py`).
 3. Confere o sha256 atual de dict_account_ik.json e dict_unit_ik.json com o gravado no treino (diferente -> `RuntimeError` pedindo retreino) e valida `feature_names`, `embedding_sizes` e `scalar_features` do payload contra os dicionarios atuais (divergencia -> `ValueError`). Erros de validacao vao para stderr e para o pipeline_log como evento JSON.
-4. ISOFOR_CONTAMINATION do config diferente da contamination do artefato: aviso explicito (console + evento JSON); o threshold do artefato continua valendo (mudar contamination exige retreino). O drift log registra `contamination` do artefato e `config_contamination`.
+4. ISOFOR_CONTAMINATION do config diferente da contamination do artefato: aviso explicito (console + evento JSON) sugerindo `--recalibrate`; o threshold do artefato continua valendo. O drift log registra `contamination` do artefato e `config_contamination`.
 5. Pontua com `threshold_degree` do artefato (nunca recalculado), enriquece com `dict_iqr` + `global_avg/global_median` do meta, filtra `atipico == 1` e grava apenas `output/isoforest.csv|.parquet` e os logs (`pipeline_log.jsonl` com `process_step = "score-only k/6 - ..."`, `drift_monitor.jsonl` com `stage = "score_only"`). painel_score vazio grava saida vazia. Nenhum arquivo de `model_artifacts/` e alterado.
 6. Prints finais (CSV/Parquet salvos, total de atipicos) mais a linha `Modo: score-only (artefato: ...; treinado em <created_at>)`, tambem na execucao padrao.
 
 O treino (`train_pipeline`, na execucao padrao ou com `--train-only`) persiste tudo que o score-only precisa: `score_only_schema_version`, `threshold_degree = -offset_`, `global_avg`, `global_median` (coluna `mont_mi` bruta de train+test, a mesma usada para `sign`), `reference_base_column = "mont_mi"`, `contamination`, `embedding_dict_sha256`, `training_period` e `training_rows_fit` (tamanho medido apos o downsample). Valores nao finitos abortam a persistencia (`ValueError`; o JSON e gravado com `allow_nan=False`).
 
+## 14. Recalibracao de contamination sem retreino (`--recalibrate`)
+
+A contamination nao entra no ajuste das arvores: so define `offset_` (quantil dos score_samples do conjunto de ajuste). `python src/models/_isoforest.py --recalibrate` (mutuamente exclusivo com `--train-only`/`--score-only`; `main(recalibrate=True)`) recalcula o limite a partir da distribuicao persistida no treino, sem ler paineis nem pontuar:
+
+- **Payload (`isoforest.joblib`)**: `recalibration_schema_version = 1` e `recalibration = {schema_version, degree_orientation = "maior = mais atipico", reference: {train_degree}, rule, holdout}`. `train_degree` = -score_samples do conjunto de ajuste (float64, `training_rows_fit` linhas, ate ISOFOR_TRAINING_ROWS_CAP = 1M -> ~8 MB); `holdout = {aux_train_degree (float64, conjunto de ajuste do auxiliar), test_degree (float32, painel_test pelo auxiliar, como atipico_degree)}` ou None (diagnostico desativado/pulado). O meta registra `recalibration_schema_version`, `recalibration_rule` e `contamination`.
+- **Regra**: `offset_ = np.percentile(-train_degree, 100 * contamination)`, `threshold_degree = -offset_` (a mesma funcao `_offset_from_reference` do treino; reproduz o limite gravado bit a bit). O bloco `holdout_diagnostics` e recalculado por `_holdout_from_degrees` (a mesma do treino): threshold_train_only = -offset_ do auxiliar, threshold_test_calibrated = quantil 1-contamination de test_degree, anomaly_rate_test = fracao de test_degree > threshold_train_only.
+- **Gravacao**: le ISOFOR_CONTAMINATION do config; igual a do artefato -> no-op com mensagem (exit 0). Senao atualiza `model.offset_`/`model.contamination`, `threshold_degree` e `contamination` do payload; no meta `threshold_degree`, `contamination`, `parameters.contamination`, `holdout_diagnostics`, `recalibrated_at` e `recalibration_history` (`{at, contamination_anterior, threshold_anterior, contamination_nova, threshold_novo}`); payload e meta sao regravados atomicamente (arquivo temporario + `os.replace`). Evento JSON no pipeline_log e print curto. Depois disso o `--score-only` nao avisa divergencia de contamination.
+- **Artefato sem `recalibration`** (treinado antes desta versao) ou com outro schema: `RuntimeError` pedindo retreino.
+- **Desvio documentado**: `anomaly_rate_test` passou a comparar os graus do painel_test em float32 (a mesma precisao de `atipico_degree`) com threshold_train_only; antes a comparacao era em float64 (difere so em empates na ultima casa do float32).
+- Testes: `tests/test_isoforest.py::TestIsoforestRecalibrate` (mesma contamination reproduz threshold/offset_/holdout exatamente; outra contamination == treino do zero, inclusive output do score-only; roda sem painel_train/test/score; artefato sem `recalibration` -> RuntimeError; no-op) e `test_fit_offset_matches_sklearn_fit_with_contamination`.

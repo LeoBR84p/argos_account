@@ -30,7 +30,7 @@ from torch import nn
 from torch.nn import functional as F
 from torch.optim import AdamW
 from torch.optim.lr_scheduler import ReduceLROnPlateau
-from torch.utils.data import DataLoader, Dataset
+from torch.utils.data import DataLoader, Dataset, Sampler
 from tqdm import tqdm
 
 from config import AUTO_TOKEN, EMBEDDING_DIM, FEATURE_ABS_CLIP, OOV_TOKEN, TCN_AUTOENCODER_CONFIG, TCN_OOV_TRAIN_RATE
@@ -773,13 +773,17 @@ def _prompt_checkpoint_resume() -> bool:
 	return answer not in ("n", "nao", "no")
 
 
-def main(score_only: bool = False, train_only: bool = False) -> None:
+def main(score_only: bool = False, train_only: bool = False, recalibrate: bool = False) -> None:
 	"""Ponto de entrada do modulo: treino e depois score (padrao), apenas treino (--train-only) ou apenas score (--score-only).
 
-	O treino nunca le o painel_score; o padrao equivale a --train-only seguido de --score-only.
+	O treino nunca le o painel_score; o padrao equivale a --train-only seguido de --score-only. --recalibrate e no-op
+	por paridade (o TCN nao usa contamination; o limite e o quantil 1 - anomaly_significance_level).
 	"""
-	if score_only and train_only:
-		raise ValueError("score_only e train_only sao mutuamente exclusivos")
+	if sum(bool(flag) for flag in (score_only, train_only, recalibrate)) > 1:
+		raise ValueError("score_only, train_only e recalibrate sao mutuamente exclusivos")
+	if recalibrate:
+		_recalibrate_noop()
+		return
 	if score_only:
 		score_pipeline()
 		return
@@ -787,6 +791,22 @@ def main(score_only: bool = False, train_only: bool = False) -> None:
 	if train_only:
 		return
 	score_pipeline()
+
+
+def _recalibrate_noop() -> None:
+	"""--recalibrate por paridade com os modelos com contamination: TCN Autoencoder nao usa contamination, entao so
+	imprime a mensagem e registra o evento JSON; nao le paineis nem artefatos e nao grava nada."""
+	now = datetime.now()
+	message = f"TCN Autoencoder nao usa contamination (limite: quantil 1 - anomaly_significance_level = {1.0 - float(TCN_AUTOENCODER_CONFIG.anomaly_significance_level):g} do erro por linha na validacao); nada a fazer."
+	log_execution_event(
+		get_general_logger(__file__),
+		executed_file=__file__,
+		process_step="recalibrate - sem contamination (no-op)",
+		start_time=now,
+		end_time=now,
+		result=message,
+	)
+	print(f"Modo: recalibrate. {message}")
 
 
 def train_pipeline() -> None:
@@ -990,6 +1010,8 @@ def train_pipeline() -> None:
 				f"best_epoch={train_history['best_epoch']}; "
 				f"best_val_loss={train_history['best_val_loss']:.6f}; "
 				f"val_subset_windows={train_history.get('val_subset_windows', test_windows.count)}; "
+				f"train_windows_per_epoch={train_history.get('train_windows_per_epoch', train_windows.count)}; "
+				f"train_windows_total={train_history.get('train_windows_total', train_windows.count)}; "
 				f"nonfinite_train_batches={train_history.get('nonfinite_train_batches', 0)}; "
 				f"nonfinite_val_batches={train_history.get('nonfinite_val_batches', 0)}"
 			),
@@ -1054,6 +1076,8 @@ def train_pipeline() -> None:
 					"encoder_time_steps": getattr(model, "encoder_time_steps", None),
 					"val_subset_windows": int(train_history.get("val_subset_windows", test_windows.count)),
 					"val_windows_total": int(test_windows.count),
+					"train_windows_per_epoch": int(train_history.get("train_windows_per_epoch", train_windows.count)),
+					"train_windows_total": int(train_history.get("train_windows_total", train_windows.count)),
 					"val_rows_scored": int(val_scored_rows),
 				},
 			},
@@ -1784,6 +1808,50 @@ def _select_validation_subset(val_dataset: SlidingWindowDataset, val_subset_wind
 	return val_dataset.subset(sample_indices)
 
 
+def _epoch_train_sample_size(total: int, train_windows_per_epoch: int) -> int:
+	"""Janelas de treino usadas por epoca: ``min(train_windows_per_epoch, total)``; ``<= 0`` usa todas."""
+	total = int(total)
+	per_epoch = int(train_windows_per_epoch)
+	return total if per_epoch <= 0 else min(per_epoch, total)
+
+
+def _epoch_train_indices(total: int, train_windows_per_epoch: int, seed: int, epoch: int) -> np.ndarray:
+	"""Indices (em ordem aleatoria) das janelas de treino da epoca ``epoch`` (1-based).
+
+	Amostra sem reposicao de ``_epoch_train_sample_size`` janelas com gerador de semente ``seed + epoch``: a mesma
+	epoca produz sempre a mesma sequencia (inclusive ao retomar checkpoint) e epocas diferentes sorteiam amostras
+	diferentes. Com todas as janelas, e uma permutacao de ``range(total)``. So indices; nenhuma janela e copiada."""
+	total = int(total)
+	n_sample = _epoch_train_sample_size(total, train_windows_per_epoch)
+	rng = np.random.default_rng(int(seed) + int(epoch))
+	if n_sample >= total:
+		return rng.permutation(total).astype(np.int64, copy=False)
+	return rng.choice(total, size=n_sample, replace=False).astype(np.int64, copy=False)
+
+
+class _EpochSubsetSampler(Sampler[int]):
+	"""Sampler do DataLoader de treino: a cada epoca (``set_epoch``, 1-based) percorre ``_epoch_train_indices``.
+
+	Indexa o dataset existente (sem copia); o OOV dropout por lote continua sendo aplicado no loop de treino."""
+
+	def __init__(self, total: int, train_windows_per_epoch: int, seed: int) -> None:
+		self.total = int(total)
+		self.train_windows_per_epoch = int(train_windows_per_epoch)
+		self.seed = int(seed)
+		self.num_samples = _epoch_train_sample_size(self.total, self.train_windows_per_epoch)
+		self.epoch = 1
+
+	def set_epoch(self, epoch: int) -> None:
+		self.epoch = int(epoch)
+
+	def __len__(self) -> int:
+		return int(self.num_samples)
+
+	def __iter__(self):
+		indices = _epoch_train_indices(self.total, self.train_windows_per_epoch, self.seed, self.epoch)
+		return map(int, indices)
+
+
 def _train_model(
 	model: TcnAutoencoder,
 	train_dataset: SlidingWindowDataset,
@@ -1797,6 +1865,9 @@ def _train_model(
 ) -> dict[str, Any]:
 	"""Executa o loop de treinamento com early stopping e checkpointing por época; retorna histórico de perdas e metadados da melhor época.
 
+	Cada epoca treina numa amostra aleatoria sem reposicao de ``min(cfg.train_windows_per_epoch, total)`` janelas de
+	treino (``<= 0`` = todas), sorteada com semente ``cfg.random_state + epoca`` (epoca 1-based; ver
+	``_epoch_train_indices``): deterministica e reproduzida ao retomar checkpoint.
 	A validacao por epoca (early stopping e scheduler) usa um subconjunto fixo de ``cfg.val_subset_windows`` janelas,
 	sorteado uma unica vez com ``cfg.random_state`` quando esse valor e positivo e menor que o total; o threshold final
 	e calibrado fora daqui, na validacao completa. A cada lote de treino, ``OOV_TRAIN_RATE`` das janelas tem conta e
@@ -1872,6 +1943,7 @@ def _train_model(
 			"train_windows": int(len(train_dataset)),
 			"val_windows": int(len(val_dataset)),
 			"val_subset_windows": int(val_subset_windows),
+			"train_windows_per_epoch": int(train_windows_per_epoch),
 			"rng_state": _capture_rng_state(),
 		}
 		CHECKPOINT_PATH.parent.mkdir(parents=True, exist_ok=True)
@@ -1898,10 +1970,30 @@ def _train_model(
 	val_subset_windows = int(len(epoch_val_dataset))
 	fingerprint = _checkpoint_fingerprint(model, train_dataset, val_dataset, cfg)
 
+	train_windows_total = int(len(train_dataset))
+	train_sampler = _EpochSubsetSampler(train_windows_total, int(getattr(cfg, "train_windows_per_epoch", 0)), int(cfg.random_state))
+	train_windows_per_epoch = int(len(train_sampler))
+	print(
+		f"TCN: treino por epoca em {train_windows_per_epoch} de {train_windows_total} janelas de treino "
+		"(amostra sem reposicao, semente random_state + epoca)."
+	)
+	_sample_ts = datetime.now()
+	log_execution_event(
+		logger,
+		executed_file=__file__,
+		process_step=f"8/{total_steps} - amostragem de janelas de treino por epoca",
+		start_time=_sample_ts,
+		end_time=_sample_ts,
+		result=(
+			f"train_windows_per_epoch={train_windows_per_epoch}; train_windows_total={train_windows_total}; "
+			f"val_subset_windows={val_subset_windows}"
+		),
+	)
+
 	train_loader = DataLoader(
 		train_dataset,
 		batch_size=cfg.batch_size,
-		shuffle=True,
+		sampler=train_sampler,
 		num_workers=num_workers,
 		pin_memory=use_pin_memory,
 		collate_fn=train_dataset.collate_endpoints,
@@ -2007,6 +2099,7 @@ def _train_model(
 	epoch_bar = tqdm(range(start_epoch, cfg.epochs), desc="Treinando TCN autoencoder", unit="epoca")
 	for epoch in epoch_bar:
 		epoch_start = datetime.now()
+		train_sampler.set_epoch(epoch + 1)
 
 		model.train()
 		train_loss_acc = 0.0
@@ -2086,7 +2179,8 @@ def _train_model(
 			end_time=datetime.now(),
 			result=(
 				f"epoch={epoch + 1}; train_loss={train_loss:.6f}; val_loss={val_loss:.6f}; lr={current_lr:.2e}; "
-				f"val_subset_windows={val_subset_windows}; nonfinite_train_batches={train_nonfinite}; nonfinite_val_batches={val_nonfinite}"
+				f"train_windows={train_windows_per_epoch}; val_subset_windows={val_subset_windows}; "
+				f"nonfinite_train_batches={train_nonfinite}; nonfinite_val_batches={val_nonfinite}"
 			),
 		)
 
@@ -2136,6 +2230,8 @@ def _train_model(
 		"history": history,
 		"val_subset_windows": int(val_subset_windows),
 		"val_windows_total": int(len(val_dataset)),
+		"train_windows_per_epoch": int(train_windows_per_epoch),
+		"train_windows_total": int(train_windows_total),
 		"nonfinite_train_batches": int(total_nonfinite_train),
 		"nonfinite_val_batches": int(total_nonfinite_val),
 		"oov_train_rate": float(OOV_TRAIN_RATE),
@@ -2671,7 +2767,7 @@ _RNG: np.random.Generator = np.random.default_rng()
 if __name__ == "__main__":
 	import argparse
 
-	parser = argparse.ArgumentParser(description="Pipeline TCN Autoencoder: treino e score (padrao), apenas treino com --train-only ou apenas score com --score-only.")
+	parser = argparse.ArgumentParser(description="Pipeline TCN Autoencoder: treino e score (padrao), apenas treino com --train-only, apenas score com --score-only; --recalibrate e no-op.")
 	mode = parser.add_mutually_exclusive_group()
 	mode.add_argument(
 		"--score-only",
@@ -2683,5 +2779,10 @@ if __name__ == "__main__":
 		action="store_true",
 		help="Treina e persiste o artefato em model_artifacts/, sem ler o painel_score nem gravar saidas.",
 	)
+	mode.add_argument(
+		"--recalibrate",
+		action="store_true",
+		help="No-op por paridade com os modelos com contamination: o TCN nao usa contamination (limite = quantil 1 - anomaly_significance_level); nao le paineis nem artefatos.",
+	)
 	args = parser.parse_args()
-	main(score_only=args.score_only, train_only=args.train_only)
+	main(score_only=args.score_only, train_only=args.train_only, recalibrate=args.recalibrate)

@@ -1,9 +1,11 @@
 ﻿import json
+import shutil
 import sys
 import tempfile
 import unittest
+from contextlib import ExitStack
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import joblib
 import numpy as np
@@ -13,6 +15,9 @@ ROOT = Path(__file__).resolve().parents[1]
 SRC = ROOT / "src"
 if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
+TESTS_DIR = Path(__file__).resolve().parent
+if str(TESTS_DIR) not in sys.path:
+    sys.path.insert(0, str(TESTS_DIR))
 
 from models import _kdeadaptive as kde
 
@@ -483,7 +488,7 @@ class TestKdeadaptiveMainRaisesWhenMissing(unittest.TestCase):
             patch.object(kde, "_validate_required_columns"),
             patch.object(kde, "_prepare_reference_keys", side_effect=lambda x: x.copy()),
             patch.object(kde, "_train_kde_models", return_value=({}, {"n_train": 1}, {"kde_models_trained": 0, "train_groups_fallback": 0, "n_train_distribution": {"p25": 1.0, "p50": 1.0, "p75": 1.0, "max": 1.0}})),
-            patch.object(kde, "_compute_decision_thresholds", return_value=(1.0, 1.0, {"enabled": False, "thresholds": {}, "cuts": {}}, 1)),
+            patch.object(kde, "_loo_unit_arrays", return_value={"score_raw": np.array([1.0]), "is_fallback": np.zeros(1, dtype=bool), "n_obs": np.array([40])}),
             patch.object(kde, "_compute_holdout_calibration", return_value={"keys": [], "score_raw": np.empty(0), "is_fallback": np.empty(0, dtype=bool), "n_obs": np.empty(0, dtype=np.int64), "holdout": kde._holdout_diagnostics_block(enabled=False)}),
             patch.object(kde, "_report_problem"),
             patch.object(kde, "_build_score_groups", return_value=group_scores),
@@ -578,7 +583,11 @@ class TestKdeadaptiveScoreOnly(unittest.TestCase):
     def test_main_dispatches_to_score_pipeline_or_train_pipeline(self):
         """main(): treino e depois score; score_only so score; train_only so treino; ambos juntos e erro."""
         calls: list[str] = []
-        with patch.object(kde, "train_pipeline", side_effect=lambda: calls.append("train")), patch.object(kde, "score_pipeline", side_effect=lambda: calls.append("score")):
+        with (
+            patch.object(kde, "train_pipeline", side_effect=lambda: calls.append("train")),
+            patch.object(kde, "score_pipeline", side_effect=lambda: calls.append("score")),
+            patch.object(kde, "recalibrate_pipeline", side_effect=lambda: calls.append("recalibrate")),
+        ):
             kde.main()
             self.assertEqual(calls, ["train", "score"])
             calls.clear()
@@ -589,6 +598,12 @@ class TestKdeadaptiveScoreOnly(unittest.TestCase):
             self.assertEqual(calls, ["train"])
             with self.assertRaises(ValueError):
                 kde.main(score_only=True, train_only=True)
+            calls.clear()
+            kde.main(recalibrate=True)
+            self.assertEqual(calls, ["recalibrate"])
+            for flags in ({"score_only": True}, {"train_only": True}):
+                with self.assertRaises(ValueError):
+                    kde.main(recalibrate=True, **flags)
 
 
 # ---------------------------------------------------------------------------
@@ -1444,6 +1459,184 @@ class TestKdeadaptiveMonthUnit(unittest.TestCase):
             kde._warn_if_no_date_units({"score_units_no_date": 0})
         self.assertEqual(log_mock.call_count, 1)
         self.assertIn(kde.UNIT_NO_DATE, log_mock.call_args.kwargs["result"])
+
+
+def _runtime_patches(root: Path) -> list:
+    art = root / "model_artifacts"
+    proc = root / "input" / "processed"
+    out = root / "output"
+    targets = {
+        "TRAIN_PATH": proc / "painel_train.parquet",
+        "TEST_PATH": proc / "painel_test.parquet",
+        "SCORE_PATH": proc / "painel_score.parquet",
+        "DICT_IQR_PATH": art / "dict_iqr.json",
+        "MODEL_ARTIFACTS_DIR": art,
+        "MODEL_PATH": art / "kdeadaptive.joblib",
+        "MODEL_META_PATH": art / "kdeadaptive_meta.json",
+        "OUTPUT_DIR": out,
+        "OUTPUT_CSV_PATH": out / "kdeadaptive.csv",
+        "OUTPUT_PARQUET_PATH": out / "kdeadaptive.parquet",
+    }
+    patches = [patch.object(kde, name, value) for name, value in targets.items()]
+    patches += [
+        patch.object(kde, "get_general_logger", return_value=MagicMock()),
+        patch.object(kde, "get_drift_logger", return_value=MagicMock()),
+        patch.object(kde, "log_drift_event"),
+    ]
+    return patches
+
+
+class TestKdeadaptiveRecalibrate(unittest.TestCase):
+    """--recalibrate: todos os thresholds (faixas, global, fallback LOO, threshold_source) sem retreino nem paineis."""
+
+    NEW_CONTAMINATION = 0.12
+
+    @classmethod
+    def setUpClass(cls):
+        from _score_only_fixture import build_runtime_root
+
+        cls._tmp = Path(tempfile.mkdtemp(prefix="kde_recal_"))
+        cls.base_root = build_runtime_root(cls._tmp / "base", n_train=3000, n_test=900, n_score=500)
+        cls._run(cls.base_root, train_only=True)
+        cls.fresh_root = cls._tmp / "fresh"
+        shutil.copytree(cls.base_root, cls.fresh_root)
+        cls._run(cls.fresh_root, patch.object(kde, "KDEADAPTIVE_CONTAMINATION", cls.NEW_CONTAMINATION))
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls._tmp, ignore_errors=True)
+
+    @staticmethod
+    def _run(root: Path, *extra, **kwargs) -> None:
+        with ExitStack() as stack:
+            for p in [*_runtime_patches(root), *extra]:
+                stack.enter_context(p)
+            with patch("builtins.print"):
+                kde.main(**kwargs)
+
+    def _copy_root(self, name: str) -> Path:
+        root = self._tmp / name
+        shutil.copytree(self.base_root, root)
+        return root
+
+    @staticmethod
+    def _artifacts(root: Path) -> tuple[dict, dict]:
+        payload = joblib.load(root / "model_artifacts" / "kdeadaptive.joblib")
+        meta = json.loads((root / "model_artifacts" / "kdeadaptive_meta.json").read_text(encoding="utf-8"))
+        return payload, meta
+
+    def test_same_contamination_reproduces_training_thresholds(self):
+        payload, meta = self._artifacts(self.base_root)
+        recal = payload["recalibration"]
+        self.assertEqual(recal["schema_version"], 1)
+        self.assertEqual(payload["recalibration_schema_version"], 1)
+        self.assertEqual(meta["recalibration_schema_version"], 1)
+        self.assertEqual(recal["reference"]["holdout_score_raw"].dtype, np.float64)
+        self.assertEqual(len(recal["reference"]["holdout_score_raw"]), len(recal["holdout_final_n_obs"]))
+        self.assertEqual(len(recal["reference"]["loo_score_raw"]), len(recal["loo_n_obs"]))
+        self.assertIsNotNone(recal["holdout"])
+        contamination = payload["contamination"]
+        with patch.object(kde, "KDEADAPTIVE_CONTAMINATION", contamination):
+            threshold, threshold_global, by_size, info = kde._thresholds_from_recalibration(recal, contamination)
+            holdout = kde._recalibrated_holdout(recal, contamination)
+        self.assertEqual(threshold, payload["threshold"])
+        self.assertEqual(threshold_global, payload["threshold_global"])
+        self.assertEqual(by_size, payload["thresholds_by_size"])
+        self.assertEqual(info["threshold_source"], meta["threshold_source"])
+        self.assertEqual(info["threshold_loo"], meta["threshold_calibration"]["threshold_loo"])
+        self.assertEqual(holdout, meta["holdout_diagnostics"])
+
+    def test_loo_fallback_source_is_recalibrated(self):
+        """Com poucas unidades no painel_test (min_groups alto), vale o leave-one-out tambem na recalibracao."""
+        payload, _ = self._artifacts(self.base_root)
+        recal = payload["recalibration"]
+        loo_units = {"score_raw": recal["reference"]["loo_score_raw"], "is_fallback": recal["loo_is_fallback"], "n_obs": recal["loo_n_obs"]}
+        with patch.object(kde, "SIZE_BUCKET_MIN_GROUPS", 10**9):
+            threshold, threshold_global, by_size, info = kde._thresholds_from_recalibration(recal, self.NEW_CONTAMINATION)
+            expected = kde._decision_thresholds_from_arrays(loo_units, self.NEW_CONTAMINATION)
+        self.assertEqual(info["threshold_source"], "loo_in_sample")
+        self.assertEqual(info["threshold_global_source"], "loo_in_sample")
+        self.assertEqual((threshold, threshold_global, by_size), expected)
+
+    def test_recalibrate_equals_training_from_scratch_and_score_only_output(self):
+        root = self._copy_root("recal")
+        processed = root / "input" / "processed"
+        hidden = self._tmp / "recal_hidden"
+        hidden.mkdir()
+        for name in ("painel_train.parquet", "painel_test.parquet", "painel_score.parquet"):
+            (processed / name).rename(hidden / name)
+        self._run(root, patch.object(kde, "KDEADAPTIVE_CONTAMINATION", self.NEW_CONTAMINATION), recalibrate=True)
+        for name in ("painel_train.parquet", "painel_test.parquet", "painel_score.parquet"):
+            (hidden / name).rename(processed / name)
+
+        payload, meta = self._artifacts(root)
+        fresh_payload, fresh_meta = self._artifacts(self.fresh_root)
+        for key in ("threshold", "threshold_global", "thresholds_by_size", "threshold_degree", "contamination"):
+            self.assertEqual(payload[key], fresh_payload[key], key)
+        for key in (
+            "threshold",
+            "threshold_global",
+            "thresholds_by_size",
+            "threshold_source",
+            "threshold_global_source",
+            "threshold_calibration",
+            "holdout_diagnostics",
+            "threshold_test_calibrated",
+            "threshold_delta_rel",
+            "contamination",
+        ):
+            self.assertEqual(meta[key], fresh_meta[key], key)
+        self.assertEqual(meta["parameters"]["contamination"], self.NEW_CONTAMINATION)
+        self.assertIn("recalibrated_at", meta)
+        history = meta["recalibration_history"]
+        self.assertEqual(len(history), 1)
+        self.assertEqual(history[0]["contamination_anterior"], float(kde.KDEADAPTIVE_CONTAMINATION))
+        self.assertEqual(history[0]["threshold_novo"], payload["threshold"])
+
+        base_payload, _ = self._artifacts(self.base_root)
+        self.assertNotEqual(payload["threshold"], base_payload["threshold"])
+        self._run(root, patch.object(kde, "KDEADAPTIVE_CONTAMINATION", self.NEW_CONTAMINATION), score_only=True)
+        expected = pd.read_parquet(self.fresh_root / "output" / "kdeadaptive.parquet")
+        actual = pd.read_parquet(root / "output" / "kdeadaptive.parquet")
+        pd.testing.assert_frame_equal(actual, expected)
+        # Decisao por unidade (o painel sintetico de score pode nao ter atipicos no output filtrado).
+        score_df = kde._prepare_reference_keys(pd.read_parquet(root / "input" / "processed" / "painel_score.parquet"))
+        groups = {}
+        for name, art in (("recal", payload), ("fresh", fresh_payload)):
+            groups[name] = kde._build_score_groups(
+                score_df,
+                kde_models=art["kde_models"],
+                global_kde=art["global_kde"],
+                threshold=art["threshold"],
+                threshold_global=art["threshold_global"],
+                thresholds_by_size=art["thresholds_by_size"],
+                n_jobs=1,
+            )
+        self.assertGreater(len(groups["recal"]), 0)
+        pd.testing.assert_frame_equal(groups["recal"], groups["fresh"])
+
+    def test_recalibrate_without_recalibration_block_raises(self):
+        root = self._copy_root("legacy")
+        model_path = root / "model_artifacts" / "kdeadaptive.joblib"
+        payload = joblib.load(model_path)
+        payload.pop("recalibration")
+        joblib.dump(payload, model_path)
+        with patch("sys.stderr"):
+            with self.assertRaises(RuntimeError) as ctx:
+                self._run(root, patch.object(kde, "KDEADAPTIVE_CONTAMINATION", self.NEW_CONTAMINATION), recalibrate=True)
+        self.assertIn("python src/models/_kdeadaptive.py", str(ctx.exception))
+
+    def test_same_contamination_is_noop(self):
+        root = self._copy_root("noop")
+        art = root / "model_artifacts"
+        before = {name: (art / name).read_bytes() for name in ("kdeadaptive.joblib", "kdeadaptive_meta.json")}
+        with ExitStack() as stack:
+            for p in _runtime_patches(root):
+                stack.enter_context(p)
+            with patch("builtins.print") as print_mock:
+                kde.main(recalibrate=True)
+        self.assertIn("nada a recalibrar", " ".join(str(c.args[0]) for c in print_mock.call_args_list if c.args))
+        self.assertEqual({name: (art / name).read_bytes() for name in before}, before)
 
 
 if __name__ == "__main__":

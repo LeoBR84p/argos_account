@@ -46,6 +46,14 @@ MODEL_TO_CONFIG_KEY: dict[str, str] = {
     "benfordregression": "BENFORDREGRESSION_CONTAMINATION",
 }
 
+# Contamination (e os size buckets do KDEAdaptive) so definem o limite de decisao, recalculado a partir da
+# distribuicao de referencia persistida no treino: aplicar a decisao nao exige retreino.
+RECALIBRATE_NOTE = (
+    "Sem retreino: rode `python src/models/_<modelo>.py --recalibrate` (ou `python src/run_pipeline.py models "
+    "--recalibrate --models <lista>`) para recalcular o limite com a nova contamination e depois `--score-only` "
+    "para regenerar os outputs."
+)
+
 EXTRA_CONFIG_KEYS_BY_MODEL: dict[str, dict[str, str]] = {
     "kdeadaptive": {
         "size_buckets_enabled_new": "KDEADAPTIVE_SIZE_BUCKETS_ENABLED",
@@ -359,9 +367,10 @@ def _build_audit_record(
     config_json_path: Path | None = None,
 ) -> dict[str, Any]:
     metadata = decisions_doc.get("_metadata", {})
-    models_to_retrain = [item["model"] for item in changes_applied]
+    models_to_recalibrate = [item["model"] for item in changes_applied]
     return {
-        "audit_schema_version": 2,
+        # 3: models_to_retrain/retrain_note -> models_to_recalibrate/recalibrate_note (sem retreino).
+        "audit_schema_version": 3,
         "timestamp": timestamp,
         "applied_at": datetime.now().isoformat(timespec="seconds"),
         "dry_run": bool(dry_run),
@@ -383,11 +392,8 @@ def _build_audit_record(
         "changes_applied": changes_applied,
         "changes_skipped": changes_skipped,
         "changes_omitted": changes_omitted,
-        "models_to_retrain": models_to_retrain,
-        "retrain_note": (
-            "Re-treinar todos os modelos alterados para que threshold_ reflita o novo contamination. "
-            "Usar o pipeline normal (features.py ou modulos individuais)."
-        ),
+        "models_to_recalibrate": models_to_recalibrate,
+        "recalibrate_note": RECALIBRATE_NOTE,
         "hashes": {
             "analysis_sha256": None if analysis_file is None else _sha256_bytes(analysis_file.read_bytes()),
             "decisions_sha256": _sha256_bytes(decisions_file.read_bytes()),
@@ -448,6 +454,10 @@ def _print_summary(
         print(f"Audit: {audit_path}")
     if config_json_path is not None:
         print(f"config.json regenerado: {config_json_path}")
+    if changes_applied and not dry_run:
+        models = ",".join(item["model"] for item in changes_applied)
+        print(f"\nProximo passo (sem retreino): python src/run_pipeline.py models --recalibrate --models {models}")
+        print(f"  depois: python src/run_pipeline.py models --score-only --models {models} (ou full --from score)")
 
 
 def _write_config_atomically(target_path: Path, content: str) -> None:

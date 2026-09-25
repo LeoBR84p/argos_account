@@ -504,6 +504,7 @@ class TestEifScoreOnly(unittest.TestCase):
         with (
             patch.object(eif, "train_pipeline", side_effect=lambda: calls.append("train")),
             patch.object(eif, "score_pipeline", side_effect=lambda: calls.append("score")),
+            patch.object(eif, "recalibrate_pipeline", side_effect=lambda: calls.append("recalibrate")),
         ):
             eif.main()
             self.assertEqual(calls, ["train", "score"])
@@ -515,6 +516,12 @@ class TestEifScoreOnly(unittest.TestCase):
             self.assertEqual(calls, ["train"])
             with self.assertRaises(ValueError):
                 eif.main(score_only=True, train_only=True)
+            calls.clear()
+            eif.main(recalibrate=True)
+            self.assertEqual(calls, ["recalibrate"])
+            for flags in ({"score_only": True}, {"train_only": True}):
+                with self.assertRaises(ValueError):
+                    eif.main(recalibrate=True, **flags)
 
     def test_load_model_payload_registers_legacy_main_symbols(self):
         """Verifica o workaround para payloads serializados com classes em __main__."""
@@ -1124,6 +1131,134 @@ class TestEifRuntimeScoreOnly(unittest.TestCase):
         self.assertEqual((split_root / "output" / "eif.csv").read_bytes(), (default_root / "output" / "eif.csv").read_bytes())
 
 
+class TestEifRecalibrate(unittest.TestCase):
+    """--recalibrate: threshold recalculado com a contamination do config, sem retreino nem paineis."""
+
+    NEW_CONTAMINATION = 0.05
+
+    @classmethod
+    def setUpClass(cls):
+        cls._tmp = Path(tempfile.mkdtemp(prefix="eif_recal_"))
+        cls.base_root = build_runtime_root(cls._tmp / "base", n_train=900, n_test=300, n_score=200)
+        cls._run(cls.base_root, train_only=True)
+        cls.fresh_root = cls._tmp / "fresh"
+        shutil.copytree(cls.base_root, cls.fresh_root)
+        cls._run(cls.fresh_root, patch.object(eif, "EIF_CONTAMINATION", cls.NEW_CONTAMINATION))
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls._tmp, ignore_errors=True)
+
+    @staticmethod
+    def _run(root: Path, *extra: Any, **kwargs: Any) -> None:
+        with ExitStack() as stack:
+            for p in [*_runtime_patches(root, MagicMock()), *extra]:
+                stack.enter_context(p)
+            eif.main(**kwargs)
+
+    def _copy_root(self, name: str) -> Path:
+        root = self._tmp / name
+        shutil.copytree(self.base_root, root)
+        return root
+
+    @staticmethod
+    def _artifacts(root: Path) -> tuple[dict, dict]:
+        payload = joblib.load(root / "model_artifacts" / "eif.joblib")
+        meta = json.loads((root / "model_artifacts" / "eif_meta.json").read_text(encoding="utf-8"))
+        return payload, meta
+
+    def test_same_contamination_reproduces_training_threshold(self):
+        payload, meta = self._artifacts(self.base_root)
+        recal = payload["recalibration"]
+        self.assertEqual(recal["schema_version"], 1)
+        self.assertEqual(payload["recalibration_schema_version"], 1)
+        self.assertEqual(meta["recalibration_schema_version"], 1)
+        self.assertEqual(recal["reference"]["train_degree"].dtype, np.float32)
+        self.assertEqual(len(recal["reference"]["train_degree"]), meta["training_rows_fit"])
+        threshold_decision, rate = eif._threshold_decision_from_degrees(recal["reference"]["train_degree"], payload["contamination"])
+        self.assertEqual(-threshold_decision, payload["threshold_degree"])
+        self.assertEqual(threshold_decision, meta["threshold_decision"])
+        self.assertEqual(rate, meta["anomaly_rate_train"])
+        holdout = eif._holdout_from_degrees(recal["holdout"], payload["contamination"])
+        self.assertEqual(holdout, meta["holdout_diagnostics"])
+
+    def test_analyze_contamination_reads_persisted_reference(self):
+        """analyze_contamination nao repontua paineis: le recalibration.reference do payload do EIF."""
+        import analyze_contamination as ac
+
+        payload, _ = self._artifacts(self.base_root)
+        with patch.object(ac, "_load_model_meta", return_value=None):
+            info = ac._collect_reference("eif", payload)
+        np.testing.assert_array_equal(info["scores"], payload["recalibration"]["reference"]["train_degree"].astype(np.float64))
+        self.assertEqual(info["reference_key"], "train_degree")
+        self.assertEqual(info["contamination_artifact"], payload["contamination"])
+        self.assertAlmostEqual(info["threshold_current"], payload["threshold_degree"], places=6)
+
+    def test_recalibrate_equals_training_from_scratch_and_score_only_output(self):
+        root = self._copy_root("recal")
+        processed = root / "input" / "processed"
+        hidden = self._tmp / "recal_hidden"
+        hidden.mkdir()
+        for name in ("painel_train.parquet", "painel_test.parquet", "painel_score.parquet"):
+            (processed / name).rename(hidden / name)
+        with patch("builtins.print") as print_mock:
+            self._run(root, patch.object(eif, "EIF_CONTAMINATION", self.NEW_CONTAMINATION), recalibrate=True)
+        self.assertIn("Recalibrado", " ".join(str(c.args[0]) for c in print_mock.call_args_list if c.args))
+        for name in ("painel_train.parquet", "painel_test.parquet", "painel_score.parquet"):
+            (hidden / name).rename(processed / name)
+
+        payload, meta = self._artifacts(root)
+        fresh_payload, fresh_meta = self._artifacts(self.fresh_root)
+        self.assertEqual(payload["threshold_degree"], fresh_payload["threshold_degree"])
+        self.assertEqual(payload["contamination"], self.NEW_CONTAMINATION)
+        for key in (
+            "threshold_degree",
+            "threshold_decision",
+            "anomaly_rate_train",
+            "holdout_diagnostics",
+            "threshold_test_calibrated_degree",
+            "threshold_test_calibrated_decision",
+            "anomaly_rate_test",
+            "threshold_delta_rel",
+        ):
+            self.assertEqual(meta[key], fresh_meta[key], key)
+        self.assertEqual(meta["contamination"], self.NEW_CONTAMINATION)
+        self.assertEqual(meta["parameters"]["contamination"], self.NEW_CONTAMINATION)
+        self.assertIn("recalibrated_at", meta)
+        history = meta["recalibration_history"]
+        self.assertEqual(len(history), 1)
+        self.assertEqual(history[0]["contamination_anterior"], float(eif.EIF_CONTAMINATION))
+        self.assertEqual(history[0]["threshold_novo"], payload["threshold_degree"])
+
+        with patch("builtins.print") as print_mock:
+            self._run(root, patch.object(eif, "EIF_CONTAMINATION", self.NEW_CONTAMINATION), score_only=True)
+        self.assertNotIn("AVISO", " ".join(str(c.args[0]) for c in print_mock.call_args_list if c.args))
+        expected = pd.read_parquet(self.fresh_root / "output" / "eif.parquet")
+        actual = pd.read_parquet(root / "output" / "eif.parquet")
+        self.assertGreater(len(actual), 0)
+        pd.testing.assert_frame_equal(actual, expected)
+
+    def test_recalibrate_without_recalibration_block_raises(self):
+        root = self._copy_root("legacy")
+        model_path = root / "model_artifacts" / "eif.joblib"
+        payload = joblib.load(model_path)
+        payload.pop("recalibration")
+        joblib.dump(payload, model_path)
+        with patch("sys.stderr"):
+            with self.assertRaises(RuntimeError) as ctx:
+                self._run(root, patch.object(eif, "EIF_CONTAMINATION", self.NEW_CONTAMINATION), recalibrate=True)
+        self.assertIn("python src/models/_eif.py", str(ctx.exception))
+
+    def test_same_contamination_is_noop(self):
+        root = self._copy_root("noop")
+        art = root / "model_artifacts"
+        before = {name: (art / name).read_bytes() for name in ("eif.joblib", "eif_meta.json")}
+        with patch("builtins.print") as print_mock:
+            self._run(root, recalibrate=True)
+        self.assertIn("nada a recalibrar", " ".join(str(c.args[0]) for c in print_mock.call_args_list if c.args))
+        self.assertEqual({name: (art / name).read_bytes() for name in before}, before)
+
+
 def _passthrough_embedding_dicts() -> tuple[dict, dict]:
     acc = {"embedding_dim": 2, "category_to_vector": {"OOV": [0.0, 0.0], "AUTO": [0.0, 0.0], "10000": [0.1, 0.2]}}
     unit = {"embedding_dim": 2, "category_to_vector": {"OOV": [0.0, 0.0], "AUTO": [0.0, 0.0], "ADM": [0.3, 0.4]}}
@@ -1160,8 +1295,6 @@ class TestEifMontMiZPassthrough(unittest.TestCase):
     """mont_mi_z ja vem padronizado pela regua winsorizada do painel_train: fica fora da reescala (identidade)."""
 
     def test_scaler_identity_on_mont_mi_z_and_score_only_roundtrip(self):
-        import analyze_contamination as ac
-
         df, _ = _heavy_tail_panel(600, seed=5)
         df = eif._prepare_reference_keys(df)
         scaler = eif._fit_feature_scaler(df)
@@ -1181,12 +1314,6 @@ class TestEifMontMiZPassthrough(unittest.TestCase):
         X_module, _, _ = eif._prepare_model_matrix(df, acc, unit, loaded)
         raw, _, _ = eif._prepare_model_matrix(df, acc, unit, None)
         np.testing.assert_array_equal(X_module[:, z_idx], raw[:, z_idx])
-        # analyze_contamination aplica o mesmo scaler persistido (contrato de 7 colunas inalterado)
-        X_raw_ac = ac._prepare_model_matrix(ac._prepare_reference_keys(df.copy()), acc, unit)
-        n_scalar = len(eif.SCALAR_FEATURES)
-        column_names = list(ac.SCALAR_FEATURES) + [f"_emb_{i}" for i in range(X_raw_ac.shape[1] - n_scalar)]
-        X_ac = ac._apply_feature_scaler("eif", payload, X_raw_ac, column_names)
-        np.testing.assert_allclose(X_ac[:, :n_scalar], X_module[:, :n_scalar], rtol=0, atol=1e-6)
 
 
 if __name__ == "__main__":

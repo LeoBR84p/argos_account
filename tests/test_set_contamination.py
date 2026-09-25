@@ -169,7 +169,10 @@ class TestApplyContamination(unittest.TestCase):
             self.assertTrue(any(x["model"] == "isoforest" for x in audit_payload["changes_applied"]))
             self.assertTrue(any(x["model"] == "eif" for x in audit_payload["changes_omitted"]))
             self.assertTrue(any(x["model"] == "lof" for x in audit_payload["changes_omitted"]))
-            self.assertEqual(audit_payload["models_to_retrain"], ["isoforest"])
+            self.assertEqual(audit_payload["models_to_recalibrate"], ["isoforest"])
+            self.assertNotIn("models_to_retrain", audit_payload)
+            self.assertEqual(audit_payload["audit_schema_version"], 3)
+            self.assertIn("--recalibrate", audit_payload["recalibrate_note"])
             self.assertIn("execution_context", audit_payload)
             self.assertIn("decisions_snapshot", audit_payload)
             self.assertEqual(audit_payload["decisions_snapshot"], decisions)
@@ -225,7 +228,7 @@ class TestApplyContamination(unittest.TestCase):
             self.assertEqual(len(kde_row), 1)
             self.assertIn("extra_updates", kde_row[0])
             self.assertEqual(kde_row[0]["extra_updates"]["KDEADAPTIVE_SIZE_BUCKET_MIN_GROUPS"], 12)
-            self.assertIn("kdeadaptive", audit_payload["models_to_retrain"])
+            self.assertIn("kdeadaptive", audit_payload["models_to_recalibrate"])
 
     def test_rejects_when_contamination_current_mismatch(self):
         analysis = self._analysis_payload()

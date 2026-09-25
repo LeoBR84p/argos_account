@@ -7,7 +7,7 @@
 - **Arquivo:** src/models/_benford.py
 - **Tipo:** Análise estatística de conformidade com Lei de Benford (nao votante do ensemble)
 - **Posicao no ensemble:** nao elegivel a pontuacao (check estrutural de Benford padrão; catálogo=16 modelos, elegiveis=15)
-- **Modos de execução:** padrão (treino + score), `--train-only` (só grava a referência do treino) e `--score-only` (só pontua com a referência existente; nunca escreve em model_artifacts)
+- **Modos de execução:** padrão (treino + score), `--train-only` (só grava a referência do treino) e `--score-only` (só pontua com a referência existente; nunca escreve em model_artifacts); `--recalibrate` é no-op por paridade (Benford não usa contamination; o limite são as faixas de MAD de BENFORD_CRITERIA): imprime `Modo: recalibrate. Benford nao usa contamination ...; nada a fazer.`, registra um evento JSON e sai com 0, sem ler ledger nem artefatos
 - **Execução típica:** 2 min - calculado pelo log/pipeline_log.jsonl da ultima execução completa (inicio da etapa 1/6 ate fim da etapa 6/6) - AMD Ryzen 3 5400U (4 nucleos e 8 threads), 16 GB de memoria RAM DDR4 de 3200 MHz, placa de video integrada AMD Radeon Graphics e SSD de 238 GB, rodando sistema operacional de 64 bits (tempo medido ANTES das otimizacoes de 2026-09-22; recalcular apos nova execucao)
 
 ## 2. Objetivo
@@ -161,7 +161,7 @@ A execucao padrao pontua a partir do artefato recem-gravado (mesmo caminho do sc
 
 | Arquivo de teste | Número de testes | O que cobre |
 | --- | --- | --- |
-| tests/test_benford.py | 25 | extracao exata de digitos (escalar e vetorizada), distribuicoes esperadas (2o digito = marginal exata), TEST_SPECS, classificação MAD (limites Nigrini 2012, insuficiente abaixo de BENFORD_MIN_N), estatisticas por grupo, main ponta a ponta (referencia do treino + score vs treino, sem prints de depuracao), janela de treino ignora dados do intervalo e do score, mudar START/END_SCORE nao altera o artefato, score-only reproduz a execucao padrao sem escrever em model_artifacts, train-only, e RuntimeError no score-only sem artefato ou com schema antigo |
+| tests/test_benford.py | 28 | extracao exata de digitos (escalar e vetorizada), distribuicoes esperadas (2o digito = marginal exata), TEST_SPECS, classificação MAD (limites Nigrini 2012, insuficiente abaixo de BENFORD_MIN_N), estatisticas por grupo, main ponta a ponta (referencia do treino + score vs treino, sem prints de depuracao), janela de treino ignora dados do intervalo e do score, mudar START/END_SCORE nao altera o artefato, score-only reproduz a execucao padrao sem escrever em model_artifacts, train-only, e RuntimeError no score-only sem artefato ou com schema antigo; `--recalibrate` no-op e exclusivo |
 
 ### 11.1 Como monitorar o desempenho do modelo
 

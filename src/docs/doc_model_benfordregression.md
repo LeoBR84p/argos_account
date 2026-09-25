@@ -84,13 +84,14 @@ Intuição: o modelo separa "desvio estrutural" (mudanca real de padrão) de "de
 | threshold_stability_alert | 0.10 | BENFORDREGRESSION_THRESHOLD_STABILITY_ALERT | alerta se abs(threshold_train_only - threshold_test_calibrated) / abs(threshold_train_only) passar do limite em 1d, 2d ou final |
 | holdout_diagnostics | True | HOLDOUT_DIAGNOSTICS | calcula os residuos dos modelos da selecao no painel_train/painel_test; False = diagnosticos None (a selecao fora da amostra continua) |
 | holdout_months | 3 | TEST_HOLDOUT_MONTHS | tamanho do painel_test (ultimos meses do treino) usado na selecao e no diagnostico |
+| digit_batch_rows | 500_000 | BENFORDREGRESSION_DIGIT_BATCH_ROWS | lote de `_extract_leading_digits` (limita a memoria das strings intermediarias); valor <= 0 desativa os lotes (passada unica); o resultado nao depende do lote |
 
 ### 6.1 Fluxo de calibração de contamination na rodada
 
 1. Executar com o valor atual de BENFORDREGRESSION_CONTAMINATION.
 2. Avaliar em src/analyze_contamination.py.
 3. Aplicar em src/set_contamination.py.
-4. Reexecutar src/models/_benfordregression.py.
+4. `python src/models/_benfordregression.py --recalibrate`: recalcula threshold_1d/2d/final com o novo valor, sem retreino (secao 14); depois `--score-only`.
 
 ## 7. Dados de entrada
 
@@ -190,7 +191,7 @@ Consumidores externos (ex.: analyze_contamination) devem usar `score_rows_atipic
 
 | Arquivo de teste | Número de testes | O que cobre |
 | --- | --- | --- |
-| tests/test_benfordregression.py | 35 | vetores universais, `_extract_leading_digits` e `_build_regression_dataset` diretos (digitos de mont_mi bruto, grupos mensais), fallback, regra de atipico, propagacao pelo mes do lancamento, metadados obrigatorios, thresholds K-fold (mesmo tipo de modelo; fallback_mean sem o proprio grupo; taxa fora da amostra ~ contamination no experimento da auditoria), selecao fora da amostra, diagnostico (flag False sem ajuste extra; score identico com a flag True/False), score-only (schema >= 2), CSV BRL; treino apartado do score (`--train-only` sem painel_score, meta sem contagens do score, dispatch de main) |
+| tests/test_benfordregression.py | 41 | vetores universais, `_extract_leading_digits` e `_build_regression_dataset` diretos (digitos de mont_mi bruto, grupos mensais), fallback, regra de atipico, propagacao pelo mes do lancamento, metadados obrigatorios, thresholds K-fold (mesmo tipo de modelo; fallback_mean sem o proprio grupo; taxa fora da amostra ~ contamination no experimento da auditoria), selecao fora da amostra, diagnostico (flag False sem ajuste extra; score identico com a flag True/False), score-only (schema >= 2), CSV BRL; treino apartado do score (`--train-only` sem painel_score, meta sem contagens do score, dispatch de main); recalibracao sem retreino (`--recalibrate`: limites exatos, igual ao treino do zero, sem paineis, sem `recalibration` -> erro, no-op); `_extract_leading_digits` com lote <= 0 = passada unica |
 
 ### 11.1 Como monitorar o desempenho do modelo
 
@@ -214,3 +215,13 @@ Consumidores externos (ex.: analyze_contamination) devem usar `score_rows_atipic
 - O meta do treino nao guarda nada derivado do painel_score: contagens `score_groups*`/`score_rows_no_date`, `score_rows`, `score_rows_after_merge`, `anomaly_rows`, `anomaly_groups`, `exceedance_rate_1d/2d`, `drift_stats_all`/`drift_stats_anomalies` e `input_files.score` sairam do meta e ficam no drift log do score (`stage = "score_only"`, gravado tambem na execucao padrao).
 - Orquestrador: `python src/run_pipeline.py models --models benfordregression --train-only` (nao exige painel_score).
 - Teste: `tests/test_score_only_roundtrip.py -k benfordregression` (`test_train_only_without_score_panel_then_score_only`: `--train-only` com o painel_score removido e depois `--score-only` reproduz o output da execucao padrao).
+
+## 14. Recalibracao de contamination sem retreino (`--recalibrate`)
+
+A contamination nao entra no ajuste dos regressores: so define os quantis t1, t2 e threshold_final sobre os MADs de residuos K-fold. `python src/models/_benfordregression.py --recalibrate` (mutuamente exclusivo com `--train-only`/`--score-only`; `main(recalibrate=True)`) recalcula os tres limites sem ler paineis nem pontuar:
+
+- **Payload (`benfordregression.joblib`)**: `contamination`, `recalibration_schema_version = 1` e `recalibration = {schema_version, degree_orientation = "maior = mais atipico", reference: {mad_1d, mad_2d}, rule, holdout, oof, n_splits}`. `mad_1d`/`mad_2d` (float64): MAD K-fold (ou dentro da amostra se `oof = False`) de cada grupo (conta, area, ano_mes) do dataset de ajuste (train+test), `train_groups` valores; `holdout = {aux_mad_1d, aux_mad_2d (K-fold do auxiliar no painel_train), test_mad_1d, test_mad_2d (painel_test pelo auxiliar)}` ou None (diagnostico desativado ou painel_train sem grupos). Tamanho: 16 bytes por grupo por conjunto (poucos MB mesmo com centenas de milhares de grupos). O meta registra `recalibration_schema_version`, `recalibration_rule` e `contamination`.
+- **Regra**: `_thresholds_from_mads` (a mesma do treino; reproduz os limites exatamente): t1/t2 = quantil 1-contamination de mad_1d/mad_2d; degree = mean(mad_1d / t1, mad_2d / t2); threshold_final = quantil 1-contamination do degree; `oof_anomaly_rate` recalculado. O bloco `holdout_diagnostics` e recalculado por `_holdout_from_mads` (a mesma do treino).
+- **Gravacao**: le BENFORDREGRESSION_CONTAMINATION do config; igual a do artefato -> no-op com mensagem (exit 0). Senao atualiza `threshold_1d/2d/final` e `contamination` do payload; no meta as mesmas chaves + `threshold_calibration`, `holdout_diagnostics` (e chaves de compatibilidade), `parameters.contamination`, `recalibrated_at` e `recalibration_history` (`{at, contamination_anterior, threshold_anterior (final), contamination_nova, threshold_novo (final), threshold_1d_novo, threshold_2d_novo}`); gravacao atomica (temporario + `os.replace`), evento JSON no pipeline_log e print curto.
+- **Artefato sem `recalibration`** (ou outro schema): `RuntimeError` pedindo retreino.
+- Testes: `tests/test_benfordregression.py::TestBenfordRegressionRecalibrate` (mesma contamination reproduz t1/t2/final/oof_anomaly_rate/holdout; outra contamination == treino do zero, inclusive output do score-only e decisao por grupo; sem paineis; sem `recalibration` -> RuntimeError; no-op).

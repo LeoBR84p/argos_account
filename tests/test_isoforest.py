@@ -284,11 +284,12 @@ class TestIsoforestScoreOnly(unittest.TestCase):
                 isoforest.score_pipeline()
 
     def test_main_dispatches_by_mode_flags(self):
-        """Padrao: train_pipeline e depois score_pipeline; score_only so pontua; train_only so treina."""
+        """Padrao: train_pipeline e depois score_pipeline; score_only so pontua; train_only so treina; recalibrate so recalibra."""
         calls: list[str] = []
         with (
             patch.object(isoforest, "train_pipeline", side_effect=lambda: calls.append("train")),
             patch.object(isoforest, "score_pipeline", side_effect=lambda: calls.append("score")),
+            patch.object(isoforest, "recalibrate_pipeline", side_effect=lambda: calls.append("recalibrate")),
         ):
             isoforest.main()
             self.assertEqual(calls, ["train", "score"])
@@ -300,6 +301,33 @@ class TestIsoforestScoreOnly(unittest.TestCase):
             self.assertEqual(calls, ["train"])
             with self.assertRaises(ValueError):
                 isoforest.main(score_only=True, train_only=True)
+            calls.clear()
+            isoforest.main(recalibrate=True)
+            self.assertEqual(calls, ["recalibrate"])
+            for flags in ({"score_only": True}, {"train_only": True}):
+                with self.assertRaises(ValueError):
+                    isoforest.main(recalibrate=True, **flags)
+
+    def test_fit_offset_matches_sklearn_fit_with_contamination(self):
+        """offset_ definido por _offset_from_reference == offset_ do fit do sklearn com contamination numerica."""
+        from sklearn.ensemble import IsolationForest
+
+        X = np.random.default_rng(5).normal(size=(3000, 9)).astype(np.float32)
+        for contamination in (0.0054, 0.05):
+            with (
+                patch.object(isoforest, "ISOFOR_CONTAMINATION", contamination),
+                patch.object(isoforest, "ISOFOR_N_ESTIMATORS", 20),
+                patch.object(isoforest, "ISOFOR_MAX_SAMPLES", 256),
+                patch.object(isoforest, "ISOFOR_SCORE_BATCH_SIZE", 700),
+            ):
+                model, _, train_degree = isoforest._fit_isolation_forest(X)
+            reference = IsolationForest(
+                n_estimators=20, contamination=contamination, max_samples=256, random_state=isoforest.ISOFOR_RANDOM_STATE
+            ).fit(X)
+            self.assertEqual(model.offset_, reference.offset_)
+            self.assertEqual(model.contamination, contamination)
+            self.assertEqual(train_degree.dtype, np.float64)
+            np.testing.assert_array_equal(train_degree, -reference.score_samples(X))
 
 
 def _legacy_downsample_stratified(train_full: pd.DataFrame, cap: int, seed: int) -> pd.DataFrame:
@@ -523,7 +551,8 @@ class _FakeIsoModel:
     def __init__(self, X):
         X = np.asarray(X, dtype=np.float64)
         self.center_ = X.mean(axis=0)
-        self.offset_ = -float(np.quantile(-self.score_samples(X), 1.0 - float(isoforest.ISOFOR_CONTAMINATION)))
+        self.train_degree_ = -self.score_samples(X)
+        self.offset_ = isoforest._offset_from_reference(self.train_degree_, float(isoforest.ISOFOR_CONTAMINATION))
 
     def score_samples(self, X):
         return -np.linalg.norm(np.asarray(X, dtype=np.float64) - self.center_, axis=1)
@@ -568,7 +597,8 @@ class TestIsoforestHoldoutDiagnostics(unittest.TestCase):
 
         def _spy_fit(X):
             fit_rows.append(int(X.shape[0]))
-            return _FakeIsoModel(X), int(X.shape[0])
+            fake = _FakeIsoModel(X)
+            return fake, int(X.shape[0]), fake.train_degree_
 
         with tempfile.TemporaryDirectory() as tmpdir:
             tmp = Path(tmpdir)
@@ -762,6 +792,117 @@ class TestIsoforestRuntimeScoreOnly(unittest.TestCase):
             (split_root / "output" / "isoforest.csv").read_bytes(),
             (default_root / "output" / "isoforest.csv").read_bytes(),
         )
+
+
+class TestIsoforestRecalibrate(unittest.TestCase):
+    """--recalibrate: threshold/offset_ recalculados com a contamination do config, sem retreino nem paineis."""
+
+    NEW_CONTAMINATION = 0.05
+
+    @classmethod
+    def setUpClass(cls):
+        cls._tmp = Path(tempfile.mkdtemp(prefix="isoforest_recal_"))
+        cls.base_root = build_runtime_root(cls._tmp / "base", n_train=900, n_test=300, n_score=200)
+        cls._run(cls.base_root, train_only=True)
+        # Referencia: treino do zero com a nova contamination.
+        cls.fresh_root = cls._tmp / "fresh"
+        shutil.copytree(cls.base_root, cls.fresh_root)
+        cls._run(cls.fresh_root, patch.object(isoforest, "ISOFOR_CONTAMINATION", cls.NEW_CONTAMINATION))
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls._tmp, ignore_errors=True)
+
+    @staticmethod
+    def _run(root: Path, *extra: Any, **kwargs: Any) -> None:
+        with ExitStack() as stack:
+            for p in [*_runtime_patches(root, MagicMock()), *extra]:
+                stack.enter_context(p)
+            isoforest.main(**kwargs)
+
+    def _copy_root(self, name: str) -> Path:
+        root = self._tmp / name
+        shutil.copytree(self.base_root, root)
+        return root
+
+    @staticmethod
+    def _artifacts(root: Path) -> tuple[dict, dict]:
+        payload = joblib.load(root / "model_artifacts" / "isoforest.joblib")
+        meta = json.loads((root / "model_artifacts" / "isoforest_meta.json").read_text(encoding="utf-8"))
+        return payload, meta
+
+    def test_same_contamination_reproduces_training_threshold(self):
+        payload, meta = self._artifacts(self.base_root)
+        recal = payload["recalibration"]
+        self.assertEqual(recal["schema_version"], 1)
+        self.assertEqual(payload["recalibration_schema_version"], 1)
+        self.assertEqual(meta["recalibration_schema_version"], 1)
+        self.assertEqual(recal["degree_orientation"], "maior = mais atipico")
+        self.assertEqual(recal["reference"]["train_degree"].dtype, np.float64)
+        self.assertEqual(len(recal["reference"]["train_degree"]), meta["training_rows_fit"])
+        offset = isoforest._offset_from_reference(recal["reference"]["train_degree"], payload["contamination"])
+        self.assertEqual(offset, payload["model"].offset_)
+        self.assertEqual(-offset, payload["threshold_degree"])
+        with patch.object(isoforest, "ISOFOR_CONTAMINATION", payload["contamination"]):
+            holdout = isoforest._holdout_from_degrees(recal["holdout"], payload["contamination"])
+        self.assertEqual(holdout, meta["holdout_diagnostics"])
+
+    def test_recalibrate_equals_training_from_scratch_and_score_only_output(self):
+        root = self._copy_root("recal")
+        processed = root / "input" / "processed"
+        hidden = self._tmp / "recal_hidden"
+        hidden.mkdir()
+        for name in ("painel_train.parquet", "painel_test.parquet", "painel_score.parquet"):
+            (processed / name).rename(hidden / name)
+        with patch("builtins.print") as print_mock:
+            self._run(root, patch.object(isoforest, "ISOFOR_CONTAMINATION", self.NEW_CONTAMINATION), recalibrate=True)
+        self.assertIn("Recalibrado", " ".join(str(c.args[0]) for c in print_mock.call_args_list if c.args))
+        for name in ("painel_train.parquet", "painel_test.parquet", "painel_score.parquet"):
+            (hidden / name).rename(processed / name)
+
+        payload, meta = self._artifacts(root)
+        fresh_payload, fresh_meta = self._artifacts(self.fresh_root)
+        self.assertEqual(payload["threshold_degree"], fresh_payload["threshold_degree"])
+        self.assertEqual(payload["model"].offset_, fresh_payload["model"].offset_)
+        self.assertEqual(payload["contamination"], self.NEW_CONTAMINATION)
+        self.assertEqual(meta["threshold_degree"], fresh_meta["threshold_degree"])
+        self.assertEqual(meta["contamination"], self.NEW_CONTAMINATION)
+        self.assertEqual(meta["parameters"]["contamination"], self.NEW_CONTAMINATION)
+        self.assertEqual(meta["holdout_diagnostics"], fresh_meta["holdout_diagnostics"])
+        self.assertIn("recalibrated_at", meta)
+        history = meta["recalibration_history"]
+        self.assertEqual(len(history), 1)
+        self.assertEqual(history[0]["contamination_nova"], self.NEW_CONTAMINATION)
+        self.assertEqual(history[0]["threshold_novo"], payload["threshold_degree"])
+        self.assertEqual(history[0]["contamination_anterior"], float(isoforest.ISOFOR_CONTAMINATION))
+
+        with patch("builtins.print") as print_mock:
+            self._run(root, patch.object(isoforest, "ISOFOR_CONTAMINATION", self.NEW_CONTAMINATION), score_only=True)
+        self.assertNotIn("AVISO", " ".join(str(c.args[0]) for c in print_mock.call_args_list if c.args))
+        expected = pd.read_parquet(self.fresh_root / "output" / "isoforest.parquet")
+        actual = pd.read_parquet(root / "output" / "isoforest.parquet")
+        self.assertGreater(len(actual), 0)
+        pd.testing.assert_frame_equal(actual, expected)
+
+    def test_recalibrate_without_recalibration_block_raises(self):
+        root = self._copy_root("legacy")
+        model_path = root / "model_artifacts" / "isoforest.joblib"
+        payload = joblib.load(model_path)
+        payload.pop("recalibration")
+        joblib.dump(payload, model_path)
+        with patch("sys.stderr"):
+            with self.assertRaises(RuntimeError) as ctx:
+                self._run(root, patch.object(isoforest, "ISOFOR_CONTAMINATION", self.NEW_CONTAMINATION), recalibrate=True)
+        self.assertIn("python src/models/_isoforest.py", str(ctx.exception))
+
+    def test_same_contamination_is_noop(self):
+        root = self._copy_root("noop")
+        art = root / "model_artifacts"
+        before = {name: (art / name).read_bytes() for name in ("isoforest.joblib", "isoforest_meta.json")}
+        with patch("builtins.print") as print_mock:
+            self._run(root, recalibrate=True)
+        self.assertIn("nada a recalibrar", " ".join(str(c.args[0]) for c in print_mock.call_args_list if c.args))
+        self.assertEqual({name: (art / name).read_bytes() for name in before}, before)
 
 
 if __name__ == "__main__":
