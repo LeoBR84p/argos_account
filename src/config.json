@@ -2,9 +2,9 @@
   "_meta": {
     "generator": "convert_config2json.py",
     "source": "config.py",
-    "generated_at": "2026-09-25T18:00:38",
+    "generated_at": "2026-09-25T18:47:56",
     "description": "Parametros globais e por modelo extraidos de config.py",
-    "config_sha256": "273ba823973abc997f08df2fea0700b52a954caee5c8bf25d29b818d4256f02b"
+    "config_sha256": "be8cd0e6906c383d689e324f9fc21af1058991710be630f38dc6d738e8b8cbce"
   },
   "globals": {
     "autoencoder_oov_train_rate": 0.01,
@@ -476,10 +476,20 @@
       "score_chunk_size": 2048,
       "size_buckets_enabled": true,
       "size_bucket_min_groups": 20,
-      "size_bucket_q1": 0.3333333333333333,
-      "size_bucket_q2": 0.6666666666666666,
       "threshold_stability_alert": 0.1,
-      "train_cap_per_account": 200
+      "train_cap_per_account": 200,
+      "unit_rows_band_edges": [
+        1,
+        2,
+        3,
+        5,
+        10,
+        20,
+        50,
+        100,
+        300
+      ],
+      "unit_rows_band_min_units": 200
     },
     "knn": {
       "algorithm": "brute",

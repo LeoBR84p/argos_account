@@ -316,8 +316,11 @@ KDEADAPTIVE_PARALLEL_BATCH_GROUPS = 64  # grupos por lote enviado a cada worker 
 KDEADAPTIVE_RANDOM_STATE = RANDOM_SEED
 KDEADAPTIVE_THRESHOLD_STABILITY_ALERT = 0.10
 KDEADAPTIVE_SIZE_BUCKETS_ENABLED = True
-KDEADAPTIVE_SIZE_BUCKET_Q1 = 1.0 / 3.0
-KDEADAPTIVE_SIZE_BUCKET_Q2 = 2.0 / 3.0
+# Faixas de tamanho da UNIDADE (grupo, mes): limites superiores inclusivos de n_rows_valid. O score da unidade e
+# a media das linhas e sua dispersao cai com o numero de linhas; um quantil unico marcava demais unidades pequenas.
+KDEADAPTIVE_UNIT_ROWS_BAND_EDGES = (1, 2, 3, 5, 10, 20, 50, 100, 300)
+# Minimo de unidades de referencia por faixa (faixas menores sao fundidas com a seguinte).
+KDEADAPTIVE_UNIT_ROWS_BAND_MIN_UNITS = 200
 KDEADAPTIVE_SIZE_BUCKET_MIN_GROUPS = 20
 # KDEADAPTIVE_SCORE_BATCH_SIZE: nao aplicavel. Scoring por grupos agregados.
 

@@ -24,6 +24,8 @@ from tqdm import tqdm
 
 from config import (
 	HOLDOUT_DIAGNOSTICS,
+	KDEADAPTIVE_UNIT_ROWS_BAND_EDGES,
+	KDEADAPTIVE_UNIT_ROWS_BAND_MIN_UNITS,
 	KDEADAPTIVE_ALPHA,
 	KDEADAPTIVE_CONTAMINATION,
 	KDEADAPTIVE_GLOBAL_TRAIN_CAP,
@@ -70,16 +72,8 @@ KDE_FEATURE_COLUMNS = ["mont_mi_z", "log1p_var_median_3m", "dias_ultimo", "sin_d
 
 # Minimo de unidades com modelo proprio no painel_test para calibrar fora da amostra (senao leave-one-out).
 SIZE_BUCKET_MIN_GROUPS = int(KDEADAPTIVE_SIZE_BUCKET_MIN_GROUPS)
-# Faixas de tamanho da UNIDADE (grupo, mes) para os thresholds por faixa: limites superiores (inclusivos) de
-# n_rows_valid (linhas da unidade com features finitas). O score_raw e a media de -log densidade dessas linhas e a
-# sua dispersao cai com o numero de linhas: com um quantil unico, unidades pequenas eram marcadas
-# desproporcionalmente (auditoria: <= 5 linhas 9,2%, > 300 linhas 0%). Constante local (candidata ao config como
-# KDEADAPTIVE_UNIT_ROWS_BAND_EDGES); KDEADAPTIVE_SIZE_BUCKETS_ENABLED continua ligando/desligando as faixas.
-UNIT_ROWS_BAND_EDGES = (1, 2, 3, 5, 10, 20, 50, 100, 300)
-# Minimo de unidades de referencia por faixa: faixas com menos unidades sao fundidas com a seguinte (a sobra do topo,
-# com a ultima faixa fechada). Com contamination 0,044 deixa ~9 unidades acima do quantil em cada faixa. Constante
-# local (candidata ao config como KDEADAPTIVE_UNIT_ROWS_BAND_MIN_UNITS).
-UNIT_ROWS_BAND_MIN_UNITS = 200
+UNIT_ROWS_BAND_EDGES = tuple(KDEADAPTIVE_UNIT_ROWS_BAND_EDGES)  # config.py
+UNIT_ROWS_BAND_MIN_UNITS = int(KDEADAPTIVE_UNIT_ROWS_BAND_MIN_UNITS)  # config.py
 # Versao do contrato do artefato para o score-only. 2: kde_entry com n_obs, global_kde com
 # train_groups_n_obs (is_new_account/is_small_group), faixas por n_obs e thresholds leave-one-out.
 # 3: unidade de decisao (no_conta_5d, area_depto, mes-calendario de data_lancto) na calibracao E no score;

@@ -79,8 +79,9 @@ class TestConfig(unittest.TestCase):
         self.assertGreater(config.KDEADAPTIVE_SCORE_CHUNK_SIZE, 0)
         self.assertGreater(config.KDEADAPTIVE_THRESHOLD_STABILITY_ALERT, 0.0)
         self.assertIsInstance(config.KDEADAPTIVE_SIZE_BUCKETS_ENABLED, bool)
-        self.assertGreater(float(config.KDEADAPTIVE_SIZE_BUCKET_Q1), 0.0)
-        self.assertGreater(float(config.KDEADAPTIVE_SIZE_BUCKET_Q2), float(config.KDEADAPTIVE_SIZE_BUCKET_Q1))
+        self.assertFalse(hasattr(config, "KDEADAPTIVE_SIZE_BUCKET_Q1"))
+        self.assertEqual(list(config.KDEADAPTIVE_UNIT_ROWS_BAND_EDGES), sorted(config.KDEADAPTIVE_UNIT_ROWS_BAND_EDGES))
+        self.assertGreaterEqual(int(config.KDEADAPTIVE_UNIT_ROWS_BAND_MIN_UNITS), 1)
         self.assertGreaterEqual(int(config.KDEADAPTIVE_SIZE_BUCKET_MIN_GROUPS), 1)
         self.assertFalse(hasattr(config, "KDEADAPTIVE_SCORE_BATCH_SIZE"))
 

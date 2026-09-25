@@ -26,8 +26,8 @@ Parametros do detector KDE adaptativo por grupo (no_conta_5d, area_depto), inclu
 | KDEADAPTIVE_RANDOM_STATE | 89 | reproducibilidade de amostras | muda amostragem sob cap | rastreabilidade | scikit-learn randomness |
 | KDEADAPTIVE_THRESHOLD_STABILITY_ALERT | 0.10 | alerta de estabilidade | maior -> menos alertas | governança operacional | Decisão de dominio |
 | KDEADAPTIVE_SIZE_BUCKETS_ENABLED | True | habilita thresholds por faixa de n_rows_valid da unidade (grupo, mes) | True -> quantil 1-contamination por faixa de linhas da unidade | a dispersao da media de -log densidade cai com o numero de linhas | Decisão de dominio |
-| KDEADAPTIVE_SIZE_BUCKET_Q1 | 0.3333333333 | (sem uso no modulo desde 25/09/2026) | nenhum | as faixas por n_obs do grupo foram substituidas pelas faixas por n_rows_valid da unidade | - |
-| KDEADAPTIVE_SIZE_BUCKET_Q2 | 0.6666666667 | (sem uso no modulo desde 25/09/2026) | nenhum | idem | - |
+| KDEADAPTIVE_UNIT_ROWS_BAND_EDGES | (1, 2, 3, 5, 10, 20, 50, 100, 300) | limites superiores das faixas de n_rows_valid da unidade | mais faixas -> calibracao mais fina, exige mais unidades | dispersao do score da unidade cai com o numero de linhas | auditoria 25/09/2026 |
+| KDEADAPTIVE_UNIT_ROWS_BAND_MIN_UNITS | 200 | minimo de unidades de referencia por faixa (faixas menores sao fundidas) | maior -> faixas mais largas e estaveis | ~9 unidades acima do quantil por faixa com contamination 0,044 | auditoria 25/09/2026 |
 | KDEADAPTIVE_SIZE_BUCKET_MIN_GROUPS | 20 | mínimo de unidades com modelo (ou em fallback) no painel_test para calibrar fora da amostra | maior -> mais calibracao por leave-one-out | evita threshold instavel com poucas unidades | Decisão de dominio |
 
 ### Como modificar com segurança

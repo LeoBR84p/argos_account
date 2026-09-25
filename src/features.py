@@ -19,6 +19,7 @@ from config import (
     IQR_MULTIPLIER,
     START_SCORE,
     START_TRAIN,
+    TCN_AUTOENCODER_CONFIG,
     TEST_HOLDOUT_MONTHS,
 )
 from helpers import get_general_logger, log_execution_event
@@ -67,8 +68,8 @@ VAR_MEDIAN_WINDOW_DAYS = 92
 # Contexto do TCN no score (contrato C2): ultimas TCN_CONTEXT_ROWS linhas anteriores a START_SCORE de cada
 # grupo (emp, no_conta_5d, area_depto) -> painel_score_context.parquet. Vale sequence_length - 1 do TCN
 # (TcnAutoencoderConfig.sequence_length = 24): o bastante para a primeira janela do score terminar na
-# primeira linha do score. Constante local (a centralizar no config pelo coordenador).
-TCN_CONTEXT_ROWS = 23
+# primeira linha do score. Derivado da config do TCN para as duas pontas nao divergirem.
+TCN_CONTEXT_ROWS = int(TCN_AUTOENCODER_CONFIG.sequence_length) - 1
 # Grupo e ordem do TCN (_tcnautoencoder._build_sliding_windows): chaves como str, data_lancto, id como str.
 TCN_GROUP_KEYS = ["emp", "no_conta_5d", "area_depto"]
 

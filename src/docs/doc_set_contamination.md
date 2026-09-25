@@ -22,8 +22,7 @@ Para o modelo KDEAdaptive, o aplicador tambem pode atualizar parametros opcionai
 4. analysis_file no metadata deve corresponder ao arquivo selecionado (comparacao com `os.path.normcase`: ignora maiusculas so onde o sistema de arquivos ignora).
 5. Campos opcionais de KDEAdaptive, quando presentes, sao validados:
     - size_buckets_enabled_new: boolean
-    - size_bucket_q1_new: numerico em [0.05, 0.90]
-    - size_bucket_q2_new: numerico em [0.10, 0.99] e maior que q1
+    - size_bucket_q1_new / size_bucket_q2_new: removidos (faixas do KDE agora por linhas da unidade, KDEADAPTIVE_UNIT_ROWS_BAND_EDGES); presentes -> erro
     - size_bucket_min_groups_new: inteiro >= 1
 6. Erros de validacao e avisos sao impressos em stderr (`ERRO: ...`/`AVISO: ...`) e registrados como evento JSON (`set_contamination - validacao`) no pipeline_log; nada de texto puro no JSONL.
 

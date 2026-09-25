@@ -57,8 +57,6 @@ RECALIBRATE_NOTE = (
 EXTRA_CONFIG_KEYS_BY_MODEL: dict[str, dict[str, str]] = {
     "kdeadaptive": {
         "size_buckets_enabled_new": "KDEADAPTIVE_SIZE_BUCKETS_ENABLED",
-        "size_bucket_q1_new": "KDEADAPTIVE_SIZE_BUCKET_Q1",
-        "size_bucket_q2_new": "KDEADAPTIVE_SIZE_BUCKET_Q2",
         "size_bucket_min_groups_new": "KDEADAPTIVE_SIZE_BUCKET_MIN_GROUPS",
     }
 }
@@ -254,20 +252,14 @@ def _validate_all(
             errors.append(f"decisions.{model_name}.justification must be a non-empty string")
 
         if model_name == "kdeadaptive":
-            q1 = decision.get("size_bucket_q1_new")
-            q2 = decision.get("size_bucket_q2_new")
             min_groups = decision.get("size_bucket_min_groups_new")
             enabled = decision.get("size_buckets_enabled_new")
-
-            if q1 is not None:
-                if not _is_number(q1) or not (0.05 <= float(q1) <= 0.90):
-                    errors.append("decisions.kdeadaptive.size_bucket_q1_new must be numeric in [0.05, 0.90]")
-            if q2 is not None:
-                if not _is_number(q2) or not (0.10 <= float(q2) <= 0.99):
-                    errors.append("decisions.kdeadaptive.size_bucket_q2_new must be numeric in [0.10, 0.99]")
-            if q1 is not None and q2 is not None and _is_number(q1) and _is_number(q2):
-                if float(q2) <= float(q1):
-                    errors.append("decisions.kdeadaptive.size_bucket_q2_new must be greater than size_bucket_q1_new")
+            for obsolete in ("size_bucket_q1_new", "size_bucket_q2_new"):
+                if decision.get(obsolete) is not None:
+                    errors.append(
+                        f"decisions.kdeadaptive.{obsolete} nao existe mais: as faixas do KDE sao por linhas da unidade "
+                        "(KDEADAPTIVE_UNIT_ROWS_BAND_EDGES no config.py)"
+                    )
 
             if min_groups is not None:
                 if not _is_number(min_groups) or int(float(min_groups)) < 1:
