@@ -3,6 +3,7 @@ from datetime import datetime
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 import math
+import os
 import sys
 
 _THIS = Path(__file__).resolve()
@@ -176,8 +177,8 @@ def _run_train(logger) -> dict:
         step_start = datetime.now()
         MODEL_ARTIFACTS_DIR.mkdir(parents=True, exist_ok=True)
         BENFORD_RESULT_JSON_PATH.parent.mkdir(parents=True, exist_ok=True)
-        with open(BENFORD_RESULT_JSON_PATH, "w", encoding="utf-8") as f:
-            json.dump(reference, f, indent=2, ensure_ascii=False, allow_nan=False)
+        # temporario + os.replace: falha no meio da escrita deixa a referencia anterior intacta (nunca JSON truncado)
+        _write_json_atomic(BENFORD_RESULT_JSON_PATH, reference)
         print(f"JSON (referencia do treino): {BENFORD_RESULT_JSON_PATH}")
         _log_step(logger, f"treino 3/{total_steps} - gravar referencia json", step_start, f"grupos_json={len(reference['groups'])}")
         pbar.update(1)
@@ -229,6 +230,17 @@ def _run_score(logger, reference: dict) -> None:
         pbar.update(1)
 
     print(f"\nConclusão: {len(score_df):,} registros de score processados; {len(result_df):,} linhas de frequência gravadas")
+
+
+def _write_json_atomic(path: Path, obj: dict) -> None:
+    """Grava o JSON em arquivo temporario no mesmo diretorio e troca com os.replace (o artefato nunca fica pela metade)."""
+    tmp_path = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    try:
+        with open(tmp_path, "w", encoding="utf-8") as f:
+            json.dump(obj, f, indent=2, ensure_ascii=False, allow_nan=False)
+        os.replace(tmp_path, path)
+    finally:
+        tmp_path.unlink(missing_ok=True)
 
 
 def _score_json_path() -> Path:

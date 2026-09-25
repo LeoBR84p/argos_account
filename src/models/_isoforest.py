@@ -41,10 +41,13 @@ from config import (
     TEST_HOLDOUT_MONTHS,
 )
 from helpers import get_drift_logger, get_general_logger, log_drift_event, log_execution_event
+from models._neighbors_core import unique_rows
 from paths import (
     DICT_ACCOUNT_IK_PATH,
+    DICT_ACCOUNT_IK_TRAIN_PATH,
     DICT_IQR_PATH,
     DICT_UNIT_IK_PATH,
+    DICT_UNIT_IK_TRAIN_PATH,
     ISOFOREST_META_PATH,
     ISOFOREST_MODEL_PATH,
     ISOFOREST_OUTPUT_CSV_PATH,
@@ -56,6 +59,10 @@ from paths import (
     PANEL_TRAIN_PATH,
 )
 
+# C1: dicionarios IK ajustados SO no painel_train (train_embedding_ik.py), usados apenas pela floresta auxiliar do
+# diagnostico fora da amostra (paths.DICT_ACCOUNT_IK_TRAIN_PATH / DICT_UNIT_IK_TRAIN_PATH).
+HOLDOUT_IK_DICTS_TRAIN = "train (ajustados so no painel_train)"
+HOLDOUT_IK_DICTS_FULL = "train+test (otimista)"
 TRAIN_PATH = PANEL_TRAIN_PATH
 TEST_PATH = PANEL_TEST_PATH
 SCORE_PATH = PANEL_SCORE_PATH
@@ -222,12 +229,17 @@ def train_pipeline() -> None:
         step_start = datetime.now()
         holdout_degrees: dict[str, np.ndarray] | None = None
         if HOLDOUT_DIAGNOSTICS:
+            holdout_account_dict, holdout_unit_dict, holdout_ik = _load_holdout_embedding_dictionaries(account_dict, unit_dict)
+            if holdout_ik["holdout_ik_dicts"] == HOLDOUT_IK_DICTS_FULL:
+                _warn(logger, f"5/{total_steps} - diagnosticos fora da amostra", _holdout_ik_fallback_message())
             holdout, holdout_degrees = _compute_holdout_diagnostics(
                 _prepare_reference_keys(train_df),
                 _prepare_reference_keys(test_df),
-                account_dict,
-                unit_dict,
+                holdout_account_dict,
+                holdout_unit_dict,
             )
+            holdout.update(holdout_ik)
+            del holdout_account_dict, holdout_unit_dict
             if holdout.get("skipped_reason"):
                 _warn(logger, f"5/{total_steps} - diagnosticos fora da amostra", str(holdout["skipped_reason"]))
             holdout_result = _format_holdout_log(holdout)
@@ -450,7 +462,8 @@ def recalibrate_pipeline() -> None:
     payload["contamination"] = new_contamination
 
     if recalibration.get("holdout") is not None:
-        holdout = _holdout_from_degrees(recalibration["holdout"], new_contamination)
+        # Campos que nao dependem da contamination (ex.: holdout_ik_dicts) sao preservados do meta.
+        holdout = {**dict(meta.get("holdout_diagnostics") or {}), **_holdout_from_degrees(recalibration["holdout"], new_contamination)}
         for key in ["threshold_train_only", "threshold_test_calibrated", "anomaly_rate_test", "threshold_delta_abs", "threshold_delta_rel"]:
             if holdout.get(key) is not None:
                 holdout[key] = _require_finite(f"holdout_diagnostics.{key}", holdout[key])
@@ -523,6 +536,37 @@ def _load_panels() -> tuple[pd.DataFrame, pd.DataFrame]:
     train_df = _read_panel(TRAIN_PATH)
     test_df = _read_panel(TEST_PATH)
     return train_df, test_df
+
+
+def _load_holdout_embedding_dictionaries(
+    account_dict: dict[str, Any],
+    unit_dict: dict[str, Any],
+) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
+    """Dicionarios IK da floresta auxiliar do diagnostico fora da amostra (contrato C1) e os campos do meta.
+
+    Preferencia: DICT_ACCOUNT_IK_TRAIN_PATH/DICT_UNIT_IK_TRAIN_PATH (ajustados so no painel_train, sem ver o
+    painel_test). Ausente qualquer um deles: os dicionarios completos (train+test) do modelo final, com
+    holdout_ik_dicts = "train+test (otimista)" (os embeddings ja viram o periodo de teste). Devolve
+    (conta, area, {"holdout_ik_dicts": ..., "holdout_ik_dicts_sha256": ...}).
+    """
+    train_paths = [Path(DICT_ACCOUNT_IK_TRAIN_PATH), Path(DICT_UNIT_IK_TRAIN_PATH)]
+    if all(path.exists() for path in train_paths):
+        holdout_account = _load_embedding_dictionary(train_paths[0], "no_conta_5d")
+        holdout_unit = _load_embedding_dictionary(train_paths[1], "area_depto")
+        return holdout_account, holdout_unit, {
+            "holdout_ik_dicts": HOLDOUT_IK_DICTS_TRAIN,
+            "holdout_ik_dicts_sha256": _embedding_hashes(holdout_account, holdout_unit),
+        }
+    return account_dict, unit_dict, {"holdout_ik_dicts": HOLDOUT_IK_DICTS_FULL, "holdout_ik_dicts_sha256": _embedding_hashes(account_dict, unit_dict)}
+
+
+def _holdout_ik_fallback_message() -> str:
+    missing = [str(path) for path in (DICT_ACCOUNT_IK_TRAIN_PATH, DICT_UNIT_IK_TRAIN_PATH) if not Path(path).exists()]
+    return (
+        f"dicionarios IK so do painel_train ausentes ({missing}); a floresta auxiliar do diagnostico fora da amostra "
+        f"usa os dicionarios completos (train+test): holdout_ik_dicts = '{HOLDOUT_IK_DICTS_FULL}'. Reexecute "
+        "train_embedding_ik.py para gera-los."
+    )
 
 
 def _check_score_only_files() -> None:
@@ -879,6 +923,8 @@ def _score_samples_batched(model: Any, X: np.ndarray, batch_size: int, n_jobs: i
     por linha (profundidades float64 acumuladas + indices de folha da arvore corrente), independente de
     n_estimators; o lote e limitado a ISOFOR_SCORE_MAX_BATCH_ROWS linhas.
     """
+    # So as linhas distintas sao pontuadas (score por linha: identico ao integral), expandidas pelo inverso.
+    X, inverse = unique_rows(X)
     n_rows = int(X.shape[0])
     if n_rows == 0:
         return np.empty((0,), dtype=np.float64)
@@ -889,7 +935,8 @@ def _score_samples_batched(model: Any, X: np.ndarray, batch_size: int, n_jobs: i
         delayed(model.score_samples)(X[start:stop]) for start, stop in bounds
     )
     chunks = list(tqdm(results, total=len(bounds), desc="Aplicando score", unit="lote", leave=False))
-    return np.concatenate([np.asarray(chunk, dtype=np.float64) for chunk in chunks])
+    scores = np.concatenate([np.asarray(chunk, dtype=np.float64) for chunk in chunks])
+    return scores if inverse is None else scores[inverse]
 
 
 def _predict_isolation_forest(
@@ -1208,7 +1255,6 @@ def _persist_model(
     if recalibration is not None:
         payload["recalibration"] = recalibration
         payload["recalibration_schema_version"] = RECALIBRATION_SCHEMA_VERSION
-    joblib.dump(payload, MODEL_PATH, compress="lz4")  # type: ignore[arg-type]
 
     meta = {
         "model_type": "IsolationForest",
@@ -1272,8 +1318,8 @@ def _persist_model(
     if recalibration is not None:
         meta["recalibration_schema_version"] = RECALIBRATION_SCHEMA_VERSION
         meta["recalibration_rule"] = RECALIBRATION_RULE
-    with open(MODEL_META_PATH, "w", encoding="utf-8") as fp:
-        json.dump(meta, fp, ensure_ascii=True, indent=2, allow_nan=False)
+    # Temporario + os.replace, meta por ultimo: interrupcao nunca deixa artefato parcial nem meta novo com payload velho.
+    _atomic_write_artifacts(payload, meta)
 
 
 def _save_outputs(df: pd.DataFrame) -> None:

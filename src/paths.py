@@ -26,6 +26,8 @@ GENERAL_LEDGER_PATH = PREPROCESSED_DIR / "general_ledger.parquet"
 PANEL_TRAIN_PATH = PROCESSED_DIR / "painel_train.parquet"
 PANEL_TEST_PATH = PROCESSED_DIR / "painel_test.parquet"
 PANEL_SCORE_PATH = PROCESSED_DIR / "painel_score.parquet"
+# Contexto do TCN no score: ultimas linhas anteriores a START_SCORE de cada grupo (gravado por features.py)
+PANEL_SCORE_CONTEXT_PATH = PROCESSED_DIR / "painel_score_context.parquet"
 
 # Shared dictionaries/config artifacts
 DICT_IQR_PATH = MODEL_ARTIFACTS_DIR / "dict_iqr.json"
@@ -86,6 +88,9 @@ BENFORDREGRESSION_OUTPUT_PARQUET_PATH = OUTPUT_DIR / "benfordregression.parquet"
 # Isolation Kernel Embeddings (IK) artifacts
 DICT_ACCOUNT_IK_PATH = MODEL_ARTIFACTS_DIR / "dict_account_ik.json"
 DICT_UNIT_IK_PATH = MODEL_ARTIFACTS_DIR / "dict_unit_ik.json"
+# Dicts IK ajustados SO no painel_train (auxiliares do diagnostico fora da amostra dos modelos IK)
+DICT_ACCOUNT_IK_TRAIN_PATH = MODEL_ARTIFACTS_DIR / "dict_account_ik_train.json"
+DICT_UNIT_IK_TRAIN_PATH = MODEL_ARTIFACTS_DIR / "dict_unit_ik_train.json"
 IK_META_PATH = MODEL_ARTIFACTS_DIR / "ik_meta.json"
 
 # KDEAdaptive artifacts

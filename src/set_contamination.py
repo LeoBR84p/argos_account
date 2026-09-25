@@ -57,8 +57,6 @@ RECALIBRATE_NOTE = (
 EXTRA_CONFIG_KEYS_BY_MODEL: dict[str, dict[str, str]] = {
     "kdeadaptive": {
         "size_buckets_enabled_new": "KDEADAPTIVE_SIZE_BUCKETS_ENABLED",
-        "size_bucket_q1_new": "KDEADAPTIVE_SIZE_BUCKET_Q1",
-        "size_bucket_q2_new": "KDEADAPTIVE_SIZE_BUCKET_Q2",
         "size_bucket_min_groups_new": "KDEADAPTIVE_SIZE_BUCKET_MIN_GROUPS",
     }
 }
@@ -254,20 +252,14 @@ def _validate_all(
             errors.append(f"decisions.{model_name}.justification must be a non-empty string")
 
         if model_name == "kdeadaptive":
-            q1 = decision.get("size_bucket_q1_new")
-            q2 = decision.get("size_bucket_q2_new")
             min_groups = decision.get("size_bucket_min_groups_new")
             enabled = decision.get("size_buckets_enabled_new")
-
-            if q1 is not None:
-                if not _is_number(q1) or not (0.05 <= float(q1) <= 0.90):
-                    errors.append("decisions.kdeadaptive.size_bucket_q1_new must be numeric in [0.05, 0.90]")
-            if q2 is not None:
-                if not _is_number(q2) or not (0.10 <= float(q2) <= 0.99):
-                    errors.append("decisions.kdeadaptive.size_bucket_q2_new must be numeric in [0.10, 0.99]")
-            if q1 is not None and q2 is not None and _is_number(q1) and _is_number(q2):
-                if float(q2) <= float(q1):
-                    errors.append("decisions.kdeadaptive.size_bucket_q2_new must be greater than size_bucket_q1_new")
+            for obsolete in ("size_bucket_q1_new", "size_bucket_q2_new"):
+                if decision.get(obsolete) is not None:
+                    errors.append(
+                        f"decisions.kdeadaptive.{obsolete} nao existe mais: as faixas do KDE sao por linhas da unidade "
+                        "(KDEADAPTIVE_UNIT_ROWS_BAND_EDGES no config.py)"
+                    )
 
             if min_groups is not None:
                 if not _is_number(min_groups) or int(float(min_groups)) < 1:
@@ -397,8 +389,9 @@ def _build_audit_record(
         "hashes": {
             "analysis_sha256": None if analysis_file is None else _sha256_bytes(analysis_file.read_bytes()),
             "decisions_sha256": _sha256_bytes(decisions_file.read_bytes()),
-            "config_before_sha256": _sha256_bytes(config_before_text.encode("utf-8")),
-            "config_after_sha256": _sha256_bytes(config_after_text.encode("utf-8")),
+            # Mesmo hash de config.json (_meta.config_sha256): fins de linha normalizados (CRLF -> LF).
+            "config_before_sha256": convert_config2json.config_text_sha256(config_before_text),
+            "config_after_sha256": convert_config2json.config_text_sha256(config_after_text),
             "config_json_sha256": None if config_json_path is None else _sha256_bytes(config_json_path.read_bytes()),
         },
     }

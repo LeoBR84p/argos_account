@@ -6,6 +6,14 @@ detectores IF, EIF, kNN e LOF (AE e TCN-AE usam os dicts do autoencoder).
 Os perfis de entidade sao calculados sobre painel_train + painel_test, a mesma
 base em que esses modelos sao ajustados: uma conta que so aparece no teste
 recebe vetor proprio em vez de cair no OOV.
+
+Grava tambem dicts ajustados SO no painel_train (dict_account_ik_train.json /
+dict_unit_ik_train.json, mesmos dim/params/semente), usados apenas pelo auxiliar
+do diagnostico fora da amostra dos modelos IK (contrato C1): com os dicts
+completos o painel_test influenciaria os proprios vetores que o diagnostico avalia.
+
+Entidades em ordem canonica (sort) e perfis independentes da ordem das linhas:
+os embeddings nao dependem da ordem de leitura dos paineis.
 """
 from __future__ import annotations
 
@@ -21,6 +29,7 @@ from typing import Any
 
 import numpy as np
 import pandas as pd
+import pyarrow.parquet as pq
 from sklearn.decomposition import TruncatedSVD
 from sklearn.metrics import pairwise_distances
 from tqdm import tqdm
@@ -40,13 +49,15 @@ from config import (
 from helpers import get_general_logger, log_execution_event
 from paths import (
     DICT_ACCOUNT_IK_PATH as IK_ACCOUNT_DICT_PATH,
+    DICT_ACCOUNT_IK_TRAIN_PATH as IK_ACCOUNT_TRAIN_DICT_PATH,
     DICT_UNIT_IK_PATH    as IK_UNIT_DICT_PATH,
+    DICT_UNIT_IK_TRAIN_PATH as IK_UNIT_TRAIN_DICT_PATH,
     IK_META_PATH,
     PANEL_TEST_PATH,
     PANEL_TRAIN_PATH,
 )
 
-__version__ = "1.1.0"
+__version__ = "1.2.0"
 
 SCALAR_FEATURES = [
     "mont_mi_z",
@@ -75,6 +86,15 @@ CUMVAR_MIN = 0.55
 OVERLAP_MIN = 0.40
 KNN_QUALITY_SAMPLE = 2_000
 KNN_QUALITY_NEIGHBORS = 10
+
+# Diagnostico de estabilidade entre sementes: overlap kNN@10 entre os embeddings com IK_RANDOM_STATE e
+# IK_RANDOM_STATE + SEED_STABILITY_OFFSET (mesmos perfis). So informativo: nao altera quality_ok.
+# Constante local (a centralizar no config pelo coordenador).
+SEED_STABILITY_OFFSET = 1
+
+# Paineis de origem dos perfis gravados no ik_meta de cada dict.
+PROFILE_PANELS_FULL = "painel_train + painel_test"
+PROFILE_PANELS_TRAIN = "painel_train"
 
 # O feature map e centralizado (media por coluna) antes do TruncatedSVD, o que
 # equivale a uma PCA (sem centralizacao a 1a componente absorve o offset).
@@ -128,16 +148,16 @@ def _resolve_psi(psi_value: float | int, n_entities: int, psi_min: int | None = 
 # ---------------------------------------------------------------------------
 
 def main() -> None:
-    total_steps = 7
+    total_steps = 8
     with tqdm(total=total_steps, desc="Pipeline IK Embeddings", unit="etapa") as pbar:
-        # [1/7] Validar inputs
+        # [1/8] Validar inputs
         for path in (PANEL_TRAIN_PATH, PANEL_TEST_PATH):
             if not path.exists():
                 raise FileNotFoundError(f"Arquivo nao encontrado: {path}")
         pbar.set_postfix_str("inputs_ok")
         pbar.update(1)
 
-        # [2/7] Carregar painel_train + painel_test e preparar chaves
+        # [2/8] Carregar painel_train + painel_test e preparar chaves
         df = _load_panel()
         n_train = int(df.attrs.get("n_train", len(df)))
         n_test = int(df.attrs.get("n_test", 0))
@@ -146,7 +166,7 @@ def main() -> None:
         pbar.set_postfix_str(f"n_lancamentos={n_lancamentos:,}")
         pbar.update(1)
 
-        # [3/7] Calcular perfis de conta e area
+        # [3/8] Calcular perfis de conta e area
         profiles_acc, ids_acc, excl_acc = _compute_entity_profiles(
             df, "no_conta_5d", SCALAR_FEATURES, IK_MIN_LANCAMENTOS
         )
@@ -162,9 +182,10 @@ def main() -> None:
                 "Verifique IK_MIN_LANCAMENTOS e o conteudo de painel_train/painel_test."
             )
 
-        # [4/7] + [5/7] Feature map IK (psi por tipo de entidade) e SVD com checagem de degeneracao
-        acc = _embed_entities(profiles_acc, "contas")
-        unit = _embed_entities(profiles_unit, "areas")
+        # [4/8] + [5/8] Feature map IK (psi por tipo de entidade) e SVD com checagem de degeneracao,
+        # mais o diagnostico de estabilidade entre sementes (semente e semente + 1)
+        acc = _embed_entities(profiles_acc, "contas", seed_stability=True)
+        unit = _embed_entities(profiles_unit, "areas", seed_stability=True)
         pbar.set_postfix_str(
             f"deg_contas={acc['n_degenerate']}/{IK_N_ESTIMATORS} deg_areas={unit['n_degenerate']}/{IK_N_ESTIMATORS} "
             f"psi_contas={acc['psi_effective']} psi_areas={unit['psi_effective']}"
@@ -173,16 +194,31 @@ def main() -> None:
         pbar.set_postfix_str(f"cumvar_contas={acc['cumvar']:.4f} cumvar_areas={unit['cumvar']:.4f}")
         pbar.update(1)
 
-        # [6/7] Validar qualidade
+        # [6/8] Validar qualidade
         pbar.set_postfix_str(
             f"q_contas={acc['quality']['quality_ok']} q_areas={unit['quality']['quality_ok']}"
         )
         pbar.update(1)
 
-        # [7/7] Persistir dicts e meta
-        for block, ids, excl, path in (
-            (acc, ids_acc, excl_acc, IK_ACCOUNT_DICT_PATH),
-            (unit, ids_unit, excl_unit, IK_UNIT_DICT_PATH),
+        # [7/8] Dicts so do painel_train (contrato C1: auxiliar do diagnostico fora da amostra)
+        df_train = df.iloc[:n_train]
+        profiles_acc_tr, ids_acc_tr, excl_acc_tr = _compute_entity_profiles(
+            df_train, "no_conta_5d", SCALAR_FEATURES, IK_MIN_LANCAMENTOS
+        )
+        profiles_unit_tr, ids_unit_tr, excl_unit_tr = _compute_entity_profiles(
+            df_train, "area_depto", SCALAR_FEATURES, IK_MIN_LANCAMENTOS
+        )
+        acc_tr = _embed_entities(profiles_acc_tr, "contas (painel_train)")
+        unit_tr = _embed_entities(profiles_unit_tr, "areas (painel_train)")
+        pbar.set_postfix_str(f"train_only contas={len(ids_acc_tr):,} areas={len(ids_unit_tr):,}")
+        pbar.update(1)
+
+        # [8/8] Persistir dicts e meta
+        for block, ids, excl, path, panels in (
+            (acc, ids_acc, excl_acc, IK_ACCOUNT_DICT_PATH, PROFILE_PANELS_FULL),
+            (unit, ids_unit, excl_unit, IK_UNIT_DICT_PATH, PROFILE_PANELS_FULL),
+            (acc_tr, ids_acc_tr, excl_acc_tr, IK_ACCOUNT_TRAIN_DICT_PATH, PROFILE_PANELS_TRAIN),
+            (unit_tr, ids_unit_tr, excl_unit_tr, IK_UNIT_TRAIN_DICT_PATH, PROFILE_PANELS_TRAIN),
         ):
             _save_dict(
                 embeddings=block["embeddings"],
@@ -194,6 +230,8 @@ def main() -> None:
                 psi_effective=block["psi_effective"],
                 svd_components_effective=block["svd_components_effective"],
                 output_path=path,
+                profile_panels=panels,
+                seed_stability=block.get("seed_stability"),
             )
 
         _save_meta(
@@ -206,10 +244,15 @@ def main() -> None:
             n_lancamentos=n_lancamentos,
             n_train=n_train,
             n_test=n_test,
+            train_only={
+                "accounts": _entity_meta(acc_tr, len(ids_acc_tr), len(excl_acc_tr), IK_ACCOUNT_TRAIN_DICT_PATH),
+                "units": _entity_meta(unit_tr, len(ids_unit_tr), len(excl_unit_tr), IK_UNIT_TRAIN_DICT_PATH),
+            },
         )
 
         pbar.set_postfix_str(
-            f"salvos={IK_ACCOUNT_DICT_PATH.name},{IK_UNIT_DICT_PATH.name},{IK_META_PATH.name}"
+            f"salvos={IK_ACCOUNT_DICT_PATH.name},{IK_UNIT_DICT_PATH.name},"
+            f"{IK_ACCOUNT_TRAIN_DICT_PATH.name},{IK_UNIT_TRAIN_DICT_PATH.name},{IK_META_PATH.name}"
         )
         pbar.update(1)
 
@@ -221,8 +264,11 @@ def main() -> None:
     )
 
 
-def _embed_entities(profiles: np.ndarray, label: str) -> dict[str, Any]:
+def _embed_entities(profiles: np.ndarray, label: str, seed_stability: bool = False) -> dict[str, Any]:
     """Feature map IK + SVD de um tipo de entidade, com as garantias de saida.
+
+    seed_stability=True: refaz feature map + SVD com IK_RANDOM_STATE + SEED_STABILITY_OFFSET e mede o
+    overlap kNN@10 entre os dois embeddings (diagnostico logado e gravado em "seed_stability").
 
     - n >= 2: feature map constante (todas as particoes degeneradas) ou variancia
       explicada nula -> ValueError (nunca grava embeddings nulos).
@@ -248,6 +294,7 @@ def _embed_entities(profiles: np.ndarray, label: str) -> dict[str, Any]:
             "psi_effective": int(psi),
             "svd_components_effective": 0,
             "n_degenerate": 0,
+            "seed_stability": None,
         }
 
     fm, parts = _build_ik_feature_map(profiles, IK_N_ESTIMATORS, psi, IK_RANDOM_STATE)
@@ -269,6 +316,7 @@ def _embed_entities(profiles: np.ndarray, label: str) -> dict[str, Any]:
             f"vetores completados com {dim - k_eff} coluna(s) zero"
         )
     quality = _validate_embedding_quality(fm, embeddings, cumvar, label)
+    stability = _seed_stability(profiles, embeddings, psi, dim, label) if seed_stability else None
     return {
         "embeddings": embeddings,
         "centroid": _compute_centroid(embeddings),
@@ -277,7 +325,60 @@ def _embed_entities(profiles: np.ndarray, label: str) -> dict[str, Any]:
         "psi_effective": int(psi),
         "svd_components_effective": k_eff,
         "n_degenerate": int(n_degenerate),
+        "seed_stability": stability,
     }
+
+
+def _embedding_knn_overlap(emb_a: np.ndarray, emb_b: np.ndarray, n_neighbors: int, sample_size: int, random_state: int) -> float | None:
+    """Overlap kNN@n_neighbors (empates divididos) entre dois embeddings das mesmas entidades, na mesma amostra.
+
+    None com <= 2 entidades ou quando um dos espacos tem todas as distancias iguais (vizinhanca indefinida).
+    """
+    n = int(emb_a.shape[0])
+    if n <= 2:
+        return None
+    rng = np.random.default_rng(int(random_state))
+    n_sample = min(int(sample_size), n)
+    idx = np.sort(rng.choice(n, size=n_sample, replace=False))
+    k_eff = min(int(n_neighbors), n_sample - 1)
+    d_a = _pairwise_euclidean(emb_a[idx])
+    d_b = _pairwise_euclidean(emb_b[idx])
+    if _is_distance_degenerate(d_a) or _is_distance_degenerate(d_b):
+        return None
+    return _membership_overlap(_knn_membership(d_a, k_eff), _knn_membership(d_b, k_eff), k_eff)
+
+
+def _seed_stability(profiles: np.ndarray, embeddings: np.ndarray, psi: int, dim: int, label: str) -> dict[str, Any]:
+    """Diagnostico: overlap kNN@10 entre os embeddings com semente e semente + SEED_STABILITY_OFFSET.
+
+    Mesmos perfis, psi, n_estimators e dim; so a semente do feature map e da SVD muda. Mede quanto das
+    vizinhancas vem dos perfis e quanto do sorteio das particoes (baixo = embeddings ruidosos). Logado
+    no pipeline_log.jsonl; nao altera quality_ok.
+    """
+    seed_b = int(IK_RANDOM_STATE) + int(SEED_STABILITY_OFFSET)
+    started = datetime.now()
+    fm_b, _ = _build_ik_feature_map(profiles, IK_N_ESTIMATORS, psi, seed_b)
+    emb_b, _, _ = _fit_svd(fm_b, dim, seed_b)
+    overlap = _embedding_knn_overlap(embeddings, emb_b, KNN_QUALITY_NEIGHBORS, KNN_QUALITY_SAMPLE, IK_RANDOM_STATE)
+    result = {
+        "seed_a": int(IK_RANDOM_STATE),
+        "seed_b": seed_b,
+        "knn_overlap_at_10": (round(float(overlap), 6) if overlap is not None else None),
+        "n_entities": int(profiles.shape[0]),
+        "sample_size": int(min(KNN_QUALITY_SAMPLE, profiles.shape[0])),
+    }
+    ended = datetime.now()
+    text = "indefinido" if overlap is None else f"{overlap:.4f}"
+    print(f"  INFO [{label}]: estabilidade entre sementes {result['seed_a']} x {seed_b}: knn_overlap_at_10={text}")
+    log_execution_event(
+        get_general_logger(__file__),
+        executed_file=__file__,
+        process_step=f"train_embedding_ik - estabilidade entre sementes [{label}]",
+        start_time=started,
+        end_time=ended,
+        result={**result, "segundos": round((ended - started).total_seconds(), 3)},
+    )
+    return result
 
 
 def _check_informative_map(feature_map: np.ndarray, *, label: str, psi: int, n_degenerate: int) -> None:
@@ -298,16 +399,18 @@ def _check_informative_map(feature_map: np.ndarray, *, label: str, psi: int, n_d
 # ---------------------------------------------------------------------------
 
 def _read_panel_checked(path: Path, name: str) -> pd.DataFrame:
+    """Le do parquet so as colunas usadas (KEY_COLUMNS + SCALAR_FEATURES), validando o schema antes."""
     if not path.exists():
         raise FileNotFoundError(f"Painel {name} nao encontrado: {path}")
-    df = pd.read_parquet(path, engine="pyarrow")
-    missing = [c for c in KEY_COLUMNS + SCALAR_FEATURES if c not in df.columns]
+    cols = KEY_COLUMNS + SCALAR_FEATURES
+    available = set(pq.read_schema(path).names)
+    missing = [c for c in cols if c not in available]
     if missing:
         raise KeyError(
             f"Coluna(s) obrigatoria(s) ausente(s) no {name}: {missing}. "
             "Verifique se o painel foi gerado com todas as features (mont_mi_z e a coluna de montante do contrato)."
         )
-    return df
+    return pd.read_parquet(path, engine="pyarrow", columns=cols)
 
 
 def _load_panel() -> pd.DataFrame:
@@ -379,6 +482,10 @@ def _compute_entity_profiles(
     Entidades com n < min_lancamentos sao excluidas do feature map e recebem o
     centroide no score (mesmo fallback do OOV_TOKEN).
 
+    Independente da ordem das linhas: entidades em ordem canonica (groupby sort=True) e cada coluna
+    ordenada dentro da entidade antes de media/desvio (a soma em ponto flutuante depende da ordem).
+    A posicao da entidade define o sorteio das referencias do feature map (rng.choice por posicao).
+
     Returns
     -------
     profiles     : np.ndarray (n_included, 15), float32
@@ -389,7 +496,7 @@ def _compute_entity_profiles(
     included_ids: list[str] = []
     excluded_ids: list[str] = []
 
-    for entity, grp in df.groupby(group_col, sort=False, dropna=False):
+    for entity, grp in df.groupby(group_col, sort=True, dropna=False):
         entity_id = str(entity)
         n = len(grp)
         if n < int(min_lancamentos):
@@ -399,6 +506,7 @@ def _compute_entity_profiles(
         X = np.column_stack([
             _to_float32_feature(grp[f], fill_value=float(FILL_VALUES.get(f, 0.0))) for f in scalar_features
         ]).astype(np.float64)
+        X.sort(axis=0)  # ordem canonica por coluna: media/desvio nao dependem da ordem das linhas
 
         means = X.mean(axis=0)
         # std com ddof=0; para n<2 retorna 0.0 (informacao real: baixa diversidade)
@@ -692,6 +800,8 @@ def _save_dict(
     psi_effective: int,
     output_path: Path,
     svd_components_effective: int | None = None,
+    profile_panels: str = PROFILE_PANELS_FULL,
+    seed_stability: dict[str, Any] | None = None,
 ) -> None:
     """Persiste o dict no schema lido pelos modelos (category_to_vector + embedding_dim)."""
     dim = int(embedding_dim)
@@ -733,7 +843,12 @@ def _save_dict(
             "min_lancamentos_threshold": int(IK_MIN_LANCAMENTOS),
             "profile_dim": 15,
             "profile_features": "mean_f0..f6, std_f0..f6, log1p_n",
-            "profile_panels": "painel_train + painel_test",
+            "profile_panels": str(profile_panels),
+            "entity_order": "sorted",
+            "seed_stability_knn_overlap_at_10": (seed_stability or {}).get("knn_overlap_at_10"),
+            "seed_stability_seeds": (
+                [seed_stability["seed_a"], seed_stability["seed_b"]] if seed_stability else None
+            ),
             "random_state": int(IK_RANDOM_STATE),
             "trained_at": datetime.now().isoformat(timespec="seconds"),
         },
@@ -754,6 +869,7 @@ def _entity_meta(block: dict[str, Any], n_included: int, n_excluded: int, output
         "svd_explained_variance": block["quality"]["svd_explained_variance"],
         "knn_overlap_at_10": block["quality"]["knn_overlap_at_10"],
         "quality_ok": bool(block["quality"]["quality_ok"]),
+        "seed_stability": block.get("seed_stability"),
         "output_path": str(output_path),
     }
 
@@ -769,8 +885,9 @@ def _save_meta(
     n_lancamentos: int,
     n_train: int,
     n_test: int,
+    train_only: dict[str, Any] | None = None,
 ) -> None:
-    """Persiste o arquivo de meta consolidado."""
+    """Persiste o arquivo de meta consolidado (train_only: blocos dos dicts so do painel_train)."""
     meta = {
         "trained_at": datetime.now().isoformat(timespec="seconds"),
         "config": {
@@ -792,6 +909,12 @@ def _save_meta(
         "n_lancamentos_test": int(n_test),
         "accounts": _entity_meta(acc, n_acc, n_acc_excl, IK_ACCOUNT_DICT_PATH),
         "units": _entity_meta(unit, n_unit, n_unit_excl, IK_UNIT_DICT_PATH),
+        "entity_order": "sorted",
+        "train_only_dicts": {
+            "profile_panels": PROFILE_PANELS_TRAIN,
+            "uso": "auxiliar do diagnostico fora da amostra dos modelos IK (isoforest, eif, knn, lof)",
+            **(train_only or {}),
+        },
         "execution_context": {
             "hostname": socket.gethostname(),
             "user": getpass.getuser(),
@@ -801,7 +924,8 @@ def _save_meta(
         },
         "next_step": (
             "Re-treinar IF, EIF, kNN e LOF apontando para os novos dicts IK: "
-            "DICT_ACCOUNT_IK_PATH e DICT_UNIT_IK_PATH em paths.py."
+            "DICT_ACCOUNT_IK_PATH e DICT_UNIT_IK_PATH em paths.py (diagnostico fora da amostra: "
+            "DICT_ACCOUNT_IK_TRAIN_PATH e DICT_UNIT_IK_TRAIN_PATH)."
         ),
     }
 

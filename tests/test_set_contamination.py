@@ -59,8 +59,6 @@ class TestApplyContamination(unittest.TestCase):
             'GMM_CONTAMINATION = 0.0025',
             'KDEADAPTIVE_CONTAMINATION = 0.0025',
             'KDEADAPTIVE_SIZE_BUCKETS_ENABLED = True',
-            'KDEADAPTIVE_SIZE_BUCKET_Q1 = 0.3333333333',
-            'KDEADAPTIVE_SIZE_BUCKET_Q2 = 0.6666666667',
             'KDEADAPTIVE_SIZE_BUCKET_MIN_GROUPS = 20',
             'BENFORDREGRESSION_CONTAMINATION = 0.0025',
         ]
@@ -189,8 +187,6 @@ class TestApplyContamination(unittest.TestCase):
             "contamination_current": 0.0025,
             "contamination_new": 0.0025,
             "size_buckets_enabled_new": False,
-            "size_bucket_q1_new": 0.25,
-            "size_bucket_q2_new": 0.75,
             "size_bucket_min_groups_new": 12,
             "candidate_used": "none",
             "justification": "ajuste de buckets por tamanho",
@@ -217,8 +213,6 @@ class TestApplyContamination(unittest.TestCase):
             self.assertEqual(code, 0)
             content = config_path.read_text(encoding="utf-8")
             self.assertIn("KDEADAPTIVE_SIZE_BUCKETS_ENABLED = False", content)
-            self.assertIn("KDEADAPTIVE_SIZE_BUCKET_Q1 = 0.25", content)
-            self.assertIn("KDEADAPTIVE_SIZE_BUCKET_Q2 = 0.75", content)
             self.assertIn("KDEADAPTIVE_SIZE_BUCKET_MIN_GROUPS = 12", content)
 
             audits = list(audit_dir.glob("audit_*.json"))
@@ -429,7 +423,7 @@ class TestValidateAllMissingMetadata(unittest.TestCase):
 		)
 		self.assertTrue(any("0.10" in e for e in errs))
 
-	def test_kdeadaptive_invalid_q1(self):
+	def test_kdeadaptive_obsolete_q1_rejected(self):
 		decisions = {
 			"_metadata": {"analyst": "a", "justification": "j", "approved": True, "analysis_file": "x.json"},
 			"decisions": {"kdeadaptive": {
@@ -444,25 +438,7 @@ class TestValidateAllMissingMetadata(unittest.TestCase):
 			decisions_doc=decisions,
 			config_values=self._config_values(),
 		)
-		self.assertTrue(any("size_bucket_q1" in e for e in errs))
-
-	def test_kdeadaptive_q2_less_than_q1(self):
-		decisions = {
-			"_metadata": {"analyst": "a", "justification": "j", "approved": True, "analysis_file": "x.json"},
-			"decisions": {"kdeadaptive": {
-				"contamination_current": 0.0025,
-				"justification": "ok",
-				"size_bucket_q1_new": 0.6,
-				"size_bucket_q2_new": 0.5,  # q2 <= q1
-			}},
-		}
-		errs = app._validate_all(
-			analysis={"models": {}},
-			analysis_file=None,
-			decisions_doc=decisions,
-			config_values=self._config_values(),
-		)
-		self.assertTrue(any("greater than" in e for e in errs))
+		self.assertTrue(any("size_bucket_q1_new nao existe mais" in e for e in errs))
 
 	def test_kdeadaptive_min_groups_less_than_one(self):
 		decisions = {

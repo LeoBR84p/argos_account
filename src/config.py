@@ -162,7 +162,9 @@ EIF_N_JOBS = N_JOBS  # threads para a soma de caminhos por arvore no decision_fu
 
 # Isolation Kernel Embeddings (IK) - Configuração
 IK_EMBEDDING_DIM = 7  # definido pela decisao humana aplicada por src/set_embedding.py
-IK_N_ESTIMATORS = 200
+# 200 estimadores deixavam a vizinhanca dos embeddings dominada por ruido de Monte Carlo (sobreposicao kNN@10
+# entre sementes 0,24 em dados sinteticos; 0,59 com 4000). Custo baixo: matriz ~entidades x estimadores.
+IK_N_ESTIMATORS = 2000
 # psi = tamanho da amostra de referencia de cada particao: fracao das entidades (0 < psi < 1) ou valor
 # absoluto (>= 1). Com fracao, o valor efetivo fica em [IK_PSI_MIN, n_entidades]: com psi = 1 todas as
 # particoes degeneram e os embeddings ficam constantes (ex.: 0.0025 x 30 areas = 1).
@@ -175,7 +177,7 @@ IK_MIN_LANCAMENTOS = 30
 KNN_N_NEIGHBORS = 20
 KNN_CONTAMINATION = 0.0261
 KNN_METHOD = "largest"
-# brute (ArgKmin chunked, exato) e o que o sklearn escolhe para n_features > 15; d = 7 + 2 x IK_EMBEDDING_DIM = 27
+# brute (ArgKmin chunked, exato) e o que o sklearn escolhe para n_features > 15; d = 7 + 2 x IK_EMBEDDING_DIM (21 com dim 7)
 KNN_ALGORITHM = "brute"
 KNN_N_JOBS = N_JOBS
 KNN_LEAF_SIZE = 30
@@ -183,6 +185,8 @@ KNN_SCORE_BATCH_SIZE = 250_000
 KNN_TRAINING_ROWS_CAP = 200_000
 KNN_RANDOM_STATE = RANDOM_SEED
 KNN_THRESHOLD_STABILITY_ALERT = 0.10
+# Busca exata de vizinhos por blocos de embedding no score (distancias identicas ao brute); False = pyod.
+KNN_BLOCK_SEARCH = True
 # Diagnostico fora da amostra: amostra do painel_test pontuada pelo auxiliar (so diagnostico).
 KNN_HOLDOUT_TEST_SAMPLE = 250_000
 
@@ -235,13 +239,16 @@ LOF_CONTAMINATION = 0.0352
 LOF_NOVELTY = True
 LOF_METRIC = "minkowski"
 LOF_P = 2
-LOF_ALGORITHM = 3  # 1=auto, 2=ball_tree, 3=brute (exato; recomendado para d=27, ver KNN_ALGORITHM)
+LOF_ALGORITHM = 3  # 1=auto, 2=ball_tree, 3=brute (exato; recomendado para d > 15, ver KNN_ALGORITHM)
 LOF_N_JOBS = N_JOBS
 LOF_LEAF_SIZE = 50
 LOF_TRAINING_ROWS_CAP = 1_000_000
 LOF_SCORE_BATCH_SIZE = 250_000
 LOF_RANDOM_STATE = RANDOM_SEED
 LOF_THRESHOLD_STABILITY_ALERT = 0.10
+# Busca exata de vizinhos por blocos de embedding no score (models/_neighbors_core.py); False = brute do sklearn.
+# Diferenca maxima de 4 ulp float32 no grau, sem mudar sinalizacoes.
+LOF_BLOCK_SEARCH = True
 # Diagnostico fora da amostra (so diagnostico; nao afeta modelo final nem score): amostras do auxiliar.
 LOF_HOLDOUT_TRAIN_CAP = 200_000
 LOF_HOLDOUT_TEST_SAMPLE = 250_000
@@ -254,11 +261,11 @@ ECOD_RANDOM_STATE = RANDOM_SEED
 ECOD_ZERO_VARIANCE_EPSILON = 1e-12
 ECOD_THRESHOLD_STABILITY_ALERT = 0.10
 
+# sin_data/cos_data fora: a cauda da ECDF de uma codificacao ciclica cai nos dias de virada de trimestre
+# (falso positivo sazonal; mesmo motivo da exclusao no HBOS).
 ECOD_FEATURE_COLUMNS = [
     "mont_mi_z",
     "tipo_doc_hot",
-    "sin_data",
-    "cos_data",
     "dias_ultimo",
     "e_primeiro",
     "log1p_var_median_3m",
@@ -306,13 +313,19 @@ KDEADAPTIVE_H_CLIP_MIN = 0.1
 KDEADAPTIVE_H_CLIP_MAX = 10.0
 KDEADAPTIVE_H_GLOBAL_MIN = 1e-3
 KDEADAPTIVE_SCALE_EPSILON = 1e-12
+# Piso da escala por feature dentro do grupo: max(desvio_grupo, fracao x desvio_global_da_feature). Evita que
+# coluna quase constante no grupo exploda o grau e que coluna constante dependa da unidade de medida.
+KDEADAPTIVE_SCALE_FLOOR_FRAC = 0.05
 KDEADAPTIVE_SCORE_CHUNK_SIZE = 2048
 KDEADAPTIVE_PARALLEL_BATCH_GROUPS = 64  # grupos por lote enviado a cada worker do joblib
 KDEADAPTIVE_RANDOM_STATE = RANDOM_SEED
 KDEADAPTIVE_THRESHOLD_STABILITY_ALERT = 0.10
 KDEADAPTIVE_SIZE_BUCKETS_ENABLED = True
-KDEADAPTIVE_SIZE_BUCKET_Q1 = 1.0 / 3.0
-KDEADAPTIVE_SIZE_BUCKET_Q2 = 2.0 / 3.0
+# Faixas de tamanho da UNIDADE (grupo, mes): limites superiores inclusivos de n_rows_valid. O score da unidade e
+# a media das linhas e sua dispersao cai com o numero de linhas; um quantil unico marcava demais unidades pequenas.
+KDEADAPTIVE_UNIT_ROWS_BAND_EDGES = (1, 2, 3, 5, 10, 20, 50, 100, 300)
+# Minimo de unidades de referencia por faixa (faixas menores sao fundidas com a seguinte).
+KDEADAPTIVE_UNIT_ROWS_BAND_MIN_UNITS = 200
 KDEADAPTIVE_SIZE_BUCKET_MIN_GROUPS = 20
 # KDEADAPTIVE_SCORE_BATCH_SIZE: nao aplicavel. Scoring por grupos agregados.
 
@@ -343,8 +356,9 @@ class AutoencoderConfig:
     learning_rate: float = 1e-3
     weight_decay: float = 5e-4
     scheduler_factor: float = 0.3
-    scheduler_patience: int = 3  # reduz LR ate 2x antes do early stopping (patience 10)
-    early_stopping_patience: int = 10
+    scheduler_patience: int = 3
+    # >= scheduler_patience + 2: permite treinar ao menos 2 epocas com LR reduzido antes de parar.
+    early_stopping_patience: int = 6
     epochs: int = 100
 
     # Architecture: derived input -> 16 -> 8 -> 6 <- 8 <- 16 <- derived input
@@ -392,7 +406,8 @@ class TcnAutoencoderConfig:
     learning_rate: float = 7e-4
     scheduler_factor: float = AUTOENCODER_CONFIG.scheduler_factor
     scheduler_patience: int = 2
-    patience: int = 3
+    # >= scheduler_patience + 2: com patience 3 o early stopping parava na mesma epoca em que o LR seria reduzido.
+    patience: int = 5
     # Validacao por epoca (early stopping/scheduler) em subconjunto fixo de janelas; o quantil do
     # threshold continua sendo calculado na validacao completa ao final. 0 = validacao completa.
     val_subset_windows: int = 500_000

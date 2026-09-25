@@ -386,7 +386,7 @@ class TestEcodScoreOnly(unittest.TestCase):
 		self.assertEqual(meta["training_period"], {"start": "2024-01-01", "end": "2024-01-31"})
 		self.assertEqual(meta["implementation"], ecod.IMPLEMENTATION_NOTE)
 		self.assertIsNone(meta["parameters"]["n_jobs"])
-		self.assertEqual(ecod.SCORE_ONLY_SCHEMA_VERSION, 3)
+		self.assertEqual(ecod.SCORE_ONLY_SCHEMA_VERSION, 4)
 		self.assertNotIn("reference_base_column", meta)
 		self.assertIn("mont_mi_z", meta["amount_contract"])
 		self.assertFalse(meta["holdout_diagnostics"]["enabled"])
@@ -475,7 +475,11 @@ class TestEcodFixes(unittest.TestCase):
 		}
 		ecod._validate_required_columns(pd.DataFrame(base), "ok")
 		with self.assertRaises(KeyError):
-			ecod._validate_required_columns(pd.DataFrame({k: v for k, v in base.items() if k != "sin_data"}), "x")
+			ecod._validate_required_columns(pd.DataFrame({k: v for k, v in base.items() if k != "e_primeiro"}), "x")
+		# sin_data/cos_data fora das features do ECOD: nao sao obrigatorias nem lidas
+		ecod._validate_required_columns(pd.DataFrame({k: v for k, v in base.items() if k not in ("sin_data", "cos_data")}), "ok")
+		self.assertNotIn("sin_data", ecod.LOAD_COLUMNS)
+		self.assertNotIn("cos_data", ecod.LOAD_COLUMNS)
 		for amount in ("mont_mi", "mont_mi_z"):
 			legacy = {k: v for k, v in base.items() if k != amount}
 			legacy["mont_mi_w" if amount == "mont_mi" else "mont_mi_wz"] = [1.0]
@@ -867,6 +871,100 @@ class TestEcodRecalibrate(unittest.TestCase):
 		for kwargs in ({"recalibrate": True, "score_only": True}, {"recalibrate": True, "train_only": True}):
 			with self.assertRaises(ValueError):
 				ecod.main(**kwargs)
+
+
+def _failing_json_dump(obj, fp, **kwargs):
+	"""Simula queda no meio da escrita do meta: grava um pedaco do JSON e levanta."""
+	fp.write('{"model_type": "X", "thre')
+	raise OSError("simulado: processo interrompido durante a escrita do meta")
+
+
+class TestEcodRound6(unittest.TestCase):
+	"""Rodada 6: escrita atomica do artefato (item 21) e treino sem _prepare_reference_keys (item 34)."""
+
+	def _artifact_bytes(self, tmp: Path) -> tuple[bytes, bytes]:
+		return (tmp / "model.joblib").read_bytes(), (tmp / "meta.json").read_bytes()
+
+	def test_persist_failure_keeps_previous_artifact_pair(self):
+		"""Falha na escrita do meta (ou do payload) durante o retreino nao deixa payload novo com meta antigo/truncado."""
+		with tempfile.TemporaryDirectory() as tmpdir:
+			tmp = Path(tmpdir)
+			_recal_write_inputs(tmp)
+			_recal_run(tmp, _RECAL_C0, train_only=True)
+			before = self._artifact_bytes(tmp)
+			with patch.object(ecod.json, "dump", side_effect=_failing_json_dump):
+				with self.assertRaises(OSError):
+					_recal_run(tmp, _RECAL_C1, train_only=True)
+			self.assertEqual(self._artifact_bytes(tmp), before)
+			with patch.object(ecod.joblib, "dump", side_effect=OSError("simulado: disco cheio no payload")):
+				with self.assertRaises(OSError):
+					_recal_run(tmp, _RECAL_C1, train_only=True)
+			self.assertEqual(self._artifact_bytes(tmp), before)
+			self.assertEqual(sorted(p.name for p in tmp.iterdir() if p.name.endswith(".tmp")), [])
+			meta = json.loads((tmp / "meta.json").read_text(encoding="utf-8"))
+			self.assertEqual(float(meta["contamination"]), _RECAL_C0)
+			# o par anterior continua pontuando
+			_recal_run(tmp, _RECAL_C0, score_only=True)
+
+	def test_training_does_not_prepare_reference_keys(self):
+		"""_prepare_reference_keys (sign/no_conta_1d/area_depto) so no score; treino e auxiliar usam o painel lido."""
+		with tempfile.TemporaryDirectory() as tmpdir:
+			tmp = Path(tmpdir)
+			_recal_write_inputs(tmp)
+			with patch.object(ecod, "_prepare_reference_keys", wraps=ecod._prepare_reference_keys) as spy:
+				_recal_run(tmp, _RECAL_C0, train_only=True)
+				self.assertEqual(spy.call_count, 0)
+				_recal_run(tmp, _RECAL_C0, score_only=True)
+				self.assertEqual(spy.call_count, 1)
+
+	def test_score_rejects_active_feature_without_finite_values(self):
+		"""painel_score com feature ativa toda NaN/texto: ValueError antes de pontuar (antes virava fill value calado)."""
+		with tempfile.TemporaryDirectory() as tmpdir:
+			tmp = Path(tmpdir)
+			_recal_write_inputs(tmp)
+			_recal_run(tmp, _RECAL_C0, train_only=True)
+			score = pd.read_parquet(tmp / "score.parquet")
+			for broken in (np.nan, "quebrado"):
+				score.assign(mont_mi_z=broken).to_parquet(tmp / "score.parquet", index=False)
+				with self.assertRaises(ValueError) as ctx:
+					_recal_run(tmp, _RECAL_C0, score_only=True)
+				self.assertIn("mont_mi_z", str(ctx.exception))
+				self.assertFalse((tmp / "out.parquet").exists())
+
+	def test_score_warns_on_constant_active_feature(self):
+		"""Feature ativa constante no painel_score: pontua, com aviso + evento score_feature_constante."""
+		with tempfile.TemporaryDirectory() as tmpdir:
+			tmp = Path(tmpdir)
+			_recal_write_inputs(tmp)
+			_recal_run(tmp, _RECAL_C0, train_only=True)
+			score = pd.read_parquet(tmp / "score.parquet")
+			score.assign(mont_mi_z=1.5).to_parquet(tmp / "score.parquet", index=False)
+			with patch.object(ecod, "log_execution_event") as log_mock:
+				stdout = _recal_run(tmp, _RECAL_C0, score_only=True)
+			self.assertIn("features constantes no painel_score", stdout)
+			events = [json.loads(c.kwargs["result"]) for c in log_mock.call_args_list if "aviso - score_feature_constante" in str(c.kwargs.get("process_step"))]
+			self.assertEqual(len(events), 1)
+			self.assertEqual(events[0]["features"], ["mont_mi_z"])
+			self.assertTrue((tmp / "out.parquet").exists())
+
+	def test_dates_do_not_change_score(self):
+		"""Item 1: sin_data/cos_data fora das features; mudar so a data codificada nao muda nenhum grau."""
+		self.assertNotIn("sin_data", ecod.ECOD_FEATURE_COLUMNS)
+		self.assertNotIn("cos_data", ecod.ECOD_FEATURE_COLUMNS)
+		with tempfile.TemporaryDirectory() as tmpdir:
+			tmp = Path(tmpdir)
+			_recal_write_inputs(tmp)
+			_recal_run(tmp, _RECAL_C0, train_only=True)
+			payload = ecod.joblib.load(tmp / "model.joblib")
+			self.assertEqual(list(payload["feature_names"]), list(ecod.ECOD_FEATURE_COLUMNS))
+			score = pd.read_parquet(tmp / "score.parquet")
+			_recal_run(tmp, _RECAL_C0, score_only=True)
+			out_a = pd.read_parquet(tmp / "out.parquet")
+			score.assign(sin_data=-score["sin_data"], cos_data=0.999).to_parquet(tmp / "score.parquet", index=False)
+			_recal_run(tmp, _RECAL_C0, score_only=True)
+			out_b = pd.read_parquet(tmp / "out.parquet")
+			self.assertGreater(len(out_a), 0)
+			pd.testing.assert_frame_equal(out_a, out_b)
 
 
 if __name__ == "__main__":

@@ -390,6 +390,8 @@ class TestLofAdditionalBranches(unittest.TestCase):
         df = self._base_df().loc[np.arange(1).repeat(3)].reset_index(drop=True)
         df["no_conta_1d"] = "1"
         df["sign"] = "positive"
+        # Linhas distintas: o score so pontua as linhas distintas da matriz (dedup) e o modelo falso devolve 3 valores.
+        df["mont_mi_z"] = [0.0, 1.0, 2.0]
         account_dict = {"embedding_dim": 10, "category_to_vector": {"OOV": [0.0] * 10, "AUTO": [0.0] * 10, "12345": [0.1] * 10}}
         unit_dict = {"embedding_dim": 10, "category_to_vector": {"OOV": [0.0] * 10, "AUTO": [0.0] * 10, "A": [0.2] * 10}}
         scaler = lof._fit_feature_scaler(df)
@@ -837,6 +839,8 @@ def _runtime_patches(root: Path, drift_mock: MagicMock) -> list[Any]:
         "DICT_IQR_PATH": art / "dict_iqr.json",
         "DICT_ACCOUNT_IK_PATH": art / "dict_account_ik.json",
         "DICT_UNIT_IK_PATH": art / "dict_unit_ik.json",
+        "DICT_ACCOUNT_IK_TRAIN_PATH": art / "dict_account_ik_train.json",
+        "DICT_UNIT_IK_TRAIN_PATH": art / "dict_unit_ik_train.json",
         "MODEL_ARTIFACTS_DIR": art,
         "MODEL_PATH": art / "lof.joblib",
         "MODEL_META_PATH": art / "lof_meta.json",
@@ -1039,8 +1043,10 @@ class TestLofHoldoutSamplingKeepsFinalModel(unittest.TestCase):
         self.assertEqual((block["test_rows_scored"], block["test_rows_total"]), (300, 300))
         # Calculo anterior a amostragem: auxiliar no painel_train inteiro e painel_test inteiro pontuado.
         proc = self.root / "input" / "processed"
-        acc = lof._load_embedding_dictionary(self.root / "model_artifacts" / "dict_account_ik.json", "no_conta_5d")
-        unit = lof._load_embedding_dictionary(self.root / "model_artifacts" / "dict_unit_ik.json", "area_depto")
+        # Contrato C1: o auxiliar usa os dicionarios IK ajustados so no painel_train.
+        self.assertEqual(block["holdout_ik_dicts"], lof.HOLDOUT_IK_DICTS_TRAIN)
+        acc = lof._load_embedding_dictionary(self.root / "model_artifacts" / "dict_account_ik_train.json", "no_conta_5d")
+        unit = lof._load_embedding_dictionary(self.root / "model_artifacts" / "dict_unit_ik_train.json", "area_depto")
         train_df = lof._prepare_reference_keys(lof._read_panel(proc / "painel_train.parquet"))
         test_df = lof._prepare_reference_keys(lof._read_panel(proc / "painel_test.parquet"))
         scaler = lof._fit_feature_scaler(train_df)
@@ -1239,6 +1245,170 @@ class TestLofMontMiZPassthrough(unittest.TestCase):
         self.assertLessEqual(hits["antes"], 4, msg=hits)
         self.assertGreaterEqual(hits["depois"], 12, msg=hits)
         self.assertGreaterEqual(hits["depois"] - hits["antes"], 10, msg=hits)
+
+def _write_ik_dict_r6(path: Path, dim: int, scale: float) -> None:
+    c2v = {"OOV": [0.0] * dim, "AUTO": [0.0] * dim, "10000": [scale] * dim}
+    path.write_text(json.dumps({"category_to_vector": c2v}), encoding="utf-8")
+
+
+def _ik_dict_pair_r6(tmp: Path, suffix: str, scale: float) -> tuple[Path, Path]:
+    acc = tmp / f"dict_account_ik{suffix}.json"
+    unit = tmp / f"dict_unit_ik{suffix}.json"
+    _write_ik_dict_r6(acc, 3, scale)
+    _write_ik_dict_r6(unit, 2, scale)
+    return acc, unit
+
+
+def _lof_score_frame_r6(n: int) -> pd.DataFrame:
+    return pd.DataFrame({"id": np.arange(n)})
+
+
+class TestLofRound6(unittest.TestCase):
+    """Rodada 6: dicts IK so do painel_train (C1), busca por blocos e dedup no score, leaf_size efetivo, escrita atomica."""
+
+    def test_holdout_uses_train_only_ik_dicts_when_present(self):
+        """Contrato C1: o auxiliar do diagnostico usa dict_*_ik_train.json e o meta registra a origem."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            full_acc, full_unit = _ik_dict_pair_r6(tmp, "", 1.0)
+            train_acc, train_unit = _ik_dict_pair_r6(tmp, "_train", 2.0)
+            account = lof._load_embedding_dictionary(full_acc, "no_conta_5d")
+            unit = lof._load_embedding_dictionary(full_unit, "area_depto")
+            with patch("models._lof.DICT_ACCOUNT_IK_TRAIN_PATH", train_acc), patch("models._lof.DICT_UNIT_IK_TRAIN_PATH", train_unit):
+                h_acc, h_unit, info = lof._load_holdout_embedding_dictionaries(account, unit)
+            self.assertEqual(info["holdout_ik_dicts"], lof.HOLDOUT_IK_DICTS_TRAIN)
+            self.assertEqual(h_acc["category_to_vector"]["10000"], [2.0] * 3)
+            self.assertEqual(h_unit["category_to_vector"]["10000"], [2.0] * 2)
+            self.assertEqual(info["holdout_ik_dicts_sha256"], lof._embedding_hashes(h_acc, h_unit))
+            self.assertNotEqual(info["holdout_ik_dicts_sha256"], lof._embedding_hashes(account, unit))
+
+    def test_holdout_falls_back_to_full_ik_dicts_with_warning(self):
+        """Sem os dicts so do painel_train: dicionarios completos e holdout_ik_dicts = 'train+test (otimista)'."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            full_acc, full_unit = _ik_dict_pair_r6(tmp, "", 1.0)
+            _ik_dict_pair_r6(tmp, "_train", 2.0)
+            account = lof._load_embedding_dictionary(full_acc, "no_conta_5d")
+            unit = lof._load_embedding_dictionary(full_unit, "area_depto")
+            # so um dos dois presente tambem cai no fallback
+            with patch("models._lof.DICT_ACCOUNT_IK_TRAIN_PATH", tmp / "dict_account_ik_train.json"), patch("models._lof.DICT_UNIT_IK_TRAIN_PATH", tmp / "ausente.json"):
+                h_acc, h_unit, info = lof._load_holdout_embedding_dictionaries(account, unit)
+                message = lof._holdout_ik_fallback_message()
+        self.assertIs(h_acc, account)
+        self.assertIs(h_unit, unit)
+        self.assertEqual(info["holdout_ik_dicts"], "train+test (otimista)")
+        self.assertIn("ausente.json", message)
+        self.assertNotIn("dict_account_ik_train.json", message)
+
+    def test_persist_model_is_atomic(self):
+        """Falha ao gravar o meta nao altera o artefato anterior nem deixa temporarios (tmp + os.replace, meta por ultimo)."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            model_path, meta_path = tmp / "lof.joblib", tmp / "lof_meta.json"
+            model_path.write_bytes(b"payload antigo")
+            meta_path.write_text("meta antigo", encoding="utf-8")
+            replaced: list[str] = []
+            real_replace = lof.os.replace
+            with (
+                patch("models._lof.MODEL_ARTIFACTS_DIR", tmp),
+                patch("models._lof.MODEL_PATH", model_path),
+                patch("models._lof.MODEL_META_PATH", meta_path),
+                patch("models._lof.json.dump", side_effect=OSError("disco cheio")),
+            ):
+                with self.assertRaises(OSError):
+                    _persist_dummy(tmp)
+            self.assertEqual(model_path.read_bytes(), b"payload antigo")
+            self.assertEqual(meta_path.read_text(encoding="utf-8"), "meta antigo")
+            self.assertEqual(sorted(p.name for p in tmp.iterdir()), sorted([model_path.name, meta_path.name]))
+            with (
+                patch("models._lof.MODEL_ARTIFACTS_DIR", tmp),
+                patch("models._lof.MODEL_PATH", model_path),
+                patch("models._lof.MODEL_META_PATH", meta_path),
+                patch("models._lof.os.replace", side_effect=lambda a, b: (replaced.append(Path(b).name), real_replace(a, b))),
+            ):
+                _persist_dummy(tmp)
+            self.assertEqual(replaced, [model_path.name, meta_path.name])
+            joblib.load(model_path)
+            json.loads(meta_path.read_text(encoding="utf-8"))
+
+    def _real_lof(self, algorithm: int, n_features: int = 21) -> Any:
+        X = np.random.default_rng(5).normal(size=(300, n_features)).astype(np.float32)
+        with patch("models._lof.LOF_ALGORITHM", algorithm):
+            return lof._fit_lof(X)
+
+    def _persist_real(self, tmp: Path, model: Any, algorithm: int) -> dict:
+        with (
+            patch("models._lof.LOF_ALGORITHM", algorithm),
+            patch("models._lof.MODEL_ARTIFACTS_DIR", tmp),
+            patch("models._lof.MODEL_PATH", tmp / "lof.joblib"),
+            patch("models._lof.MODEL_META_PATH", tmp / "lof_meta.json"),
+        ):
+            lof._persist_model(
+                model=model,
+                feature_scaler=_dummy_scaler(),
+                feature_names=[f"f{i}" for i in range(27)],
+                embedding_sizes={"no_conta_5d": 10, "area_depto": 10},
+                training_meta={"training_rows_total": 300, "training_rows_fit": 300, "training_period_start": None, "training_period_end": None, "global_avg": 1.0, "global_median": 1.0},
+                embedding_meta={"account_dim": 10, "unit_dim": 10, "account_categories": 1, "unit_categories": 1},
+                embedding_hashes={"dict_account_ik": "a", "dict_unit_ik": "b"},
+                holdout_diagnostics=lof._holdout_diagnostics_block(enabled=False),
+            )
+        return json.loads((tmp / "lof_meta.json").read_text(encoding="utf-8"))
+
+    def test_leaf_size_in_meta_only_when_tree_is_used(self):
+        """Item 41: algorithm='auto' com d > 15 vira brute no sklearn -> sem leaf_size; ball_tree -> com leaf_size."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            auto_model = self._real_lof(1)
+            self.assertEqual(auto_model._fit_method, "brute")
+            meta = self._persist_real(Path(tmpdir), auto_model, 1)
+            self.assertEqual(meta["parameters"]["algorithm_name"], "auto")
+            self.assertEqual(meta["parameters"]["algorithm_effective"], "brute")
+            self.assertNotIn("leaf_size", meta["parameters"])
+            tree_model = self._real_lof(2)
+            meta = self._persist_real(Path(tmpdir), tree_model, 2)
+            self.assertEqual(meta["parameters"]["algorithm_effective"], "ball_tree")
+            self.assertEqual(meta["parameters"]["leaf_size"], lof.LOF_LEAF_SIZE)
+            auto_low_dim = self._real_lof(1, n_features=5)
+            meta = self._persist_real(Path(tmpdir), auto_low_dim, 1)
+            self.assertEqual(meta["parameters"]["algorithm_effective"], "kd_tree")
+            self.assertIn("leaf_size", meta["parameters"])
+
+    def _predict_with_matrix(self, model: Any, X: np.ndarray, **patches: Any) -> pd.DataFrame:
+        with ExitStack() as stack:
+            stack.enter_context(patch("models._lof._prepare_model_matrix", return_value=(X, None, None)))
+            for name, value in patches.items():
+                stack.enter_context(patch(f"models._lof.{name}", value))
+            out, _ = lof._predict_lof(model, _lof_score_frame_r6(len(X)), {}, {}, None)
+        return out
+
+    def test_predict_dedup_is_bitwise_identical_and_block_search_within_4_ulp(self):
+        """Itens 26/37: dedup sem busca por blocos = score_samples bit a bit; com blocos: mesmas flags, <= 4 ulp."""
+        from test_neighbors_core import _embedding_frame
+
+        Xtr, Xq = _embedding_frame(n_train=5000, n_query=3000, seed=3)
+        with patch("models._lof.LOF_N_NEIGHBORS", 10), patch("models._lof.LOF_CONTAMINATION", 0.05):
+            model = lof._fit_lof(Xtr)
+        with lof._thread_limits():
+            reference = -np.asarray(model.score_samples(Xq), dtype=np.float64)
+        threshold = float(-model.offset_)
+        calls: list[int] = []
+        real_score_samples = model.score_samples
+
+        def _spy(X):
+            calls.append(len(X))
+            return real_score_samples(X)
+
+        with patch.object(model, "score_samples", side_effect=_spy):
+            plain = self._predict_with_matrix(model, Xq, LOF_BLOCK_SEARCH=False)
+        self.assertEqual(calls, [len(np.unique(Xq, axis=0))])  # so as linhas distintas foram pontuadas
+        self.assertLess(calls[0], len(Xq))
+        np.testing.assert_array_equal(plain["atipico_degree"].to_numpy(), reference.astype(np.float32))
+        np.testing.assert_array_equal(plain["atipico"].to_numpy(), (reference > threshold).astype(np.int8))
+
+        block = self._predict_with_matrix(model, Xq, LOF_BLOCK_SEARCH=True)
+        ulps = np.abs(block["atipico_degree"].to_numpy().view(np.int32).astype(np.int64) - reference.astype(np.float32).view(np.int32).astype(np.int64))
+        self.assertLessEqual(int(ulps.max()), 4)
+        np.testing.assert_array_equal(block["atipico"].to_numpy(), plain["atipico"].to_numpy())
 
 
 if __name__ == "__main__":

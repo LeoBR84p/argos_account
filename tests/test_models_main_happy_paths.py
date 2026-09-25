@@ -279,6 +279,10 @@ class TestModelsMainHappyPaths(unittest.TestCase):
                     patches.append(patch.object(mod, "_prepare_model_matrix", return_value=(np.ones((3, 4), dtype=np.float32), ["f1", "f2", "f3", "f4"], {"a": 2, "b": 2})))
                 if hasattr(mod, "_load_embedding_dictionary"):
                     patches.append(patch.object(mod, "_load_embedding_dictionary", return_value={"embedding_dim": 2, "total_categories": 3, "category_to_vector": {"OOV": [0.0, 0.0], "AUTO": [0.0, 0.0], "12345": [0.1, 0.1], "ADM": [0.2, 0.2]}, "sha256": "0" * 64}))
+                if hasattr(mod, "_load_holdout_embedding_dictionaries"):
+                    # lof/knn/eif/isoforest (contrato C1): dicts IK so do painel_train ausentes -> dicionarios completos
+                    patches.append(patch.object(mod, "DICT_ACCOUNT_IK_TRAIN_PATH", Path("/nonexistent/dict_account_ik_train.json")))
+                    patches.append(patch.object(mod, "DICT_UNIT_IK_TRAIN_PATH", Path("/nonexistent/dict_unit_ik_train.json")))
                 if hasattr(mod, "_calibrate_threshold_test"):
                     if mod.__name__.endswith("_hbos"):
                         patches.append(patch.object(mod, "_calibrate_threshold_test", return_value=0.4))
@@ -346,8 +350,9 @@ class TestModelsMainHappyPaths(unittest.TestCase):
                     },
                 ),
             ),
-            patch("models._kdeadaptive._loo_unit_arrays", return_value={"score_raw": np.array([1.0]), "is_fallback": np.zeros(1, dtype=bool), "n_obs": np.array([40])}),
-            patch("models._kdeadaptive._compute_holdout_calibration", return_value={"keys": [], "score_raw": np.empty(0), "is_fallback": np.empty(0, dtype=bool), "n_obs": np.empty(0, dtype=np.int64), "holdout": kde._holdout_diagnostics_block(enabled=False)}),
+            patch("models._kdeadaptive._sampling_plan", return_value={}),
+            patch("models._kdeadaptive._loo_unit_arrays", return_value={"score_raw": np.array([1.0]), "is_fallback": np.zeros(1, dtype=bool), "n_obs": np.array([40]), "n_rows_valid": np.array([40])}),
+            patch("models._kdeadaptive._compute_holdout_calibration", return_value={"keys": [], "score_raw": np.empty(0), "is_fallback": np.empty(0, dtype=bool), "n_obs": np.empty(0, dtype=np.int64), "n_rows_valid": np.empty(0, dtype=np.int64), "holdout": kde._holdout_diagnostics_block(enabled=False)}),
             patch("models._kdeadaptive._report_problem"),
             patch("models._kdeadaptive._build_score_groups", return_value=score_groups),
             patch("models._kdeadaptive._load_iqr_dictionary", return_value=(pd.DataFrame(), pd.DataFrame())),
@@ -571,8 +576,13 @@ class TestModelsMainHappyPaths(unittest.TestCase):
             patch("models._tcnautoencoder.SlidingWindowDataset", _DummyDataset),
             patch("models._tcnautoencoder.TcnAutoencoder", return_value=_Model()),
             patch("models._tcnautoencoder._train_model", return_value={"epochs_ran": 1, "best_epoch": 1, "best_val_loss": 0.1}),
+            patch("models._tcnautoencoder._attach_context", side_effect=lambda context_df, period_df, seq: (period_df, 0)),
             patch("models._tcnautoencoder._compute_row_errors", side_effect=[np.array([0.1, 0.2, 0.3], dtype=np.float32)]),
-            patch("models._tcnautoencoder._calibrate_threshold", return_value=0.5),
+            patch("models._tcnautoencoder._row_positions", return_value=np.array([0, 1, 1], dtype=np.int64)),
+            patch(
+                "models._tcnautoencoder._calibrate_position_thresholds",
+                return_value=(np.full(tcn.TCN_AUTOENCODER_CONFIG.sequence_length, 0.5), np.zeros(tcn.TCN_AUTOENCODER_CONFIG.sequence_length, dtype=np.int64), ["posicao"] * tcn.TCN_AUTOENCODER_CONFIG.sequence_length),
+            ),
             patch("models._tcnautoencoder._compute_degree_stats", return_value={"count": 1.0, "p50": 1.0, "p90": 1.0, "p95": 1.0, "p99": 1.0, "max": 1.0}),
             patch("models._tcnautoencoder._read_panel", return_value=score),
             patch("models._tcnautoencoder._load_iqr_dictionary", return_value=(pd.DataFrame(), pd.DataFrame())),

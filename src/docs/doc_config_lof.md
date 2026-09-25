@@ -74,6 +74,7 @@ Este grupo controla o detector LOF com inferencia novelty, incluindo vizinhanca,
 #### LOF_LEAF_SIZE = 50
 
 **Intuição:** tamanho de folha do ball_tree.
+**Uso efetivo:** so afeta arvores; o meta registra `leaf_size` apenas quando o sklearn usou arvore no ajuste (`parameters.algorithm_effective` = kd_tree/ball_tree). Com LOF_ALGORITHM = 1 (auto) e d = 21 > 15 o sklearn usa brute e o leaf_size nao aparece no meta.
 **Efeito de aumentar:** pode reduzir custo de construção e alterar custo de consulta.
 **Efeito de diminuir:** pode aumentar custo de construção e reduzir custo de consulta em alguns cenarios.
 **Premissa subjacente:** 50 oferece desempenho adequado no ambiente atual.
@@ -92,6 +93,7 @@ Este grupo controla o detector LOF com inferencia novelty, incluindo vizinhanca,
 #### LOF_SCORE_BATCH_SIZE = 250000
 
 **Intuição:** tamanho de lote para score em painel_score.
+**Deduplicacao:** o lote e contado em linhas distintas da matriz (o score so pontua as linhas distintas e expande pelo inverso; resultado bit a bit identico).
 **Efeito de aumentar:** menos iteracoes, maior memoria.
 **Efeito de diminuir:** menor memoria, maior overhead.
 **Premissa subjacente:** 250k e ajuste operacional para throughput.
@@ -114,6 +116,12 @@ Este grupo controla o detector LOF com inferencia novelty, incluindo vizinhanca,
 **Premissa subjacente:** e so diagnostico; modelo final, threshold de decisao e score nao dependem destes valores. Na base real o diagnostico com o painel inteiro (1M x 2,5M) levava ~2h50 do treino.
 **Referência (ABNT):**
 > Decisão de dominio - custo computacional do diagnostico fora da amostra.
+
+#### LOF_BLOCK_SEARCH = True (constante local em src/models/_lof.py; centralizar em config.py)
+
+**Intuição:** busca exata dos vizinhos do score por blocos de embedding (so avalia pares (consulta, treino) que podem ser vizinhos).
+**Efeito:** mesmos vizinhos do brute; diferenca <= 4 ulp float32 no grau, sem mudar flags; score 3-8x mais rapido no sintetico (200k x 100k: 7,9x). False volta ao `score_samples` do sklearn.
+**Premissa subjacente:** LOF_ALGORITHM = 3 (brute euclidiano) e colunas de embedding no fim da matriz; fora disso o score_samples original e usado.
 
 ### Como modificar com segurança
 

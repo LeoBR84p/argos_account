@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import re
 import sqlite3
+import sys
 from datetime import datetime
 from pathlib import Path
 
@@ -30,6 +31,53 @@ def _sqlite_regexp(pattern, string, occurrence):
 
 OUTPUT_COLUMNS = ["emp", "ano", "conta_do_razao", "no_conta_5d", "descricao"]
 UNIQUE_KEYS = ["emp", "ano", "conta_do_razao"]
+
+# Numero maximo de exemplos citados nas mensagens de validacao (mesmo limite da ingestao).
+MAX_ERROR_EXAMPLES = 5
+
+
+def _fail(process_step: str, message: str) -> None:
+    """Erro de validacao: print no stderr, evento JSON no pipeline_log.jsonl e ValueError (como na ingestao)."""
+    print(f"ERRO: {message}", file=sys.stderr)
+    now = datetime.now()
+    log_execution_event(
+        get_general_logger(__file__),
+        executed_file=__file__,
+        process_step=process_step,
+        start_time=now,
+        end_time=now,
+        result={"erro": message},
+    )
+    raise ValueError(message)
+
+
+def _check_invalid_dates(frames: list[pd.DataFrame]) -> None:
+    """Falha com contagem e exemplos quando ha lancamentos com date(data_lancto) NULL.
+
+    A consulta deixa passar essas linhas (ano NULL, n_lancamentos e exemplo_data por grupo) para que nao
+    sumam em silencio pelo BETWEEN: formato que o SQLite nao entende (dd/mm/aaaa, epoch) ou data nula.
+    Mesma regra da ingestao (_prepare_chunk falha com exemplos).
+    """
+    bad = [f.loc[f["ano"].isna()] for f in frames if "ano" in f.columns]
+    bad = [f for f in bad if len(f)]
+    if not bad:
+        return
+    invalid = pd.concat(bad, axis=0, ignore_index=True)
+    n_rows = int(pd.to_numeric(invalid["n_lancamentos"], errors="coerce").fillna(0).sum())
+    examples = "; ".join(
+        f"conta_do_razao={c}: {v!r}"
+        for c, v in zip(
+            invalid["conta_do_razao"].head(MAX_ERROR_EXAMPLES).tolist(),
+            invalid["exemplo_data"].head(MAX_ERROR_EXAMPLES).tolist(),
+        )
+    )
+    _fail(
+        "validacao - data_lancto",
+        f"data_lancto em formato nao reconhecido pelo SQLite (ou nula) em {n_rows} lancamento(s) "
+        f"({len(invalid)} conta(s)); exemplos: {examples}. Motivo da falha: o filtro de periodo usa "
+        "date(data_lancto) e essas linhas seriam descartadas sem aviso (inclusive de empresas/contas que a "
+        "ingestao ignora). Formatos aceitos: YYYY-MM-DD e YYYY-MM-DD HH:MM:SS. Corrija a fonte e rode novamente.",
+    )
 
 
 def main() -> None:
@@ -101,6 +149,7 @@ def _canonical_account(value: object) -> str:
 def _prepare_chunk(chunk: pd.DataFrame) -> pd.DataFrame:
     """Canonicaliza conta_do_razao e remove contas vazias (sem dedupe; feito ao final)."""
     out = chunk.copy()
+    out = out[out["ano"].notna()] if "ano" in out.columns else out
     out["conta_do_razao"] = out["conta_do_razao"].map(_canonical_account).astype("string")
     out = out[out["conta_do_razao"] != ""]
     return out[["emp", "ano", "conta_do_razao", "descricao"]]
@@ -141,6 +190,10 @@ def build_general_ledger_from_sqlite(
       da conta sobre o resultado completo (nao por chunk)
     - no_conta_5d derivado de conta_do_razao
 
+    - Lancamentos com date(data_lancto) NULL (formato que o SQLite nao entende ou data nula) nao
+      somem pelo BETWEEN: sao contados na mesma consulta (grupo com ano NULL) e geram ValueError
+      com exemplos, como na ingestao
+
     Sem COUNT(*) previo (evita um segundo full-scan); o progresso e exibido sem total.
     O resultado agregado (GROUP BY) e pequeno e cabe em memoria: o parquet e gravado
     de uma vez ao final.
@@ -173,9 +226,14 @@ def build_general_ledger_from_sqlite(
             emp,
             strftime('%Y', date(data_lancto)) AS ano,
             CAST(conta_do_razao AS TEXT) AS conta_do_razao,
-            MIN(CAST(descricao AS TEXT)) AS descricao
+            MIN(CAST(descricao AS TEXT)) AS descricao,
+            COUNT(*) AS n_lancamentos,
+            MIN(CAST(data_lancto AS TEXT)) AS exemplo_data
         FROM {SOURCE_NAME}
-        WHERE date(data_lancto) BETWEEN date(:date_from) AND date(:date_to)
+        WHERE (
+                date(data_lancto) BETWEEN date(:date_from) AND date(:date_to)
+                OR date(data_lancto) IS NULL
+              )
           AND cl IN ('40', '50')
           AND (estorno IS NULL OR estorno = '')
           AND conta_do_razao IS NOT NULL
@@ -195,12 +253,15 @@ def build_general_ledger_from_sqlite(
     try:
         chunks = pd.read_sql_query(query, conn, params=params, chunksize=chunk_size)
         frames: list[pd.DataFrame] = []
+        raw_frames: list[pd.DataFrame] = []
 
         with tqdm(unit="reg", unit_scale=True, desc="Processando") as pbar:
             for chunk in chunks:
+                raw_frames.append(chunk.loc[chunk["ano"].isna()] if "ano" in chunk.columns else chunk.iloc[0:0])
                 frames.append(_prepare_chunk(chunk))
                 pbar.update(len(chunk))
 
+        _check_invalid_dates(raw_frames)
         ledger = _finalize_ledger(frames)
         table = pa.Table.from_pandas(ledger, preserve_index=False)
         fixed_schema = _upgrade_dict_indices(table.schema)

@@ -1,6 +1,6 @@
 """Estimativa de phi a partir do registro de revisoes humanas do piloto.
 
-phi = fracao dos documentos (no_doc) enviados a revisao que se confirmam como erro real
+phi = fracao dos documentos (emp, no_doc) enviados a revisao que se confirmam como erro real
 (P(erro | documento sinalizado)). Com phi = 0.25, de cada 4 documentos revisados espera-se 1 erro.
 
 Estimativa bayesiana com prior Beta(a, b) (config.PHI_PRIOR_ERRORS, config.PHI_PRIOR_NON_ERRORS):
@@ -12,11 +12,15 @@ vem dos quantis da posterior Beta(erros + a, legitimos + b).
 
 Registro (CSV separado por ';', UTF-8), uma linha por revisao:
 
-    no_doc;erro;data_revisao;analista;observacao
+    emp;no_doc;erro;data_revisao;analista;observacao
 
+- `emp`: empresa do documento. A chave do documento e (emp, no_doc), a mesma de outcome_reader: no_doc
+  sozinho colide entre empresas (o mesmo numero em duas empresas sao dois documentos). Registros antigos
+  sem a coluna `emp` continuam aceitos, com AVISO: todas as linhas recebem emp vazio e a chave volta a ser
+  so no_doc (duas revisoes de empresas diferentes com o mesmo no_doc contam como um documento).
 - `erro`: 1/0, sim/nao, s/n, true/false, erro/legitimo (maiusculas e acentos ignorados).
   Vazio = revisao pendente (ignorada na estimativa).
-- `no_doc` repetido: vale a ultima linha com `erro` preenchido (por `data_revisao`, depois ordem no arquivo).
+- (emp, no_doc) repetido: vale a ultima linha com `erro` preenchido (por `data_revisao`, depois ordem no arquivo).
 - `data_revisao`: AAAA-MM-DD (ISO, com ou sem hora) ou dd/mm/aaaa; o formato e detectado por linha
   (dayfirst so para dd/mm, entao 2026-03-04 e 4 de marco, e 04/03/2026 tambem).
 
@@ -44,7 +48,7 @@ from scipy.stats import beta as beta_dist  # noqa: E402
 from config import PHI_CREDIBLE_LEVEL, PHI_PRIOR_ERRORS, PHI_PRIOR_NON_ERRORS  # noqa: E402
 from paths import REVIEWS_PATH  # noqa: E402
 
-REVIEW_COLUMNS = ["no_doc", "erro", "data_revisao", "analista", "observacao"]
+REVIEW_COLUMNS = ["emp", "no_doc", "erro", "data_revisao", "analista", "observacao"]
 _TRUE_TOKENS = {"1", "sim", "s", "true", "t", "erro", "yes", "y"}
 _FALSE_TOKENS = {"0", "nao", "n", "false", "f", "legitimo", "no"}
 # Mesma normalizacao de outcome_reader._canonical_doc_series ("123.0" -> "123").
@@ -125,20 +129,37 @@ def _parse_review_dates(series: pd.Series) -> pd.Series:
     return out
 
 
-def load_reviews(path: Path = REVIEWS_PATH) -> tuple[pd.DataFrame, int]:
-    """Le o registro e devolve (uma linha por no_doc com erro definido, n_pendentes).
+# Chave do documento (igual a outcome_reader.DOC_KEY_COLUMNS).
+DOC_KEY_COLUMNS = ["emp", "no_doc"]
+_MISSING_EMP_WARNING = (
+    "AVISO: registro de revisoes {path} sem a coluna 'emp'; a chave do documento passa a ser so no_doc "
+    "(o mesmo no_doc em empresas diferentes conta como UM documento revisado). Adicione a coluna 'emp' "
+    "(cabecalho: " + ";".join(REVIEW_COLUMNS) + ")."
+)
 
+
+def _empty_reviews() -> pd.DataFrame:
+    return pd.DataFrame(columns=[*DOC_KEY_COLUMNS, "erro"])
+
+
+def load_reviews(path: Path = REVIEWS_PATH) -> tuple[pd.DataFrame, int]:
+    """Le o registro e devolve (uma linha por documento (emp, no_doc) com erro definido, n_pendentes).
+
+    Sem a coluna `emp` (registro antigo): AVISO e emp vazio em todas as linhas (chave = so no_doc).
     Levanta ValueError com as linhas invalidas quando `erro` tem valor nao reconhecido ou faltam colunas.
     """
     if not path.exists():
-        return pd.DataFrame(columns=["no_doc", "erro"]), 0
+        return _empty_reviews(), 0
     raw = pd.read_csv(path, sep=";", dtype=str, encoding="utf-8-sig", keep_default_na=False)
     raw.columns = [c.strip().lower() for c in raw.columns]
     missing = [c for c in ("no_doc", "erro") if c not in raw.columns]
     if missing:
         raise ValueError(f"Registro de revisoes {path} sem as colunas obrigatorias: {missing}")
+    if "emp" not in raw.columns:
+        print(_MISSING_EMP_WARNING.format(path=path))
+        raw["emp"] = ""
     if raw.empty:
-        return pd.DataFrame(columns=["no_doc", "erro"]), 0
+        return _empty_reviews(), 0
 
     parsed: list[bool | None] = []
     invalid: list[str] = []
@@ -153,15 +174,22 @@ def load_reviews(path: Path = REVIEWS_PATH) -> tuple[pd.DataFrame, int]:
             f"Valores invalidos na coluna 'erro' de {path} (use 1/0, sim/nao, erro/legitimo): " + "; ".join(invalid[:20])
         )
 
-    df = pd.DataFrame({"no_doc": _canonical_doc_series(raw["no_doc"]), "erro": parsed})
+    df = pd.DataFrame(
+        {
+            "emp": raw["emp"].astype("string").str.strip().fillna("").astype(str),
+            "no_doc": _canonical_doc_series(raw["no_doc"]),
+            "erro": parsed,
+        }
+    )
     df["_ordem"] = range(len(df))
     df["_data"] = _parse_review_dates(raw["data_revisao"]) if "data_revisao" in raw.columns else pd.NaT
     df = df[df["no_doc"] != ""]
     decided = df[df["erro"].notna()]
-    pending_docs = set(df.loc[df["erro"].isna(), "no_doc"]) - set(decided["no_doc"])
+    pending = df.loc[df["erro"].isna()]
+    pending_docs = set(zip(pending["emp"], pending["no_doc"])) - set(zip(decided["emp"], decided["no_doc"]))
     decided = decided.sort_values(["_data", "_ordem"], na_position="first", kind="stable")
-    latest = decided.drop_duplicates(subset="no_doc", keep="last")
-    return latest[["no_doc", "erro"]].reset_index(drop=True).astype({"erro": bool}), len(pending_docs)
+    latest = decided.drop_duplicates(subset=DOC_KEY_COLUMNS, keep="last")
+    return latest[[*DOC_KEY_COLUMNS, "erro"]].reset_index(drop=True).astype({"erro": bool}), len(pending_docs)
 
 
 def estimate_phi(
@@ -217,7 +245,9 @@ def init_reviews_file(path: Path = REVIEWS_PATH) -> bool:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Estimativa de phi a partir do registro de revisoes do piloto.")
-    parser.add_argument("--init", action="store_true", help="Cria o registro vazio (nao sobrescreve um existente).")
+    parser.add_argument(
+        "--init", action="store_true", help="Cria o registro vazio com cabecalho emp;no_doc;... (nao sobrescreve um existente)."
+    )
     parser.add_argument("--path", type=Path, default=REVIEWS_PATH, help=f"Registro de revisoes (padrao: {REVIEWS_PATH}).")
     args = parser.parse_args(argv)
     if args.init:

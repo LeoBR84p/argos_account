@@ -1016,6 +1016,8 @@ def _runtime_patches(root: Path, drift_mock: MagicMock) -> list[Any]:
         "DICT_IQR_PATH": art / "dict_iqr.json",
         "DICT_ACCOUNT_IK_PATH": art / "dict_account_ik.json",
         "DICT_UNIT_IK_PATH": art / "dict_unit_ik.json",
+        "DICT_ACCOUNT_IK_TRAIN_PATH": art / "dict_account_ik_train.json",
+        "DICT_UNIT_IK_TRAIN_PATH": art / "dict_unit_ik_train.json",
         "MODEL_ARTIFACTS_DIR": art,
         "MODEL_PATH": art / "eif.joblib",
         "MODEL_META_PATH": art / "eif_meta.json",
@@ -1180,7 +1182,9 @@ class TestEifRecalibrate(unittest.TestCase):
         self.assertEqual(threshold_decision, meta["threshold_decision"])
         self.assertEqual(rate, meta["anomaly_rate_train"])
         holdout = eif._holdout_from_degrees(recal["holdout"], payload["contamination"])
-        self.assertEqual(holdout, meta["holdout_diagnostics"])
+        # holdout_ik_dicts* (origem dos dicionarios IK do auxiliar, contrato C1) nao vem dos graus.
+        self.assertEqual(holdout, {k: v for k, v in meta["holdout_diagnostics"].items() if not k.startswith("holdout_ik_dicts")})
+        self.assertEqual(meta["holdout_diagnostics"]["holdout_ik_dicts"], eif.HOLDOUT_IK_DICTS_TRAIN)
 
     def test_analyze_contamination_reads_persisted_reference(self):
         """analyze_contamination nao repontua paineis: le recalibration.reference do payload do EIF."""
@@ -1314,6 +1318,114 @@ class TestEifMontMiZPassthrough(unittest.TestCase):
         X_module, _, _ = eif._prepare_model_matrix(df, acc, unit, loaded)
         raw, _, _ = eif._prepare_model_matrix(df, acc, unit, None)
         np.testing.assert_array_equal(X_module[:, z_idx], raw[:, z_idx])
+
+def _write_ik_dict_r6(path: Path, dim: int, scale: float) -> None:
+    c2v = {"OOV": [0.0] * dim, "AUTO": [0.0] * dim, "10000": [scale] * dim}
+    path.write_text(json.dumps({"category_to_vector": c2v}), encoding="utf-8")
+
+
+def _ik_dict_pair_r6(tmp: Path, suffix: str, scale: float) -> tuple[Path, Path]:
+    acc = tmp / f"dict_account_ik{suffix}.json"
+    unit = tmp / f"dict_unit_ik{suffix}.json"
+    _write_ik_dict_r6(acc, 3, scale)
+    _write_ik_dict_r6(unit, 2, scale)
+    return acc, unit
+
+
+class TestEifRound6(unittest.TestCase):
+    """Rodada 6: dicts IK so do painel_train (C1), dedup no score, escrita atomica."""
+
+    def test_holdout_uses_train_only_ik_dicts_when_present(self):
+        """Contrato C1: o auxiliar do diagnostico usa dict_*_ik_train.json e o meta registra a origem."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            full_acc, full_unit = _ik_dict_pair_r6(tmp, "", 1.0)
+            train_acc, train_unit = _ik_dict_pair_r6(tmp, "_train", 2.0)
+            account = eif._load_embedding_dictionary(full_acc, "no_conta_5d")
+            unit = eif._load_embedding_dictionary(full_unit, "area_depto")
+            with patch("models._eif.DICT_ACCOUNT_IK_TRAIN_PATH", train_acc), patch("models._eif.DICT_UNIT_IK_TRAIN_PATH", train_unit):
+                h_acc, h_unit, info = eif._load_holdout_embedding_dictionaries(account, unit)
+            self.assertEqual(info["holdout_ik_dicts"], eif.HOLDOUT_IK_DICTS_TRAIN)
+            self.assertEqual(h_acc["category_to_vector"]["10000"], [2.0] * 3)
+            self.assertEqual(h_unit["category_to_vector"]["10000"], [2.0] * 2)
+            self.assertEqual(info["holdout_ik_dicts_sha256"], eif._embedding_hashes(h_acc, h_unit))
+            self.assertNotEqual(info["holdout_ik_dicts_sha256"], eif._embedding_hashes(account, unit))
+
+    def test_holdout_falls_back_to_full_ik_dicts_with_warning(self):
+        """Sem os dicts so do painel_train: dicionarios completos e holdout_ik_dicts = 'train+test (otimista)'."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            full_acc, full_unit = _ik_dict_pair_r6(tmp, "", 1.0)
+            _ik_dict_pair_r6(tmp, "_train", 2.0)
+            account = eif._load_embedding_dictionary(full_acc, "no_conta_5d")
+            unit = eif._load_embedding_dictionary(full_unit, "area_depto")
+            # so um dos dois presente tambem cai no fallback
+            with patch("models._eif.DICT_ACCOUNT_IK_TRAIN_PATH", tmp / "dict_account_ik_train.json"), patch("models._eif.DICT_UNIT_IK_TRAIN_PATH", tmp / "ausente.json"):
+                h_acc, h_unit, info = eif._load_holdout_embedding_dictionaries(account, unit)
+                message = eif._holdout_ik_fallback_message()
+        self.assertIs(h_acc, account)
+        self.assertIs(h_unit, unit)
+        self.assertEqual(info["holdout_ik_dicts"], "train+test (otimista)")
+        self.assertIn("ausente.json", message)
+        self.assertNotIn("dict_account_ik_train.json", message)
+
+    def test_persist_model_is_atomic(self):
+        """Falha ao gravar o meta nao altera o artefato anterior nem deixa temporarios (tmp + os.replace, meta por ultimo)."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            model_path, meta_path = tmp / "eif.joblib", tmp / "eif_meta.json"
+            model_path.write_bytes(b"payload antigo")
+            meta_path.write_text("meta antigo", encoding="utf-8")
+            replaced: list[str] = []
+            real_replace = eif.os.replace
+            with (
+                patch("models._eif.MODEL_ARTIFACTS_DIR", tmp),
+                patch("models._eif.MODEL_PATH", model_path),
+                patch("models._eif.MODEL_META_PATH", meta_path),
+                patch("models._eif.json.dump", side_effect=OSError("disco cheio")),
+            ):
+                with self.assertRaises(OSError):
+                    eif._persist_model(**TestEifScoreOnly._persist_kwargs(None, self._model()))
+            self.assertEqual(model_path.read_bytes(), b"payload antigo")
+            self.assertEqual(meta_path.read_text(encoding="utf-8"), "meta antigo")
+            self.assertEqual(sorted(p.name for p in tmp.iterdir()), sorted([model_path.name, meta_path.name]))
+            with (
+                patch("models._eif.MODEL_ARTIFACTS_DIR", tmp),
+                patch("models._eif.MODEL_PATH", model_path),
+                patch("models._eif.MODEL_META_PATH", meta_path),
+                patch("models._eif.os.replace", side_effect=lambda a, b: (replaced.append(Path(b).name), real_replace(a, b))),
+            ):
+                eif._persist_model(**TestEifScoreOnly._persist_kwargs(None, self._model()))
+            self.assertEqual(replaced, [model_path.name, meta_path.name])
+            joblib.load(model_path)
+            json.loads(meta_path.read_text(encoding="utf-8"))
+
+    def _model(self):
+        model = eif.ExtendedIsolationForest(n_estimators=4, max_samples=16, max_depth=4, random_state=3)
+        return model.fit(np.random.default_rng(3).normal(size=(32, 27)).astype(np.float32))
+
+    def test_score_dedup_is_bitwise_identical(self):
+        """Item 37: pontuar so as linhas distintas e expandir = decision_function integral, bit a bit."""
+        rng = np.random.default_rng(7)
+        base = rng.normal(size=(300, 27)).astype(np.float32)
+        X = base[rng.integers(0, 300, 2000)]
+        model = eif.ExtendedIsolationForest(n_estimators=20, max_samples=64, max_depth=6, random_state=1, n_jobs=2).fit(base)
+        reference = model.decision_function(X)
+        calls: list[int] = []
+        real = model.decision_function
+
+        def _spy(Xb):
+            calls.append(len(Xb))
+            return real(Xb)
+
+        with patch.object(model, "decision_function", side_effect=_spy):
+            got = eif.decision_function_batched(model, X, 128)
+        np.testing.assert_array_equal(got, reference)
+        self.assertEqual(sum(calls), len(np.unique(X, axis=0)))
+        with patch("models._eif._prepare_model_matrix", return_value=(X, None, None)):
+            out = eif._predict_eif(model=model, score_df=pd.DataFrame({"id": np.arange(len(X))}), account_dict={}, unit_dict={}, feature_scaler=None, threshold_degree=0.5)
+        np.testing.assert_array_equal(out["atipico_degree"].to_numpy(), (-reference.astype(np.float64)).astype(np.float32))
+        np.testing.assert_array_equal(out["atipico"].to_numpy(), (-reference.astype(np.float64) > 0.5).astype(np.int8))
 
 
 if __name__ == "__main__":

@@ -48,7 +48,7 @@ Passos:
 3. `log(delta)` suavizado por gaussiana com `sigma = max(2, 20 / linhas por passo)` pontos (o nucleo cobre >= ~20 linhas; 2 pontos a partir de 200 mil linhas).
 4. Ruido: `1.4826 x MAD(diff(log delta)) / sqrt(2)`, levado a escala da curva suavizada (dividido por `sqrt(2 sqrt(pi) sigma)`).
 5. Picos do log(delta) suavizado (`scipy.signal.find_peaks`) com proeminencia `>= max(k x ruido, log(1.5))`; o candidato e o PRIMEIRO pico qualificado (menor percentil).
-6. Localizacao: maximo do log(delta) levemente suavizado (sigma 2) a +-2 sigma do pico, sem o avanco que a suavizacao larga causaria; `contamination = (100 - percentil do cotovelo) / 100`.
+6. Localizacao: maior log(delta) BRUTO na janela de +-2 sigma do pico suavizado (sem o avanco que a suavizacao causaria). `delta_i` cobre o intervalo `[p_i, p_{i+1}]` e o cotovelo e a borda INFERIOR `p_i`: `contamination = (100 - p_i) / 100`. Com a regra `grau > quantil(1 - contamination)` o limite fica em `score(p_i)`, o topo do corpo, e o grupo inteiro acima do salto e sinalizado. Antes: argmax do log(delta) suavizado com sigma 2 e borda superior `p_{i+1}`, o que punha o limite um passo (0.01 p.p.) dentro do grupo (auditoria `elbow_bias.py`/`elbow_fix2.py`: 0.2% plantado em 1 milhao de linhas sinalizava 1.900 de 2.000; 0.2% em 200 mil, 380 de 400). O fallback (maior log(delta) suavizado) e os picos de `delta_stats.peaks` usam a mesma borda inferior; o grafico de log(delta) e plotado em `p_i`.
 
 Sao produzidos tres candidatos:
 
@@ -56,7 +56,7 @@ Sao produzidos tres candidatos:
 - **central:** `k=5`;
 - **agressivo:** `k=3`.
 
-Calibragem em sinteticos (testes em `tests/test_analyze_contamination.py`): normal pura -> sem candidato robusto (fallback); 1% plantado -> ~1% (0.99% a 1.07%); 0.3% plantado -> ~0.3% (0.29% a 0.34%), com 50 mil linhas ou mais. O metodo anterior (primeiro cruzamento do delta linear suavizado acima de mediana + k*MAD) marcava a propria cauda crescente da normal (0.5% a 1.2% sem nenhuma anomalia) e antecipava o salto pela suavizacao (1% plantado -> 1.3% a 1.4%).
+Calibragem em sinteticos (testes em `tests/test_analyze_contamination.py`): normal pura -> sem candidato robusto (fallback); com 200 mil linhas e grupo N(6, 0.7), 1%, 0.3% e 0.2% plantados -> exatamente 1.00%, 0.30% e 0.20%, sinalizando o grupo inteiro (antes da correcao da borda: 0.99%, 0.29% e 0.19%). Nos 50 casos da auditoria (`elbow_fix2.py`: 200 mil e 1 milhao de linhas, grupo N(8, 0.5) de 0.2% a 2%, 5 sementes), 47 sinalizam exatamente o grupo e 3 (com 1 milhao) sinalizam 100 linhas a mais (um passo de 0.01 p.p.); antes, 25 sinalizavam menos que o grupo e nenhum caso sinaliza menos agora. O metodo anterior (primeiro cruzamento do delta linear suavizado acima de mediana + k*MAD) marcava a propria cauda crescente da normal (0.5% a 1.2% sem nenhuma anomalia) e antecipava o salto pela suavizacao (1% plantado -> 1.3% a 1.4%).
 
 Guardrails operacionais:
 
@@ -110,4 +110,4 @@ O antigo `scores_raw_{timestamp}.parquet` (scores alinhados as linhas dos painei
 
 | Arquivo de teste | Número de testes | O que cobre |
 | --- | --- | --- |
-| tests/test_analyze_contamination.py | 33 | fonte = recalibration.reference (sem paineis, IK, matrizes ou cache; main ponta a ponta com payloads sinteticos), erro pedindo retreino (sem recalibration, schema errado, reference vazio/nao numerico, artefato legado), threshold atual = quantil da contamination do artefato, ordem das fontes da contamination, aviso config x artefato, escolha da distribuicao (unica, indicada, KDE holdout/leave-one-out, Benford final e reconstruido de 1d/2d), erros por modelo, cotovelos calibrados (normal pura, 1%, 0.3%, empates, invariancia), template, JSON estrito e HTML |
+| tests/test_analyze_contamination.py | 34 | fonte = recalibration.reference (sem paineis, IK, matrizes ou cache; main ponta a ponta com payloads sinteticos), erro pedindo retreino (sem recalibration, schema errado, reference vazio/nao numerico, artefato legado), threshold atual = quantil da contamination do artefato, ordem das fontes da contamination, aviso config x artefato, escolha da distribuicao (unica, indicada, KDE holdout/leave-one-out, Benford final e reconstruido de 1d/2d), erros por modelo, cotovelos calibrados (normal pura, 1%, 0.3%, empates, invariancia; limite sinaliza exatamente o grupo plantado de 0.2%/0.3%/1%), template, JSON estrito e HTML |

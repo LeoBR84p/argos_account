@@ -75,6 +75,7 @@ Este grupo controla treinamento, amostragem, paralelismo e inferencia batch do d
 #### ISOFOR_SCORE_BATCH_SIZE = 250000
 
 **Intuição:** tamanho de lote de inferencia para score_samples no painel_score.
+**Deduplicacao:** o lote e contado em linhas distintas da matriz (o score so pontua as linhas distintas e expande pelo inverso; resultado bit a bit identico).
 **Efeito de aumentar:** menos iteracoes e maior pico de memoria.
 **Efeito de diminuir:** menor memoria por lote e maior overhead de loop.
 **Premissa subjacente:** 250k equilibra throughput e memoria para o ambiente alvo.

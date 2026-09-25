@@ -271,10 +271,9 @@ class TestFeatures(unittest.TestCase):
     # Testes de equivalencia contra as implementacoes anteriores (copiadas).
     # ------------------------------------------------------------------
 
-    def _make_synthetic_ledger(self, seed: int = 3) -> pd.DataFrame:
+    def _make_synthetic_ledger(self, seed: int = 3, n: int = 400) -> pd.DataFrame:
         """Base sintetica com datas duplicadas, grupos pequenos, NaN em mont_mi e ids unicos."""
         rng = np.random.default_rng(seed)
-        n = 400
         dates = pd.to_datetime("2024-01-01") + pd.to_timedelta(rng.integers(0, 400, n), unit="D")
         df = pd.DataFrame(
             {
@@ -302,34 +301,106 @@ class TestFeatures(unittest.TestCase):
 
     @staticmethod
     def _reference_log1p_var_median_3m(df: pd.DataFrame) -> pd.Series:
-        """Referencia por forca bruta: mediana das linhas do grupo com data em (t - 92 dias, t)."""
+        """Referencia por forca bruta: mediana de |mont_mi| das linhas do grupo e do MESMO SINAL com data em (t - 92 dias, t)."""
         dates = pd.to_datetime(df["data_lancto"])
         mont = pd.to_numeric(df["mont_mi"], errors="coerce").astype("float64")
+        negative = (mont < 0.0).to_numpy()
         keys = df["area_depto"].astype(str) + "|" + df["no_conta_5d"].astype(str)
         out = {}
         for pos in range(len(df)):
-            same = (keys == keys.iloc[pos]).to_numpy()
+            same = (keys == keys.iloc[pos]).to_numpy() & (negative == negative[pos])
             delta = (dates.iloc[pos] - dates).dt.days.to_numpy()
             past = same & (delta > 0) & (delta < 92)
-            hist = mont[past].dropna()
-            med = float(hist.median()) if len(hist) else float("nan")
-            value = float(mont.iloc[pos])
+            hist = mont[past].dropna().abs()
+            med = float(np.median(hist.to_numpy())) if len(hist) else float("nan")
+            value = abs(float(mont.iloc[pos]))
             if not np.isfinite(med) or med == 0.0:
                 out[df["id"].iloc[pos]] = float("nan")
                 continue
-            r = (value - med) / abs(med)
+            r = (value - med) / med
             out[df["id"].iloc[pos]] = float(np.sign(r) * np.log1p(abs(r)))
         return pd.Series(out)
 
+    @staticmethod
+    def _rolling_reference_log1p_var_median_3m(df: pd.DataFrame) -> pd.Series:
+        """Implementacao direta com groupby(grupo, sinal).rolling("92D", closed="neither").median() sobre |mont_mi|."""
+        ref = df[["id", "area_depto", "no_conta_5d", "data_lancto", "no_doc", "mont_mi"]].copy()
+        ref["data_lancto"] = features._parse_dates(ref["data_lancto"])
+        ref["mont_mi"] = pd.to_numeric(ref["mont_mi"], errors="coerce").astype("float64")
+        ref["neg"] = (ref["mont_mi"] < 0.0).astype("int8")
+        ref["abs_mont"] = ref["mont_mi"].abs()
+        ref = ref.sort_values(features.LOOKUP_KEYS + ["neg", "data_lancto", "no_doc", "id"], kind="mergesort")
+        rolled = (
+            ref.groupby(features.LOOKUP_KEYS + ["neg"], dropna=False, sort=False, observed=True)[["data_lancto", "abs_mont"]]
+            .rolling(window="92D", on="data_lancto", closed="neither", min_periods=1)
+            .median()
+        )
+        med = rolled["abs_mont"].droplevel(list(range(len(features.LOOKUP_KEYS) + 1))).reindex(ref.index).to_numpy()
+        denom = np.where(med == 0.0, np.nan, med)
+        r = (ref["abs_mont"].to_numpy() - med) / denom
+        return pd.Series(np.sign(r) * np.log1p(np.abs(r)), index=ref["id"].to_numpy())
+
     def test_log1p_var_median_3m_lookup_matches_bruteforce_reference(self):
-        """groupby.rolling(closed="neither") reproduz a referencia por forca bruta (datas duplicadas, NaN e zeros)."""
+        """Mediana por sinal/|mont_mi| com janela vetorizada reproduz a forca bruta (datas duplicadas, NaN, zeros e sinais mistos)."""
         df = self._make_synthetic_ledger()
+        self.assertTrue((df["mont_mi"] < 0).any() and (df["mont_mi"] > 0).any())
         new = features._build_log1p_var_median_3m_lookup(df).set_index("id")["log1p_var_median_3m"].sort_index()
         ref = self._reference_log1p_var_median_3m(df).sort_index()
         self.assertEqual(new.index.tolist(), ref.index.tolist())
-        np.testing.assert_allclose(new.to_numpy(), ref.to_numpy(), rtol=0, atol=1e-12, equal_nan=True)
+        np.testing.assert_allclose(new.to_numpy(), ref.to_numpy(), rtol=1e-12, atol=0, equal_nan=True)
         # NaN de mont_mi permanece NaN na feature
         self.assertTrue(np.isnan(new.loc[[1010, 1011]]).all())
+
+    def test_log1p_var_median_3m_bitwise_equal_to_groupby_rolling(self):
+        """Item 32: limites por searchsorted + Series.rolling(BaseIndexer).median == groupby.rolling por (grupo, sinal), bit a bit."""
+        df = self._make_synthetic_ledger(n=3000, seed=11)
+        new = features._build_log1p_var_median_3m_lookup(df).set_index("id")["log1p_var_median_3m"].sort_index()
+        ref = self._rolling_reference_log1p_var_median_3m(df).sort_index()
+        self.assertEqual(new.index.tolist(), ref.index.tolist())
+        a, b = new.to_numpy(dtype=np.float64), ref.to_numpy(dtype=np.float64)
+        self.assertTrue(np.array_equal(np.isnan(a), np.isnan(b)))
+        self.assertTrue(np.array_equal(a[~np.isnan(a)].view(np.int64), b[~np.isnan(b)].view(np.int64)))
+
+    def test_shared_sort_gives_same_lookups(self):
+        """main() ordena uma vez e compartilha: resultado identico ao de cada lookup ordenando sozinho."""
+        df = self._make_synthetic_ledger()
+        ref = features._sorted_lookup_frame(df)
+        pd.testing.assert_frame_equal(
+            features._build_days_since_last_lookup(df, ref=ref), features._build_days_since_last_lookup(df)
+        )
+        pd.testing.assert_frame_equal(
+            features._build_log1p_var_median_3m_lookup(df, ref=ref), features._build_log1p_var_median_3m_lookup(df)
+        )
+
+    def test_log1p_var_median_3m_mixed_signs_no_blowup(self):
+        """Item 11 (t05): debito/credito nao se misturam; M ~ 0 com sinal nao explode e M = 0 nao vira NaN."""
+
+        def case(hist, x):
+            d = pd.DataFrame(
+                {
+                    "id": range(1, len(hist) + 2),
+                    "area_depto": "A/B",
+                    "no_conta_5d": "21111",
+                    "data_lancto": pd.to_datetime(["2024-03-01"] * len(hist) + ["2024-03-10"]),
+                    "no_doc": range(len(hist) + 1),
+                    "mont_mi": list(hist) + [x],
+                }
+            )
+            return float(features._build_log1p_var_median_3m_lookup(d).set_index("id")["log1p_var_median_3m"].loc[len(hist) + 1])
+
+        # antes: M = mediana com sinal = 0 -> NaN; 0.01 -> 11.5; 1 -> 6.9; -1000 -> 1.10
+        self.assertEqual(case([-1000.0, 1000.0], 1000.0), 0.0)
+        self.assertAlmostEqual(case([-1000.0, 1000.02], 1000.0), -math.log1p(0.02 / 1000.02), places=12)
+        self.assertAlmostEqual(case([-1000.0, 1002.0], 1000.0), -math.log1p(2.0 / 1002.0), places=12)
+        self.assertEqual(case([-1000.0, 1000.0, 1000.0], 1000.0), 0.0)
+        self.assertEqual(case([-1000.0, -1000.0, 1000.0], 1000.0), 0.0)
+        # credito comparado com creditos pelo modulo: -2000 vs mediana |credito| 1000 -> log1p(1)
+        self.assertAlmostEqual(case([-1000.0, 1.0, 1.0, 1.0], -2000.0), math.log1p(1.0), places=12)
+        # sem historico do mesmo sinal -> NaN; historico do mesmo sinal todo zero (M = 0) -> NaN
+        self.assertTrue(math.isnan(case([1000.0, 2000.0], -5.0)))
+        self.assertTrue(math.isnan(case([0.0, 0.0], 5.0)))
+        # zero conta como debito (regra do dict_iqr: >= 0): 0 vs mediana 100 -> -log1p(1)
+        self.assertAlmostEqual(case([100.0, -7.0], 0.0), -math.log1p(1.0), places=12)
 
     def test_lookups_independent_of_read_order(self):
         """Mesmo documento com 3 linhas na mesma conta/data: resultados identicos para qualquer ordem de leitura."""
@@ -761,6 +832,121 @@ class TestFeatures(unittest.TestCase):
             if score:
                 features.build_score(df, dias, var)
         return written, iqr_mock, log_mock
+
+    # ------------------------------------------------------------------
+    # Rodada 6: contexto do TCN no score (contrato C2) e ordenacao unica dos lookups.
+    # ------------------------------------------------------------------
+
+    def test_score_context_last_rows_before_start_score_per_tcn_group(self):
+        """C2: ultimas TCN_CONTEXT_ROWS linhas (< START_SCORE, mont_mi nao nulo) de cada grupo do score, na ordem do TCN."""
+        import tempfile
+
+        df = self._make_ledger_with_history(n=6000, seed=4)
+        df["emp"] = pd.Categorical(np.where(np.arange(len(df)) % 3 == 0, "E2", "E"))
+        # empate na ultima data antes do score: desempate por id como str ("1000001" < "900001")
+        last = pd.Timestamp("2026-03-31")
+        tie = df.index[(df["no_conta_5d"] == "11111") & (df["area_depto"] == "A") & (df["emp"] == "E")][:2]
+        df.loc[tie, "data_lancto"] = last
+        df.loc[tie, "id"] = [900001, 1000001]
+        df.loc[tie, "mont_mi"] = 100.0
+        df.loc[df.index.difference(tie)[5], "mont_mi"] = np.nan
+        with tempfile.TemporaryDirectory() as tmp:
+            written, _, _ = self._run_build(df, Path(tmp) / "ruler.json")
+        ctx, score = written["painel_score_context.parquet"], written["painel_score.parquet"]
+        self.assertEqual(list(ctx.columns), features.SCORE_COLS)
+        self.assertTrue((pd.to_datetime(ctx["data_lancto"]) < pd.Timestamp("2026-04-01")).all())
+        self.assertFalse(ctx["mont_mi"].isna().any())
+        keys = features.TCN_GROUP_KEYS
+        str_keys = lambda f: f[keys].astype(str).apply(tuple, axis=1)
+        self.assertTrue(set(str_keys(ctx)) <= set(str_keys(score)))
+        # referencia direta: por grupo do score, ordena (data, id str) e pega as ultimas 23
+        pre = df[(df["data_lancto"] < pd.Timestamp("2026-04-01")) & df["mont_mi"].notna()].copy()
+        pre["_k"] = str_keys(pre)
+        pre["_id"] = pre["id"].astype(str)
+        pre = pre[pre["_k"].isin(set(str_keys(score)))]
+        pre = pre.sort_values(["_k", "data_lancto", "_id"], kind="mergesort")
+        expected = pre.groupby("_k", sort=False).tail(features.TCN_CONTEXT_ROWS)
+        self.assertEqual(ctx["id"].tolist(), expected["id"].tolist())
+        self.assertEqual(int(ctx.groupby(keys, observed=True).size().max()), features.TCN_CONTEXT_ROWS)
+        tail = ctx[(ctx["no_conta_5d"].astype(str) == "11111") & (ctx["area_depto"] == "A") & (ctx["emp"].astype(str) == "E")]
+        tail_ids = tail["id"].tolist()
+        self.assertLess(tail_ids.index(1000001), tail_ids.index(900001))
+
+    def test_score_context_same_calculations_as_painel_score(self):
+        """C2: as linhas de contexto sao identicas as que o painel_score teria (lookups, mont_mi_z, datas, tipo_doc_hot)."""
+        import tempfile
+
+        df = self._make_ledger_with_history(n=4000, seed=5)
+        with tempfile.TemporaryDirectory() as tmp:
+            ruler = Path(tmp) / "ruler.json"
+            written, _, _ = self._run_build(df, ruler)
+            dias = features._build_days_since_last_lookup(df)
+            var = features._build_log1p_var_median_3m_lookup(df)
+            wide: dict[str, pd.DataFrame] = {}
+            with (
+                patch("features.START_SCORE", "2022-01-01"),
+                patch("features.END_SCORE", "2026-03-31"),
+                patch("features.RULER_PATH", ruler),
+                patch("features.PROCESSED_DIR"),
+                patch("features.log_execution_event"),
+                patch("features._write_panel", side_effect=lambda sub, _p, label: wide.__setitem__(label, sub.copy())),
+            ):
+                features.build_score(df, dias, var)
+        ctx = written["painel_score_context.parquet"].reset_index(drop=True)
+        ref = wide["painel_score.parquet"].set_index("id").loc[ctx["id"]].reset_index()
+        self.assertGreater(len(ctx), 0)
+        pd.testing.assert_frame_equal(ctx, ref[features.SCORE_COLS], check_dtype=False, check_categorical=False)
+
+    def test_score_context_empty_when_no_history(self):
+        """Sem linhas antes de START_SCORE: contexto vazio com as colunas do painel_score."""
+        df = self._make_train_df()
+        ids = df["id"].tolist()
+        dias = pd.DataFrame({"id": ids, "dias_ultimo": [None] + [1] * (len(ids) - 1), "e_primeiro": [1] + [0] * (len(ids) - 1)})
+        var = pd.DataFrame({"id": ids, "log1p_var_median_3m": [0.0] * len(ids)})
+        written: dict[str, pd.DataFrame] = {}
+        with (
+            patch("features.START_SCORE", "2020-01-01"),
+            patch("features.END_SCORE", "2025-12-31"),
+            patch("features._load_standardization_ruler", return_value=(10.0, 2.0)),
+            patch("features.PROCESSED_DIR"),
+            patch("features.log_execution_event"),
+            patch("features._write_panel", side_effect=lambda sub, _p, label: written.__setitem__(label, sub.copy())),
+        ):
+            features.build_score(df, dias, var)
+        ctx = written["painel_score_context.parquet"]
+        self.assertEqual(len(ctx), 0)
+        self.assertEqual(list(ctx.columns), features.SCORE_COLS)
+
+    def test_main_writes_score_context_in_both_modes(self):
+        """C2: main() normal e --score-only gravam painel_score_context.parquet; a ordenacao dos lookups e feita uma vez."""
+        import tempfile
+
+        df = self._make_ledger_with_history(n=2000, seed=6)
+        for score_only in (False, True):
+            written: dict[str, pd.DataFrame] = {}
+            with tempfile.TemporaryDirectory() as tmp:
+                ruler = Path(tmp) / "ruler.json"
+                features._save_standardization_ruler(ruler, 0.0, 1.0)
+                with (
+                    patch("features.START_TRAIN", "2024-01-01"),
+                    patch("features.END_TRAIN", "2025-12-31"),
+                    patch("features.START_SCORE", "2026-04-01"),
+                    patch("features.END_SCORE", "2026-04-30"),
+                    patch("features.TEST_HOLDOUT_MONTHS", 3),
+                    patch("features.RULER_PATH", ruler),
+                    patch("features.PROCESSED_DIR"),
+                    patch("features.load_data", return_value=df.copy()),
+                    patch("features._save_iqr_dictionary"),
+                    patch("features.log_execution_event"),
+                    patch("features._count_parquet_rows", return_value=0),
+                    patch("features._sorted_lookup_frame", wraps=features._sorted_lookup_frame) as sort_mock,
+                    patch("features._write_panel", side_effect=lambda sub, _p, label: written.__setitem__(label, sub.copy())),
+                ):
+                    features.main(score_only=score_only)
+            self.assertEqual(sort_mock.call_count, 1)
+            self.assertIn("painel_score_context.parquet", written)
+            self.assertGreater(len(written["painel_score_context.parquet"]), 0)
+            self.assertEqual("painel_train.parquet" in written, not score_only)
 
     def test_winsorization_fit_only_on_painel_train(self):
         """Multiplicar os valores do periodo de teste por 50 nao altera mont_mi_w do painel_train nem a regua."""

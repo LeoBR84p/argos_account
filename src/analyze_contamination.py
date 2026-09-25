@@ -598,7 +598,7 @@ ELBOW_K_VALUES: tuple[int, int, int] = (7, 5, 3)
 ELBOW_K_LABELS = {7: "conservador", 5: "central", 3: "agressivo"}
 # Suavizacao gaussiana do log-delta, em pontos da grade: sigma = max(2, 20 / linhas por passo de 0.01 p.p.)
 # (o nucleo cobre >= ~20 linhas; 2 pontos = 0.02 p.p. a partir de 200 mil linhas). So reduz o ruido de
-# amostragem; o cotovelo e o maximo do log-delta levemente suavizado (sigma 2) ao redor do pico.
+# amostragem; o cotovelo e o maior log-delta BRUTO a +-2 sigma do pico suavizado (ver compute_elbow_candidates).
 ELBOW_SMOOTHING_SIGMA = 2.0
 ELBOW_SMOOTHING_MIN_ROWS = 20.0
 # Proeminencia minima do pico (razao entre o delta no pico e o menor delta a direita): 1.5x.
@@ -619,8 +619,9 @@ METHOD_DESCRIPTION = (
 	"(menor percentil) do log-delta suavizado (gaussiana, sigma = max("
 	f"{ELBOW_SMOOTHING_SIGMA:g}, {ELBOW_SMOOTHING_MIN_ROWS:g} / linhas por passo) pontos) com proeminencia >= "
 	f"max(k * ruido, log({ELBOW_MIN_PEAK_RATIO:g})), ruido = desvio robusto (MAD) das diferencas do log-delta "
-	"bruto, levado a escala da curva suavizada; o cotovelo e o maximo do log-delta levemente suavizado "
-	f"(sigma {ELBOW_SMOOTHING_SIGMA:g}) a +-2 sigma do pico. Tres candidatos: k=7 (conservador), "
+	"bruto, levado a escala da curva suavizada; o cotovelo e o maior log-delta bruto a +-2 sigma do pico, "
+	"e a contamination sai da borda inferior p_i do intervalo [p_i, p_{i+1}] desse delta (o limite fica no "
+	"topo do corpo, antes do salto). Tres candidatos: k=7 (conservador), "
 	"k=5 (central), k=3 (agressivo). Invariante a deslocamento e escala do score. Sem pico robusto: "
 	"fallback = maior delta da janela, marcado com fallback_used=true."
 )
@@ -642,19 +643,13 @@ def _percentile_delta_curve(arr: np.ndarray) -> dict[str, Any]:
 	log_deltas = np.log(np.maximum(raw_deltas, floor))
 	rows_per_step = float(arr.size) * ELBOW_PERCENTILE_STEP / 100.0
 	sigma = float(max(ELBOW_SMOOTHING_SIGMA, ELBOW_SMOOTHING_MIN_ROWS / max(rows_per_step, 1e-12)))
-	if log_deltas.size:
-		log_deltas_smooth = gaussian_filter1d(log_deltas, sigma=sigma)
-		log_deltas_fine = gaussian_filter1d(log_deltas, sigma=ELBOW_SMOOTHING_SIGMA)
-	else:
-		log_deltas_smooth = log_deltas
-		log_deltas_fine = log_deltas
+	log_deltas_smooth = gaussian_filter1d(log_deltas, sigma=sigma) if log_deltas.size else log_deltas
 	return {
 		"percentiles": percentiles,
 		"scores_at_pct": scores_at_pct,
 		"deltas": deltas,
 		"log_deltas": log_deltas,
 		"log_deltas_smooth": log_deltas_smooth,
-		"log_deltas_fine": log_deltas_fine,
 		"smoothing_sigma_points": sigma,
 		"zero_delta_fraction": zero_fraction,
 		"scale_iqr_window": scale,
@@ -727,7 +722,17 @@ def compute_elbow_candidates(scores: np.ndarray, k_values: tuple[int, int, int] 
 	Calibragem (sinteticos com n = 20 mil a 200 mil; testes em tests/test_analyze_contamination.py):
 	- corpo normal/exponencial/t5 sem grupo plantado -> sem candidato robusto (fallback);
 	- 1% plantado -> ~1% (0.99% a 1.07%); 0.3% plantado -> ~0.3% (0.29% a 0.34%) com n >= 50 mil
+	  (medido antes da correcao de posicao abaixo; com ela, n = 200 mil e grupo N(6, 0.7): 1%, 0.3% e 0.2%
+	  plantados -> exatamente 1.00%, 0.30% e 0.20%, sinalizando o grupo inteiro);
 	  (com 20 mil linhas, grupos < ~0.5% ficam abaixo do ruido e caem no fallback).
+
+	Posicao do cotovelo: delta_i = s(p_{i+1}) - s(p_i) cobre o intervalo [p_i, p_{i+1}]. O cotovelo e o
+	maior log-delta BRUTO na janela de +-2 sigma do pico suavizado, e a contamination sai da borda INFERIOR
+	p_i: com a regra grau > quantil(1 - c), o limite fica em s(p_i), o topo do corpo, e o grupo inteiro
+	(acima do salto) e sinalizado. Antes: argmax do log-delta suavizado (sigma 2) e borda superior
+	p_{i+1}, o que deixava o limite um passo (0.01 p.p.) DENTRO do grupo: 0.2% plantado com 1 milhao de
+	linhas sinalizava 1.900 de 2.000 (auditoria, elbow_bias.py / elbow_fix2.py). O fallback e o relatorio
+	de picos usam a mesma borda inferior.
 	O metodo anterior (primeiro cruzamento de delta linear suavizado > mediana + k*MAD) marcava a propria
 	cauda crescente da normal (0.5% a 1.2% sem nenhuma anomalia) e antecipava o salto pela suavizacao
 	(1% plantado -> 1.3%-1.4%).
@@ -741,7 +746,6 @@ def compute_elbow_candidates(scores: np.ndarray, k_values: tuple[int, int, int] 
 	percentiles = curve["percentiles"]
 	log_deltas = curve["log_deltas"]
 	log_smooth = curve["log_deltas_smooth"]
-	log_fine = curve["log_deltas_fine"]
 	sigma = float(curve["smoothing_sigma_points"])
 	noise, noise_smooth = _log_delta_noise(log_deltas, sigma)
 	degenerate = bool(curve["zero_delta_fraction"] > ELBOW_ZERO_DELTA_MAX_FRACTION)
@@ -754,7 +758,7 @@ def compute_elbow_candidates(scores: np.ndarray, k_values: tuple[int, int, int] 
 		prominences = np.array([], dtype=np.float64)
 
 	fallback_idx = int(np.argmax(log_smooth)) if log_smooth.size else 0
-	fallback_elbow_pct = float(percentiles[min(fallback_idx + 1, len(percentiles) - 1)])
+	fallback_elbow_pct = float(percentiles[fallback_idx])
 	fallback_contamination = _clamp_contamination((100.0 - fallback_elbow_pct) / 100.0)
 	half_window = int(round(2.0 * sigma))
 
@@ -767,8 +771,8 @@ def compute_elbow_candidates(scores: np.ndarray, k_values: tuple[int, int, int] 
 			center = int(peak_idx[first])
 			lo = max(0, center - half_window)
 			hi = min(log_deltas.size, center + half_window + 1)
-			elbow_idx = lo + int(np.argmax(log_fine[lo:hi]))
-			elbow_pct = float(percentiles[min(elbow_idx + 1, len(percentiles) - 1)])
+			elbow_idx = lo + int(np.argmax(log_deltas[lo:hi]))
+			elbow_pct = float(percentiles[elbow_idx])
 			contamination = _clamp_contamination((100.0 - elbow_pct) / 100.0)
 			peak_prominence: float | None = float(prominences[first])
 			fallback_used = False
@@ -787,7 +791,7 @@ def compute_elbow_candidates(scores: np.ndarray, k_values: tuple[int, int, int] 
 		}
 
 	peaks_report = [
-		{"percentile": float(percentiles[min(int(i) + 1, len(percentiles) - 1)]), "prominence": float(p)}
+		{"percentile": float(percentiles[int(i)]), "prominence": float(p)}
 		for i, p in sorted(zip(peak_idx.tolist(), prominences.tolist()), key=lambda t: -t[1])[:5]
 	]
 	return {
@@ -1057,7 +1061,8 @@ def _plot_model_panel(
 	log_smooth = curve.get("log_deltas_smooth")
 	if log_smooth is None:
 		log_smooth = _percentile_delta_curve(arr)["log_deltas_smooth"]
-	ax3.plot(percentiles[1:], log_smooth, color="#17becf", linewidth=1.5, label="log(delta) suavizado")
+	# delta_i cobre [p_i, p_{i+1}] e e plotado na borda inferior p_i (a mesma do cotovelo).
+	ax3.plot(percentiles[:-1], log_smooth, color="#17becf", linewidth=1.5, label="log(delta) suavizado")
 	for label, cand in candidates.items():
 		elbow_pct = cand.get("elbow_percentile")
 		if elbow_pct is None or cand.get("fallback_used"):

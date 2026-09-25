@@ -8,6 +8,7 @@ import numpy as np
 import pandas as pd
 import pyarrow as pa
 import pyarrow.parquet as pq
+from pandas.api.indexers import BaseIndexer
 from tqdm import tqdm
 
 from config import (
@@ -18,10 +19,20 @@ from config import (
     IQR_MULTIPLIER,
     START_SCORE,
     START_TRAIN,
+    TCN_AUTOENCODER_CONFIG,
     TEST_HOLDOUT_MONTHS,
 )
 from helpers import get_general_logger, log_execution_event
-from paths import DICT_IQR_PATH, PANEL_SCORE_PATH, PANEL_TEST_PATH, PANEL_TRAIN_PATH, PROCESSED_DIR, RAW_LEDGER_PATH, RULER_PATH
+from paths import (
+    DICT_IQR_PATH,
+    PANEL_SCORE_CONTEXT_PATH,
+    PANEL_SCORE_PATH,
+    PANEL_TEST_PATH,
+    PANEL_TRAIN_PATH,
+    PROCESSED_DIR,
+    RAW_LEDGER_PATH,
+    RULER_PATH,
+)
 
 # Contrato de montante: mont_mi (bruto) e mont_mi_z = (mont_mi - mean_w) / std_w existem nos tres paineis,
 # com a mesma regua (media/desvio de mont_mi_w no painel_train). mont_mi_w/mont_mi_wz ficam apenas no
@@ -53,6 +64,14 @@ LOOKUP_SORT = LOOKUP_KEYS + ["data_lancto", "no_doc", "id"]
 
 # Janela (dias) da mediana historica de log1p_var_median_3m.
 VAR_MEDIAN_WINDOW_DAYS = 92
+
+# Contexto do TCN no score (contrato C2): ultimas TCN_CONTEXT_ROWS linhas anteriores a START_SCORE de cada
+# grupo (emp, no_conta_5d, area_depto) -> painel_score_context.parquet. Vale sequence_length - 1 do TCN
+# (TcnAutoencoderConfig.sequence_length = 24): o bastante para a primeira janela do score terminar na
+# primeira linha do score. Derivado da config do TCN para as duas pontas nao divergirem.
+TCN_CONTEXT_ROWS = int(TCN_AUTOENCODER_CONFIG.sequence_length) - 1
+# Grupo e ordem do TCN (_tcnautoencoder._build_sliding_windows): chaves como str, data_lancto, id como str.
+TCN_GROUP_KEYS = ["emp", "no_conta_5d", "area_depto"]
 
 # Quantis da winsorizacao por primeiro digito de no_conta_5d (cortes ajustados so no painel_train).
 WINSOR_LOWER_QUANTILE = 0.01
@@ -100,6 +119,7 @@ def main(score_only: bool = False) -> None:
     (nao recalcula ruler.json nem dict_iqr.json). Os lookups de dias_ultimo e
     log1p_var_median_3m continuam calculados na base completa, pois dependem do
     historico anterior ao periodo de score.
+    Nos dois modos build_score grava tambem painel_score_context.parquet (contexto do TCN, contrato C2).
 
     A base de entrada inclui FEATURE_HISTORY_LOOKBACK_DAYS dias antes de START_TRAIN
     (extraidos pela ingestao) apenas para os lookups; essas linhas nao entram em nenhum painel.
@@ -135,7 +155,9 @@ def main(score_only: bool = False) -> None:
         pbar.update(1)
 
         step_start = datetime.now()
-        dias_lookup = _build_days_since_last_lookup(df)
+        # Uma unica ordenacao (area_depto, no_conta_5d, data_lancto, no_doc, id) serve aos dois lookups.
+        lookup_ref = _sorted_lookup_frame(df)
+        dias_lookup = _build_days_since_last_lookup(df, ref=lookup_ref)
         step_end = datetime.now()
         log_execution_event(
             logger,
@@ -149,7 +171,8 @@ def main(score_only: bool = False) -> None:
         pbar.update(1)
 
         step_start = datetime.now()
-        var_3m_lookup = _build_log1p_var_median_3m_lookup(df)
+        var_3m_lookup = _build_log1p_var_median_3m_lookup(df, ref=lookup_ref)
+        del lookup_ref
         step_end = datetime.now()
         log_execution_event(
             logger,
@@ -183,6 +206,7 @@ def main(score_only: bool = False) -> None:
         score_path = build_score(df, dias_lookup, var_3m_lookup)
         step_end = datetime.now()
         score_count = _count_parquet_rows(PANEL_SCORE_PATH)
+        context_count = _count_parquet_rows(PANEL_SCORE_CONTEXT_PATH)
         score_step = "4/4 - gerar score (score-only)" if score_only else f"5/{total_steps} - gerar score"
         log_execution_event(
             logger,
@@ -190,7 +214,7 @@ def main(score_only: bool = False) -> None:
             process_step=score_step,
             start_time=step_start,
             end_time=step_end,
-            result=f"score_parquet={score_count}",
+            result=f"score_parquet={score_count}; score_context_parquet={context_count}",
         )
         pbar.update(1)
 
@@ -394,65 +418,107 @@ def _save_iqr_dictionary(path: Path, df: pd.DataFrame, multiplier: float) -> Non
         json.dump(payload, fp, ensure_ascii=True, indent=2, allow_nan=False)
 
 
-def _sorted_lookup_frame(df: pd.DataFrame, extra_cols: list[str]) -> pd.DataFrame:
-    """Copia as colunas do lookup ordenadas por (area_depto, no_conta_5d, data_lancto, no_doc, id).
+LOOKUP_FRAME_COLS = ["id", "area_depto", "no_conta_5d", "data_lancto", "no_doc", "mont_mi"]
 
+
+def _sorted_lookup_frame(df: pd.DataFrame, extra_cols: list[str] | None = None) -> pd.DataFrame:
+    """Copia as colunas dos lookups ordenadas por (area_depto, no_conta_5d, data_lancto, no_doc, id).
+
+    Uma unica ordenacao serve aos dois lookups (main() a calcula uma vez e a repassa via `ref=`).
     O desempate final por id torna dias_ultimo/e_primeiro independentes da ordem de leitura.
     O indice de df e preservado (alinhamento por indice em build_train/build_score).
+    extra_cols=None inclui mont_mi quando presente (o lookup de dias nao precisa dele).
     """
-    cols = ["id", "area_depto", "no_conta_5d", "data_lancto", "no_doc"] + extra_cols
-    ref = df[cols].copy()
+    base = ["id", "area_depto", "no_conta_5d", "data_lancto", "no_doc"]
+    if extra_cols is None:
+        extra_cols = [c for c in LOOKUP_FRAME_COLS if c not in base and c in df.columns]
+    ref = df[base + list(extra_cols)].copy()
     ref["data_lancto"] = _parse_dates(ref["data_lancto"])
     return ref.sort_values(LOOKUP_SORT, kind="mergesort")
 
 
-def _build_days_since_last_lookup(df: pd.DataFrame) -> pd.DataFrame:
+def _build_days_since_last_lookup(df: pd.DataFrame, ref: pd.DataFrame | None = None) -> pd.DataFrame:
     """Calcula dias desde o último registro por (area_depto, no_conta_5d) no dataset completo.
 
     Linhas da mesma data seguem a ordem (no_doc, id): a primeira recebe o intervalo ate a data
     anterior e as seguintes dias_ultimo = 0. O resultado preserva o indice de df.
+    ref: frame ja ordenado por _sorted_lookup_frame(df) (compartilhado com o outro lookup).
     """
-    ref = _sorted_lookup_frame(df, [])
+    if ref is None:
+        ref = _sorted_lookup_frame(df, [])
     prev_date = ref.groupby(LOOKUP_KEYS, dropna=False, observed=True, sort=False)["data_lancto"].shift(1)
-    ref["dias_ultimo"] = (ref["data_lancto"] - prev_date).dt.days.astype("Int64")
-    ref["e_primeiro"] = prev_date.isna().astype("Int64")
-    return ref[["id", "dias_ultimo", "e_primeiro"]]
+    return pd.DataFrame(
+        {
+            "id": ref["id"],
+            "dias_ultimo": (ref["data_lancto"] - prev_date).dt.days.astype("Int64"),
+            "e_primeiro": prev_date.isna().astype("Int64"),
+        },
+        index=ref.index,
+    )
 
 
-def _build_log1p_var_median_3m_lookup(df: pd.DataFrame) -> pd.DataFrame:
-    """Variacao relativa de mont_mi a mediana historica de 92 dias do (area_depto, no_conta_5d).
+class _PrecomputedWindowIndexer(BaseIndexer):
+    """Janelas [start, end) ja calculadas (vetorizadas) para Series.rolling; mesmo kernel de rolling.median."""
 
-    M = mediana de mont_mi das linhas do grupo com data em (data_lancto - 92 dias, data_lancto),
-    isto e, so o passado: a propria linha e as demais da mesma data ficam fora (groupby.rolling com
-    closed="neither"; independe da ordem de leitura).
+    def get_window_bounds(self, num_values=0, min_periods=None, center=None, closed=None, step=None):
+        return self.start, self.end
 
-        r = (mont_mi - M) / |M|
+
+def _build_log1p_var_median_3m_lookup(df: pd.DataFrame, ref: pd.DataFrame | None = None) -> pd.DataFrame:
+    """Variacao relativa de |mont_mi| a mediana historica de 92 dias do (area_depto, no_conta_5d), por sinal.
+
+    M = mediana de |mont_mi| das linhas do MESMO grupo e do MESMO SINAL da linha (debito >= 0 /
+    credito < 0, a regra do dict_iqr) com data em (data_lancto - 92 dias, data_lancto), isto e, so o
+    passado: a propria linha e as demais da mesma data ficam fora (independe da ordem de leitura).
+    Separar os sinais evita misturar debito e credito numa mediana com sinal, que perto de zero explodia
+    (e em M = 0 virava NaN) em contas com lancamentos dos dois lados.
+
+        r = (|mont_mi| - M) / M
         log1p_var_median_3m = sign(r) * log1p(|r|)
 
-    Valor igual a mediana -> 0; o dobro -> log1p(1); zero -> -log1p(1). Sem historico na janela
-    ou M = 0 -> NaN (os modelos preenchem NaN com 0.0 = "sem variacao"). O resultado preserva o
-    indice de df.
+    Valor igual a mediana -> 0; o dobro -> log1p(1); zero -> -log1p(1). Sem historico do mesmo sinal na
+    janela ou M = 0 -> NaN (os modelos preenchem NaN com 0.0 = "sem variacao"). mont_mi NaN nao entra na
+    mediana e fica NaN. O resultado preserva o indice de df.
+
+    Implementacao: uma ordenacao (ref, compartilhada com dias_ultimo) + ordem estavel por (grupo, sinal);
+    a janela de cada linha e [start, end) com start = searchsorted(chave, chave - 91) e
+    end = searchsorted(chave, chave, "left"), chave = subgrupo * 2^32 + dia (datas inteiras: data > t - 92
+    <=> data >= t - 91), e a mediana usa o mesmo kernel de rolling.median (bit a bit igual ao
+    groupby(...).rolling("92D", closed="neither").median() por subgrupo).
     """
-    ref = _sorted_lookup_frame(df, ["mont_mi"])
-    ref["mont_mi"] = pd.to_numeric(ref["mont_mi"], errors="coerce").astype("float64")
+    if ref is None:
+        ref = _sorted_lookup_frame(df, ["mont_mi"])
+    n = len(ref)
+    if n == 0:
+        return pd.DataFrame({"id": ref["id"], "log1p_var_median_3m": np.empty(0, dtype=np.float64)}, index=ref.index)
 
-    if len(ref) == 0:
-        return pd.DataFrame({"id": ref["id"], "log1p_var_median_3m": np.empty(0, dtype=np.float64)})
-
-    rolling = (
-        ref.groupby(LOOKUP_KEYS, dropna=False, sort=False, observed=True)[["data_lancto", "mont_mi"]]
-        .rolling(window=f"{VAR_MEDIAN_WINDOW_DAYS}D", on="data_lancto", closed="neither", min_periods=1)
-        .median()
+    dates = ref["data_lancto"]
+    if dates.isna().any():
+        raise ValueError("data_lancto nula nos lookups; valide as datas (_validate_dates) antes.")
+    mont = pd.to_numeric(ref["mont_mi"], errors="coerce").to_numpy(dtype=np.float64)
+    group_id = ref.groupby(LOOKUP_KEYS, dropna=False, observed=True, sort=False).ngroup().to_numpy(dtype=np.int64)
+    negative = (mont < 0.0).astype(np.int64)  # NaN -> 0 (nao entra na mediana: rolling ignora NaN)
+    subgroup = group_id * 2 + negative
+    day = dates.to_numpy(dtype="datetime64[D]").astype(np.int64)
+    day = day - day.min()
+    # Ordem estavel por subgrupo: dentro dele permanece a ordem (data_lancto, no_doc, id) de ref.
+    order = np.argsort(subgroup, kind="stable")
+    key = subgroup[order] * np.int64(1 << 32) + day[order]
+    indexer = _PrecomputedWindowIndexer(
+        start=np.searchsorted(key, key - (VAR_MEDIAN_WINDOW_DAYS - 1), side="left").astype(np.int64),
+        end=np.searchsorted(key, key, side="left").astype(np.int64),
     )
-    rolling_median = rolling["mont_mi"].droplevel(list(range(len(LOOKUP_KEYS)))).reindex(ref.index)
+    abs_mont = np.abs(mont)
+    median_sorted = pd.Series(abs_mont[order]).rolling(indexer, min_periods=1).median().to_numpy(dtype=np.float64)
+    median_values = np.empty(n, dtype=np.float64)
+    median_values[order] = median_sorted
 
-    median_values = rolling_median.to_numpy(dtype=np.float64, copy=False)
-    mont_values = ref["mont_mi"].to_numpy(dtype=np.float64, copy=False)
-    denom = np.where(median_values == 0.0, np.nan, np.abs(median_values))
-    variation = (mont_values - median_values) / denom
-    ref["log1p_var_median_3m"] = np.sign(variation) * np.log1p(np.abs(variation))
-
-    return ref[["id", "log1p_var_median_3m"]]
+    denom = np.where(median_values == 0.0, np.nan, median_values)
+    variation = (abs_mont - median_values) / denom
+    return pd.DataFrame(
+        {"id": ref["id"], "log1p_var_median_3m": np.sign(variation) * np.log1p(np.abs(variation))},
+        index=ref.index,
+    )
 
 
 def _attach_lookup(df: pd.DataFrame, lookup: pd.DataFrame, cols: list[str]) -> pd.DataFrame:
@@ -754,12 +820,93 @@ def build_train(df: pd.DataFrame, dias_lookup: pd.DataFrame, var_3m_lookup: pd.D
     return out_path
 
 
+def _add_score_features(frame: pd.DataFrame, mean_train: float, std_train: float) -> pd.DataFrame:
+    """Features do painel_score sobre linhas com lookups anexados e mont_mi nao nulo (score e contexto)."""
+    frame["mont_mi_z"] = (frame["mont_mi"] - mean_train) / std_train
+    frame = _add_cyclical_date(frame)
+    frame = _add_tipo_doc_hot(frame)
+    return frame[[c for c in SCORE_COLS if c in frame.columns]]
+
+
+def _tcn_key_codes(values: pd.Series) -> np.ndarray:
+    """Codigos inteiros com a mesma igualdade de values.astype(str) (chave de grupo do TCN; NaN -> "nan"),
+    sem materializar uma string por linha quando a coluna e category."""
+    if isinstance(values.dtype, pd.CategoricalDtype):
+        cat_str = [str(c) for c in values.cat.categories] + ["nan"]  # codigo -1 (NaN) -> ultimo = "nan"
+        return pd.factorize(pd.Index(cat_str, dtype=object))[0].astype(np.int64)[values.cat.codes.to_numpy()]
+    return pd.factorize(values.astype(str))[0].astype(np.int64)
+
+
+def _select_score_context(df: pd.DataFrame, n_rows: int = TCN_CONTEXT_ROWS) -> pd.DataFrame:
+    """Linhas de df (indice preservado) que formam o contexto do TCN, na ordem do TCN.
+
+    Para cada grupo (emp, no_conta_5d, area_depto) presente no painel_score (START_SCORE..END_SCORE, mont_mi
+    nao nulo): as ultimas n_rows linhas com data_lancto < START_SCORE e mont_mi nao nulo (as linhas que um
+    painel teria), pela ordem do TCN: chaves como str, data_lancto, id como str. Preselecao exata por
+    codigos inteiros: so entram linhas com menos de n_rows linhas estritamente posteriores no grupo; as
+    strings (e o desempate por id) so sao montadas nesse subconjunto.
+    """
+    if n_rows <= 0 or len(df) == 0:
+        return df.iloc[0:0]
+    dates = df["data_lancto"]
+    valid = pd.to_numeric(df["mont_mi"], errors="coerce").notna().to_numpy(dtype=bool)
+    pre = valid & (dates < pd.Timestamp(START_SCORE)).to_numpy(dtype=bool)
+    in_score = valid & ((dates >= pd.Timestamp(START_SCORE)) & (dates <= pd.Timestamp(END_SCORE))).to_numpy(dtype=bool)
+    if not pre.any() or not in_score.any():
+        return df.iloc[0:0]
+    codes = pd.DataFrame({k: _tcn_key_codes(df[k]) for k in TCN_GROUP_KEYS})
+    gid = codes.groupby(TCN_GROUP_KEYS, sort=False).ngroup().to_numpy(dtype=np.int64)
+    cand = pre & np.isin(gid, np.unique(gid[in_score]))
+    if not cand.any():
+        return df.iloc[0:0]
+    pos = np.flatnonzero(cand)
+    later = pd.Series(dates.to_numpy()[pos]).groupby(gid[pos], sort=False).rank(method="min", ascending=False)
+    pos = pos[(later <= n_rows).to_numpy()]
+    sub = df.iloc[pos]
+    keys = pd.DataFrame({k: sub[k].astype(str).to_numpy() for k in TCN_GROUP_KEYS}, index=sub.index)
+    keys["data_lancto"] = pd.to_datetime(sub["data_lancto"]).to_numpy()
+    keys["id"] = sub["id"].astype(str).to_numpy()
+    keys = keys.sort_values(TCN_GROUP_KEYS + ["data_lancto", "id"], kind="mergesort")
+    keys = keys.groupby(TCN_GROUP_KEYS, sort=False).tail(n_rows)
+    return df.loc[keys.index]
+
+
+def build_score_context(
+    df: pd.DataFrame,
+    dias_lookup: pd.DataFrame,
+    var_3m_lookup: pd.DataFrame,
+    mean_train: float,
+    std_train: float,
+) -> Path:
+    """Grava painel_score_context.parquet (contrato C2): contexto do TCN anterior a START_SCORE.
+
+    Mesmas colunas (SCORE_COLS) e calculos do painel_score (lookups da base completa, mont_mi_z na regua
+    do ruler.json, datas ciclicas, tipo_doc_hot), ordenado como o TCN ordena. Essas linhas nunca sao
+    pontuadas: servem so para completar as primeiras janelas de cada grupo no score.
+    """
+    ctx = _select_score_context(df)
+    ctx = _attach_lookup(ctx, dias_lookup, ["dias_ultimo", "e_primeiro"])
+    ctx = _attach_lookup(ctx, var_3m_lookup, ["log1p_var_median_3m"])
+    ctx = ctx.reset_index(drop=True)
+    ctx["mont_mi"] = pd.to_numeric(ctx["mont_mi"], errors="coerce").astype("float64").to_numpy()
+    subset = _add_score_features(ctx, mean_train, std_train)
+    out_path = PANEL_SCORE_CONTEXT_PATH
+    _write_panel(subset, out_path, "painel_score_context.parquet")
+    n_groups = int(len(subset[TCN_GROUP_KEYS].drop_duplicates())) if len(subset) else 0
+    _log_event(
+        "contexto do TCN no score",
+        {"linhas": len(subset), "grupos": n_groups, "linhas_por_grupo_max": int(TCN_CONTEXT_ROWS), "arquivo": str(out_path)},
+    )
+    return out_path
+
+
 def build_score(df: pd.DataFrame, dias_lookup: pd.DataFrame, var_3m_lookup: pd.DataFrame) -> Path:
     """Filtra START_SCORE..END_SCORE, adiciona features e salva painel_score.parquet.
 
     Usa o ruler.json existente (nao recalcula): mont_mi_z = (mont_mi - mean)/std, a mesma coluna
     dos paineis de treino/teste. mont_mi nulo e descartado (mesma politica do treino).
-    Lookups anexados por alinhamento de indice.
+    Lookups anexados por alinhamento de indice. Grava tambem painel_score_context.parquet
+    (build_score_context), nos modos normal e --score-only.
     """
     mask = (
         (df["data_lancto"] >= pd.Timestamp(START_SCORE))
@@ -775,17 +922,12 @@ def build_score(df: pd.DataFrame, dias_lookup: pd.DataFrame, var_3m_lookup: pd.D
     if not np.isfinite(std_train) or std_train == 0.0:
         raise ValueError(f"Desvio padrão inválido na régua: {std_train}")
 
-    score_df["mont_mi_z"] = (score_df["mont_mi"] - mean_train) / std_train
-
-    score_df = _add_cyclical_date(score_df)
-    score_df = _add_tipo_doc_hot(score_df)
-
-    cols = [c for c in SCORE_COLS if c in score_df.columns]
-    subset = score_df[cols]
+    subset = _add_score_features(score_df, mean_train, std_train)
 
     PROCESSED_DIR.mkdir(parents=True, exist_ok=True)
     out_path = PANEL_SCORE_PATH
     _write_panel(subset, out_path, "painel_score.parquet")
+    build_score_context(df, dias_lookup, var_3m_lookup, mean_train, std_train)
 
     return out_path
 

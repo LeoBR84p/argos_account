@@ -1,0 +1,2 @@
+src/config.py text eol=lf
+src/config.json text eol=lf

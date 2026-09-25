@@ -448,6 +448,29 @@ class TestBenfordMainEndToEnd(_BenfordRunMixin, unittest.TestCase):
 		with self.assertRaises(ValueError):
 			benford.main(score_only=True, train_only=True)
 
+	def test_train_failure_keeps_previous_reference_json(self):
+		"""Falha no meio da escrita de result_benford.json deixa a referencia anterior intacta (temporario + os.replace)."""
+		import json
+		import tempfile
+
+		def _failing_dump(obj, fp, **kwargs):
+			fp.write('{"score_only_schema_version": 1, "gro')
+			raise OSError("simulado: processo interrompido durante a escrita da referencia")
+
+		with tempfile.TemporaryDirectory() as tmpdir:
+			tmp = Path(tmpdir)
+			self._dataset().to_parquet(self._paths(tmp)["ledger"], index=False)
+			self._run(tmp, train_only=True)
+			artifacts = self._paths(tmp)["artifacts"]
+			before = (artifacts / "result_benford.json").read_bytes()
+			with patch.object(benford.json, "dump", side_effect=_failing_dump):
+				with self.assertRaises(OSError):
+					self._run(tmp, train_only=True, train=("2025-01-01", "2025-06-30"))
+			self.assertEqual((artifacts / "result_benford.json").read_bytes(), before)
+			self.assertEqual([p.name for p in artifacts.iterdir()], ["result_benford.json"])
+			json.loads(before.decode("utf-8"))
+			self._run(tmp, score_only=True)
+
 
 class TestBenfordRecalibrateNoop(unittest.TestCase):
     """--recalibrate e no-op por paridade (Benford nao usa contamination): mensagem + evento JSON, sem ler entradas."""

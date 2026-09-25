@@ -65,6 +65,7 @@ Este grupo controla o detector kNN do PyOD, incluindo tamanho da vizinhanca, est
 #### KNN_SCORE_BATCH_SIZE = 250000
 
 **Intuição:** tamanho de lote para inferencia no painel_score.
+**Deduplicacao:** o lote e contado em linhas distintas da matriz (o score so pontua as linhas distintas e expande pelo inverso; resultado bit a bit identico).
 **Efeito de aumentar:** menor overhead de loop e maior pico de memoria.
 **Efeito de diminuir:** menor memoria por lote e maior overhead.
 **Premissa subjacente:** 250k e ajuste operacional para throughput.
@@ -105,6 +106,12 @@ Este grupo controla o detector kNN do PyOD, incluindo tamanho da vizinhanca, est
 **Premissa subjacente:** e so diagnostico; modelo final, threshold de decisao e score nao dependem deste valor.
 **Referência (ABNT):**
 > Decisão de dominio - custo computacional do diagnostico fora da amostra.
+
+#### KNN_BLOCK_SEARCH = True (constante local em src/models/_knn.py; centralizar em config.py)
+
+**Intuição:** busca exata dos vizinhos do score por blocos de embedding (so avalia pares (consulta, treino) que podem ser vizinhos).
+**Efeito:** graus bit a bit identicos ao decision_function do pyod; score ~9x (200k x 100k) a ~19x (1M x 100k) mais rapido no sintetico. False volta ao pyod.
+**Premissa subjacente:** KNN_ALGORITHM = "brute" (euclidiano) e colunas de embedding no fim da matriz; fora disso o decision_function original e usado.
 
 ### Como modificar com segurança
 

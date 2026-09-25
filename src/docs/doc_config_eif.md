@@ -49,6 +49,7 @@ Este grupo controla o detector EIF implementado localmente em Python/NumPy, incl
 #### EIF_SCORE_BATCH_SIZE = 250000
 
 **Intuição:** tamanho de lote para inferencia no painel_score.
+**Deduplicacao:** o lote e contado em linhas distintas da matriz (o score so pontua as linhas distintas e expande pelo inverso; resultado bit a bit identico).
 **Efeito de aumentar:** menos iteracoes, maior pico de memoria.
 **Efeito de diminuir:** menor memoria por lote, maior overhead.
 **Premissa subjacente:** 250k equilibra throughput/memoria no ambiente de referência.

@@ -110,5 +110,39 @@ class TestPhiEstimator(unittest.TestCase):
         got = dict(zip(reviews["no_doc"], reviews["erro"]))
         self.assertEqual(got, {"100": False, "200": False})
 
+    def test_same_no_doc_in_two_companies_counts_twice(self) -> None:
+        """Auditoria (phi_emp.py): chave so no_doc fundia 0001/123 (erro) e 0002/123 (legitimo) num documento."""
+        self.path.write_text(
+            "emp;no_doc;erro;data_revisao;analista;observacao\n"
+            "0001;123;1;2026-09-01;ana;erro real\n"
+            "0002;123;0;2026-09-02;ana;legitimo\n"
+            "0001;456;0;2026-09-02;ana;\n"
+            "0002;456;;;ana;pendente\n",
+            encoding="utf-8",
+        )
+        with patch("builtins.print") as mocked:
+            reviews, pending = pe.load_reviews(self.path)
+        mocked.assert_not_called()
+        got = {(e, d): v for e, d, v in zip(reviews["emp"], reviews["no_doc"], reviews["erro"])}
+        self.assertEqual(got, {("0001", "123"): True, ("0002", "123"): False, ("0001", "456"): False})
+        self.assertEqual(pending, 1)  # 0002/456 pendente e distinto de 0001/456 (decidido)
+        est = pe.estimate_phi(reviews, n_pending=pending)
+        self.assertEqual((est.n_reviewed, est.n_errors), (3, 1))
+        self.assertAlmostEqual(est.phi, 2 / 7)
+
+    def test_legacy_register_without_emp_warns_and_keys_by_no_doc(self) -> None:
+        _write(self.path, ["123;1;2026-09-01;ana;", "123;0;2026-09-02;ana;", "456;0;2026-09-02;ana;"])
+        with patch("builtins.print") as mocked:
+            reviews, _pending = pe.load_reviews(self.path)
+        printed = " ".join(str(c.args[0]) for c in mocked.call_args_list)
+        self.assertIn("sem a coluna 'emp'", printed)
+        self.assertEqual(len(reviews), 2)
+        self.assertEqual(set(reviews["emp"]), {""})
+
+    def test_init_header_has_emp(self) -> None:
+        target = self.tmp / "novo.csv"
+        self.assertTrue(pe.init_reviews_file(target))
+        self.assertEqual(target.read_text(encoding="utf-8").splitlines()[0], "emp;no_doc;erro;data_revisao;analista;observacao")
+
 if __name__ == "__main__":
     unittest.main()

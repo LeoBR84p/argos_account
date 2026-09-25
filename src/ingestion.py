@@ -154,13 +154,14 @@ def _parse_dates(values: pd.Series) -> pd.Series:
 def _prepare_chunk(chunk: pd.DataFrame) -> pa.Table:
     """Converte tipos de um chunk lido do SQLite e devolve uma tabela Arrow no schema explicito.
 
-    data_lancto que nao converte (NaT) gera ValueError com exemplos: o filtro SQL date(...) ja
-    garantiu uma data valida para o SQLite, logo NaT aqui e formato inesperado.
+    data_lancto que nao converte (NaT), inclusive nula, gera ValueError com exemplos. O filtro SQL
+    deixa passar as linhas em que date(data_lancto) e NULL (formato que o SQLite nao entende, ex.:
+    dd/mm/aaaa ou epoch, ou data nula) justamente para que caiam aqui em vez de sumirem sem aviso.
     """
     if DATE_COL in chunk.columns:
         raw = chunk[DATE_COL]
         parsed = _parse_dates(raw)
-        invalid = (parsed.isna() & raw.notna()).to_numpy()
+        invalid = parsed.isna().to_numpy()
         if invalid.any():
             idx = invalid.nonzero()[0][:MAX_ERROR_EXAMPLES]
             ids = chunk["id"].iloc[idx].tolist() if "id" in chunk.columns else [None] * len(idx)
@@ -168,7 +169,8 @@ def _prepare_chunk(chunk: pd.DataFrame) -> pa.Table:
             _fail(
                 "validacao - data_lancto",
                 f"data_lancto em formato nao reconhecido em {int(invalid.sum())} linha(s) do chunk; "
-                f"exemplos: {examples}. Formatos aceitos: YYYY-MM-DD e YYYY-MM-DD HH:MM:SS.",
+                f"exemplos: {examples}. Formatos aceitos: YYYY-MM-DD e YYYY-MM-DD HH:MM:SS (data nula nao e aceita). "
+                "Corrija a fonte e rode a ingestao novamente.",
             )
         chunk[DATE_COL] = parsed
     # inteiros nullable (Int64) para suportar NaN
@@ -291,6 +293,8 @@ def read_sqlite(
     derived_clause = _build_derived_clause(all_cols)
 
     # O filtro usa date(data_lancto) (aceita data com ou sem horario); os parametros chegam em DD/MM/YYYY.
+    # date(data_lancto) IS NULL (formato que o SQLite nao entende ou data nula) tambem passa: essas linhas
+    # nao podem sumir em silencio pelo BETWEEN; _prepare_chunk falha com exemplos.
     params = {"date_from": _to_iso(date_from), "date_to": _to_iso(date_to)}
 
     # Seleção, filtros e derivação de colunas delegadas ao SQLite (sem ORDER BY)
@@ -298,9 +302,10 @@ def read_sqlite(
         SELECT {select_clause}{derived_clause}
         FROM {SOURCE_NAME}
         WHERE emp = 'BNDE'
-          AND date(data_lancto)
-              BETWEEN date(:date_from)
-                  AND date(:date_to)
+          AND (
+                date(data_lancto) BETWEEN date(:date_from) AND date(:date_to)
+                OR date(data_lancto) IS NULL
+              )
           AND SUBSTR(no_conta, 1, 1) IN ('1', '2', '3', '4')
           AND cl IN ('40', '50')
           AND (estorno IS NULL OR estorno = '')

@@ -222,10 +222,12 @@ class TestKDEAdaptive(unittest.TestCase):
                     threshold_global=1.4,
                     thresholds_by_size={
                         "enabled": True,
-                        "cuts": {"q1": 0.33, "q2": 0.66, "cut_n_train_small_max": 12, "cut_n_train_medium_max": 30},
-                        "thresholds": {"small": 1.1, "medium": 1.2, "large": 1.3},
-                        "bucket_counts": {"small": 20, "medium": 20, "large": 20},
-                        "fallback_counts": {"small": 0, "medium": 0, "large": 0},
+                        "basis": "n_rows_valid",
+                        "band_max_rows": [5, 50, None],
+                        "labels": ["<=5", "6-50", ">=51"],
+                        "thresholds": {"<=5": 1.3, "6-50": 1.2, ">=51": 1.1},
+                        "counts": {"<=5": 200, "6-50": 200, ">=51": 200},
+                        "fallback": {"enabled": False, "reason": "single_band", "thresholds": {"all": 1.4}},
                     },
                     calibration_info=_calibration_info(),
                     holdout_diagnostics=kde._holdout_diagnostics_block(enabled=True, threshold_train_only=1.2, threshold_test_calibrated=1.35, anomaly_rate_test=0.05, n_test=40),
@@ -260,10 +262,13 @@ class TestKDEAdaptive(unittest.TestCase):
                 self.assertNotIn("window_months", meta["threshold_calibration"])
                 self.assertEqual(meta["scoring_granularity"], "por_conta_depto_mes")
                 self.assertIn(kde.UNIT_NO_DATE, meta["no_date_policy"])
-                self.assertIn("n_obs", meta["size_buckets_basis"])
+                self.assertIn("n_rows_valid", meta["size_buckets_basis"])
                 self.assertIn("mont_mi_z", meta["amount_feature"])
                 self.assertTrue(bool(meta["thresholds_by_size"]["enabled"]))
-                self.assertIn("size_bucket_q1", meta["parameters"])
+                self.assertEqual(meta["parameters"]["unit_rows_band_edges"], list(kde.UNIT_ROWS_BAND_EDGES))
+                self.assertEqual(int(meta["parameters"]["unit_rows_band_min_units"]), kde.UNIT_ROWS_BAND_MIN_UNITS)
+                self.assertEqual(float(meta["parameters"]["scale_floor_frac"]), float(kde.KDEADAPTIVE_SCALE_FLOOR_FRAC))
+                self.assertIn("KDEADAPTIVE_SCALE_FLOOR_FRAC", meta["normalization"])
                 self.assertEqual(int(meta["parameters"]["random_state"]), int(kde.KDEADAPTIVE_RANDOM_STATE))
                 self.assertIn("score_chunk_size", meta["parameters"])
                 self.assertIn("scale_epsilon", meta["parameters"])
@@ -304,23 +309,27 @@ class TestKDEAdaptive(unittest.TestCase):
         self.assertTrue(np.all(np.isfinite(scores)))
 
     def test_compute_thresholds_by_size_from_arrays_matches_structure(self):
-        """Verifica que _compute_thresholds_by_size_from_arrays retorna estrutura compativel com a variante DataFrame."""
+        """Faixas por n_rows_valid da unidade: tabela das unidades com modelo e, em "fallback", das em fallback."""
         rng = np.random.default_rng(42)
-        n = 100
+        n = 3000
         score_raw = rng.uniform(0.5, 5.0, size=n).astype(np.float64)
         is_fallback = np.zeros(n, dtype=bool)
-        is_fallback[:10] = True
-        n_train = rng.integers(10, 300, size=n).astype(np.int64)
-        result = kde._compute_thresholds_by_size_from_arrays(score_raw, is_fallback, n_train, contamination=0.05)
-        self.assertIn("enabled", result)
-        self.assertIn("cuts", result)
-        self.assertIn("thresholds", result)
-        self.assertIn("counts", result)
-        for bucket in ["small", "medium", "large"]:
-            self.assertIn(bucket, result["thresholds"])
-            self.assertIn(bucket, result["counts"])
-        for v in result["thresholds"].values():
-            self.assertTrue(np.isfinite(float(v)) and float(v) > 0.0)
+        is_fallback[:600] = True
+        n_rows_valid = rng.integers(1, 40, size=n).astype(np.int64)
+        result = kde._compute_thresholds_by_size_from_arrays(score_raw, is_fallback, n_rows_valid, contamination=0.05)
+        for table in (result, result["fallback"]):
+            for key in ("enabled", "reason", "basis", "band_max_rows", "labels", "thresholds", "counts", "min_units_per_band"):
+                self.assertIn(key, table)
+            self.assertEqual(table["basis"], "n_rows_valid")
+            self.assertIsNone(table["band_max_rows"][-1])
+            self.assertEqual(list(table["thresholds"]), table["labels"])
+            self.assertTrue(all(count >= kde.UNIT_ROWS_BAND_MIN_UNITS for count in table["counts"].values()))
+            for v in table["thresholds"].values():
+                self.assertTrue(np.isfinite(float(v)) and float(v) > 0.0)
+        self.assertTrue(bool(result["enabled"]))
+        self.assertEqual(sum(result["counts"].values()), n - 600)
+        self.assertEqual(result["fallback"]["reason"], "quantile_by_unit_rows_band")
+        self.assertEqual(sum(result["fallback"]["counts"].values()), 600)
 
     def test_sample_group_indices_respects_cap(self):
         """Verifica amostragem estratificada por mes/sinal com cap respeitado e indices ordenados."""
@@ -392,21 +401,25 @@ class TestKDEAdaptive(unittest.TestCase):
         with self.assertRaises(ValueError):
             kde._score_adaptive_kde(X_new, X_train, np.ones((2,), dtype=np.float64))
 
-    def test_size_bucket_for_n_obs_thresholds_disabled_defaults_medium(self):
-        self.assertEqual(kde._size_bucket_for_n_obs(10, None), kde.SIZE_BUCKET_MEDIUM)
+    def test_band_lookup_disabled_uses_default_threshold(self):
+        labels, thresholds = kde._band_lookup(np.array([1, 10]), None, 1.23)
+        self.assertEqual(labels.tolist(), ["all", "all"])
+        self.assertEqual(thresholds.tolist(), [1.23, 1.23])
 
-    def test_threshold_for_size_bucket_invalid_value_falls_back(self):
-        cfg = {"enabled": True, "thresholds": {kde.SIZE_BUCKET_SMALL: "invalid"}}
-        val = kde._threshold_for_size_bucket(kde.SIZE_BUCKET_SMALL, 1.23, cfg)
-        self.assertEqual(val, 1.23)
+    def test_band_lookup_invalid_value_falls_back(self):
+        cfg = {"enabled": True, "band_max_rows": [5, None], "labels": ["<=5", ">=6"], "thresholds": {"<=5": "invalid", ">=6": 2.0}}
+        labels, thresholds = kde._band_lookup(np.array([1, 5, 6, 900]), cfg, 1.23)
+        self.assertEqual(labels.tolist(), ["<=5", "<=5", ">=6", ">=6"])
+        self.assertEqual(thresholds.tolist(), [1.23, 1.23, 2.0, 2.0])
 
     def test_compute_thresholds_by_size_from_arrays_no_individual_groups(self):
         score_raw = np.array([1.0, 2.0], dtype=np.float64)
         is_fallback = np.array([True, True], dtype=bool)
-        n_train = np.array([0, 0], dtype=np.int64)
-        out = kde._compute_thresholds_by_size_from_arrays(score_raw, is_fallback, n_train, contamination=0.05)
+        n_rows_valid = np.array([1, 3], dtype=np.int64)
+        out = kde._compute_thresholds_by_size_from_arrays(score_raw, is_fallback, n_rows_valid, contamination=0.05)
         self.assertFalse(bool(out["enabled"]))
-        self.assertEqual(out["reason"], "no_individual_groups")
+        self.assertEqual(out["reason"], "no_units")
+        self.assertEqual(out["fallback"]["reason"], "single_band")
 
     def test_format_brl_series_all_invalid_returns_empty_strings(self):
         s = pd.Series([np.nan, np.inf, -np.inf])
@@ -488,8 +501,9 @@ class TestKdeadaptiveMainRaisesWhenMissing(unittest.TestCase):
             patch.object(kde, "_validate_required_columns"),
             patch.object(kde, "_prepare_reference_keys", side_effect=lambda x: x.copy()),
             patch.object(kde, "_train_kde_models", return_value=({}, {"n_train": 1}, {"kde_models_trained": 0, "train_groups_fallback": 0, "n_train_distribution": {"p25": 1.0, "p50": 1.0, "p75": 1.0, "max": 1.0}})),
-            patch.object(kde, "_loo_unit_arrays", return_value={"score_raw": np.array([1.0]), "is_fallback": np.zeros(1, dtype=bool), "n_obs": np.array([40])}),
-            patch.object(kde, "_compute_holdout_calibration", return_value={"keys": [], "score_raw": np.empty(0), "is_fallback": np.empty(0, dtype=bool), "n_obs": np.empty(0, dtype=np.int64), "holdout": kde._holdout_diagnostics_block(enabled=False)}),
+            patch.object(kde, "_sampling_plan", return_value={}),
+            patch.object(kde, "_loo_unit_arrays", return_value={"score_raw": np.array([1.0]), "is_fallback": np.zeros(1, dtype=bool), "n_obs": np.array([40]), "n_rows_valid": np.array([40])}),
+            patch.object(kde, "_compute_holdout_calibration", return_value={"keys": [], "score_raw": np.empty(0), "is_fallback": np.empty(0, dtype=bool), "n_obs": np.empty(0, dtype=np.int64), "n_rows_valid": np.empty(0, dtype=np.int64), "holdout": kde._holdout_diagnostics_block(enabled=False)}),
             patch.object(kde, "_report_problem"),
             patch.object(kde, "_build_score_groups", return_value=group_scores),
             patch.object(kde, "_load_iqr_dictionary", return_value=(pd.DataFrame([{"no_conta_5d": "10000", "area_depto": "ADM", "sign": "positive", "avg": 10.0, "median": 10.0}]), pd.DataFrame([{"no_conta_1d": "1", "sign": "positive", "avg": 10.0, "median": 10.0}]))),
@@ -552,7 +566,7 @@ class TestKdeadaptiveScoreOnly(unittest.TestCase):
             self.assertEqual(model_path.read_bytes(), model_bytes_before)
 
     def test_score_pipeline_rejects_previous_schema_version(self):
-        """Artefatos das versoes 1 e 2 (2: thresholds calibrados em janelas do periodo de score) exigem retreino."""
+        """Artefatos das versoes 1 a 3 (3: sem piso de escala nem faixas por n_rows_valid da unidade) exigem retreino."""
         with tempfile.TemporaryDirectory() as tmpdir:
             tmp = Path(tmpdir)
             model_path, meta_path = _persist_minimal_model(tmp)
@@ -560,8 +574,8 @@ class TestKdeadaptiveScoreOnly(unittest.TestCase):
             score_path = tmp / "painel_score.parquet"
             dict_iqr_path.touch()
             score_path.touch()
-            self.assertEqual(kde.SCORE_ONLY_SCHEMA_VERSION, 3)
-            for old_version in (1, 2):
+            self.assertEqual(kde.SCORE_ONLY_SCHEMA_VERSION, 4)
+            for old_version in (1, 2, 3):
                 meta = json.loads(meta_path.read_text(encoding="utf-8"))
                 meta["score_only_schema_version"] = old_version
                 meta_path.write_text(json.dumps(meta), encoding="utf-8")
@@ -747,8 +761,7 @@ def _legacy_stream_group_scores(df, *, kde_models, global_kde):
 
 
 def _legacy_build_score_groups(df, *, kde_models, global_kde, threshold, threshold_global, thresholds_by_size=None):
-    """Laco por unidade (grupo, mes-calendario) de referencia; faixas por n_obs (linhas reais do treino) como no modulo."""
-    train_groups_n_obs = global_kde.get("train_groups_n_obs", {})
+    """Laco por unidade (grupo, mes-calendario) de referencia; faixas por n_rows_valid da unidade como no modulo."""
     rows = []
     work = df.reset_index(drop=True)
     X_all_raw, valid_all = kde._extract_kde_features(work, kde.KDE_FEATURE_COLUMNS)
@@ -763,13 +776,14 @@ def _legacy_build_score_groups(df, *, kde_models, global_kde, threshold, thresho
         is_fallback = is_new_account
         kde_entry = kde_models.get(key, global_kde)
         n_train = int(kde_entry.get("n_train", 0)) if isinstance(kde_entry, dict) else 0
-        n_obs = int(kde_models[key]["n_obs"]) if key in kde_models else int(train_groups_n_obs.get(key, 0))
-        size_bucket = kde._size_bucket_for_n_obs(n_obs, thresholds_by_size)
+        n_rows_valid = np.array([int(grp_valid_mask.sum())])
         raw_score = kde._score_group(X_score, kde_entry)
         if is_fallback:
-            threshold_used = float(threshold_global)
+            fallback_table = (thresholds_by_size or {}).get("fallback")
+            size_bucket, threshold_used = kde._band_lookup(n_rows_valid, fallback_table, threshold_global)
         else:
-            threshold_used = float(kde._threshold_for_size_bucket(size_bucket, threshold, thresholds_by_size))
+            size_bucket, threshold_used = kde._band_lookup(n_rows_valid, thresholds_by_size, threshold)
+        size_bucket, threshold_used = size_bucket[0], float(threshold_used[0])
         atipico_degree = float(raw_score / max(threshold_used, 1e-12))
         rows.append(
             {
@@ -883,7 +897,9 @@ class TestKdeadaptiveVectorizedEquivalence(unittest.TestCase):
         np.testing.assert_array_equal(is_fallback, l_is_fallback)
         np.testing.assert_array_equal(n_train, l_n_train)
 
-        thresholds_by_size = kde._compute_thresholds_by_size_from_arrays(scores, is_fallback, scored["n_obs"], contamination=0.1)
+        with patch.object(kde, "UNIT_ROWS_BAND_MIN_UNITS", 4):
+            thresholds_by_size = kde._compute_thresholds_by_size_from_arrays(scores, is_fallback, scored["n_rows_valid"], contamination=0.1)
+        self.assertTrue(bool(thresholds_by_size["enabled"]))
         got = kde._build_score_groups(
             score_df, kde_models=kde_models, global_kde=global_kde, threshold=1.5, threshold_global=1.7, thresholds_by_size=thresholds_by_size, n_jobs=1
         )
@@ -989,9 +1005,9 @@ class TestKdeadaptiveHoldoutDiagnostics(unittest.TestCase):
         fit_rows: list[int] = []
         real_train = kde._train_kde_models
 
-        def _spy_train(df):
+        def _spy_train(df, plan=None):
             fit_rows.append(int(len(df)))
-            return real_train(df)
+            return real_train(df, plan=plan)
 
         with tempfile.TemporaryDirectory() as tmpdir:
             tmp = Path(tmpdir)
@@ -1057,6 +1073,20 @@ class TestKdeadaptiveHoldoutDiagnostics(unittest.TestCase):
         self.assertNotIn("score", meta["input_files"])
         for key in ("score_rows", "anomaly_rows", "score_groups", "drift_stats_all"):
             self.assertNotIn(key, meta)
+
+    def test_sampling_plan_computed_once_per_fitted_panel(self):
+        """Item 27: um _sampling_plan para o auxiliar (ajuste + leave-one-out) e um para o final (antes: quatro)."""
+        real_plan = kde._sampling_plan
+        sizes: list[int] = []
+
+        def _spy_plan(work):
+            sizes.append(int(len(work)))
+            return real_plan(work)
+
+        with patch.object(kde, "_sampling_plan", side_effect=_spy_plan):
+            fit_rows, _, _ = self._run(holdout_enabled=True, train_only=True)
+        self.assertEqual(fit_rows, [420, 570])
+        self.assertEqual(sizes, [420, 570])
 
     def test_score_is_identical_with_flag_on_or_off(self):
         _, meta_on, out_on = self._run(holdout_enabled=True)
@@ -1162,32 +1192,38 @@ class TestKdeadaptiveLeaveOneOut(unittest.TestCase):
 
 
 class TestKdeadaptiveRound4(unittest.TestCase):
-    def test_size_buckets_use_real_rows_not_capped_n_train(self):
-        """Com cap de 200 kernels, n_train e o mesmo em todos os grupos; os cortes vem de n_obs (linhas reais)."""
+    def test_size_bands_use_unit_rows_and_merge_sparse_bands(self):
+        """Faixas por n_rows_valid da unidade; faixas com menos de UNIT_ROWS_BAND_MIN_UNITS unidades sao fundidas."""
+        n_rows = np.repeat([1, 2, 4, 8, 40, 500], [250, 250, 50, 180, 300, 90])
+        # 4 linhas (50 unidades) fundidas com 6-10 (180); sobra do topo (500 linhas: 90 < 200) fundida com 21-50
+        self.assertEqual(kde._merge_row_bands(n_rows, min_units=200), [1, 2, 10, None])
+        self.assertEqual(kde._merge_row_bands(np.r_[n_rows, np.full(200, 500)], min_units=200), [1, 2, 10, 50, None])
+        self.assertEqual(kde._merge_row_bands(np.array([], dtype=np.int64), min_units=200), [None])
+        self.assertEqual(kde._band_labels([1, 2, 10, 50, None]), ["<=1", "2", "3-10", "11-50", ">=51"])
         rng = np.random.default_rng(0)
-        scores = rng.normal(5.0, 1.0, size=90)
-        is_fallback = np.zeros(90, dtype=bool)
-        n_obs = np.repeat([250, 800, 5000], [31, 31, 28])
-        n_train_capped = np.full(90, 200)
-        by_obs = kde._compute_thresholds_by_size_from_arrays(scores, is_fallback, n_obs, contamination=0.05)
-        self.assertTrue(by_obs["enabled"])
-        self.assertEqual(by_obs["basis"], "n_obs")
-        self.assertEqual(by_obs["cuts"], {"small_max": 250, "medium_max": 800})
-        self.assertEqual(by_obs["counts"], {"small": 31, "medium": 31, "large": 28})
-        # o comportamento antigo (cortes sobre n_train limitado) colapsa: agora desativado com motivo explicito
-        by_capped = kde._compute_thresholds_by_size_from_arrays(scores, is_fallback, n_train_capped, contamination=0.05)
-        self.assertFalse(by_capped["enabled"])
-        self.assertEqual(by_capped["reason"], "degenerate_cuts")
-        self.assertEqual(kde._size_bucket_for_n_obs(10, by_capped), kde.SIZE_BUCKET_MEDIUM)
-        self.assertEqual(kde._threshold_for_size_bucket(kde.SIZE_BUCKET_SMALL, 1.23, by_capped), 1.23)
+        scores = rng.normal(5.0, 1.0, size=n_rows.size) / np.sqrt(n_rows)
+        with patch.object(kde, "UNIT_ROWS_BAND_MIN_UNITS", 200):
+            by_rows = kde._compute_thresholds_by_size_from_arrays(scores, np.zeros(n_rows.size, dtype=bool), n_rows, contamination=0.05)
+        self.assertTrue(by_rows["enabled"])
+        self.assertEqual(by_rows["basis"], "n_rows_valid")
+        self.assertEqual(by_rows["counts"], {"<=1": 250, "2": 250, "3-10": 230, ">=11": 390})
+        for label, lo, hi in (("<=1", 1, 1), ("3-10", 3, 10), (">=11", 11, 10**9)):
+            band = (n_rows >= lo) & (n_rows <= hi)
+            self.assertEqual(by_rows["thresholds"][label], kde._quantile_threshold(scores[band], 0.05))
+        labels, thresholds = kde._band_lookup(np.array([1, 3, 10, 11, 5000]), by_rows, 9.9)
+        self.assertEqual(labels.tolist(), ["<=1", "3-10", "3-10", ">=11", ">=11"])
+        self.assertEqual(thresholds[4], by_rows["thresholds"][">=11"])
+        with patch.object(kde, "KDEADAPTIVE_SIZE_BUCKETS_ENABLED", False):
+            off = kde._compute_thresholds_by_size_from_arrays(scores, np.zeros(n_rows.size, dtype=bool), n_rows, contamination=0.05)
+        self.assertEqual((off["enabled"], off["reason"]), (False, "disabled_by_config"))
 
-    def test_degenerate_buckets_emit_warning_event(self):
+    def test_single_band_emits_warning_event(self):
         with patch.object(kde, "log_execution_event") as log_mock, patch("builtins.print") as print_mock:
-            kde._warn_if_size_buckets_disabled({"reason": "degenerate_cuts", "cuts": {"small_max": 200, "medium_max": 200}, "counts": {}})
-            kde._warn_if_size_buckets_disabled({"reason": "quantile_by_n_obs_bucket"})
+            kde._warn_if_size_buckets_disabled({"reason": "single_band", "units": 50, "min_units_per_band": 200})
+            kde._warn_if_size_buckets_disabled({"reason": "quantile_by_unit_rows_band"})
         self.assertEqual(log_mock.call_count, 1)
         self.assertEqual(print_mock.call_count, 1)
-        self.assertIn("degenerados", log_mock.call_args.kwargs["result"])
+        self.assertIn("n_rows_valid", log_mock.call_args.kwargs["result"])
 
     def test_scott_bandwidth_ignores_constant_features(self):
         rng = np.random.default_rng(5)
@@ -1282,7 +1318,7 @@ class TestKdeadaptiveHoldoutCalibration(unittest.TestCase):
         full = pd.concat([train, test], ignore_index=True)
         models, global_kde, _ = kde._train_kde_models(full)
         loo = kde._compute_decision_thresholds(full, kde_models=models, global_kde=global_kde, n_jobs=1)
-        threshold, threshold_global, by_size, info = kde._holdout_decision_thresholds(calibration, kde_models=models, loo_thresholds=loo[:3])
+        threshold, threshold_global, by_size, info = kde._holdout_decision_thresholds(calibration, loo_thresholds=loo[:3])
         self.assertEqual(info["threshold_source"], "holdout_painel_test")
         self.assertEqual(info["holdout_groups_with_model"], len(calibration["keys"]))
         self.assertEqual(info["threshold_global_source"], "loo_in_sample")  # nenhuma unidade em fallback
@@ -1301,9 +1337,9 @@ class TestKdeadaptiveHoldoutCalibration(unittest.TestCase):
         self.assertGreater(float(np.mean(rates_loo)), float(np.mean(rates)), msg=f"{rates_loo} vs {rates}")
 
     def test_few_painel_test_units_fall_back_to_loo_with_warning(self):
-        calibration = {"keys": ["1|A"] * 5, "score_raw": np.linspace(1.0, 2.0, 5), "is_fallback": np.zeros(5, dtype=bool), "n_obs": np.full(5, 40), "n_months": 1, "units_no_date_excluded": 0}
-        loo_by_size = {"enabled": False, "reason": "no_individual_groups", "thresholds": {}, "cuts": {}}
-        threshold, threshold_global, by_size, info = kde._holdout_decision_thresholds(calibration, kde_models={}, loo_thresholds=(3.0, 4.0, loo_by_size))
+        calibration = {"keys": ["1|A"] * 5, "score_raw": np.linspace(1.0, 2.0, 5), "is_fallback": np.zeros(5, dtype=bool), "n_rows_valid": np.full(5, 40), "n_months": 1, "units_no_date_excluded": 0}
+        loo_by_size = {"enabled": False, "reason": "no_units", "thresholds": {}, "fallback": {"enabled": False}}
+        threshold, threshold_global, by_size, info = kde._holdout_decision_thresholds(calibration, loo_thresholds=(3.0, 4.0, loo_by_size))
         self.assertEqual((threshold, threshold_global, by_size), (3.0, 4.0, loo_by_size))
         self.assertEqual(info["threshold_source"], "loo_in_sample")
         with patch.object(kde, "log_execution_event") as log_mock, patch("builtins.print") as print_mock:
@@ -1313,15 +1349,21 @@ class TestKdeadaptiveHoldoutCalibration(unittest.TestCase):
         self.assertEqual(print_mock.call_count, 1)
         self.assertIn("loo_in_sample", log_mock.call_args.kwargs["result"])
 
-    def test_size_thresholds_use_final_model_n_obs(self):
+    def test_size_thresholds_use_unit_rows_and_loo_fallback_table(self):
+        """Faixas do holdout por n_rows_valid da unidade do painel_test; poucas unidades em fallback -> tabela do LOO."""
         rng = np.random.default_rng(0)
-        keys = [f"{i}|A" for i in range(90)]
-        calibration = {"keys": keys, "score_raw": rng.normal(5.0, 1.0, 90), "is_fallback": np.zeros(90, dtype=bool), "n_obs": np.full(90, 30), "n_months": 1, "units_no_date_excluded": 0}
-        final_n_obs = np.repeat([100, 400, 900], 30)
-        kde_models = {key: {"n_obs": int(n)} for key, n in zip(keys, final_n_obs)}
-        _, _, by_size, _ = kde._holdout_decision_thresholds(calibration, kde_models=kde_models, loo_thresholds=(1.0, 1.0, {}))
+        n_rows = np.repeat([2, 30, 400], 30)
+        calibration = {"score_raw": rng.normal(5.0, 1.0, 95), "is_fallback": np.r_[np.zeros(90, dtype=bool), np.ones(5, dtype=bool)], "n_rows_valid": np.r_[n_rows, np.full(5, 3)], "n_months": 1, "units_no_date_excluded": 0}
+        loo_table = {"enabled": True, "band_max_rows": [1, None], "labels": ["<=1", ">=2"], "thresholds": {"<=1": 7.0, ">=2": 6.0}}
+        with patch.object(kde, "UNIT_ROWS_BAND_MIN_UNITS", 30):
+            threshold, threshold_global, by_size, info = kde._holdout_decision_thresholds(calibration, loo_thresholds=(1.0, 2.0, {"fallback": loo_table}))
         self.assertTrue(by_size["enabled"])
-        self.assertEqual(by_size["counts"], {"small": 30, "medium": 30, "large": 30})
+        self.assertEqual(by_size["counts"], {"<=2": 30, "3-50": 30, ">=51": 30})
+        self.assertEqual(info["threshold_global_source"], "loo_in_sample")
+        self.assertEqual(threshold_global, 2.0)
+        self.assertEqual(by_size["fallback"], loo_table)
+        _, used, _, _ = kde._unit_decisions(np.ones(4), np.array([False, False, True, True]), np.array([2, 400, 1, 9]), threshold=threshold, threshold_global=threshold_global, thresholds_by_size=by_size)
+        self.assertEqual(used.tolist(), [by_size["thresholds"]["<=2"], by_size["thresholds"][">=51"], 7.0, 6.0])
 
     def test_training_does_not_read_score_period(self):
         """Treino apartado do score: o modulo nao importa START_SCORE/END_SCORE e a calibracao nao muda com eles."""
@@ -1482,6 +1524,8 @@ def _runtime_patches(root: Path) -> list:
         patch.object(kde, "get_general_logger", return_value=MagicMock()),
         patch.object(kde, "get_drift_logger", return_value=MagicMock()),
         patch.object(kde, "log_drift_event"),
+        # fixture pequena: faixas de n_rows_valid ativas (sem o patch colapsariam numa so)
+        patch.object(kde, "UNIT_ROWS_BAND_MIN_UNITS", 5),
     ]
     return patches
 
@@ -1532,11 +1576,13 @@ class TestKdeadaptiveRecalibrate(unittest.TestCase):
         self.assertEqual(payload["recalibration_schema_version"], 1)
         self.assertEqual(meta["recalibration_schema_version"], 1)
         self.assertEqual(recal["reference"]["holdout_score_raw"].dtype, np.float64)
-        self.assertEqual(len(recal["reference"]["holdout_score_raw"]), len(recal["holdout_final_n_obs"]))
-        self.assertEqual(len(recal["reference"]["loo_score_raw"]), len(recal["loo_n_obs"]))
-        self.assertIsNotNone(recal["holdout"])
+        self.assertEqual(len(recal["reference"]["holdout_score_raw"]), len(recal["holdout_n_rows_valid"]))
+        self.assertEqual(len(recal["reference"]["loo_score_raw"]), len(recal["loo_n_rows_valid"]))
+        self.assertEqual(len(recal["holdout"]["aux_loo_score_raw"]), len(recal["holdout"]["aux_loo_n_rows_valid"]))
+        self.assertTrue(bool(payload["thresholds_by_size"]["enabled"]))
+        self.assertGreater(len(payload["thresholds_by_size"]["labels"]), 1)
         contamination = payload["contamination"]
-        with patch.object(kde, "KDEADAPTIVE_CONTAMINATION", contamination):
+        with patch.object(kde, "KDEADAPTIVE_CONTAMINATION", contamination), patch.object(kde, "UNIT_ROWS_BAND_MIN_UNITS", 5):
             threshold, threshold_global, by_size, info = kde._thresholds_from_recalibration(recal, contamination)
             holdout = kde._recalibrated_holdout(recal, contamination)
         self.assertEqual(threshold, payload["threshold"])
@@ -1550,8 +1596,8 @@ class TestKdeadaptiveRecalibrate(unittest.TestCase):
         """Com poucas unidades no painel_test (min_groups alto), vale o leave-one-out tambem na recalibracao."""
         payload, _ = self._artifacts(self.base_root)
         recal = payload["recalibration"]
-        loo_units = {"score_raw": recal["reference"]["loo_score_raw"], "is_fallback": recal["loo_is_fallback"], "n_obs": recal["loo_n_obs"]}
-        with patch.object(kde, "SIZE_BUCKET_MIN_GROUPS", 10**9):
+        loo_units = {"score_raw": recal["reference"]["loo_score_raw"], "is_fallback": recal["loo_is_fallback"], "n_rows_valid": recal["loo_n_rows_valid"]}
+        with patch.object(kde, "SIZE_BUCKET_MIN_GROUPS", 10**9), patch.object(kde, "UNIT_ROWS_BAND_MIN_UNITS", 5):
             threshold, threshold_global, by_size, info = kde._thresholds_from_recalibration(recal, self.NEW_CONTAMINATION)
             expected = kde._decision_thresholds_from_arrays(loo_units, self.NEW_CONTAMINATION)
         self.assertEqual(info["threshold_source"], "loo_in_sample")
@@ -1626,6 +1672,18 @@ class TestKdeadaptiveRecalibrate(unittest.TestCase):
                 self._run(root, patch.object(kde, "KDEADAPTIVE_CONTAMINATION", self.NEW_CONTAMINATION), recalibrate=True)
         self.assertIn("python src/models/_kdeadaptive.py", str(ctx.exception))
 
+    def test_recalibrate_rejects_previous_artifact_version(self):
+        """Artefato da versao 3 (sem piso de escala nem faixas por n_rows_valid): RuntimeError pedindo retreino."""
+        root = self._copy_root("v3")
+        model_path = root / "model_artifacts" / "kdeadaptive.joblib"
+        payload = joblib.load(model_path)
+        payload["score_only_schema_version"] = 3
+        joblib.dump(payload, model_path)
+        with patch("sys.stderr"):
+            with self.assertRaises(RuntimeError) as ctx:
+                self._run(root, patch.object(kde, "KDEADAPTIVE_CONTAMINATION", self.NEW_CONTAMINATION), recalibrate=True)
+        self.assertIn("python src/models/_kdeadaptive.py", str(ctx.exception))
+
     def test_same_contamination_is_noop(self):
         root = self._copy_root("noop")
         art = root / "model_artifacts"
@@ -1637,6 +1695,184 @@ class TestKdeadaptiveRecalibrate(unittest.TestCase):
                 kde.main(recalibrate=True)
         self.assertIn("nada a recalibrar", " ".join(str(c.args[0]) for c in print_mock.call_args_list if c.args))
         self.assertEqual({name: (art / name).read_bytes() for name in before}, before)
+
+
+
+def _legacy_score_adaptive_kde(X_new_scaled, X_train_scaled, h_local, chunk_size=kde.KDEADAPTIVE_SCORE_CHUNK_SIZE):
+    """_score_adaptive_kde anterior (uma matriz temporaria por etapa), referencia bit a bit do item 35."""
+    n_train = int(X_train_scaled.shape[0])
+    n_features = int(X_train_scaled.shape[1])
+    log_norm_const = -0.5 * float(n_features) * np.log(2.0 * np.pi)
+    log_n = np.log(float(n_train))
+    h_local_arr = np.asarray(h_local, dtype=np.float64).reshape(-1)
+    log_h = np.log(h_local_arr.reshape(1, -1))
+    inv_h_sq = (1.0 / (h_local_arr * h_local_arr)).reshape(1, -1)
+    chunk_step = kde._chunk_rows(n_train, chunk_size)
+    x_train_sq_norm = np.sum(X_train_scaled * X_train_scaled, axis=1, dtype=np.float64).reshape(1, -1)
+    out = np.empty((X_new_scaled.shape[0],), dtype=np.float64)
+    for start_idx in range(0, X_new_scaled.shape[0], chunk_step):
+        end_idx = min(start_idx + chunk_step, X_new_scaled.shape[0])
+        chunk = X_new_scaled[start_idx:end_idx, :].astype(np.float64, copy=False)
+        chunk_sq_norm = np.sum(chunk * chunk, axis=1, dtype=np.float64).reshape(-1, 1)
+        dot = chunk @ X_train_scaled.T
+        sq_dist_base = np.maximum(chunk_sq_norm + x_train_sq_norm - (2.0 * dot), 0.0)
+        log_kernel = -0.5 * (sq_dist_base * inv_h_sq) + log_norm_const - float(n_features) * log_h
+        log_contrib = log_kernel - log_n
+        max_contrib = np.max(log_contrib, axis=1, keepdims=True)
+        out[start_idx:end_idx] = np.log(np.sum(np.exp(log_contrib - max_contrib), axis=1)) + max_contrib.ravel()
+    return out
+
+
+class TestKdeadaptiveRound6(unittest.TestCase):
+    def test_scale_floor_makes_constant_columns_continuous_and_unit_invariant(self):
+        """Item 3: escala = max(desvio do grupo, FRAC x desvio global); constante = quase constante; dias = semanas."""
+        rng = np.random.default_rng(3)
+        n = 200
+        base = np.column_stack([np.full(n, 0.37), np.abs(rng.normal(0, 0.7, n)), rng.integers(0, 30, n).astype(float), rng.uniform(-1, 1, n), rng.uniform(-1, 1, n)])
+        floor = np.array([0.075, 0.02, 0.58, 0.035, 0.035])
+        q = base[:1].copy()
+        q[0, 0] = 0.37 + 0.001
+        dens = {}
+        for noise in (0.0, 1e-9, 1e-6):
+            X = base.copy()
+            X[:, 0] += np.random.default_rng(7).normal(0, 1, n) * noise
+            entry = kde._kde_entry(X, n_obs=n, scale_floor=floor)
+            self.assertAlmostEqual(float(entry["scaler_scale"][0]), 0.075)
+            dens[noise] = float(kde._neg_log_density(q, entry)[0])
+        self.assertAlmostEqual(dens[0.0], dens[1e-9], places=6)
+        self.assertAlmostEqual(dens[0.0], dens[1e-6], places=3)
+        # sem piso (comportamento anterior): quase constante explode o grau
+        no_floor = base.copy()
+        no_floor[:, 0] += np.random.default_rng(7).normal(0, 1, n) * 1e-9
+        self.assertGreater(float(kde._neg_log_density(q, kde._kde_entry(no_floor, n_obs=n))[0]), 1e6)
+        # coluna constante no grupo: mudar a unidade (dias -> semanas) nao muda o grau
+        X = base.copy()
+        X[:, 0] = rng.normal(0, 1, n)
+        X[:, 2] = 1.0
+        point = X[:1].copy()
+        point[0, 2] = 3.0
+        weeks = np.array([1.0, 1.0, 1.0 / 7.0, 1.0, 1.0])
+        days = float(kde._neg_log_density(point, kde._kde_entry(X, n_obs=n, scale_floor=floor))[0])
+        in_weeks = float(kde._neg_log_density(point * weeks, kde._kde_entry(X * weeks, n_obs=n, scale_floor=floor * weeks))[0])
+        self.assertAlmostEqual(days, in_weeks, places=9)
+        before_days = float(kde._neg_log_density(point, kde._kde_entry(X, n_obs=n))[0])
+        before_weeks = float(kde._neg_log_density(point * weeks, kde._kde_entry(X * weeks, n_obs=n))[0])
+        self.assertGreater(abs(before_days - before_weeks), 1.0)
+
+    def test_train_uses_global_feature_scale_floor(self):
+        panel = _synthetic_panel(n_rows=700, seed=21, with_nat=False)
+        panel.loc[(panel["no_conta_5d"] == "10000") & (panel["area_depto"] == "ADM"), "dias_ultimo"] = 4.0
+        with patch.object(kde, "KDEADAPTIVE_MIN_LANCAMENTOS", 10):
+            models, global_kde, _ = kde._train_kde_models(panel)
+        X, valid = kde._extract_kde_features(panel, kde.KDE_FEATURE_COLUMNS)
+        expected_floor = kde.KDEADAPTIVE_SCALE_FLOOR_FRAC * X[valid].std(axis=0)
+        np.testing.assert_allclose(global_kde["scale_floor"], expected_floor, rtol=1e-12)
+        self.assertAlmostEqual(float(models["10000|ADM"]["scaler_scale"][2]), float(expected_floor[2]), places=12)
+        for entry in models.values():
+            self.assertTrue(np.all(np.asarray(entry["scaler_scale"]) >= expected_floor - 1e-15))
+
+    def test_unit_row_bands_equalize_rate_of_mean_scores(self):
+        """Item 7: score_raw = media de n linhas; quantil unico marca as unidades pequenas, por faixa a taxa ~ c."""
+        rng = np.random.default_rng(0)
+        c = 0.05
+        sizes = np.repeat([1, 3, 30, 300], 600)
+
+        def _unit_scores(ns):
+            return np.array([rng.gamma(2.0, 1.0, int(k)).mean() for k in ns])
+
+        reference, fresh = _unit_scores(sizes), _unit_scores(sizes)
+        is_fb = np.zeros(sizes.size, dtype=bool)
+        pooled = kde._quantile_threshold(reference, c)
+        self.assertGreater(float((fresh[sizes == 1] > pooled).mean()), 3 * c)
+        self.assertEqual(float((fresh[sizes == 300] > pooled).mean()), 0.0)
+        by_size = kde._compute_thresholds_by_size_from_arrays(reference, is_fb, sizes, c)
+        self.assertEqual(by_size["labels"], ["<=1", "2-3", "4-50", ">=51"])
+        _, _, _, atipico = kde._unit_decisions(fresh, is_fb, sizes, threshold=pooled, threshold_global=pooled, thresholds_by_size=by_size)
+        for n in (1, 3, 30, 300):
+            rate = float(atipico[sizes == n].mean())
+            self.assertTrue(0.02 <= rate <= 0.09, msg=f"n={n}: {rate}")
+
+    def test_inplace_score_adaptive_kde_is_bitwise_identical(self):
+        """Item 35: buffers in-place, mesma ordem de operacoes -> resultado bit a bit igual ao anterior."""
+        rng = np.random.default_rng(11)
+        X_train = rng.normal(size=(700, 5)).astype(np.float32).astype(np.float64)
+        h = rng.uniform(0.05, 1.0, 700).astype(np.float32)
+        X_new = rng.normal(size=(3000, 5)) * 1.5
+        for chunk in (2048, 97):
+            np.testing.assert_array_equal(kde._score_adaptive_kde(X_new, X_train, h, chunk), _legacy_score_adaptive_kde(X_new, X_train, h, chunk))
+
+    def test_fallback_rows_scored_in_parallel_batches_match_sequential(self):
+        """Item 35: lotes paralelos contra o KDE global; so o arredondamento do BLAS muda (<= 1e-12)."""
+        rng = np.random.default_rng(1)
+        global_kde = kde._kde_entry(rng.normal(size=(3000, 5)), n_obs=3000)
+        X = rng.normal(size=(20000, 5)) * 1.3
+        self_index = np.full(20000, -1, dtype=np.int64)
+        self_index[:50] = np.arange(50)
+        sequential = kde._neg_log_density(X, global_kde, None)
+        sequential_loo = kde._neg_log_density(X, global_kde, self_index)
+        calls = []
+        real_parallel = kde.Parallel
+
+        class _SpyParallel(real_parallel):
+            def __call__(self, iterable):
+                tasks = list(iterable)
+                calls.append(len(tasks))
+                return super().__call__(tasks)
+
+        with patch.object(kde, "Parallel", _SpyParallel):
+            parallel = kde._fallback_neg_log_density(X, global_kde, None, n_jobs=3)
+            parallel_loo = kde._fallback_neg_log_density(X, global_kde, self_index, n_jobs=3)
+            single = kde._fallback_neg_log_density(X, global_kde, None, n_jobs=1)
+        self.assertEqual(calls, [2, 2])  # 20 mil linhas / (4 blocos internos de 1864 linhas) -> 2 lotes
+        np.testing.assert_array_equal(single, sequential)
+        np.testing.assert_allclose(parallel, sequential, rtol=0.0, atol=1e-12)
+        np.testing.assert_allclose(parallel_loo, sequential_loo, rtol=0.0, atol=1e-12)
+
+    def test_positional_and_sampling_plan_reuse_are_identical(self):
+        """Item 27: sem reset_index quando o indice ja e RangeIndex(0, n); plano de amostragem reaproveitado."""
+        panel = _synthetic_panel(n_rows=600, seed=4, with_nat=True)
+        self.assertIs(kde._positional(panel), panel)
+        shifted = panel.set_axis(np.arange(len(panel)) + 5)
+        self.assertTrue(kde._positional(shifted).index.equals(pd.RangeIndex(len(panel))))
+        with patch.object(kde, "KDEADAPTIVE_MIN_LANCAMENTOS", 10), patch.object(kde, "KDEADAPTIVE_TRAIN_CAP_PER_ACCOUNT", 30):
+            plan = kde._sampling_plan(panel)
+            models_a, global_a, stats_a = kde._train_kde_models(panel)
+            models_b, global_b, stats_b = kde._train_kde_models(panel, plan=plan)
+            loo_a = kde._loo_unit_arrays(panel, kde_models=models_a, global_kde=global_a, n_jobs=1)
+            with patch.object(kde, "_sampling_plan", side_effect=AssertionError("plano recalculado")):
+                loo_b = kde._loo_unit_arrays(panel, kde_models=models_b, global_kde=global_b, n_jobs=1, plan=plan)
+        self.assertEqual(stats_a, stats_b)
+        for key in models_a:
+            _assert_kde_entries_equal(self, models_a[key], models_b[key])
+        _assert_kde_entries_equal(self, global_a, global_b)
+        for key in loo_a:
+            np.testing.assert_array_equal(loo_a[key], loo_b[key])
+
+    def test_filter_before_enrichment_gives_the_same_output(self):
+        """Item 28: filtrar atipico == 1 antes do enriquecimento produz a mesma saida (DataFrame.equals)."""
+        panel, payload = _six_month_setup()
+        panel = panel.assign(emp="E1", no_doc="D", tipo_doc="AA", mont_mi=np.where(np.arange(len(panel)) % 17 == 0, np.nan, panel["mont_mi"]))
+        prepared = kde._prepare_reference_keys(panel)
+        groups = kde._build_score_groups(prepared, kde_models=payload["kde_models"], global_kde=payload["global_kde"], threshold=payload["threshold"], threshold_global=payload["threshold_global"], thresholds_by_size=payload["thresholds_by_size"], n_jobs=1)
+        rows, _ = kde._merge_group_scores(prepared, groups)
+        self.assertGreater(int((rows["atipico"] == 1).sum()), 0)
+        pair = pd.DataFrame({"no_conta_5d": ["10000", "10001"], "area_depto": ["ADM", "ADM"], "sign": ["positive", "positive"], "avg": [1.0, 2.0], "median": [0.5, 1.5]})
+        one_d = pd.DataFrame({"no_conta_1d": ["1"], "sign": ["positive"], "avg": [10.0], "median": [5.0]})
+        before = kde._enrich_with_reference_stats(rows, pair, one_d, 7.0, 8.0)
+        before = before.loc[before["atipico"] == 1, kde.OUTPUT_COLUMNS].copy()
+        after = kde._enrich_with_reference_stats(rows.loc[rows["atipico"] == 1], pair, one_d, 7.0, 8.0)[kde.OUTPUT_COLUMNS].copy()
+        self.assertTrue(before.reset_index(drop=True).equals(after.reset_index(drop=True)))
+
+    def test_persist_model_is_atomic(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            model_path, meta_path = _persist_minimal_model(tmp)
+            before = (model_path.read_bytes(), meta_path.read_bytes())
+            with patch.object(kde.json, "dump", side_effect=OSError("disco cheio")):
+                with self.assertRaises(OSError):
+                    _persist_minimal_model(tmp, threshold=1.3)
+            self.assertEqual((model_path.read_bytes(), meta_path.read_bytes()), before)
+            self.assertEqual(sorted(p.name for p in tmp.iterdir()), sorted([model_path.name, meta_path.name]))
 
 
 if __name__ == "__main__":

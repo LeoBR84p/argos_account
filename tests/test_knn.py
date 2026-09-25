@@ -1004,6 +1004,8 @@ def _runtime_patches(root: Path, drift_mock: MagicMock) -> list[Any]:
         "DICT_IQR_PATH": art / "dict_iqr.json",
         "DICT_ACCOUNT_IK_PATH": art / "dict_account_ik.json",
         "DICT_UNIT_IK_PATH": art / "dict_unit_ik.json",
+        "DICT_ACCOUNT_IK_TRAIN_PATH": art / "dict_account_ik_train.json",
+        "DICT_UNIT_IK_TRAIN_PATH": art / "dict_unit_ik_train.json",
         "MODEL_ARTIFACTS_DIR": art,
         "MODEL_PATH": art / "knn.joblib",
         "MODEL_META_PATH": art / "knn_meta.json",
@@ -1192,8 +1194,10 @@ class TestKnnHoldoutSamplingKeepsFinalModel(unittest.TestCase):
         self.assertEqual((block["test_rows_scored"], block["test_rows_total"]), (300, 300))
         # Calculo anterior a amostragem: auxiliar no painel_train (cap de ajuste) e painel_test inteiro pontuado.
         proc = self.root / "input" / "processed"
-        acc = knn._load_embedding_dictionary(self.root / "model_artifacts" / "dict_account_ik.json", "no_conta_5d")
-        unit = knn._load_embedding_dictionary(self.root / "model_artifacts" / "dict_unit_ik.json", "area_depto")
+        # Contrato C1: o auxiliar usa os dicionarios IK ajustados so no painel_train.
+        self.assertEqual(block["holdout_ik_dicts"], knn.HOLDOUT_IK_DICTS_TRAIN)
+        acc = knn._load_embedding_dictionary(self.root / "model_artifacts" / "dict_account_ik_train.json", "no_conta_5d")
+        unit = knn._load_embedding_dictionary(self.root / "model_artifacts" / "dict_unit_ik_train.json", "area_depto")
         train_df = knn._prepare_reference_keys(knn._read_panel(proc / "painel_train.parquet"))
         test_df = knn._prepare_reference_keys(knn._read_panel(proc / "painel_test.parquet"))
         scaler = knn._fit_feature_scaler(train_df)
@@ -1421,6 +1425,140 @@ class TestKnnMontMiZPassthrough(unittest.TestCase):
         self.assertLessEqual(hits["antes"], 4, msg=hits)
         self.assertGreaterEqual(hits["depois"], 12, msg=hits)
         self.assertGreaterEqual(hits["depois"] - hits["antes"], 10, msg=hits)
+
+def _write_ik_dict_r6(path: Path, dim: int, scale: float) -> None:
+    c2v = {"OOV": [0.0] * dim, "AUTO": [0.0] * dim, "10000": [scale] * dim}
+    path.write_text(json.dumps({"category_to_vector": c2v}), encoding="utf-8")
+
+
+def _ik_dict_pair_r6(tmp: Path, suffix: str, scale: float) -> tuple[Path, Path]:
+    acc = tmp / f"dict_account_ik{suffix}.json"
+    unit = tmp / f"dict_unit_ik{suffix}.json"
+    _write_ik_dict_r6(acc, 3, scale)
+    _write_ik_dict_r6(unit, 2, scale)
+    return acc, unit
+
+
+class TestKnnRound6(unittest.TestCase):
+    """Rodada 6: dicts IK so do painel_train (C1), busca por blocos e dedup no score, escrita atomica."""
+
+    def test_holdout_uses_train_only_ik_dicts_when_present(self):
+        """Contrato C1: o auxiliar do diagnostico usa dict_*_ik_train.json e o meta registra a origem."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            full_acc, full_unit = _ik_dict_pair_r6(tmp, "", 1.0)
+            train_acc, train_unit = _ik_dict_pair_r6(tmp, "_train", 2.0)
+            account = knn._load_embedding_dictionary(full_acc, "no_conta_5d")
+            unit = knn._load_embedding_dictionary(full_unit, "area_depto")
+            with patch("models._knn.DICT_ACCOUNT_IK_TRAIN_PATH", train_acc), patch("models._knn.DICT_UNIT_IK_TRAIN_PATH", train_unit):
+                h_acc, h_unit, info = knn._load_holdout_embedding_dictionaries(account, unit)
+            self.assertEqual(info["holdout_ik_dicts"], knn.HOLDOUT_IK_DICTS_TRAIN)
+            self.assertEqual(h_acc["category_to_vector"]["10000"], [2.0] * 3)
+            self.assertEqual(h_unit["category_to_vector"]["10000"], [2.0] * 2)
+            self.assertEqual(info["holdout_ik_dicts_sha256"], knn._embedding_hashes(h_acc, h_unit))
+            self.assertNotEqual(info["holdout_ik_dicts_sha256"], knn._embedding_hashes(account, unit))
+
+    def test_holdout_falls_back_to_full_ik_dicts_with_warning(self):
+        """Sem os dicts so do painel_train: dicionarios completos e holdout_ik_dicts = 'train+test (otimista)'."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            full_acc, full_unit = _ik_dict_pair_r6(tmp, "", 1.0)
+            _ik_dict_pair_r6(tmp, "_train", 2.0)
+            account = knn._load_embedding_dictionary(full_acc, "no_conta_5d")
+            unit = knn._load_embedding_dictionary(full_unit, "area_depto")
+            # so um dos dois presente tambem cai no fallback
+            with patch("models._knn.DICT_ACCOUNT_IK_TRAIN_PATH", tmp / "dict_account_ik_train.json"), patch("models._knn.DICT_UNIT_IK_TRAIN_PATH", tmp / "ausente.json"):
+                h_acc, h_unit, info = knn._load_holdout_embedding_dictionaries(account, unit)
+                message = knn._holdout_ik_fallback_message()
+        self.assertIs(h_acc, account)
+        self.assertIs(h_unit, unit)
+        self.assertEqual(info["holdout_ik_dicts"], "train+test (otimista)")
+        self.assertIn("ausente.json", message)
+        self.assertNotIn("dict_account_ik_train.json", message)
+
+    def test_persist_model_is_atomic(self):
+        """Falha ao gravar o meta nao altera o artefato anterior nem deixa temporarios (tmp + os.replace, meta por ultimo)."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            model_path, meta_path = tmp / "knn.joblib", tmp / "knn_meta.json"
+            model_path.write_bytes(b"payload antigo")
+            meta_path.write_text("meta antigo", encoding="utf-8")
+            replaced: list[str] = []
+            real_replace = knn.os.replace
+            with (
+                patch("models._knn.MODEL_ARTIFACTS_DIR", tmp),
+                patch("models._knn.MODEL_PATH", model_path),
+                patch("models._knn.MODEL_META_PATH", meta_path),
+                patch("models._knn.json.dump", side_effect=OSError("disco cheio")),
+            ):
+                with self.assertRaises(OSError):
+                    _persist_dummy(tmp)
+            self.assertEqual(model_path.read_bytes(), b"payload antigo")
+            self.assertEqual(meta_path.read_text(encoding="utf-8"), "meta antigo")
+            self.assertEqual(sorted(p.name for p in tmp.iterdir()), sorted([model_path.name, meta_path.name]))
+            with (
+                patch("models._knn.MODEL_ARTIFACTS_DIR", tmp),
+                patch("models._knn.MODEL_PATH", model_path),
+                patch("models._knn.MODEL_META_PATH", meta_path),
+                patch("models._knn.os.replace", side_effect=lambda a, b: (replaced.append(Path(b).name), real_replace(a, b))),
+            ):
+                _persist_dummy(tmp)
+            self.assertEqual(replaced, [model_path.name, meta_path.name])
+            joblib.load(model_path)
+            json.loads(meta_path.read_text(encoding="utf-8"))
+
+    def test_decision_function_dedup_and_block_search_bitwise_identical(self):
+        """Itens 26/37: com ou sem busca por blocos, o score deduplicado e identico ao decision_function do pyod."""
+        from test_neighbors_core import _embedding_frame
+
+        Xtr, Xq = _embedding_frame(n_train=5000, n_query=3000, seed=4)
+        with patch("models._knn.KNN_N_NEIGHBORS", 10):
+            model = knn._fit_knn(Xtr)
+        with knn._thread_limits():
+            reference = np.asarray(model.decision_function(Xq), dtype=np.float64)
+        calls: list[int] = []
+        real_decision = model.decision_function
+
+        def _spy(X):
+            calls.append(len(X))
+            return real_decision(X)
+
+        with patch.object(model, "decision_function", side_effect=_spy), patch("models._knn.KNN_BLOCK_SEARCH", False):
+            plain = knn._decision_function_batched(model, Xq)
+        self.assertEqual(calls, [len(np.unique(Xq, axis=0))])
+        np.testing.assert_array_equal(plain, reference)
+        with patch.object(model, "decision_function", side_effect=AssertionError("busca por blocos nao usa o pyod")), patch("models._knn.KNN_BLOCK_SEARCH", True):
+            block = knn._decision_function_batched(model, Xq)
+        np.testing.assert_array_equal(block, reference)
+
+    def test_meta_records_effective_algorithm(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            X = np.random.default_rng(5).normal(size=(200, 21)).astype(np.float32)
+            with patch("models._knn.KNN_ALGORITHM", "auto"):
+                model = knn._fit_knn(X)
+            self.assertEqual(model.neigh_._fit_method, "brute")
+            with (
+                patch("models._knn.KNN_ALGORITHM", "auto"),
+                patch("models._knn.MODEL_ARTIFACTS_DIR", tmp),
+                patch("models._knn.MODEL_PATH", tmp / "knn.joblib"),
+                patch("models._knn.MODEL_META_PATH", tmp / "knn_meta.json"),
+            ):
+                knn._persist_model(
+                    model=model,
+                    feature_scaler=_dummy_scaler(),
+                    feature_names=["f0"],
+                    embedding_sizes={"no_conta_5d": 1, "area_depto": 1},
+                    embedding_meta={"account_dim": 1, "unit_dim": 1, "account_categories": 1, "unit_categories": 1},
+                    embedding_hashes={"dict_account_ik": "a", "dict_unit_ik": "b"},
+                    training_meta={"training_rows_total": 200, "training_rows_fit": 200, "training_period_start": None, "training_period_end": None, "global_avg": 1.0, "global_median": 1.0},
+                    threshold_train_model=float(model.threshold_),
+                    anomaly_rate_train=0.0,
+                    holdout_diagnostics=knn._holdout_diagnostics_block(enabled=False),
+                )
+            meta = json.loads((tmp / "knn_meta.json").read_text(encoding="utf-8"))
+        self.assertEqual(meta["parameters"]["algorithm_effective"], "brute")
+        self.assertNotIn("leaf_size", meta["parameters"])
 
 
 if __name__ == "__main__":

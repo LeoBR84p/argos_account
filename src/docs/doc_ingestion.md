@@ -38,13 +38,13 @@ Dependencias anteriores: nenhuma no pipeline de dados; requer apenas arquivo SQL
 4. Remove colunas nao usadas (EXCLUDE_COLS), mantendo apenas colunas de interesse para o pipeline.
 5. Aplica filtros de dominio no SQL:
    - emp = 'BNDE'
-   - data_lancto entre date_from e date_to
+   - data_lancto entre date_from e date_to, OU date(data_lancto) NULL (formato que o SQLite nao entende, como dd/mm/aaaa ou epoch, ou data nula): essas linhas passam pelo filtro de proposito para falharem na validacao de datas do passo 7 em vez de sumirem sem aviso pelo BETWEEN (rodada 6, item 15)
    - primeiro digito da conta em ('1','2','3','4')
    - cl em ('40','50')
    - estorno nulo ou vazio
 6. Gera colunas derivadas no proprio SQL para evitar pos-processamento pesado em Python.
 7. Le em chunks (default 1.000.000) com uma unica consulta, sem COUNT(*) previo (evita um segundo full-scan; o tqdm nao exibe total) e sem ORDER BY; converte tipos e grava parquet incremental com compressão snappy.
-   - Datas: o filtro SQL usa `date(data_lancto)`, que aceita data com ou sem horario; o Python aceita "YYYY-MM-DD" e "YYYY-MM-DD HH:MM[:SS[.fff]]" (separador espaco ou T), descarta o horario e grava so a data. Qualquer outro formato que o SQLite aceite (fuso horario, dia juliano) gera `ValueError` com ate 5 exemplos (id e valor original), impresso no stderr e registrado como evento JSON.
+   - Datas: o filtro SQL usa `date(data_lancto)`, que aceita data com ou sem horario; o Python aceita "YYYY-MM-DD" e "YYYY-MM-DD HH:MM[:SS[.fff]]" (separador espaco ou T), descarta o horario e grava so a data. Qualquer outro formato, inclusive os que o SQLite nao entende (date() NULL: dd/mm/aaaa, epoch) e data nula, gera `ValueError` com ate 5 exemplos (id e valor original), impresso no stderr e registrado como evento JSON (antes: dd/mm/aaaa, epoch e nulos eram descartados em silencio pelo `BETWEEN`; evidencia scratchpad/audit5/features/t07_ingestion_silent_drop.py).
    - Schema explicito (`_arrow_schema`), definido pelo nome da coluna e nao pelo conteudo do chunk: data_lancto timestamp; id, no_doc, no_conta, conta_contr int64 nullable; mont_mi float64; emp, tipo_doc, no_conta_5d, conta_contr_5d, area_depto dicionario int32 de string; qualquer outra coluna string. Uma coluna que chega toda nula no 1o chunk nao fixa mais o tipo `null` (antes o chunk seguinte falhava com "Unsupported cast from string to null").
    - Periodo sem registros grava um parquet vazio no mesmo schema (o arquivo anterior nao sobrevive); falha no meio da extracao remove o parquet parcial.
 8. Registra eventos de execução em pipeline_log.jsonl (etapas 1/2 e 2/2; a etapa 2 registra a janela extraida).
@@ -65,4 +65,4 @@ Dependencias anteriores: nenhuma no pipeline de dados; requer apenas arquivo SQL
 
 | Arquivo de teste | Cobertura principal |
 | --- | --- |
-| tests/test_ingestion.py (17 testes) | Criação de diretorios, leitura em chunks com mocks, ausencia de COUNT/ORDER BY na consulta, funcoes puras (_to_iso, _build_derived_clause, _prepare_chunk com schema explicito) e SQLite real em arquivo temporario: coluna nula no 1o chunk, data com horario, data invalida (erro com exemplos e sem parquet parcial), periodo vazio e janela desde START_TRAIN - FEATURE_HISTORY_LOOKBACK_DAYS |
+| tests/test_ingestion.py (22 testes) | Criação de diretorios, leitura em chunks com mocks, ausencia de COUNT/ORDER BY na consulta, funcoes puras (_to_iso, _build_derived_clause, _prepare_chunk com schema explicito) e SQLite real em arquivo temporario: coluna nula no 1o chunk, data com horario, data invalida (erro com exemplos e sem parquet parcial), data que o SQLite nao entende ou nula (dd/mm/aaaa, epoch, NULL: erro com exemplos em vez de descarte silencioso), datas validas fora do periodo continuam filtradas, periodo vazio e janela desde START_TRAIN - FEATURE_HISTORY_LOOKBACK_DAYS |

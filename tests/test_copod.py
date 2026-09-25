@@ -204,8 +204,8 @@ def _synthetic_training_frame(n: int = 400, seed: int = 11) -> pd.DataFrame:
 
 
 class TestCopod(unittest.TestCase):
-    def test_prepare_scalar_matrix_uses_7_features(self):
-        """Verifica conjunto de features configurado para COPOD; mont_mi_z obrigatorio (sem fallback para mont_mi_wz)."""
+    def test_prepare_scalar_matrix_uses_5_features(self):
+        """Verifica conjunto de features configurado para COPOD (sem sin/cos); mont_mi_z obrigatorio (sem fallback)."""
         df = pd.DataFrame(
             {
                 "mont_mi_z": [1.0, 2.0],
@@ -219,7 +219,10 @@ class TestCopod(unittest.TestCase):
         )
         matrix, feature_names = copod._prepare_scalar_matrix(df)
         self.assertEqual(feature_names, copod.COPOD_FEATURE_COLUMNS)
-        self.assertEqual(matrix.shape, (2, 7))
+        self.assertEqual(
+            copod.COPOD_FEATURE_COLUMNS, ["mont_mi_z", "tipo_doc_hot", "dias_ultimo", "e_primeiro", "log1p_var_median_3m"]
+        )
+        self.assertEqual(matrix.shape, (2, 5))
         self.assertAlmostEqual(float(matrix[0, 0]), 1.0, places=4)
         with self.assertRaises(KeyError):
             copod._prepare_scalar_matrix(df.rename(columns={"mont_mi_z": "mont_mi_wz"}))
@@ -321,15 +324,13 @@ class TestCopod(unittest.TestCase):
                 copod._persist_model(
                     model=cast(Any, DummyCOPOD(contamination=0.2, n_jobs=-1)),
                     feature_names=copod.COPOD_FEATURE_COLUMNS,
-                    active_features=["mont_mi_z", "sin_data", "cos_data", "e_primeiro"],
-                    excluded_features=["tipo_doc_hot", "dias_ultimo", "log1p_var_median_3m"],
-                    active_mask=[True, False, True, True, False, True, False],
+                    active_features=["mont_mi_z", "dias_ultimo", "e_primeiro"],
+                    excluded_features=["tipo_doc_hot", "log1p_var_median_3m"],
+                    active_mask=[True, False, True, True, False],
                     feature_variances={
                         "mont_mi_z": 1.0,
                         "tipo_doc_hot": 0.0,
-                        "sin_data": 0.5,
-                        "cos_data": 0.3,
-                        "dias_ultimo": 0.0,
+                        "dias_ultimo": 0.5,
                         "e_primeiro": 0.2,
                         "log1p_var_median_3m": 0.0,
                     },
@@ -362,10 +363,11 @@ class TestCopod(unittest.TestCase):
                 self.assertNotIn("feature_inclusion_rationale", meta)
                 self.assertEqual(meta["implementation"], copod.IMPLEMENTATION_NOTE)
                 self.assertEqual(meta["configured_features"], copod.COPOD_FEATURE_COLUMNS)
-                self.assertEqual(meta["configured_features_count"], 7)
-                self.assertEqual(meta["active_features_count"], 4)
-                self.assertIn("sin_data", meta["active_features"])
-                self.assertIn("cos_data", meta["active_features"])
+                self.assertEqual(meta["configured_features_count"], 5)
+                self.assertEqual(meta["active_features_count"], 3)
+                self.assertNotIn("sin_data", meta["configured_features"])
+                self.assertNotIn("cos_data", meta["configured_features"])
+                self.assertIn("dias_ultimo", meta["active_features"])
                 self.assertIn("e_primeiro", meta["active_features"])
                 self.assertAlmostEqual(float(meta["threshold_degree"]), 0.75, places=6)
                 # sem chaves duplicadas: diagnosticos so no bloco holdout_diagnostics
@@ -445,7 +447,7 @@ class TestCopodScoreOnly(unittest.TestCase):
             self.assertAlmostEqual(float(store["threshold_degree"]), float(model.threshold_), places=6)
         self.assertEqual(meta["training_period"], {"start": "2024-01-01", "end": "2024-01-31"})
         self.assertEqual(meta["implementation"], copod.IMPLEMENTATION_NOTE)
-        self.assertEqual(copod.SCORE_ONLY_SCHEMA_VERSION, 3)
+        self.assertEqual(copod.SCORE_ONLY_SCHEMA_VERSION, 4)
         self.assertNotIn("reference_base_column", meta)
         self.assertIn("mont_mi_z", meta["amount_contract"])
 
@@ -791,6 +793,100 @@ class TestCopodRecalibrate(unittest.TestCase):
         for kwargs in ({"recalibrate": True, "score_only": True}, {"recalibrate": True, "train_only": True}):
             with self.assertRaises(ValueError):
                 copod.main(**kwargs)
+
+
+def _failing_json_dump(obj, fp, **kwargs):
+    """Simula queda no meio da escrita do meta: grava um pedaco do JSON e levanta."""
+    fp.write('{"model_type": "X", "thre')
+    raise OSError("simulado: processo interrompido durante a escrita do meta")
+
+
+class TestCopodRound6(unittest.TestCase):
+    """Rodada 6: escrita atomica do artefato (item 21) e treino sem _prepare_reference_keys (item 34)."""
+
+    def _artifact_bytes(self, tmp: Path) -> tuple[bytes, bytes]:
+        return (tmp / "model.joblib").read_bytes(), (tmp / "meta.json").read_bytes()
+
+    def test_persist_failure_keeps_previous_artifact_pair(self):
+        """Falha na escrita do meta (ou do payload) durante o retreino nao deixa payload novo com meta antigo/truncado."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            _recal_write_inputs(tmp)
+            _recal_run(tmp, _RECAL_C0, train_only=True)
+            before = self._artifact_bytes(tmp)
+            with patch.object(copod.json, "dump", side_effect=_failing_json_dump):
+                with self.assertRaises(OSError):
+                    _recal_run(tmp, _RECAL_C1, train_only=True)
+            self.assertEqual(self._artifact_bytes(tmp), before)
+            with patch.object(copod.joblib, "dump", side_effect=OSError("simulado: disco cheio no payload")):
+                with self.assertRaises(OSError):
+                    _recal_run(tmp, _RECAL_C1, train_only=True)
+            self.assertEqual(self._artifact_bytes(tmp), before)
+            self.assertEqual(sorted(p.name for p in tmp.iterdir() if p.name.endswith(".tmp")), [])
+            meta = json.loads((tmp / "meta.json").read_text(encoding="utf-8"))
+            self.assertEqual(float(meta["contamination"]), _RECAL_C0)
+            # o par anterior continua pontuando
+            _recal_run(tmp, _RECAL_C0, score_only=True)
+
+    def test_training_does_not_prepare_reference_keys(self):
+        """_prepare_reference_keys (sign/no_conta_1d/area_depto) so no score; treino e auxiliar usam o painel lido."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            _recal_write_inputs(tmp)
+            with patch.object(copod, "_prepare_reference_keys", wraps=copod._prepare_reference_keys) as spy:
+                _recal_run(tmp, _RECAL_C0, train_only=True)
+                self.assertEqual(spy.call_count, 0)
+                _recal_run(tmp, _RECAL_C0, score_only=True)
+                self.assertEqual(spy.call_count, 1)
+
+    def test_score_rejects_active_feature_without_finite_values(self):
+        """painel_score com feature ativa toda NaN/texto: ValueError antes de pontuar (antes virava fill value calado)."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            _recal_write_inputs(tmp)
+            _recal_run(tmp, _RECAL_C0, train_only=True)
+            score = pd.read_parquet(tmp / "score.parquet")
+            for broken in (np.nan, "quebrado"):
+                score.assign(mont_mi_z=broken).to_parquet(tmp / "score.parquet", index=False)
+                with self.assertRaises(ValueError) as ctx:
+                    _recal_run(tmp, _RECAL_C0, score_only=True)
+                self.assertIn("mont_mi_z", str(ctx.exception))
+                self.assertFalse((tmp / "out.parquet").exists())
+
+    def test_score_warns_on_constant_active_feature(self):
+        """Feature ativa constante no painel_score: pontua, com aviso + evento score_feature_constante."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            _recal_write_inputs(tmp)
+            _recal_run(tmp, _RECAL_C0, train_only=True)
+            score = pd.read_parquet(tmp / "score.parquet")
+            score.assign(mont_mi_z=1.5).to_parquet(tmp / "score.parquet", index=False)
+            with patch.object(copod, "log_execution_event") as log_mock:
+                stdout = _recal_run(tmp, _RECAL_C0, score_only=True)
+            self.assertIn("features constantes no painel_score", stdout)
+            events = [json.loads(c.kwargs["result"]) for c in log_mock.call_args_list if "aviso - score_feature_constante" in str(c.kwargs.get("process_step"))]
+            self.assertEqual(len(events), 1)
+            self.assertEqual(events[0]["features"], ["mont_mi_z"])
+            self.assertTrue((tmp / "out.parquet").exists())
+
+    def test_dates_do_not_change_score(self):
+        """Item 1: sin_data/cos_data fora das features; mudar so a data codificada nao muda nenhum grau."""
+        self.assertNotIn("sin_data", copod.COPOD_FEATURE_COLUMNS)
+        self.assertNotIn("cos_data", copod.COPOD_FEATURE_COLUMNS)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            _recal_write_inputs(tmp)
+            _recal_run(tmp, _RECAL_C0, train_only=True)
+            payload = copod.joblib.load(tmp / "model.joblib")
+            self.assertEqual(list(payload["feature_names"]), list(copod.COPOD_FEATURE_COLUMNS))
+            score = pd.read_parquet(tmp / "score.parquet")
+            _recal_run(tmp, _RECAL_C0, score_only=True)
+            out_a = pd.read_parquet(tmp / "out.parquet")
+            score.assign(sin_data=-score["sin_data"], cos_data=0.999).to_parquet(tmp / "score.parquet", index=False)
+            _recal_run(tmp, _RECAL_C0, score_only=True)
+            out_b = pd.read_parquet(tmp / "out.parquet")
+            self.assertGreater(len(out_a), 0)
+            pd.testing.assert_frame_equal(out_a, out_b)
 
 
 if __name__ == "__main__":

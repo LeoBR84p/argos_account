@@ -20,6 +20,7 @@ mudar contamination exige so `--recalibrate` + `--score-only`, nunca retreino.
 Uso (maquina alvo: 4 nucleos fisicos / 8 threads, 16 GB):
     python src/run_pipeline.py models                       # 15 modelos (treino + score), 2 processos x 2 threads;
                                                             # lof/knn depois, um por vez, com 4 threads
+                                                            # (so no treino, --train-only, entram no pool normal)
     python src/run_pipeline.py models --train-only          # so treino (nao exige nem le painel_score)
     python src/run_pipeline.py models --recalibrate         # 12 modelos: limite com a contamination atual, sem retreino
     python src/run_pipeline.py models --score-only          # so inferencia com artefatos existentes
@@ -28,16 +29,18 @@ Uso (maquina alvo: 4 nucleos fisicos / 8 threads, 16 GB):
     python src/run_pipeline.py full --from models --to analyze_contamination
     python src/run_pipeline.py full --from set_contamination --decisions-contamination Y.json
     python src/run_pipeline.py full --from recalibrate      # apos mudar contamination a mao: recalibra e pontua
-    python src/run_pipeline.py full --decisions-embedding X.json --decisions-contamination Y.json
+    python src/run_pipeline.py full --decisions-embedding X.json  # para antes de set_contamination (template novo)
     python src/run_pipeline.py full --score-only            # so inferencia: pula treino, analise, set e recalibrate
     python src/run_pipeline.py full --train-only            # ate recalibrate; pula score, probability e outcome_reader
     python src/run_pipeline.py plan                         # mostra o plano sem executar
 
 Etapas com decisao humana (set_embedding, set_contamination) so sao executadas quando o arquivo de
-decisoes e informado; caso contrario o modo `full` para antes delas com instrucoes. Quando o proprio
-`full` gera a analise de contamination (etapa analyze_contamination), o `_metadata.analysis_file` da
-decisao precisa apontar para ESSA analise (senao a execucao falha antes de set_contamination: preencha o
-template gerado e retome com `--from set_contamination`). Com `--score-only` (so inferencia) o full pula,
+decisoes e informado; caso contrario o modo `full` para antes delas com instrucoes. A decisao de
+contamination precisa citar (`_metadata.analysis_file`) a analise gerada pelo analyze_contamination da
+MESMA execucao, que ainda nao existe quando o comando e digitado: por isso `--decisions-contamination` com
+analyze_contamination e set_contamination no mesmo `full` e recusado NA PARTIDA (antes de treinar). Rode o
+full sem ele (para antes de set_contamination), preencha o template gerado e retome com
+`full --from set_contamination --decisions-contamination <arquivo.json>`. Com `--score-only` (so inferencia) o full pula,
 com aviso, as etapas de embedding (analyze/set/train_embedding_ik: o score exige os dicionarios IK do treino),
 benford/models (treino), analyze_contamination, set_contamination e recalibrate; features roda so o
 build_score. Com `--train-only` (exclusivo com `--score-only`) o full vai ate recalibrate e pula score,
@@ -52,6 +55,7 @@ import json
 import os
 import subprocess
 import sys
+import threading
 from concurrent.futures import CancelledError, ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -81,9 +85,17 @@ from paths import (  # noqa: E402
 PHYSICAL_CORES_DEFAULT = 4
 DEFAULT_WORKERS = 2
 DEFAULT_THREADS_PER_WORKER = 2
-# Vizinhos exatos (brute/ArgKmin): o custo escala com threads; rodam depois do pool, um por vez, com todas as
-# threads (workers x threads_per_worker). Medido na base real: score do LOF (4,9M linhas) ~3h50 com 2 threads.
+# Vizinhos exatos (brute/ArgKmin): o custo escala com threads; nos modos com score (default/score) rodam depois
+# do pool, um por vez, com todas as threads (workers x threads_per_worker). Medido na base real: score do LOF
+# (4,9M linhas) ~3h50 com 2 threads. No treino (--train-only e etapa models do full) entram no pool normal:
+# la o TCN (~25h) ocupa um worker sozinho e LOF/kNN terminam no outro muito antes dele; na fase exclusiva
+# esperavam o TCN acabar (makespan +71 min simulados, sim_schedule.py da auditoria).
 EXCLUSIVE_MODELS = ("lof", "knn")
+EXCLUSIVE_PHASE_MODES = ("default", "score")
+# Cancelamento com falha (sem --continue-on-error): intervalo de checagem do evento de cancelamento enquanto
+# o filho roda, e espera apos terminate() antes de kill().
+CANCEL_POLL_SECONDS = 0.5
+TERMINATE_GRACE_SECONDS = 10.0
 
 # Custo relativo (minutos observados em log/pipeline_log.jsonl e performance_benchmark.md) usado apenas
 # para ordenar o escalonamento (maiores primeiro reduzem o makespan com N workers).
@@ -190,6 +202,10 @@ class RunConfig:
     extra_env: dict[str, str] = field(default_factory=dict)
     # Artefatos gerados nesta execucao (ex.: "contamination_analysis" -> JSON do analyze_contamination).
     generated: dict[str, Path | None] = field(default_factory=dict)
+    # Evento de cancelamento do pool de modelos em andamento (run_models o cria e remove). Acionado pelo
+    # worker cujo modelo falhou (sem --continue-on-error): tarefas ainda nao iniciadas viram "cancelado" e
+    # run_script termina (terminate/kill) os filhos em execucao.
+    cancel_event: threading.Event | None = field(default=None, repr=False, compare=False)
 
 
 # ---------------------------------------------------------------------------
@@ -219,7 +235,12 @@ def child_env(threads: int, extra: dict[str, str] | None = None) -> dict[str, st
 
 
 def run_script(name: str, script: str, args: Sequence[str], threads: int, cfg: RunConfig) -> RunResult:
-    """Executa `python <script> <args>` em subprocesso, gravando stdout/stderr em log/run/<ts>/<name>.log."""
+    """Executa `python <script> <args>` em subprocesso, gravando stdout/stderr em log/run/<ts>/<name>.log.
+
+    Com cfg.cancel_event (pool de modelos sem --continue-on-error): se o evento for acionado enquanto o filho
+    roda (outro modelo falhou), o filho e terminado (terminate; kill apos TERMINATE_GRACE_SECONDS) e o
+    resultado volta com cancelled=True. Netos (ex.: workers do joblib) podem sobreviver ao terminate no Windows.
+    """
     cfg.run_dir.mkdir(parents=True, exist_ok=True)
     log_path = cfg.run_dir / f"{name}.log"
     started = datetime.now()
@@ -229,7 +250,7 @@ def run_script(name: str, script: str, args: Sequence[str], threads: int, cfg: R
     with open(log_path, "w", encoding="utf-8") as fp:
         fp.write(f"# {started.isoformat(timespec='seconds')} {' '.join(cmd)}\n# threads={threads}\n")
         fp.flush()
-        proc = subprocess.run(
+        proc = subprocess.Popen(
             cmd,
             cwd=str(SRC_DIR.parent),
             env=child_env(threads, cfg.extra_env),
@@ -238,11 +259,45 @@ def run_script(name: str, script: str, args: Sequence[str], threads: int, cfg: R
             stderr=subprocess.STDOUT,
             text=True,
         )
+        try:
+            terminated = _wait_or_terminate(proc, cfg.cancel_event)
+        except BaseException:  # ex.: KeyboardInterrupt no processo principal: nao deixa o filho orfao (como subprocess.run)
+            proc.kill()
+            proc.wait()
+            raise
+        if terminated:
+            fp.write(f"\n# {datetime.now().isoformat(timespec='seconds')} interrompido pelo orquestrador: outro modelo falhou\n")
     finished = datetime.now()
+    if terminated:
+        return RunResult(
+            name, script, list(args), proc.returncode, started, finished, log_path,
+            message="interrompido: outro modelo falhou (use --continue-on-error para seguir)", cancelled=True,
+        )
     tail = ""
     if proc.returncode != 0:
         tail = _tail(log_path, 25)
     return RunResult(name, script, list(args), proc.returncode, started, finished, log_path, message=tail)
+
+
+def _wait_or_terminate(proc: subprocess.Popen, cancel_event: threading.Event | None) -> bool:
+    """Espera o filho; com cancel_event acionado antes do fim, termina-o e devolve True."""
+    if cancel_event is None:
+        proc.wait()
+        return False
+    while True:
+        try:
+            proc.wait(timeout=CANCEL_POLL_SECONDS)
+            return False
+        except subprocess.TimeoutExpired:
+            if not cancel_event.is_set():
+                continue
+        proc.terminate()
+        try:
+            proc.wait(timeout=TERMINATE_GRACE_SECONDS)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+        return True
 
 
 def _tail(path: Path, n_lines: int) -> str:
@@ -312,13 +367,13 @@ def run_models(
 ) -> list[RunResult]:
     """Executa os scripts de modelo em ate `cfg.workers` processos simultaneos (maiores primeiro).
 
-    mode (MODEL_MODE_ARGS; default = o do cfg, ver `models_mode`) define o argumento repassado. Com
-    "recalibrate" (barato: le o artefato e regrava o limite) roda em workers x threads processos de 1 thread.
-    Nos demais modos, EXCLUSIVE_MODELS (vizinhos exatos, custo dominado por threads) rodam depois do pool,
-    um por vez, com todas as threads (workers x threads_per_worker).
-    Com falha e sem --continue-on-error, os modelos ainda nao iniciados sao cancelados e entram no
-    resultado com cancelled=True (antes, fut.result() de um futuro cancelado levantava CancelledError e
-    o resumo nao era gravado). `results` (opcional) recebe os resultados a medida que chegam.
+    mode (MODEL_MODE_ARGS; default = o do cfg, ver `models_mode`) define o argumento repassado; as fases
+    (pool e exclusivos) vem de `model_phases`. Com falha e sem --continue-on-error, o worker que falhou
+    aciona um threading.Event: tarefas ainda nao iniciadas (checado no inicio de cada uma) e as fases
+    seguintes entram no resultado com cancelled=True, e os filhos em execucao sao terminados (run_script).
+    Antes, a thread livre do pool ainda iniciava o proximo modelo antes do cancel e o orquestrador esperava
+    os irmaos em execucao terminarem (ate o TCN, ~25h). `results` (opcional) recebe os resultados a medida
+    que chegam.
     """
     mode = models_mode(cfg) if mode is None else mode
     ordered = order_by_cost(names)
@@ -328,21 +383,38 @@ def run_models(
         problems = check_model_inputs(ordered, mode)
         if problems:
             raise FileNotFoundError("; ".join(problems))
+    stop = False
+    previous_event = cfg.cancel_event
+    cfg.cancel_event = None if cfg.continue_on_error else threading.Event()
+    try:
+        for phase_names, workers, threads in model_phases(ordered, mode, cfg):
+            print(f"[run_pipeline] modelos: {phase_names} | workers={workers} threads/worker={threads} | {MODEL_MODE_LABELS[mode]}")
+            stop = _run_model_pool(phase_names, args, workers, threads, cfg, results, cancel_all=stop)
+    finally:
+        cfg.cancel_event = previous_event
+    results.sort(key=lambda r: r.started_at)
+    return results
+
+
+def model_phases(ordered: Sequence[str], mode: str, cfg: RunConfig) -> list[tuple[list[str], int, int]]:
+    """Fases de run_models: [(modelos, workers, threads por worker)], so as nao vazias, na ordem de execucao.
+
+    - "recalibrate" (barato: le o artefato e regrava o limite): um pool de workers x threads processos de 1 thread.
+    - "train": um pool unico (workers x threads_per_worker), LOF/kNN inclusive.
+    - "default"/"score" (EXCLUSIVE_PHASE_MODES): pool sem EXCLUSIVE_MODELS e depois esses, um por vez, com
+      todas as threads (workers x threads_per_worker).
+    """
     all_threads = max(1, cfg.workers * cfg.threads_per_worker)
+    ordered = list(ordered)
     if mode == "recalibrate":
         phases = [(ordered, all_threads, 1)]
-    else:
+    elif mode in EXCLUSIVE_PHASE_MODES:
         exclusive = [n for n in ordered if n in EXCLUSIVE_MODELS]
         pooled = [n for n in ordered if n not in EXCLUSIVE_MODELS]
         phases = [(pooled, max(1, cfg.workers), cfg.threads_per_worker), (exclusive, 1, all_threads)]
-    stop = False
-    for phase_names, workers, threads in phases:
-        if not phase_names:
-            continue
-        print(f"[run_pipeline] modelos: {phase_names} | workers={workers} threads/worker={threads} | {MODEL_MODE_LABELS[mode]}")
-        stop = _run_model_pool(phase_names, args, workers, threads, cfg, results, cancel_all=stop)
-    results.sort(key=lambda r: r.started_at)
-    return results
+    else:
+        phases = [(ordered, max(1, cfg.workers), cfg.threads_per_worker)]
+    return [(names, workers, threads) for names, workers, threads in phases if names]
 
 
 def _cancelled_result(name: str, args: list[str], cfg: RunConfig) -> RunResult:
@@ -371,11 +443,19 @@ def _run_model_pool(
             _print_result(res)
         return True
     failed = False
+    cancel_event = cfg.cancel_event
+
+    def _task(name: str) -> RunResult:
+        # Checado no inicio de cada tarefa: a thread livre do pool pode pegar o proximo modelo antes do cancel().
+        if cancel_event is not None and cancel_event.is_set():
+            return _cancelled_result(name, args, cfg)
+        res = run_script(name, MODEL_SCRIPTS[name][0], args, threads, cfg)
+        if not res.ok and cancel_event is not None:
+            cancel_event.set()
+        return res
+
     with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="model") as pool:
-        futures = {
-            pool.submit(run_script, name, MODEL_SCRIPTS[name][0], args, threads, cfg): name
-            for name in names
-        }
+        futures = {pool.submit(_task, name): name for name in names}
         for fut in as_completed(futures):
             name = futures[fut]
             try:
@@ -565,6 +645,61 @@ def _check_decision_matches_generated_analysis(decisions: Path, generated: Path 
         )
 
 
+def check_contamination_decision_timing(stage_names: Sequence[str], cfg: RunConfig, decisions_contamination: Path | None) -> None:
+    """Recusa na partida `--decisions-contamination` quando analyze_contamination roda no mesmo `full`.
+
+    A decisao tem de citar (_metadata.analysis_file) a analise gerada NESTA execucao, que ainda nao existe
+    quando o comando e digitado; antes o full treinava todos os modelos (horas) e so entao falhava em
+    set_contamination. Com --score-only as duas etapas sao puladas e nao ha conflito.
+    """
+    if decisions_contamination is None or cfg.score_only:
+        return
+    if "analyze_contamination" in stage_names and "set_contamination" in stage_names:
+        raise ValueError(
+            "--decisions-contamination nao pode ser usado quando analyze_contamination roda na mesma execucao: "
+            "a decisao precisa citar (_metadata.analysis_file) a analise gerada agora, que ainda nao existe. "
+            "Rode o full sem --decisions-contamination (ele para antes de set_contamination) ou com "
+            "`--to analyze_contamination`, preencha o template contamination_decisions_template_*.json gerado em "
+            f"{ANALYZE_DIR} e retome com `full --from set_contamination --decisions-contamination <arquivo.json>`."
+        )
+
+
+def print_plan(stage_names: Sequence[str], stages: dict[str, Stage], cfg: RunConfig, models_spec: str | None) -> None:
+    """Plano do `full`: etapas e, para as de modelos, as fases como run_models as monta (model_phases)."""
+
+    def _phases(mode: str, *, contamination_only: bool = False) -> None:
+        names = order_by_cost(resolve_models(models_spec, contamination_only=contamination_only))
+        if not names:
+            print(f"      nenhum modelo com contamination em --models {models_spec} (etapa pulada)")
+            return
+        for phase_names, workers, threads in model_phases(names, mode, cfg):
+            if mode in EXCLUSIVE_PHASE_MODES and all(n in EXCLUSIVE_MODELS for n in phase_names):
+                kind = f"exclusivos, um por vez com {threads} threads"
+            else:
+                kind = f"pool {workers} worker(s) x {threads} thread(s)"
+            print(f"      {kind} [{MODEL_MODE_LABELS[mode]}]: {phase_names}")
+
+    all_threads = min(cfg.workers * cfg.threads_per_worker, os.cpu_count() or PHYSICAL_CORES_DEFAULT)
+    print("[run_pipeline] plano:")
+    for n in stage_names:
+        tag = " (decisao humana)" if stages[n].human_decision else ""
+        skipped = (cfg.score_only and n in SCORE_ONLY_SKIPPED_STAGES) or (cfg.train_only and n in TRAIN_ONLY_SKIPPED_STAGES)
+        if cfg.score_only and n in SCORE_ONLY_SKIPPED_STAGES:
+            tag += " (pulada com --score-only)"
+        if cfg.train_only and n in TRAIN_ONLY_SKIPPED_STAGES:
+            tag += " (pulada com --train-only)"
+        print(f"  - {n}{tag}")
+        if skipped:
+            continue
+        if n == "models":
+            _phases("train")
+        elif n == "recalibrate":
+            _phases("recalibrate", contamination_only=True)
+        elif n == "score":
+            _phases("score")
+            print(f"      depois: benford_score (src/models/_benford.py --score-only, {all_threads} threads)")
+
+
 def select_stages(start: str | None, stop: str | None) -> list[str]:
     i0 = STAGE_ORDER.index(start) if start else 0
     i1 = STAGE_ORDER.index(stop) if stop else len(STAGE_ORDER) - 1
@@ -698,20 +833,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         else:
             stages = build_stages(cfg, models_spec=args.models, decisions_embedding=args.decisions_embedding, decisions_contamination=args.decisions_contamination)
             names = select_stages(args.stage_from, args.stage_to)
+            check_contamination_decision_timing(names, cfg, args.decisions_contamination)
             if mode == "plan":
-                print("[run_pipeline] plano:")
-                for n in names:
-                    tag = " (decisao humana)" if stages[n].human_decision else ""
-                    if cfg.score_only and n in SCORE_ONLY_SKIPPED_STAGES:
-                        tag += " (pulada com --score-only)"
-                    if cfg.train_only and n in TRAIN_ONLY_SKIPPED_STAGES:
-                        tag += " (pulada com --train-only)"
-                    print(f"  - {n}{tag}")
-                runs_models = ("models" in names and not cfg.score_only) or ("score" in names and not cfg.train_only)
-                if runs_models:
-                    print(f"  modelos ({cfg.workers} x {cfg.threads_per_worker} threads), ordem: {order_by_cost(resolve_models(args.models))}")
-                if "recalibrate" in names and not cfg.score_only:
-                    print(f"  recalibrate ({cfg.workers * cfg.threads_per_worker} x 1 thread): {order_by_cost(resolve_models(args.models, contamination_only=True))}")
+                print_plan(names, stages, cfg, args.models)
                 return 0
             run_full(names, stages, cfg, results=results)
     except Exception as exc:

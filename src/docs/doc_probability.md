@@ -32,7 +32,7 @@ Ao fim, o script imprime e salva o número mínimo de modelos (`k`) que precisam
 | `input/processed/painel_score.parquet` | Baseline total de registros e distribuição por `no_doc` |
 | `output/{modelo}.parquet` ou `output/{modelo}.csv` | Saída de cada modelo com colunas `emp`, `no_doc`, `atipico` (o parquet tem precedência; se ausente, modelo permanece na tabela com zeros e aviso) |
 | `src/config.py` | Constantes `<MODELO>_CONTAMINATION` (import) |
-| `src/config.json` | So verificado: `_meta.config_sha256` precisa bater com o sha256 do config.py (senao `RuntimeError` pedindo `python src/convert_config2json.py`); ausente -> aviso |
+| `src/config.json` | So verificado: `_meta.config_sha256` precisa bater com o sha256 do config.py (senao `RuntimeError` pedindo `python src/convert_config2json.py`); ausente -> aviso. O hash e calculado com fins de linha normalizados (CRLF -> LF, `convert_config2json.config_text_sha256`): o mesmo config.py com CRLF (checkout no Windows) nao aborta mais. `.gitattributes` fixa `eol=lf` para `src/config.py` e `src/config.json` |
 | `model_artifacts/{modelo}_meta.json` | Opcional; `ensemble_eligible: false` exclui o modelo da votacao e das estatisticas (ver 3.1) |
 
 **Mapeamento nome ensemble -> constante de config.py (`_CONFIG_MODEL_KEY`):**
@@ -98,8 +98,10 @@ $$C_i = \text{config.json}[\text{modelos}][i][\text{contamination}]$$
 Para modelos sem `contamination` (IQR, Autoencoder, TCN):
 $$C_i = \frac{\text{atypical\_rows}_i}{\text{total\_score\_rows}} \quad \text{(marcado com *)}$$
 
-Taxa real esperada de anomalias (media das contaminacoes da tabela):
-$$C_{\text{real}} = \frac{1}{15} \sum_{i=1}^{15} C_i$$
+Taxa esperada de anomalias: media das contaminations CONFIGURADAS dos modelos elegiveis com output:
+$$C_{\text{real}} = \frac{1}{|M|} \sum_{i \in M} C_i, \quad M = \{i : C_i \text{ vem do config e o modelo tem output}\}$$
+
+Ficam fora de $M$ os modelos sem contamination no config (IQR, Autoencoder, TCN: a coluna `contamination` mostra a taxa observada, marcada com `*`) e os modelos sem output (nao rodaram). Antes a media misturava as contaminations configuradas com essas taxas observadas (a regra IQR sozinha alerta ~10%) e contava modelos sem output; no sintetico da auditoria (`synth_prob.py`, 12 contaminations do config com media 1,60%, GMM sem output) C_real saia 2,37% e passou a 1,53% (media das 11 configuradas com output). $M$ vazio -> C_real indefinido (`n/a`).
 
 ### 4.3 Unicidade ($U_i$)
 
@@ -117,7 +119,7 @@ onde $\% \text{Atipicos}_i = \text{atypical\_rows}_i / \text{total\_score\_rows}
 
 > **Exemplo:** $C_{\text{real}} = 1\%$, $\% \text{Atipicos}_{iqr} = 16.61\%$: excesso $= 1 - 0.01/0.1661 \approx 94\%$.
 
-Se $\% \text{Atipicos}_i < C_{\text{real}}$, o excesso e 0.
+Se $\% \text{Atipicos}_i < C_{\text{real}}$, o excesso e 0. Modelo sem nenhum alerta ($\% \text{Atipicos}_i = 0$, inclusive output ausente) ou C_real indefinido: excesso indefinido (`n/a` na tabela, vazio no CSV). Antes aparecia como 100%, o maximo, que e o limite oposto ao correto ($C/\text{taxa} \to \infty$ quando a taxa $\to 0$).
 
 ### 4.5 Wi_Score — Score de Confiança por Consenso
 
@@ -207,10 +209,10 @@ Regra de segurança:
    e. Acumular coverage_by_model
    f. Registrar contamination (config ou fallback *)
 
-4. Calcular pct_k2 e C_real
+4. Calcular pct_k2 e C_real (media das contaminations do config dos modelos com output; None se nenhum)
 5. Para cada modelo:
    a. Unicidade = exclusive / total_alerts
-   b. excesso_c_medio = max(0, 1 - C_real / atyp_pct)   (razao de contaminations)
+   b. excesso_c_medio = max(0, 1 - C_real / atyp_pct)   (razao de contaminations; None se atyp_pct = 0 ou C_real None)
    c. Wi_Score = |FA_i e cobertura >= 2| / |FA_i|        (None sem FA_i)
    d. Peso_K = 1 - Wi_Score
 
@@ -293,12 +295,13 @@ python src/probability.py --only-prints
 - **Unicidade alta + W baixo**: modelo com perfil de "rede de arrasto" — alerta muito, confirma pouco. Util como sensor de larga cobertura, nao como evidencia isolada.
 - **Wi_Score = 1.0**: todo o universo de alertas do modelo esta contido no consenso de $k \ge 2$; alta precisão relativa.
 - **k_99 = 1**: existe pelo menos um modelo tao preciso que sua concordancia isolada ja e suficiente para 99% de confiança.
-- **C_real**: e uma estimativa de primeira ordem. Modelos com fallback (`*`) inflam a media; em producao, os valores calibrados por `analyze_contamination.py` devem substituir os defaults.
+- **C_real**: e uma estimativa de primeira ordem, so com as contaminations configuradas (modelos com fallback `*` e sem output ficam fora); em producao, os valores calibrados por `analyze_contamination.py` devem substituir os defaults.
 
 ## Estimativa de phi (piloto)
 
-- Definicao: phi = P(erro | documento sinalizado), a fracao dos `no_doc` enviados a revisao que se confirmam como erro real.
-- Fonte: `input/revisoes/revisoes_piloto.csv` (`no_doc;erro;data_revisao;analista;observacao`), lido por `src/phi_estimator.py`.
+- Definicao: phi = P(erro | documento sinalizado), a fracao dos documentos `(emp, no_doc)` enviados a revisao que se confirmam como erro real.
+- Fonte: `input/revisoes/revisoes_piloto.csv` (`emp;no_doc;erro;data_revisao;analista;observacao`), lido por `src/phi_estimator.py`; `python src/phi_estimator.py --init` cria o registro com esse cabecalho.
+- Chave do documento: `(emp, no_doc)`, a mesma do `outcome_reader` (no_doc sozinho colide entre empresas). Para cada chave vale a ultima revisao decidida (por `data_revisao`, depois ordem no arquivo). Registro antigo sem a coluna `emp`: aceito com AVISO, emp vazio em todas as linhas e chave so `no_doc` (o mesmo no_doc de duas empresas conta como um documento; no exemplo da auditoria `phi_emp.py`, 0001/123 erro e 0002/123 legitimo viravam 1 documento legitimo, phi 0,1667; com `emp`, 3 documentos e 1 erro, phi = 2/7 = 0,2857).
 - Formula: phi = (erros + a) / (revisados + a + b), com prior Beta(a, b) = Beta(`PHI_PRIOR_ERRORS`, `PHI_PRIOR_NON_ERRORS`) = Beta(1, 3), media 0,25 e peso de 4 revisoes. Intervalo de credibilidade de `PHI_CREDIBLE_LEVEL` (90%) pelos quantis da posterior.
 - Sem registro ou sem revisoes decididas, phi = 0,25. `--phi` sobrescreve a estimativa (padrao do `--phi` = a estimativa).
 - `data_revisao` aceita AAAA-MM-DD (ISO) e dd/mm/aaaa, detectados por linha (dayfirst so para dd/mm).

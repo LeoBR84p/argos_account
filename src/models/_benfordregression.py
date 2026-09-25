@@ -82,21 +82,34 @@ BASE_FEATURE_NAMES = [
 	"cos_mes",
 	"n_periodos_historico",
 ]
+# E0[MAD | n, p_Benford] = media_d sqrt(2 p_d (1 - p_d) / (pi n)) = MAD_NULL_CONST / sqrt(n): valor esperado do MAD
+# de um grupo com n digitos validos sob a hipotese nula (frequencias multinomiais com p = Benford; |f_d - p_d|
+# ~ meia-normal). Validado por simulacao (erro < 0,5% para n >= 30, 1d e 2d). O MAD bruto cai com 1/sqrt(n):
+# comparado a um quantil unico so marcaria grupos pequenos; a razao MAD / E0 tem a mesma escala para qualquer n.
+MAD_NULL_CONST = {
+	"1d": float(np.mean(np.sqrt(2.0 * BENFORD_UNIVERSAL_1D * (1.0 - BENFORD_UNIVERSAL_1D) / np.pi))),
+	"2d": float(np.mean(np.sqrt(2.0 * BENFORD_UNIVERSAL_2D * (1.0 - BENFORD_UNIVERSAL_2D) / np.pi))),
+}
+# Faixas de total_validos (limites superiores inclusivos) so para o diagnostico da taxa K-fold por tamanho no meta.
+N_BAND_EDGES_DIAGNOSTIC = (50, 100, 200, 500, 1000, 5000)
 # Numero de folds do K-fold que gera os residuos fora da amostra usados nos thresholds (fixo por desenho:
 # K=5; com menos grupos que K, K = numero de grupos).
 OOF_N_SPLITS = 5
 # Versao do contrato do artefato para o score-only. 2: threshold_final (quantil do degree OOF), thresholds
 # 1d/2d de residuos K-fold, score por (conta, area, ano_mes) e digitos sempre de mont_mi bruto.
-SCORE_ONLY_SCHEMA_VERSION = 2
+# 3: thresholds 1d/2d sobre a razao MAD / E0[MAD | n, p_Benford] (nao mais o MAD bruto); artefatos da versao 2
+# (thresholds e recalibration.reference em MAD bruto) exigem retreino, tambem no --recalibrate.
+SCORE_ONLY_SCHEMA_VERSION = 3
 _BRL_TRANSLATION = str.maketrans({",": ".", ".": ","})
 HOLDOUT_METHOD = "modelo auxiliar ajustado so no painel_train; painel_test = ultimos TEST_HOLDOUT_MONTHS meses"
 RETRAIN_HINT = "Reexecute o treino: python src/models/_benfordregression.py"
 # MADs por grupo persistidos para --recalibrate (recalcula threshold_1d/2d/final sem retreino).
 RECALIBRATION_SCHEMA_VERSION = 1
 RECALIBRATION_RULE = (
-	"t1 = quantil 1-contamination de reference['mad_1d'], t2 = idem de reference['mad_2d'] (MAD de residuos K-fold do "
-	"dataset de ajuste; dentro da amostra se oof = False); threshold_final = quantil 1-contamination de "
-	"mean(mad_1d / t1, mad_2d / t2); atipico_degree = degree / threshold_final; maior = mais atipico"
+	"t1 = quantil 1-contamination de reference['mad_ratio_1d'], t2 = idem de reference['mad_ratio_2d'] (razao "
+	"MAD / E0[MAD | total_validos, p_Benford] dos residuos K-fold do dataset de ajuste; dentro da amostra se oof = "
+	"False); threshold_final = quantil 1-contamination de mean(mad_ratio_1d / t1, mad_ratio_2d / t2); "
+	"atipico_degree = degree / threshold_final; maior = mais atipico"
 )
 REGRESSOR_NAMES = ("ridge", "random_forest")
 
@@ -126,6 +139,11 @@ OUTPUT_COLUMNS = [
 ]
 # sign e no_conta_1d sao recalculados em _prepare_reference_keys; nao sao lidos do parquet.
 LOAD_COLUMNS = sorted(set(OUTPUT_COLUMNS + ["tipo_doc_hot"]))
+# Digitos significativos (1o e 2o) de mont_mi, extraidos UMA vez por linha em _prepare_reference_keys (int8; -1 =
+# invalido) e reaproveitados pelos datasets de treino, selecao e score (train_full herda os de train/test no concat).
+DIGIT_COLUMNS = ("_benford_d1", "_benford_d2")
+# Colunas lidas por _build_regression_dataset (o df.loc do filtro copia so estas).
+DATASET_SOURCE_COLUMNS = ("no_conta_5d", "area_depto", "data_lancto", "mont_mi", "mont_mi_z", "tipo_doc_hot") + DIGIT_COLUMNS
 # Colunas de cada grupo (conta, area, ano_mes) pontuado.
 SCORE_GROUP_COLUMNS = [
 	"no_conta_5d",
@@ -395,6 +413,9 @@ def score_pipeline() -> None:
 
 		step_start = datetime.now()
 		result_df, score_rows_after_merge = _merge_group_scores(score_df, score_groups_df)
+		anomaly_rows_before_filter = int((result_df["atipico"] == 1).sum())
+		# So as linhas atipicas sao enriquecidas (o merge com o dict_iqr e por linha; mesma saida, sem copiar o painel).
+		result_df = result_df.loc[result_df["atipico"] == 1]
 		dict_pair_df, dict_1d_df = _load_iqr_dictionary(DICT_IQR_PATH)
 		result_df = _enrich_with_reference_stats(
 			result_df,
@@ -403,8 +424,7 @@ def score_pipeline() -> None:
 			global_avg=float(meta["global_avg"]),
 			global_median=float(meta["global_median"]),
 		)
-		anomaly_rows_before_filter = int((result_df["atipico"] == 1).sum())
-		result_df = result_df.loc[result_df["atipico"] == 1, OUTPUT_COLUMNS].copy()
+		result_df = result_df[OUTPUT_COLUMNS].copy()
 		_log_step(4, "propagar scores, enriquecer e filtrar", step_start, f"saida_parquet={len(result_df)}")
 		pbar.update(1)
 
@@ -453,8 +473,9 @@ def score_pipeline() -> None:
 def recalibrate_pipeline() -> None:
 	"""Recalcula threshold_1d/2d/final (e o bloco holdout) com a BENFORDREGRESSION_CONTAMINATION do config, sem retreinar.
 
-	Le so o artefato (payload + meta; nenhum painel), aplica _thresholds_from_mads aos MADs por grupo persistidos no
-	treino e regrava payload e meta atomicamente. Contamination igual a do artefato: no-op.
+	Le so o artefato (payload + meta; nenhum painel), aplica _thresholds_from_ratios as razoes MAD / E0 por grupo
+	persistidas no treino e regrava payload e meta atomicamente. Contamination igual a do artefato: no-op. Artefato
+	anterior a SCORE_ONLY_SCHEMA_VERSION (reference em MAD bruto): RuntimeError pedindo retreino.
 	"""
 	logger = get_general_logger(__file__)
 	step_start = datetime.now()
@@ -469,6 +490,17 @@ def recalibrate_pipeline() -> None:
 		message = (
 			f"Artefato {MODEL_PATH} sem dados de recalibracao (recalibration.schema_version={found}, exigido "
 			f"{RECALIBRATION_SCHEMA_VERSION}). {RETRAIN_HINT}"
+		)
+		_report_problem(f"ERRO: {message}", process_step=process_step, is_error=True)
+		raise RuntimeError(message)
+	try:
+		artifact_version = int(payload.get("score_only_schema_version", 0))
+	except (TypeError, ValueError):
+		artifact_version = 0
+	if artifact_version < SCORE_ONLY_SCHEMA_VERSION:
+		message = (
+			f"Artefato {MODEL_PATH} com score_only_schema_version={artifact_version} (exigido >= {SCORE_ONLY_SCHEMA_VERSION}): "
+			f"thresholds sobre o MAD bruto, sem a normalizacao por E0[MAD | n]. {RETRAIN_HINT}"
 		)
 		_report_problem(f"ERRO: {message}", process_step=process_step, is_error=True)
 		raise RuntimeError(message)
@@ -487,12 +519,14 @@ def recalibrate_pipeline() -> None:
 
 	reference = recalibration["reference"]
 	thresholds = {
-		**_thresholds_from_mads(reference["mad_1d"], reference["mad_2d"], new_contamination),
+		**_thresholds_from_ratios(
+			reference["mad_ratio_1d"], reference["mad_ratio_2d"], new_contamination, total_validos=recalibration.get("total_validos")
+		),
 		"oof": bool(recalibration["oof"]),
 		"n_splits": int(recalibration["n_splits"]),
 	}
 	if recalibration.get("holdout") is not None:
-		holdout = _holdout_from_mads(recalibration["holdout"], new_contamination)
+		holdout = _holdout_from_ratios(recalibration["holdout"], new_contamination)
 	else:
 		holdout = {**dict(meta.get("holdout_diagnostics") or {}), "contamination": new_contamination}
 	_require_finite(
@@ -685,13 +719,35 @@ def _prepare_reference_keys(df: pd.DataFrame) -> pd.DataFrame:
 	sign = np.where(work["mont_mi"].ge(0), "positive", "negative").astype(object)
 	sign[work["mont_mi"].isna().to_numpy()] = None
 	work["sign"] = sign
+	d1, d2 = _extract_leading_digits(work["mont_mi"].to_numpy(dtype=np.float64, na_value=np.nan))
+	work[DIGIT_COLUMNS[0]] = d1.astype(np.int8)
+	work[DIGIT_COLUMNS[1]] = d2.astype(np.int8)
 	return work
+
+
+def _month_codes(data_lancto: pd.Series) -> tuple[np.ndarray, np.ndarray]:
+	"""(codigo inteiro do mes-calendario, mascara NaT); codigo = meses desde 1970-01 (datetime64[M])."""
+	dates = pd.to_datetime(data_lancto, errors="coerce").to_numpy(dtype="datetime64[ns]")
+	nat = np.isnat(dates)
+	return dates.astype("datetime64[M]").astype(np.int64), nat
+
+
+def _month_code_labels(codes: np.ndarray) -> np.ndarray:
+	"""Rotulo "AAAA-MM" (o mesmo de Period("M").astype(str)) de cada codigo, formatado so para os meses unicos."""
+	codes = np.asarray(codes, dtype=np.int64).reshape(-1)
+	if codes.size == 0:
+		return np.empty((0,), dtype=object)
+	uniq, inverse = np.unique(codes, return_inverse=True)
+	labels = np.array([str(np.datetime64(int(code), "M")) for code in uniq], dtype=object)
+	return labels[inverse.reshape(-1)]
 
 
 def _ano_mes(data_lancto: pd.Series) -> pd.Series:
 	"""Mes do lancamento (AAAA-MM), a mesma chave de grupo do dataset de regressao; NaT -> None."""
-	dates = pd.to_datetime(data_lancto, errors="coerce")
-	return dates.dt.to_period("M").astype(str).where(dates.notna(), None)
+	codes, nat = _month_codes(data_lancto)
+	labels = _month_code_labels(codes)
+	labels[nat] = None
+	return pd.Series(labels, index=data_lancto.index, dtype=object)
 
 
 def _build_label_encoders(train_df: pd.DataFrame) -> tuple[dict[str, int], dict[str, int]]:
@@ -703,8 +759,8 @@ def _build_label_encoders(train_df: pd.DataFrame) -> tuple[dict[str, int], dict[
 
 def _build_periods_history_map(df: pd.DataFrame) -> dict[tuple[str, str], int]:
 	work = df.loc[df["data_lancto"].notna(), ["no_conta_5d", "area_depto", "data_lancto"]]
-	ano_mes = work["data_lancto"].dt.to_period("M").astype(str)
-	grouped = ano_mes.groupby([work["no_conta_5d"], work["area_depto"]], sort=False, dropna=False).nunique()
+	month_code = pd.Series(_month_codes(work["data_lancto"])[0], index=work.index)
+	grouped = month_code.groupby([work["no_conta_5d"], work["area_depto"]], sort=False, dropna=False).nunique()
 	return {(str(key[0]), str(key[1])): int(value) for key, value in grouped.items()}
 
 
@@ -802,7 +858,9 @@ def _build_regression_dataset(
 ) -> dict[str, Any]:
 	"""Dataset de regressao por grupo (conta, area[, ano_mes]) totalmente vetorizado.
 
-	- digitos extraidos UMA vez de mont_mi BRUTO (`_extract_leading_digits`), frequencias por grupo via bincount;
+	- digitos de mont_mi BRUTO: as colunas DIGIT_COLUMNS de _prepare_reference_keys (extraidos uma vez por linha);
+	  sem elas, `_extract_leading_digits` aqui; frequencias por grupo via bincount;
+	- mes como codigo inteiro (datetime64[M]); o rotulo AAAA-MM e formatado so para os grupos;
 	- `log_n_lancamentos` usa total_validos (lancamentos com digito valido);
 	- area_depto e no_conta_1d entram como one-hot com categorias fixadas pelos encoders do treino
 	  (categoria desconhecida -> vetor nulo);
@@ -816,16 +874,16 @@ def _build_regression_dataset(
 	keep = df["no_conta_5d"].notna() & df["area_depto"].notna()
 	if aggregate_monthly:
 		keep &= df["data_lancto"].notna()
-	work = df.loc[keep]
+	work = df.loc[keep, [col for col in DATASET_SOURCE_COLUMNS if col in df.columns]]
 
 	conta_arr = work["no_conta_5d"].astype(str).to_numpy()
 	area_arr = work["area_depto"].astype(str).to_numpy()
 	if aggregate_monthly:
-		ano_mes_arr = work["data_lancto"].dt.to_period("M").astype(str).to_numpy()
-		group_frame = pd.DataFrame({"no_conta_5d": conta_arr, "area_depto": area_arr, "ano_mes": ano_mes_arr})
+		month_code_arr = _month_codes(work["data_lancto"])[0]
+		group_frame = pd.DataFrame({"no_conta_5d": conta_arr, "area_depto": area_arr, "ano_mes": month_code_arr})
 		group_cols = ["no_conta_5d", "area_depto", "ano_mes"]
 	else:
-		ano_mes_arr = np.full((len(work),), "score_full", dtype=object)
+		month_code_arr = None
 		group_frame = pd.DataFrame({"no_conta_5d": conta_arr, "area_depto": area_arr})
 		group_cols = ["no_conta_5d", "area_depto"]
 
@@ -843,8 +901,11 @@ def _build_regression_dataset(
 	_, first_pos = np.unique(codes, return_index=True)
 	rows_per_group = np.bincount(codes, minlength=n_groups)
 
-	mont_values = pd.to_numeric(work["mont_mi"], errors="coerce").to_numpy(dtype=np.float64, copy=False)
-	d1, d2 = _extract_leading_digits(mont_values)
+	if all(col in work.columns for col in DIGIT_COLUMNS):
+		d1 = work[DIGIT_COLUMNS[0]].to_numpy(dtype=np.int64)
+		d2 = work[DIGIT_COLUMNS[1]].to_numpy(dtype=np.int64)
+	else:
+		d1, d2 = _extract_leading_digits(pd.to_numeric(work["mont_mi"], errors="coerce").to_numpy(dtype=np.float64, copy=False))
 	valid = d1 >= 0
 	total_validos = np.bincount(codes[valid], minlength=n_groups).astype(np.int64)
 	counts_1d = np.bincount(codes[valid] * 9 + (d1[valid] - 1), minlength=n_groups * 9).reshape(n_groups, 9).astype(np.float64)
@@ -855,7 +916,7 @@ def _build_regression_dataset(
 
 	if aggregate_monthly:
 		keep_group = total_validos >= int(min_lancamentos) if int(min_lancamentos) > 0 else np.ones((n_groups,), dtype=bool)
-		month_num = np.array([int(str(m).split("-")[1]) for m in ano_mes_arr[first_pos]], dtype=np.int64)
+		month_num = (month_code_arr[first_pos] % 12) + 1
 	else:
 		keep_group = np.ones((n_groups,), dtype=bool)
 		month_series = work["data_lancto"].dt.month.to_numpy(dtype=np.float64, na_value=np.nan)
@@ -878,7 +939,7 @@ def _build_regression_dataset(
 
 	key_conta = conta_arr[first_pos]
 	key_area = area_arr[first_pos]
-	key_ano_mes = ano_mes_arr[first_pos]
+	key_ano_mes = _month_code_labels(month_code_arr[first_pos]) if aggregate_monthly else np.full((n_groups,), "score_full", dtype=object)
 	key_conta_1d = np.array([c[0] if len(c) > 0 else "0" for c in key_conta], dtype=object)
 
 	n_area = len(area_encoder)
@@ -1048,10 +1109,10 @@ def _holdout_diagnostics_block(
 		"n_test": None if n_test is None else int(n_test),
 		"granularity": (
 			"grupos (no_conta_5d, area_depto, ano_mes) do painel_test com total_validos >= min_lancamentos; "
-			"threshold_train_only = thresholds do auxiliar (1d/2d: quantil 1-contamination do MAD de residuos K-fold "
-			"no painel_train; final: quantil do degree K-fold); threshold_test_calibrated = mesmos quantis no painel_test "
-			"(final com os thresholds 1d/2d do auxiliar); anomaly_rate_test = fracao de grupos do painel_test com "
-			"mean(mad_1d / t1, mad_2d / t2) > threshold_final do auxiliar"
+			"threshold_train_only = thresholds do auxiliar (1d/2d: quantil 1-contamination da razao MAD / E0[MAD | n] de "
+			"residuos K-fold no painel_train; final: quantil do degree K-fold); threshold_test_calibrated = mesmos quantis no "
+			"painel_test (final com os thresholds 1d/2d do auxiliar); anomaly_rate_test = fracao de grupos do painel_test com "
+			"mean(r_1d / t1, r_2d / t2) > threshold_final do auxiliar"
 		),
 	}
 
@@ -1105,7 +1166,7 @@ def _oof_residual_mads(
 
 
 def _combined_degree(mad_1d: np.ndarray, mad_2d: np.ndarray, threshold_1d: float, threshold_2d: float) -> np.ndarray:
-	"""degree = mean(mad_1d / t1, mad_2d / t2) (piso 1e-12 nos thresholds)."""
+	"""degree = mean(r_1d / t1, r_2d / t2) (piso 1e-12 nos thresholds); r = razao MAD / E0 de cada teste (_mad_ratio)."""
 	return (np.asarray(mad_1d, dtype=np.float64) / max(float(threshold_1d), 1e-12) + np.asarray(mad_2d, dtype=np.float64) / max(float(threshold_2d), 1e-12)) / 2.0
 
 
@@ -1120,7 +1181,9 @@ def _compute_decision_thresholds(
 ) -> dict[str, Any]:
 	"""Thresholds de decisao a partir de residuos FORA DA AMOSTRA do dataset de ajuste.
 
-	t1, t2 = quantil (1 - contamination) do MAD K-fold de cada teste; degree_oof = mean(mad_1d/t1, mad_2d/t2);
+	Cada MAD e normalizado pelo seu valor esperado sob a nula, r = MAD / E0[MAD | total_validos, p_Benford]
+	(_mad_ratio): o MAD bruto cai com 1/sqrt(n) e um quantil unico so marcaria grupos pequenos.
+	t1, t2 = quantil (1 - contamination) da razao K-fold de cada teste; degree_oof = mean(r_1d/t1, r_2d/t2);
 	threshold_final = quantil (1 - contamination) de degree_oof. A regra do score e degree > threshold_final
 	(atipico_degree = degree / threshold_final > 1), logo a taxa de grupos atipicos fora da amostra bate com
 	contamination (oof_anomaly_rate). Com menos de 2 grupos (sem K-fold), usa os residuos dentro da amostra
@@ -1144,31 +1207,78 @@ def _compute_decision_thresholds(
 			)
 			for test_name, model, model_name in (("1d", model_1d, model_1d_name), ("2d", model_2d, model_2d_name))
 		)
+	total_validos = _dataset_total_validos(dataset)
+	ratio_1d = _mad_ratio(mad_1d, total_validos, "1d")
+	ratio_2d = _mad_ratio(mad_2d, total_validos, "2d")
 	return {
-		**_thresholds_from_mads(mad_1d, mad_2d, BENFORDREGRESSION_CONTAMINATION),
+		**_thresholds_from_ratios(ratio_1d, ratio_2d, BENFORDREGRESSION_CONTAMINATION, total_validos=total_validos),
 		"oof": oof is not None,
 		"n_splits": int(n_splits),
-		# MADs por grupo de onde saem os thresholds (persistidos no bloco recalibration do payload).
-		"mad_1d": np.asarray(mad_1d, dtype=np.float64),
-		"mad_2d": np.asarray(mad_2d, dtype=np.float64),
+		# Razoes MAD / E0 por grupo de onde saem os thresholds (persistidas no bloco recalibration do payload).
+		"mad_ratio_1d": ratio_1d,
+		"mad_ratio_2d": ratio_2d,
+		"total_validos": total_validos,
 	}
 
 
-def _thresholds_from_mads(mad_1d: np.ndarray, mad_2d: np.ndarray, contamination: float) -> dict[str, Any]:
-	"""threshold_1d/2d/final, n_groups e oof_anomaly_rate a partir dos MADs por grupo (treino e --recalibrate)."""
-	threshold_1d = _quantile_threshold(mad_1d, contamination)
-	threshold_2d = _quantile_threshold(mad_2d, contamination)
-	degree = _combined_degree(mad_1d, mad_2d, threshold_1d, threshold_2d)
+def _dataset_total_validos(dataset: dict[str, Any]) -> np.ndarray:
+	"""total_validos (digitos validos) de cada grupo do dataset de regressao, na ordem das linhas."""
+	return pd.to_numeric(dataset["keys_df"]["total_validos"], errors="coerce").fillna(0).to_numpy(dtype=np.int64)
+
+
+def _expected_null_mad(total_validos: np.ndarray, test_name: str) -> np.ndarray:
+	"""E0[MAD | n, p_Benford] = MAD_NULL_CONST[test] / sqrt(n) (n < 1 tratado como 1: grupo nao pontuado)."""
+	n = np.maximum(np.asarray(total_validos, dtype=np.float64), 1.0)
+	return float(MAD_NULL_CONST[test_name]) / np.sqrt(n)
+
+
+def _mad_ratio(mad: np.ndarray, total_validos: np.ndarray, test_name: str) -> np.ndarray:
+	"""Razao MAD / E0[MAD | n, p_Benford]: ~1 sob a nula para qualquer n; > 1 = desvio alem do ruido amostral."""
+	return (np.asarray(mad, dtype=np.float64) / _expected_null_mad(total_validos, test_name)).astype(np.float64, copy=False)
+
+
+def _thresholds_from_ratios(
+	ratio_1d: np.ndarray,
+	ratio_2d: np.ndarray,
+	contamination: float,
+	*,
+	total_validos: np.ndarray | None = None,
+) -> dict[str, Any]:
+	"""threshold_1d/2d/final, n_groups e oof_anomaly_rate a partir das razoes MAD / E0 por grupo (treino e
+	--recalibrate). Com total_validos, tambem a taxa K-fold por faixa de tamanho (oof_anomaly_rate_by_n, diagnostico)."""
+	threshold_1d = _quantile_threshold(ratio_1d, contamination)
+	threshold_2d = _quantile_threshold(ratio_2d, contamination)
+	degree = _combined_degree(ratio_1d, ratio_2d, threshold_1d, threshold_2d)
 	threshold_final = _quantile_threshold(degree, contamination)
 	finite = np.isfinite(degree)
-	oof_anomaly_rate = float((degree[finite] > max(threshold_final, 1e-12)).mean()) if np.any(finite) else 0.0
-	return {
+	flagged = degree > max(threshold_final, 1e-12)
+	oof_anomaly_rate = float(flagged[finite].mean()) if np.any(finite) else 0.0
+	out = {
 		"threshold_1d": float(threshold_1d),
 		"threshold_2d": float(threshold_2d),
 		"threshold_final": float(threshold_final),
 		"n_groups": int(len(degree)),
 		"oof_anomaly_rate": oof_anomaly_rate,
 	}
+	if total_validos is not None:
+		out["oof_anomaly_rate_by_n"] = _rate_by_n_band(flagged, finite, np.asarray(total_validos, dtype=np.int64))
+	return out
+
+
+def _rate_by_n_band(flagged: np.ndarray, finite: np.ndarray, total_validos: np.ndarray) -> dict[str, dict[str, float]]:
+	"""{faixa de total_validos: {groups, anomaly_rate}} (faixas N_BAND_EDGES_DIAGNOSTIC; vazias omitidas)."""
+	if total_validos.shape != flagged.shape:
+		return {}
+	edges = list(N_BAND_EDGES_DIAGNOSTIC)
+	band = np.searchsorted(np.asarray(edges, dtype=np.int64), total_validos, side="left")
+	out: dict[str, dict[str, float]] = {}
+	for b in range(len(edges) + 1):
+		mask = (band == b) & finite
+		if not np.any(mask):
+			continue
+		label = f"<={edges[b]}" if b == 0 else (f"{edges[b - 1] + 1}-{edges[b]}" if b < len(edges) else f">{edges[-1]}")
+		out[label] = {"groups": int(mask.sum()), "anomaly_rate": float(flagged[mask].mean())}
+	return out
 
 
 def _compute_holdout_diagnostics(
@@ -1185,8 +1295,8 @@ def _compute_holdout_diagnostics(
 	Os thresholds do auxiliar seguem a mesma regra do modelo final (_compute_decision_thresholds: K-fold no
 	painel_train); o painel_test e pontuado pelos auxiliares (sem ajuste extra de regressores). Com
 	fallback_mean, as frequencias de fallback vem so do painel_train. Os auxiliares sao descartados pelo pipeline.
-	Devolve (bloco, MADs do auxiliar para o --recalibrate: aux_mad_1d/2d K-fold no painel_train e test_mad_1d/2d no
-	painel_test; None se o painel_train nao tem grupos).
+	Devolve (bloco, razoes MAD / E0 do auxiliar para o --recalibrate: aux_ratio_1d/2d K-fold no painel_train e
+	test_ratio_1d/2d no painel_test; None se o painel_train nao tem grupos).
 	"""
 	if len(selection_train_dataset["X_df"]) == 0:
 		return _holdout_diagnostics_block(enabled=True, n_test=int(len(selection_test_dataset["X_df"]))), None
@@ -1215,24 +1325,25 @@ def _compute_holdout_diagnostics(
 		)
 		for test_name in ("1d", "2d")
 	}
-	holdout_mads = {
-		"aux_mad_1d": np.asarray(aux["mad_1d"], dtype=np.float64),
-		"aux_mad_2d": np.asarray(aux["mad_2d"], dtype=np.float64),
-		"test_mad_1d": mad_test["1d"],
-		"test_mad_2d": mad_test["2d"],
+	test_total_validos = _dataset_total_validos(selection_test_dataset)
+	holdout_ratios = {
+		"aux_ratio_1d": np.asarray(aux["mad_ratio_1d"], dtype=np.float64),
+		"aux_ratio_2d": np.asarray(aux["mad_ratio_2d"], dtype=np.float64),
+		"test_ratio_1d": _mad_ratio(mad_test["1d"], test_total_validos, "1d"),
+		"test_ratio_2d": _mad_ratio(mad_test["2d"], test_total_validos, "2d"),
 	}
-	return _holdout_from_mads(holdout_mads, BENFORDREGRESSION_CONTAMINATION), holdout_mads
+	return _holdout_from_ratios(holdout_ratios, BENFORDREGRESSION_CONTAMINATION), holdout_ratios
 
 
-def _holdout_from_mads(holdout_mads: dict[str, np.ndarray], contamination: float) -> dict[str, Any]:
-	"""Bloco holdout_diagnostics a partir dos MADs do auxiliar (treino e --recalibrate usam esta mesma funcao)."""
-	aux = _thresholds_from_mads(holdout_mads["aux_mad_1d"], holdout_mads["aux_mad_2d"], contamination)
+def _holdout_from_ratios(holdout_ratios: dict[str, np.ndarray], contamination: float) -> dict[str, Any]:
+	"""Bloco holdout_diagnostics a partir das razoes MAD / E0 do auxiliar (treino e --recalibrate usam esta funcao)."""
+	aux = _thresholds_from_ratios(holdout_ratios["aux_ratio_1d"], holdout_ratios["aux_ratio_2d"], contamination)
 	threshold_train_only = {"1d": aux["threshold_1d"], "2d": aux["threshold_2d"], "final": aux["threshold_final"]}
-	mad_test = {"1d": np.asarray(holdout_mads["test_mad_1d"], dtype=np.float64), "2d": np.asarray(holdout_mads["test_mad_2d"], dtype=np.float64)}
+	mad_test = {"1d": np.asarray(holdout_ratios["test_ratio_1d"], dtype=np.float64), "2d": np.asarray(holdout_ratios["test_ratio_2d"], dtype=np.float64)}
 	n_test = int(len(mad_test["1d"]))
 	if n_test == 0:
 		return _holdout_diagnostics_block(enabled=True, threshold_train_only=threshold_train_only, n_test=0)
-	# Mesma regra de decisao de _score_groups: mean(mad_1d/t1, mad_2d/t2) > threshold_final.
+	# Mesma regra de decisao de _score_groups: mean(r_1d/t1, r_2d/t2) > threshold_final.
 	degree_test = _combined_degree(mad_test["1d"], mad_test["2d"], aux["threshold_1d"], aux["threshold_2d"])
 	threshold_test_calibrated = {
 		"1d": _quantile_threshold(mad_test["1d"], contamination),
@@ -1250,17 +1361,24 @@ def _holdout_from_mads(holdout_mads: dict[str, np.ndarray], contamination: float
 	)
 
 
-def _build_recalibration(thresholds: dict[str, Any], holdout_mads: dict[str, np.ndarray] | None) -> dict[str, Any]:
-	"""Bloco `recalibration` do payload: MADs por grupo (float64) de onde saem threshold_1d/2d/final e o holdout."""
+def _build_recalibration(thresholds: dict[str, Any], holdout_ratios: dict[str, np.ndarray] | None) -> dict[str, Any]:
+	"""Bloco `recalibration` do payload: razoes MAD / E0 por grupo (float64) de onde saem threshold_1d/2d/final e o holdout.
+
+	reference tem so as duas distribuicoes (mad_ratio_1d, mad_ratio_2d): analyze_contamination reconstroi o degree
+	com _combined_degree/_quantile_threshold deste modulo. total_validos (fora de reference) so alimenta o
+	diagnostico da taxa por faixa de tamanho.
+	"""
 	return {
 		"schema_version": RECALIBRATION_SCHEMA_VERSION,
 		"degree_orientation": "maior = mais atipico",
 		"reference": {
-			"mad_1d": np.asarray(thresholds["mad_1d"], dtype=np.float64),
-			"mad_2d": np.asarray(thresholds["mad_2d"], dtype=np.float64),
+			"mad_ratio_1d": np.asarray(thresholds["mad_ratio_1d"], dtype=np.float64),
+			"mad_ratio_2d": np.asarray(thresholds["mad_ratio_2d"], dtype=np.float64),
 		},
+		"total_validos": np.asarray(thresholds["total_validos"], dtype=np.int64),
+		"mad_null_const": dict(MAD_NULL_CONST),
 		"rule": RECALIBRATION_RULE,
-		"holdout": None if holdout_mads is None else {key: np.asarray(value, dtype=np.float64) for key, value in holdout_mads.items()},
+		"holdout": None if holdout_ratios is None else {key: np.asarray(value, dtype=np.float64) for key, value in holdout_ratios.items()},
 		"oof": bool(thresholds["oof"]),
 		"n_splits": int(thresholds["n_splits"]),
 	}
@@ -1393,7 +1511,8 @@ def _score_groups(
 ) -> pd.DataFrame:
 	"""Score por grupo, vetorizado.
 
-	degree = mean(mad_1d / threshold_1d, mad_2d / threshold_2d); atipico_degree = degree / threshold_final e
+	r = MAD / E0[MAD | total_validos, p_Benford] de cada teste (_mad_ratio); mad_*_norm = r / threshold_*;
+	degree = mean(mad_1d_norm, mad_2d_norm); atipico_degree = degree / threshold_final e
 	atipico = atipico_degree > 1 (equivale a degree > threshold_final). threshold_final = 1.0 reproduz a regra
 	sem o quantil final (so para chamadas que nao o informam).
 	Grupos com total_validos == 0 ou total_validos < min_lancamentos nao sao pontuados
@@ -1422,8 +1541,8 @@ def _score_groups(
 
 	mad_1d = np.mean(np.abs(y_obs_1d - pred_1d), axis=1)
 	mad_2d = np.mean(np.abs(y_obs_2d - pred_2d), axis=1)
-	mad_1d_norm = mad_1d / max(float(threshold_1d), 1e-12)
-	mad_2d_norm = mad_2d / max(float(threshold_2d), 1e-12)
+	mad_1d_norm = _mad_ratio(mad_1d, total_validos, "1d") / max(float(threshold_1d), 1e-12)
+	mad_2d_norm = _mad_ratio(mad_2d, total_validos, "2d") / max(float(threshold_2d), 1e-12)
 	atipico_degree = ((mad_1d_norm + mad_2d_norm) / 2.0) / max(float(threshold_final), 1e-12)
 
 	unscored = (total_validos == 0) | (total_validos < int(min_lancamentos))
@@ -1769,7 +1888,6 @@ def _persist_model(
 	if recalibration is not None:
 		payload["recalibration"] = recalibration
 		payload["recalibration_schema_version"] = RECALIBRATION_SCHEMA_VERSION
-	joblib.dump(payload, MODEL_PATH, compress="lz4")  # type: ignore[arg-type]
 
 	meta = {
 		"model_type": "BenfordRegression",
@@ -1830,7 +1948,24 @@ def _persist_model(
 			"treino e score por (conta, area, ano_mes); cada lancamento do painel_score herda o grupo do seu mes "
 			"(lancamento sem data nao e pontuado: score_rows_no_date)"
 		),
-		"score_combination": "atipico_degree = mean(mad_1d / threshold_1d, mad_2d / threshold_2d) / threshold_final",
+		"score_combination": (
+			"atipico_degree = mean(r_1d / threshold_1d, r_2d / threshold_2d) / threshold_final, r = MAD / E0[MAD | total_validos, "
+			"p_Benford]"
+		),
+		"mad_normalization": {
+			"rule": (
+				"r = MAD / E0[MAD | n, p_Benford]; E0 = media_d sqrt(2 p_d (1 - p_d) / (pi n)) = mad_null_const / sqrt(n), "
+				"n = total_validos do grupo, p = Benford universal do teste (1d: 9 digitos, 2d: 10); validado por simulacao "
+				"(erro < 0,5% para n >= 30). O MAD bruto cai com 1/sqrt(n) (so grupos pequenos passariam de um quantil unico); "
+				"a razao tem a mesma escala para qualquer n"
+			),
+			"mad_null_const": dict(MAD_NULL_CONST),
+			"caveat": (
+				"E0 cobre so o ruido amostral do grupo; o erro da predicao (ex.: fallback_mean com historico curto) nao entra: "
+				"grupo muito maior no score do que no seu historico mensal tende a ficar acima da taxa nominal "
+				"(threshold_calibration.oof_anomaly_rate_by_n mostra a taxa K-fold por faixa de total_validos)"
+			),
+		},
 		"unscored_groups_policy": (
 			f"grupos do score com total_validos == 0 ou < {int(BENFORDREGRESSION_MIN_LANCAMENTOS)} nao sao pontuados "
 			"(atipico=0, atipico_degree=0, is_fallback=True); contagens em score_groups_zero_validos/score_groups_below_min "
@@ -1841,7 +1976,7 @@ def _persist_model(
 		"feature_encoding": "one-hot de area_depto e no_conta_1d com categorias fixadas no treino (desconhecida -> vetor nulo); vetores Benford universais no payload/fallback_dict",
 		"exceedance_note": (
 			"exceedance_rate_1d/2d (log de drift do score) = fracao dos grupos pontuados do score com mad_1d_norm > 1 / "
-			"mad_2d_norm > 1; se exceedance_rate_1d >> exceedance_rate_2d, pode indicar splitting de valores mais do "
+			"mad_2d_norm > 1 (mad_*_norm = (MAD / E0[MAD | n]) / threshold_*); se exceedance_rate_1d >> exceedance_rate_2d, pode indicar splitting de valores mais do "
 			"que ruido geral de distribuicao"
 		),
 	}
@@ -1849,8 +1984,8 @@ def _persist_model(
 		meta["recalibration_schema_version"] = RECALIBRATION_SCHEMA_VERSION
 		meta["recalibration_rule"] = RECALIBRATION_RULE
 
-	with open(MODEL_META_PATH, "w", encoding="utf-8") as fp:
-		json.dump(meta, fp, ensure_ascii=True, indent=2, allow_nan=False)
+	# Payload e meta via temporario + os.replace: uma falha no meio nunca deixa artefato parcial/inconsistente.
+	_atomic_write_artifacts(payload, meta)
 
 
 def _threshold_meta(thresholds: dict[str, Any], holdout_diagnostics: dict[str, Any]) -> dict[str, Any]:
@@ -1865,9 +2000,11 @@ def _threshold_meta(thresholds: dict[str, Any], holdout_diagnostics: dict[str, A
 			"n_splits": int(thresholds["n_splits"]),
 			"n_groups": int(thresholds["n_groups"]),
 			"oof_anomaly_rate": float(thresholds["oof_anomaly_rate"]),
+			"oof_anomaly_rate_by_n": thresholds.get("oof_anomaly_rate_by_n"),
 			"rule": (
-				"t1, t2 = quantil (1 - contamination) do MAD K-fold (cross_val_predict com o tipo de modelo escolhido; "
-				"fallback_mean com frequencias dos folds de ajuste); degree = mean(mad_1d / t1, mad_2d / t2); "
+				"r = MAD / E0[MAD | total_validos, p_Benford] de cada teste; t1, t2 = quantil (1 - contamination) da razao "
+				"K-fold (cross_val_predict com o tipo de modelo escolhido; fallback_mean com frequencias dos folds de ajuste); "
+				"degree = mean(r_1d / t1, r_2d / t2); "
 				"threshold_final = quantil (1 - contamination) do degree K-fold; atipico_degree = degree / threshold_final; "
 				"atipico = atipico_degree > 1"
 			),

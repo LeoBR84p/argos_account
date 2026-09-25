@@ -1,6 +1,6 @@
 # doc_config_autoencoder.md
 
-Última versão em: 29/03/2026
+Última versão em: 25/09/2026
 
 ## Configuração - Autoencoder
 
@@ -24,8 +24,8 @@ Parametros de treino e inferencia do autoencoder denso com embeddings treinados 
 | AUTOENCODER_CONFIG.learning_rate | 1e-3 | passo de otimização | maior -> convergencia rápida/instavel | baseline AdamW | PyTorch AdamW |
 | AUTOENCODER_CONFIG.weight_decay | 5e-4 | regularizacao L2 | maior -> mais suavizacao | generalização | AdamW |
 | AUTOENCODER_CONFIG.scheduler_factor | 0.3 | fator de reducao LR | menor -> reducao mais forte | ajuste fino | ReduceLROnPlateau |
-| AUTOENCODER_CONFIG.scheduler_patience | 7 | paciencia do scheduler | maior -> menos reducoes | estabilidade | ReduceLROnPlateau |
-| AUTOENCODER_CONFIG.early_stopping_patience | 10 | paciencia early stop | maior -> mais treino | evita overfit prolongado | Decisão de dominio |
+| AUTOENCODER_CONFIG.scheduler_patience | 3 | paciencia do scheduler | maior -> menos reducoes | estabilidade | ReduceLROnPlateau |
+| AUTOENCODER_CONFIG.early_stopping_patience | 6 | paciencia early stop (>= scheduler_patience + 2) | o LR e reduzido na 4a epoca sem melhora e ainda ha 2 epocas com LR reduzido antes de parar | evita overfit prolongado sem parar antes de testar o LR menor | Decisão de dominio (teste `test_early_stopping_patience_leaves_epochs_with_reduced_lr`) |
 | AUTOENCODER_CONFIG.epochs | 100 | maximo de epocas | teto operacional | controle de tempo | Decisão de dominio |
 | AUTOENCODER_CONFIG.layer_dims | [16, 8] | largura encoder/decoder | controla capacidade | baseline compacto | Arquitetura projeto |
 | AUTOENCODER_CONFIG.bottleneck_dim | 6 | gargalo latente | menor -> maior compressão | assinatura de normalidade | Arquitetura projeto |
