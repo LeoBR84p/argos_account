@@ -25,8 +25,8 @@ TORCH_NUM_THREADS = N_JOBS
 # início e fim do período de interesse
 START_TRAIN = "2024-01-01"
 END_TRAIN = "2025-12-31"
-START_SCORE = "2026-04-01"
-END_SCORE = "2026-04-30"
+START_SCORE = "2026-01-01"
+END_SCORE = "2026-06-30"
 
 # tipo_doc automatico
 
@@ -161,7 +161,7 @@ EIF_THRESHOLD_STABILITY_ALERT = 0.10
 EIF_N_JOBS = N_JOBS  # threads para a soma de caminhos por arvore no decision_function
 
 # Isolation Kernel Embeddings (IK) - Configuração
-IK_EMBEDDING_DIM = 10  # definido pela decisao humana aplicada por src/set_embedding.py
+IK_EMBEDDING_DIM = 7  # definido pela decisao humana aplicada por src/set_embedding.py
 IK_N_ESTIMATORS = 200
 # psi = tamanho da amostra de referencia de cada particao: fracao das entidades (0 < psi < 1) ou valor
 # absoluto (>= 1). Com fracao, o valor efetivo fica em [IK_PSI_MIN, n_entidades]: com psi = 1 todas as

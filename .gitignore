@@ -1,57 +1,54 @@
-# Ignore all files under input and output
+# Diretórios de entrada/saída e dados gerados
 input/**
 output/**
+log/
+audit/
 
-# Model artifacts directory (root level)
+# Arquivos JSONL
+*.jsonl
+**/*.jsonl
+
+# Artefatos de modelo
 model_artifacts/
 src/models/artifacts/
+*.joblib
+**/*.joblib
+*.pt
+**/*.pt
 
-# Python cache
+# Cache e ambiente local
 **/__pycache__/
 **/.pytest_cache/
 **/.mypy_cache/
-
-# Virtual environment
 .venv/
 **/.venv/
 .vscode/
 **/.vscode/
 
-# End to end test artifacts
+# Artefatos de testes e execuções
 tests/end2end/
 tests/end2end/**
 **/aux_test/
 tests/mock_run/
 tests/mock_run/**
 
-# Coverage HTML report
+# Relatórios e cobertura
 log/coverage_html/
 log/coverage_html/**
 .coverage
 .coverage*
 
-# Model artifacts
-*.joblib
-**/*.joblib
-*.pt
-**/*.pt
-
-# Generated numpy arrays (TCN mmap cache)
+# Arrays e arquivos NumPy
 *.npy
 **/*.npy
-
-# NumPy compressed archives
 *.npz
 **/*.npz
 
-# Analyze contamination generated artifacts
+# Artefatos gerados por análise
 scores_raw_*.parquet
 **/scores_raw_*.parquet
 
-# AWS key file
+# Credenciais e arquivos locais
 aws.key
-
-# File
 FUTURE.md
-
 .env.local
