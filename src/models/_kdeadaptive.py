@@ -4,6 +4,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 import json
+import os
 import sys
 
 _THIS = Path(__file__).resolve()
@@ -89,6 +90,16 @@ CALIBRATION_UNIT = "grupo_mes"
 UNIT_MONTH_COLUMN = "mes_lancto"
 UNIT_NO_DATE = "sem_data"
 HOLDOUT_METHOD = "modelo auxiliar ajustado so no painel_train; painel_test = ultimos TEST_HOLDOUT_MONTHS meses"
+RETRAIN_HINT = "Reexecute o treino: python src/models/_kdeadaptive.py"
+# Scores por unidade persistidos para --recalibrate (recalcula todos os thresholds sem retreino).
+RECALIBRATION_SCHEMA_VERSION = 1
+RECALIBRATION_RULE = (
+	"holdout_painel_test (>= min_groups unidades com modelo proprio no auxiliar): threshold = quantil 1-contamination "
+	"de reference['holdout_score_raw'] das unidades com modelo (~holdout_is_fallback); thresholds_by_size idem por faixa "
+	"de holdout_final_n_obs; threshold_global = idem nas unidades em fallback se >= min_groups, senao o leave-one-out; "
+	"loo_in_sample (menos de min_groups): quantis de reference['loo_score_raw'] (loo_is_fallback, loo_n_obs) do modelo "
+	"final. Mesma funcao (_thresholds_from_recalibration) no treino e no --recalibrate; score_raw: maior = mais atipico"
+)
 
 OUTPUT_COLUMNS = [
 	"id",
@@ -132,14 +143,18 @@ SCORE_GROUP_COLUMNS = [
 LOAD_COLUMNS = sorted(set(OUTPUT_COLUMNS + KDE_FEATURE_COLUMNS))
 
 
-def main(score_only: bool = False, train_only: bool = False) -> None:
+def main(score_only: bool = False, train_only: bool = False, recalibrate: bool = False) -> None:
 	"""Padrao: treino (painel_train + painel_test) e depois score do painel_score.
 
 	`score_only` pontua com o artefato existente; `train_only` so treina e persiste o artefato (nao le
-	painel_score). `train_only` seguido de `score_only` equivale a execucao padrao.
+	painel_score). `train_only` seguido de `score_only` equivale a execucao padrao. `recalibrate` recalcula os
+	thresholds do artefato com a contamination do config (sem retreino, sem ler paineis).
 	"""
-	if score_only and train_only:
-		raise ValueError("score_only e train_only sao mutuamente exclusivos")
+	if sum(bool(flag) for flag in (score_only, train_only, recalibrate)) > 1:
+		raise ValueError("score_only, train_only e recalibrate sao mutuamente exclusivos")
+	if recalibrate:
+		recalibrate_pipeline()
+		return
 	if score_only:
 		score_pipeline()
 		return
@@ -214,13 +229,15 @@ def train_pipeline() -> None:
 		pbar.update(1)
 
 		step_start = datetime.now()
-		threshold_loo, threshold_global_loo, thresholds_by_size_loo, train_groups_count = _compute_decision_thresholds(
-			train_full, kde_models=kde_models, global_kde=global_kde
+		loo_units = _loo_unit_arrays(train_full, kde_models=kde_models, global_kde=global_kde)
+		train_groups_count = int(len(loo_units["score_raw"]))
+		calibration["final_n_obs"] = _final_n_obs(calibration, kde_models)
+		recalibration = _build_recalibration(calibration, loo_units)
+		del calibration, loo_units
+		threshold, threshold_global, thresholds_by_size, calibration_info = _thresholds_from_recalibration(
+			recalibration, KDEADAPTIVE_CONTAMINATION
 		)
-		threshold, threshold_global, thresholds_by_size, calibration_info = _holdout_decision_thresholds(
-			calibration, kde_models=kde_models, loo_thresholds=(threshold_loo, threshold_global_loo, thresholds_by_size_loo)
-		)
-		del calibration
+		threshold_loo = float(calibration_info["threshold_loo"])
 		_warn_if_loo_fallback(calibration_info)
 		_warn_if_size_buckets_disabled(thresholds_by_size)
 		_log_step(
@@ -256,6 +273,7 @@ def train_pipeline() -> None:
 			n_train_distribution=train_stats["n_train_distribution"],
 			train_rows_total=train_rows_total,
 			training_meta=training_meta,
+			recalibration=recalibration,
 		)
 		_log_step(7, "persistir modelo", step_start, f"modelo={MODEL_PATH.name}; meta={MODEL_META_PATH.name}")
 		pbar.update(1)
@@ -375,6 +393,120 @@ def score_pipeline() -> None:
 	print(f"Parquet salvo: {OUTPUT_PARQUET_PATH}")
 	print(f"Total de registros atipicos: {len(result_df):,}")
 	print(f"Score (artefato: {MODEL_PATH}; treinado em {meta.get('created_at')})")
+
+
+def recalibrate_pipeline() -> None:
+	"""Recalcula TODOS os thresholds (threshold, thresholds_by_size, threshold_global, fallback leave-one-out e
+	threshold_source) e o bloco holdout com a KDEADAPTIVE_CONTAMINATION do config, sem retreinar.
+
+	Le so o artefato (payload + meta; nenhum painel), aplica _thresholds_from_recalibration aos arrays por unidade
+	persistidos no treino e regrava payload e meta atomicamente. Contamination igual a do artefato: no-op.
+	"""
+	logger = get_general_logger(__file__)
+	step_start = datetime.now()
+	process_step = "recalibrate - recalcular thresholds com a contamination do config"
+	for path in [MODEL_PATH, MODEL_META_PATH]:
+		if not path.exists():
+			raise FileNotFoundError(f"Arquivo nao encontrado: {path}")
+	payload = joblib.load(MODEL_PATH)
+	recalibration = payload.get("recalibration") if isinstance(payload, dict) else None
+	if not isinstance(recalibration, dict) or recalibration.get("schema_version") != RECALIBRATION_SCHEMA_VERSION:
+		found = recalibration.get("schema_version") if isinstance(recalibration, dict) else None
+		message = (
+			f"Artefato {MODEL_PATH} sem dados de recalibracao (recalibration.schema_version={found}, exigido "
+			f"{RECALIBRATION_SCHEMA_VERSION}). {RETRAIN_HINT}"
+		)
+		_report_problem(f"ERRO: {message}", process_step=process_step, is_error=True)
+		raise RuntimeError(message)
+	with open(MODEL_META_PATH, "r", encoding="utf-8-sig") as fp:
+		meta = json.load(fp)
+	old_contamination = float(payload["contamination"])
+	new_contamination = float(KDEADAPTIVE_CONTAMINATION)
+	old_threshold = float(payload["threshold"])
+	if new_contamination == old_contamination:
+		print(
+			f"Recalibracao: contamination do config ({new_contamination}) igual a do artefato; nada a recalibrar "
+			f"(threshold={old_threshold:.6f})"
+		)
+		log_execution_event(logger, executed_file=__file__, process_step=process_step, start_time=step_start, end_time=datetime.now(), result={"status": "no-op", "contamination": new_contamination, "threshold": old_threshold})
+		return
+
+	threshold, threshold_global, thresholds_by_size, calibration_info = _thresholds_from_recalibration(recalibration, new_contamination)
+	holdout = _recalibrated_holdout(recalibration, new_contamination)
+	if holdout is None:
+		holdout = {**dict(meta.get("holdout_diagnostics") or {}), "contamination": new_contamination}
+	_require_finite(
+		{
+			"threshold": threshold,
+			"threshold_global": threshold_global,
+			**{
+				f"holdout_diagnostics.{key}": holdout.get(key)
+				for key in ["threshold_train_only", "threshold_test_calibrated", "anomaly_rate_test", "threshold_delta_abs", "threshold_delta_rel"]
+				if holdout.get(key) is not None
+			},
+			**{f"thresholds_by_size.{k}": v for k, v in (thresholds_by_size.get("thresholds") or {}).items()},
+		}
+	)
+	_warn_if_loo_fallback(calibration_info)
+	_warn_if_size_buckets_disabled(thresholds_by_size)
+	payload.update(
+		{
+			"threshold": threshold,
+			"threshold_global": threshold_global,
+			"thresholds_by_size": thresholds_by_size,
+			"threshold_degree": float(threshold),
+			"contamination": new_contamination,
+		}
+	)
+	recalibrated_at = datetime.now().isoformat(timespec="seconds")
+	meta.update(_threshold_meta(threshold, threshold_global, thresholds_by_size, calibration_info, holdout))
+	meta.setdefault("parameters", {})["contamination"] = new_contamination
+	meta["recalibrated_at"] = recalibrated_at
+	meta["recalibration_history"] = list(meta.get("recalibration_history") or []) + [
+		{
+			"at": recalibrated_at,
+			"contamination_anterior": old_contamination,
+			"threshold_anterior": old_threshold,
+			"contamination_nova": new_contamination,
+			"threshold_novo": float(threshold),
+			"threshold_global_novo": float(threshold_global),
+			"threshold_source": str(calibration_info["threshold_source"]),
+		}
+	]
+	_atomic_write_artifacts(payload, meta)
+	result = {
+		"status": "recalibrado",
+		"contamination_anterior": old_contamination,
+		"contamination_nova": new_contamination,
+		"threshold_anterior": old_threshold,
+		"threshold_novo": float(threshold),
+		"threshold_global_novo": float(threshold_global),
+		"threshold_source": str(calibration_info["threshold_source"]),
+		"threshold_global_source": str(calibration_info["threshold_global_source"]),
+		"size_thresholds_enabled": bool(thresholds_by_size.get("enabled", False)),
+		"holdout_recalculado": recalibration.get("holdout") is not None,
+	}
+	log_execution_event(logger, executed_file=__file__, process_step=process_step, start_time=step_start, end_time=datetime.now(), result=result)
+	print(
+		f"Recalibrado: contamination {old_contamination} -> {new_contamination}; threshold {old_threshold:.6f} -> {threshold:.6f}; "
+		f"threshold_global={threshold_global:.6f}; threshold_source={calibration_info['threshold_source']} ({MODEL_PATH})"
+	)
+
+
+def _atomic_write_artifacts(payload: dict[str, Any], meta: dict[str, Any]) -> None:
+	"""Regrava payload e meta via arquivo temporario + os.replace (nunca deixa arquivo parcial)."""
+	tmp_model = MODEL_PATH.with_name(MODEL_PATH.name + ".tmp")
+	tmp_meta = MODEL_META_PATH.with_name(MODEL_META_PATH.name + ".tmp")
+	try:
+		joblib.dump(payload, tmp_model, compress="lz4")  # type: ignore[arg-type]
+		with open(tmp_meta, "w", encoding="utf-8") as fp:
+			json.dump(meta, fp, ensure_ascii=True, indent=2, allow_nan=False)
+		os.replace(tmp_model, MODEL_PATH)
+		os.replace(tmp_meta, MODEL_META_PATH)
+	finally:
+		for tmp in (tmp_model, tmp_meta):
+			if tmp.exists():
+				tmp.unlink()
 
 
 def _report_problem(message: str, *, process_step: str, is_error: bool) -> None:
@@ -1288,14 +1420,14 @@ def _apply_group_thresholds(
 	if n_groups == 0:
 		return pd.DataFrame(columns=SCORE_GROUP_COLUMNS)
 
-	size_bucket = np.array([_size_bucket_for_n_obs(int(n), thresholds_by_size) for n in scored["n_obs"]], dtype=object)
-	threshold_by_bucket = np.array(
-		[float(_threshold_for_size_bucket(str(bucket), threshold, thresholds_by_size)) for bucket in size_bucket],
-		dtype=np.float64,
+	size_bucket, threshold_used, atipico_degree, atipico = _unit_decisions(
+		scored["score_raw"],
+		scored["is_fallback"],
+		scored["n_obs"],
+		threshold=threshold,
+		threshold_global=threshold_global,
+		thresholds_by_size=thresholds_by_size,
 	)
-	threshold_used = np.where(scored["is_fallback"], float(threshold_global), threshold_by_bucket)
-	atipico_degree = scored["score_raw"] / np.maximum(threshold_used, 1e-12)
-	atipico = (atipico_degree > 1.0).astype(np.int64)
 
 	return pd.DataFrame(
 		{
@@ -1319,6 +1451,68 @@ def _apply_group_thresholds(
 	)
 
 
+def _unit_decisions(
+	score_raw: np.ndarray,
+	is_fallback: np.ndarray,
+	n_obs: np.ndarray,
+	*,
+	threshold: float,
+	threshold_global: float,
+	thresholds_by_size: dict[str, Any] | None,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+	"""(size_bucket, threshold_used, atipico_degree, atipico) por unidade: faixa de n_obs ou global (fallback)."""
+	size_bucket = np.array([_size_bucket_for_n_obs(int(n), thresholds_by_size) for n in n_obs], dtype=object)
+	threshold_by_bucket = np.array(
+		[float(_threshold_for_size_bucket(str(bucket), threshold, thresholds_by_size)) for bucket in size_bucket],
+		dtype=np.float64,
+	)
+	threshold_used = np.where(is_fallback, float(threshold_global), threshold_by_bucket)
+	atipico_degree = score_raw / np.maximum(threshold_used, 1e-12)
+	atipico = (atipico_degree > 1.0).astype(np.int64)
+	return size_bucket, threshold_used, atipico_degree, atipico
+
+
+def _loo_unit_arrays(
+	df: pd.DataFrame,
+	*,
+	kde_models: dict[str, dict[str, Any]],
+	global_kde: dict[str, Any],
+	n_jobs: int = N_JOBS,
+) -> dict[str, np.ndarray]:
+	"""score_raw leave-one-out (float64), is_fallback e n_obs das unidades (grupo, mes) COM data do painel de ajuste."""
+	work = df.reset_index(drop=True)
+	self_indices = _loo_self_indices(work, kde_models=kde_models, global_kde=global_kde)
+	scored = _score_panel_groups(work, kde_models=kde_models, global_kde=global_kde, n_jobs=n_jobs, self_indices=self_indices)
+	dated = np.asarray(scored["has_date"], dtype=bool)
+	return {
+		"score_raw": np.asarray(scored["score_raw"], dtype=np.float64)[dated],
+		"is_fallback": np.asarray(scored["is_fallback"], dtype=bool)[dated],
+		"n_obs": np.asarray(scored["n_obs"], dtype=np.int64)[dated],
+	}
+
+
+def _decision_thresholds_from_arrays(units: dict[str, np.ndarray], contamination: float) -> tuple[float, float, dict[str, Any]]:
+	"""(threshold, threshold_global, thresholds_by_size) a partir dos arrays por unidade de _loo_unit_arrays.
+
+	threshold: quantil 1-contamination das unidades com modelo proprio (todas, se nao houver);
+	threshold_global: idem para as unidades em fallback; thresholds_by_size por faixa de n_obs do grupo.
+	"""
+	stream_scores = np.asarray(units["score_raw"], dtype=np.float64)
+	stream_is_fallback = np.asarray(units["is_fallback"], dtype=bool)
+	individual_scores = stream_scores[~stream_is_fallback]
+	individual_scores = individual_scores[np.isfinite(individual_scores)]
+	global_scores = stream_scores[stream_is_fallback]
+	global_scores = global_scores[np.isfinite(global_scores)]
+	all_scores = stream_scores[np.isfinite(stream_scores)]
+
+	threshold = _quantile_threshold(individual_scores if individual_scores.size > 0 else all_scores, contamination)
+	threshold_global = _quantile_threshold(global_scores if global_scores.size > 0 else all_scores, contamination)
+	thresholds_by_size = _compute_thresholds_by_size_from_arrays(
+		stream_scores, stream_is_fallback, np.asarray(units["n_obs"], dtype=np.int64), contamination
+	)
+	return threshold, threshold_global, thresholds_by_size
+
+
 def _compute_decision_thresholds(
 	df: pd.DataFrame,
 	*,
@@ -1335,24 +1529,9 @@ def _compute_decision_thresholds(
 	threshold_global: idem para as unidades em fallback; thresholds_by_size por faixa de n_obs do grupo.
 	Retorna (threshold, threshold_global, thresholds_by_size, n_unidades).
 	"""
-	work = df.reset_index(drop=True)
-	self_indices = _loo_self_indices(work, kde_models=kde_models, global_kde=global_kde)
-	scored = _score_panel_groups(work, kde_models=kde_models, global_kde=global_kde, n_jobs=n_jobs, self_indices=self_indices)
-	dated = np.asarray(scored["has_date"], dtype=bool)
-	stream_scores = np.asarray(scored["score_raw"], dtype=np.float64)[dated]
-	stream_is_fallback = np.asarray(scored["is_fallback"], dtype=bool)[dated]
-	individual_scores = stream_scores[~stream_is_fallback]
-	individual_scores = individual_scores[np.isfinite(individual_scores)]
-	global_scores = stream_scores[stream_is_fallback]
-	global_scores = global_scores[np.isfinite(global_scores)]
-	all_scores = stream_scores[np.isfinite(stream_scores)]
-
-	threshold = _quantile_threshold(individual_scores if individual_scores.size > 0 else all_scores, KDEADAPTIVE_CONTAMINATION)
-	threshold_global = _quantile_threshold(global_scores if global_scores.size > 0 else all_scores, KDEADAPTIVE_CONTAMINATION)
-	thresholds_by_size = _compute_thresholds_by_size_from_arrays(
-		stream_scores, stream_is_fallback, np.asarray(scored["n_obs"])[dated], KDEADAPTIVE_CONTAMINATION
-	)
-	return threshold, threshold_global, thresholds_by_size, int(len(stream_scores))
+	units = _loo_unit_arrays(df, kde_models=kde_models, global_kde=global_kde, n_jobs=n_jobs)
+	threshold, threshold_global, thresholds_by_size = _decision_thresholds_from_arrays(units, KDEADAPTIVE_CONTAMINATION)
+	return threshold, threshold_global, thresholds_by_size, int(len(units["score_raw"]))
 
 
 def _holdout_diagnostics_block(
@@ -1421,7 +1600,8 @@ def _compute_holdout_calibration(
 	quantas linhas entram, entao calibracao e score precisam da mesma unidade. Unidades sem data (NaT) sao
 	pontuadas mas ficam fora dos quantis (nao sao um mes-calendario; contadas em units_no_date_excluded).
 	Com diagnostics=True, mede tambem a regra leave-one-out do auxiliar nessas unidades (threshold_train_only,
-	anomaly_rate_test). O auxiliar e descartado ao final; guardam-se so os arrays por unidade.
+	anomaly_rate_test). O auxiliar e descartado ao final; guardam-se so os arrays por unidade (inclusive os
+	leave-one-out do auxiliar no painel_train, "aux_loo", para recalcular o diagnostico no --recalibrate).
 	"""
 	aux_models, aux_global_kde, _ = _train_kde_models(train_df)
 	scored_all = _score_panel_groups(test_df, kde_models=aux_models, global_kde=aux_global_kde, n_jobs=n_jobs)
@@ -1429,49 +1609,69 @@ def _compute_holdout_calibration(
 	scored = {field: np.asarray(values)[dated] for field, values in scored_all.items()}
 	score_raw = np.asarray(scored["score_raw"], dtype=np.float64)
 	is_fallback = np.asarray(scored["is_fallback"], dtype=bool)
-	finite = np.isfinite(score_raw)
-	individual = score_raw[finite & ~is_fallback]
-	threshold_test_calibrated = _quantile_threshold(individual if individual.size > 0 else score_raw[finite], KDEADAPTIVE_CONTAMINATION)
+	aux_n_obs = np.asarray(scored["n_obs"], dtype=np.int64)
 	holdout = _holdout_diagnostics_block(enabled=False)
+	aux_loo: dict[str, np.ndarray] | None = None
 	if diagnostics:
-		threshold_train_only, threshold_global_aux, thresholds_by_size_aux, _ = _compute_decision_thresholds(
-			train_df, kde_models=aux_models, global_kde=aux_global_kde, n_jobs=n_jobs
+		aux_loo = _loo_unit_arrays(train_df, kde_models=aux_models, global_kde=aux_global_kde, n_jobs=n_jobs)
+		holdout = _holdout_block_from_arrays(
+			aux_loo, {"score_raw": score_raw, "is_fallback": is_fallback, "n_obs": aux_n_obs}, KDEADAPTIVE_CONTAMINATION
 		)
-		n_test = int(finite.sum())
-		if n_test == 0:
-			holdout = _holdout_diagnostics_block(enabled=True, threshold_train_only=threshold_train_only, n_test=0)
-		else:
-			test_groups = _apply_group_thresholds(
-				{**scored, "is_fallback": is_fallback, "score_raw": score_raw},
-				threshold=threshold_train_only,
-				threshold_global=threshold_global_aux,
-				thresholds_by_size=thresholds_by_size_aux,
-			)
-			atipico = pd.to_numeric(test_groups["atipico"], errors="coerce").fillna(0).to_numpy(dtype=np.int64)
-			holdout = _holdout_diagnostics_block(
-				enabled=True,
-				threshold_train_only=threshold_train_only,
-				threshold_test_calibrated=threshold_test_calibrated,
-				anomaly_rate_test=float((atipico[finite] == 1).mean()),
-				n_test=n_test,
-			)
 	del aux_models, aux_global_kde
 	return {
 		"keys": [f"{c}|{a}" for c, a in zip(scored["no_conta_5d"], scored["area_depto"])],
 		"score_raw": score_raw,
 		"is_fallback": is_fallback,
-		"n_obs": np.asarray(scored["n_obs"], dtype=np.int64),
+		"n_obs": aux_n_obs,
 		"n_months": int(len(np.unique(scored[UNIT_MONTH_COLUMN]))) if len(score_raw) > 0 else 0,
 		"units_no_date_excluded": int((~dated).sum()),
 		"holdout": holdout,
+		"aux_loo": aux_loo,
 	}
+
+
+def _holdout_block_from_arrays(
+	aux_loo: dict[str, np.ndarray],
+	test_units: dict[str, np.ndarray],
+	contamination: float,
+) -> dict[str, Any]:
+	"""Bloco holdout_diagnostics a partir dos arrays por unidade (treino e --recalibrate usam esta mesma funcao).
+
+	aux_loo: unidades do painel_train sob o auxiliar com densidade leave-one-out (thresholds do auxiliar);
+	test_units: unidades datadas do painel_test sob o auxiliar (score_raw, is_fallback, n_obs do auxiliar).
+	"""
+	score_raw = np.asarray(test_units["score_raw"], dtype=np.float64)
+	is_fallback = np.asarray(test_units["is_fallback"], dtype=bool)
+	finite = np.isfinite(score_raw)
+	individual = score_raw[finite & ~is_fallback]
+	threshold_test_calibrated = _quantile_threshold(individual if individual.size > 0 else score_raw[finite], contamination)
+	threshold_train_only, threshold_global_aux, thresholds_by_size_aux = _decision_thresholds_from_arrays(aux_loo, contamination)
+	n_test = int(finite.sum())
+	if n_test == 0:
+		return _holdout_diagnostics_block(enabled=True, threshold_train_only=threshold_train_only, n_test=0)
+	_, _, _, atipico = _unit_decisions(
+		score_raw,
+		is_fallback,
+		np.asarray(test_units["n_obs"], dtype=np.int64),
+		threshold=threshold_train_only,
+		threshold_global=threshold_global_aux,
+		thresholds_by_size=thresholds_by_size_aux,
+	)
+	return _holdout_diagnostics_block(
+		enabled=True,
+		threshold_train_only=threshold_train_only,
+		threshold_test_calibrated=threshold_test_calibrated,
+		anomaly_rate_test=float((atipico[finite] == 1).mean()),
+		n_test=n_test,
+	)
 
 
 def _holdout_decision_thresholds(
 	calibration: dict[str, Any],
 	*,
-	kde_models: dict[str, dict[str, Any]],
+	kde_models: dict[str, dict[str, Any]] | None = None,
 	loo_thresholds: tuple[float, float, dict[str, Any]],
+	contamination: float | None = None,
 ) -> tuple[float, float, dict[str, Any], dict[str, Any]]:
 	"""Thresholds de DECISAO calibrados fora da amostra: grupos do painel_test sob os KDEs auxiliares.
 
@@ -1480,8 +1680,10 @@ def _holdout_decision_thresholds(
 	FINAL de cada grupo (a escala usada no score); threshold_global = idem com as unidades em fallback. Com menos de
 	KDEADAPTIVE_SIZE_BUCKET_MIN_GROUPS unidades com modelo no painel_test, vale a calibracao leave-one-out do modelo
 	final (threshold_source = "loo_in_sample", com aviso); o mesmo vale para threshold_global com poucos grupos
-	em fallback. Devolve (threshold, threshold_global, thresholds_by_size, info).
+	em fallback. O n_obs do modelo final vem de calibration["final_n_obs"] (artefato/--recalibrate) ou de kde_models.
+	contamination=None usa KDEADAPTIVE_CONTAMINATION. Devolve (threshold, threshold_global, thresholds_by_size, info).
 	"""
+	contamination = float(KDEADAPTIVE_CONTAMINATION) if contamination is None else float(contamination)
 	threshold_loo, threshold_global_loo, thresholds_by_size_loo = loo_thresholds
 	score_raw = np.asarray(calibration["score_raw"], dtype=np.float64)
 	is_fallback = np.asarray(calibration["is_fallback"], dtype=bool)
@@ -1507,19 +1709,105 @@ def _holdout_decision_thresholds(
 		info["threshold_global_source"] = "loo_in_sample"
 		return float(threshold_loo), float(threshold_global_loo), thresholds_by_size_loo, info
 
-	threshold = _quantile_threshold(score_raw[with_model], KDEADAPTIVE_CONTAMINATION)
-	aux_n_obs = np.asarray(calibration["n_obs"], dtype=np.int64)
-	final_n_obs = np.array(
-		[int(kde_models[key].get("n_obs", n)) if key in kde_models else int(n) for key, n in zip(calibration["keys"], aux_n_obs)],
-		dtype=np.int64,
-	)
-	thresholds_by_size = _compute_thresholds_by_size_from_arrays(score_raw, is_fallback, final_n_obs, KDEADAPTIVE_CONTAMINATION)
+	threshold = _quantile_threshold(score_raw[with_model], contamination)
+	if "final_n_obs" in calibration:
+		final_n_obs = np.asarray(calibration["final_n_obs"], dtype=np.int64)
+	else:
+		final_n_obs = _final_n_obs(calibration, kde_models or {})
+	thresholds_by_size = _compute_thresholds_by_size_from_arrays(score_raw, is_fallback, final_n_obs, contamination)
 	if int(in_fallback.sum()) >= min_groups:
-		threshold_global = _quantile_threshold(score_raw[in_fallback], KDEADAPTIVE_CONTAMINATION)
+		threshold_global = _quantile_threshold(score_raw[in_fallback], contamination)
 	else:
 		threshold_global = float(threshold_global_loo)
 		info["threshold_global_source"] = "loo_in_sample"
 	return float(threshold), float(threshold_global), thresholds_by_size, info
+
+
+def _final_n_obs(calibration: dict[str, Any], kde_models: dict[str, dict[str, Any]]) -> np.ndarray:
+	"""n_obs do MODELO FINAL de cada unidade do painel_test (grupo com modelo proprio); senao o n_obs do auxiliar."""
+	aux_n_obs = np.asarray(calibration.get("n_obs", np.empty((0,), dtype=np.int64)), dtype=np.int64)
+	return np.array(
+		[int(kde_models[key].get("n_obs", n)) if key in kde_models else int(n) for key, n in zip(calibration.get("keys", []), aux_n_obs)],
+		dtype=np.int64,
+	)
+
+
+def _build_recalibration(calibration: dict[str, Any], loo_units: dict[str, np.ndarray]) -> dict[str, Any]:
+	"""Bloco `recalibration` do payload: arrays por unidade (grupo, mes) de onde saem TODOS os thresholds.
+
+	reference.holdout_score_raw (+ holdout_is_fallback, holdout_final_n_obs): unidades datadas do painel_test sob o
+	auxiliar; reference.loo_score_raw (+ loo_is_fallback, loo_n_obs): leave-one-out do modelo final (train+test);
+	holdout: leave-one-out do auxiliar no painel_train + n_obs do auxiliar no painel_test (None sem diagnostico).
+	float64: os quantis precisam reproduzir os thresholds exatamente.
+	"""
+	aux_loo = calibration.get("aux_loo")
+	empty_int = np.empty((0,), dtype=np.int64)
+	return {
+		"schema_version": RECALIBRATION_SCHEMA_VERSION,
+		"degree_orientation": "maior = mais atipico",
+		"reference": {
+			"holdout_score_raw": np.asarray(calibration.get("score_raw", np.empty((0,))), dtype=np.float64),
+			"loo_score_raw": np.asarray(loo_units["score_raw"], dtype=np.float64),
+		},
+		"rule": RECALIBRATION_RULE,
+		"holdout": None
+		if aux_loo is None
+		else {
+			"aux_loo_score_raw": np.asarray(aux_loo["score_raw"], dtype=np.float64),
+			"aux_loo_is_fallback": np.asarray(aux_loo["is_fallback"], dtype=bool),
+			"aux_loo_n_obs": np.asarray(aux_loo["n_obs"], dtype=np.int64),
+			"test_aux_n_obs": np.asarray(calibration.get("n_obs", empty_int), dtype=np.int64),
+		},
+		"holdout_is_fallback": np.asarray(calibration.get("is_fallback", np.empty((0,), dtype=bool)), dtype=bool),
+		"holdout_final_n_obs": np.asarray(calibration.get("final_n_obs", empty_int), dtype=np.int64),
+		"loo_is_fallback": np.asarray(loo_units["is_fallback"], dtype=bool),
+		"loo_n_obs": np.asarray(loo_units["n_obs"], dtype=np.int64),
+		"n_months": int(calibration.get("n_months", 0)),
+		"units_no_date_excluded": int(calibration.get("units_no_date_excluded", 0)),
+	}
+
+
+def _thresholds_from_recalibration(
+	recalibration: dict[str, Any],
+	contamination: float,
+) -> tuple[float, float, dict[str, Any], dict[str, Any]]:
+	"""(threshold, threshold_global, thresholds_by_size, calibration_info) a partir do bloco `recalibration`.
+
+	Mesma funcao no treino e no --recalibrate: leave-one-out do modelo final como referencia/fallback e unidades do
+	painel_test sob o auxiliar (_holdout_decision_thresholds), inclusive a escolha de threshold_source.
+	"""
+	loo_thresholds = _decision_thresholds_from_arrays(
+		{
+			"score_raw": recalibration["reference"]["loo_score_raw"],
+			"is_fallback": recalibration["loo_is_fallback"],
+			"n_obs": recalibration["loo_n_obs"],
+		},
+		contamination,
+	)
+	calibration = {
+		"score_raw": recalibration["reference"]["holdout_score_raw"],
+		"is_fallback": recalibration["holdout_is_fallback"],
+		"final_n_obs": recalibration["holdout_final_n_obs"],
+		"n_months": recalibration["n_months"],
+		"units_no_date_excluded": recalibration["units_no_date_excluded"],
+	}
+	return _holdout_decision_thresholds(calibration, loo_thresholds=loo_thresholds, contamination=contamination)
+
+
+def _recalibrated_holdout(recalibration: dict[str, Any], contamination: float) -> dict[str, Any] | None:
+	"""Bloco holdout_diagnostics recalculado a partir do bloco `recalibration` (None se nao houve diagnostico)."""
+	holdout = recalibration.get("holdout")
+	if holdout is None:
+		return None
+	return _holdout_block_from_arrays(
+		{"score_raw": holdout["aux_loo_score_raw"], "is_fallback": holdout["aux_loo_is_fallback"], "n_obs": holdout["aux_loo_n_obs"]},
+		{
+			"score_raw": recalibration["reference"]["holdout_score_raw"],
+			"is_fallback": recalibration["holdout_is_fallback"],
+			"n_obs": holdout["test_aux_n_obs"],
+		},
+		contamination,
+	)
 
 
 def _warn_if_loo_fallback(info: dict[str, Any]) -> None:
@@ -1798,6 +2086,7 @@ def _persist_model(
 	n_train_distribution: dict[str, float],
 	train_rows_total: int,
 	training_meta: dict[str, Any],
+	recalibration: dict[str, Any] | None = None,
 ) -> None:
 	_require_finite(
 		{
@@ -1814,23 +2103,24 @@ def _persist_model(
 		}
 	)
 	MODEL_ARTIFACTS_DIR.mkdir(parents=True, exist_ok=True)
-	joblib.dump(
-		{
-			"kde_models": kde_models,
-			"global_kde": global_kde,
-			"feature_names": feature_names,
-			"threshold": threshold,
-			"threshold_global": threshold_global,
-			"thresholds_by_size": thresholds_by_size,
-			"threshold_degree": float(threshold),
-			"score_only_schema_version": SCORE_ONLY_SCHEMA_VERSION,
-			"global_avg": float(training_meta["global_avg"]),
-			"global_median": float(training_meta["global_median"]),
-			"reference_base_column": str(training_meta["reference_base_column"]),
-		},
-		MODEL_PATH,
-		compress="lz4",  # type: ignore[arg-type]
-	)
+	payload = {
+		"kde_models": kde_models,
+		"global_kde": global_kde,
+		"feature_names": feature_names,
+		"threshold": threshold,
+		"threshold_global": threshold_global,
+		"thresholds_by_size": thresholds_by_size,
+		"threshold_degree": float(threshold),
+		"contamination": float(KDEADAPTIVE_CONTAMINATION),
+		"score_only_schema_version": SCORE_ONLY_SCHEMA_VERSION,
+		"global_avg": float(training_meta["global_avg"]),
+		"global_median": float(training_meta["global_median"]),
+		"reference_base_column": str(training_meta["reference_base_column"]),
+	}
+	if recalibration is not None:
+		payload["recalibration"] = recalibration
+		payload["recalibration_schema_version"] = RECALIBRATION_SCHEMA_VERSION
+	joblib.dump(payload, MODEL_PATH, compress="lz4")  # type: ignore[arg-type]
 
 	meta = {
 		"model_type": "KDEAdaptive",
@@ -1874,30 +2164,7 @@ def _persist_model(
 		"kde_models_trained": int(kde_models_trained),
 		"train_groups_fallback": int(train_groups_fallback),
 		"n_train_distribution": n_train_distribution,
-		"threshold": float(threshold),
-		"threshold_global": float(threshold_global),
-		"thresholds_by_size": thresholds_by_size,
-		"threshold_degree": float(threshold),
-		"threshold_source": str(calibration_info["threshold_source"]),
-		"threshold_global_source": str(calibration_info["threshold_global_source"]),
-		"threshold_calibration": {
-			**{key: value for key, value in calibration_info.items() if key not in ("threshold_source", "threshold_global_source")},
-			"rule": (
-				"holdout_painel_test: KDEs auxiliares ajustados so no painel_train; threshold = quantil 1-contamination do "
-				"score_raw das unidades (no_conta_5d, area_depto, mes-calendario) do painel_test com modelo proprio no "
-				"auxiliar (fora da amostra), thresholds_by_size idem por faixa de n_obs do modelo final e threshold_global "
-				"com as unidades em fallback; "
-				"loo_in_sample (menos de min_groups unidades): quantil do score_raw das unidades (grupo, mes) de train+test "
-				"no modelo final com densidade leave-one-out nas linhas que sao kernels (threshold_loo/threshold_global_loo); "
-				"unidades sem data fora dos quantis. O treino nao depende do periodo de score (START_SCORE/END_SCORE)"
-			),
-		},
-		"holdout_diagnostics": dict(holdout_diagnostics),
-		# Chaves top-level mantidas por compatibilidade (mesmos valores de holdout_diagnostics; None se desativado).
-		"threshold_test_calibrated": holdout_diagnostics.get("threshold_test_calibrated"),
-		"threshold_delta_abs": holdout_diagnostics.get("threshold_delta_abs"),
-		"threshold_delta_rel": holdout_diagnostics.get("threshold_delta_rel"),
-		"threshold_stability_warning": holdout_diagnostics.get("threshold_stability_warning"),
+		**_threshold_meta(threshold, threshold_global, thresholds_by_size, calibration_info, holdout_diagnostics),
 		"train_rows_total": int(train_rows_total),
 		"score_only_schema_version": SCORE_ONLY_SCHEMA_VERSION,
 		"global_avg": float(training_meta["global_avg"]),
@@ -1940,9 +2207,49 @@ def _persist_model(
 		"normalization": "StandardScaler por conta+depto, scale=1 para variance=0",
 		"freq_postprocessing": "nao_aplicavel_kde_nao_usa_predicao_de_frequencias",
 	}
+	if recalibration is not None:
+		meta["recalibration_schema_version"] = RECALIBRATION_SCHEMA_VERSION
+		meta["recalibration_rule"] = RECALIBRATION_RULE
 
 	with open(MODEL_META_PATH, "w", encoding="utf-8") as fp:
 		json.dump(meta, fp, ensure_ascii=True, indent=2, allow_nan=False)
+
+
+def _threshold_meta(
+	threshold: float,
+	threshold_global: float,
+	thresholds_by_size: dict[str, Any],
+	calibration_info: dict[str, Any],
+	holdout_diagnostics: dict[str, Any],
+) -> dict[str, Any]:
+	"""Chaves do meta derivadas da contamination (thresholds, calibracao e holdout); treino e --recalibrate."""
+	return {
+		"contamination": float(KDEADAPTIVE_CONTAMINATION),
+		"threshold": float(threshold),
+		"threshold_global": float(threshold_global),
+		"thresholds_by_size": thresholds_by_size,
+		"threshold_degree": float(threshold),
+		"threshold_source": str(calibration_info["threshold_source"]),
+		"threshold_global_source": str(calibration_info["threshold_global_source"]),
+		"threshold_calibration": {
+			**{key: value for key, value in calibration_info.items() if key not in ("threshold_source", "threshold_global_source")},
+			"rule": (
+				"holdout_painel_test: KDEs auxiliares ajustados so no painel_train; threshold = quantil 1-contamination do "
+				"score_raw das unidades (no_conta_5d, area_depto, mes-calendario) do painel_test com modelo proprio no "
+				"auxiliar (fora da amostra), thresholds_by_size idem por faixa de n_obs do modelo final e threshold_global "
+				"com as unidades em fallback; "
+				"loo_in_sample (menos de min_groups unidades): quantil do score_raw das unidades (grupo, mes) de train+test "
+				"no modelo final com densidade leave-one-out nas linhas que sao kernels (threshold_loo/threshold_global_loo); "
+				"unidades sem data fora dos quantis. O treino nao depende do periodo de score (START_SCORE/END_SCORE)"
+			),
+		},
+		"holdout_diagnostics": dict(holdout_diagnostics),
+		# Chaves top-level mantidas por compatibilidade (mesmos valores de holdout_diagnostics; None se desativado).
+		"threshold_test_calibrated": holdout_diagnostics.get("threshold_test_calibrated"),
+		"threshold_delta_abs": holdout_diagnostics.get("threshold_delta_abs"),
+		"threshold_delta_rel": holdout_diagnostics.get("threshold_delta_rel"),
+		"threshold_stability_warning": holdout_diagnostics.get("threshold_stability_warning"),
+	}
 
 
 def _require_finite(values: dict[str, Any]) -> None:
@@ -1989,7 +2296,7 @@ def _save_csv_brl(df: pd.DataFrame, path: Path) -> None:
 if __name__ == "__main__":
 	import argparse
 
-	parser = argparse.ArgumentParser(description='Pipeline KDEAdaptive: treino + score (padrao), apenas treino com --train-only ou apenas score com --score-only.')
+	parser = argparse.ArgumentParser(description='Pipeline KDEAdaptive: treino + score (padrao), apenas treino com --train-only, apenas score com --score-only ou recalibracao dos thresholds com --recalibrate.')
 	mode = parser.add_mutually_exclusive_group()
 	mode.add_argument(
 		"--score-only",
@@ -2001,5 +2308,10 @@ if __name__ == "__main__":
 		action="store_true",
 		help="Apenas treina e persiste o artefato (painel_train + painel_test); nao le painel_score.",
 	)
+	mode.add_argument(
+		"--recalibrate",
+		action="store_true",
+		help="Recalcula os thresholds do artefato com KDEADAPTIVE_CONTAMINATION do config, sem retreinar nem ler paineis.",
+	)
 	args = parser.parse_args()
-	main(score_only=args.score_only, train_only=args.train_only)
+	main(score_only=args.score_only, train_only=args.train_only, recalibrate=args.recalibrate)

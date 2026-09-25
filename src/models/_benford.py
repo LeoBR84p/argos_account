@@ -44,7 +44,7 @@ TEST_SPECS: list[tuple[int, int, int]] = [
 ]
 
 
-def main(score_only: bool = False, train_only: bool = False) -> None:
+def main(score_only: bool = False, train_only: bool = False, recalibrate: bool = False) -> None:
     """Lei de Benford de mont_mi por emp e no_conta_1d: referencia no treino, avaliacao no score.
 
     - Padrao: treina (estatisticas de referencia so em START_TRAIN..END_TRAIN, gravadas em
@@ -52,9 +52,14 @@ def main(score_only: bool = False, train_only: bool = False) -> None:
     - train_only: apenas o treino (grava o artefato de referencia).
     - score_only: le o artefato de referencia (RuntimeError se ausente ou de schema antigo) e pontua
       o periodo de score; nunca escreve em MODEL_ARTIFACTS_DIR.
+    - recalibrate: no-op por paridade (Benford nao usa contamination; o limite sao as faixas de MAD de
+      BENFORD_CRITERIA); nao le ledger nem artefatos.
     """
-    if score_only and train_only:
-        raise ValueError("score_only e train_only sao mutuamente exclusivos")
+    if sum(bool(flag) for flag in (score_only, train_only, recalibrate)) > 1:
+        raise ValueError("score_only, train_only e recalibrate sao mutuamente exclusivos")
+    if recalibrate:
+        _recalibrate_noop()
+        return
     logger = get_general_logger(__file__)
     if score_only:
         reference = _load_reference()
@@ -68,6 +73,22 @@ def main(score_only: bool = False, train_only: bool = False) -> None:
         print("Modo: train-only (score nao executado)")
         return
     _run_score(logger, _load_reference())
+
+
+def _recalibrate_noop() -> None:
+    """--recalibrate por paridade com os modelos com contamination: Benford nao usa contamination, entao so
+    imprime a mensagem e registra o evento JSON; nao le paineis nem artefatos e nao grava nada."""
+    now = datetime.now()
+    message = "Benford nao usa contamination (limite: faixas de MAD por teste de BENFORD_CRITERIA (Nigrini) e amostra minima BENFORD_MIN_N); nada a fazer."
+    log_execution_event(
+        get_general_logger(__file__),
+        executed_file=__file__,
+        process_step="recalibrate - sem contamination (no-op)",
+        start_time=now,
+        end_time=now,
+        result=message,
+    )
+    print(f"Modo: recalibrate. {message}")
 
 
 def _require_ledger() -> None:
@@ -604,5 +625,10 @@ if __name__ == "__main__":
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--score-only", action="store_true", help="Pontua o periodo de score com a referencia existente em model_artifacts/, sem treinar.")
     mode.add_argument("--train-only", action="store_true", help="Apenas grava a referencia do treino em model_artifacts/, sem pontuar.")
+    mode.add_argument(
+        "--recalibrate",
+        action="store_true",
+        help="No-op por paridade com os modelos com contamination: Benford nao usa contamination (limite = faixas de MAD); nao le ledger nem artefatos.",
+    )
     args = parser.parse_args()
-    main(score_only=args.score_only, train_only=args.train_only)
+    main(score_only=args.score_only, train_only=args.train_only, recalibrate=args.recalibrate)

@@ -1,17 +1,21 @@
+"""Analise de contamination (cotovelo) sobre a distribuicao de referencia persistida no treino de cada modelo.
+
+Cada modelo com contamination grava no payload (.joblib) a chave `recalibration` (schema 1): `reference` e a
+distribuicao de graus (orientacao de atipico_degree: maior = mais atipico) da qual o limite de decisao sai como
+quantil 1-contamination (`rule` descreve a regra). O cotovelo e procurado NESSA distribuicao, a mesma que o modo
+`--recalibrate` do modelo usa para recalcular o limite: escolher a contamination aqui e aplica-la com
+set_contamination + `<modelo> --recalibrate` nao exige retreino. Nenhum painel e lido e nada e repontuado.
+Artefato sem `recalibration` (treinado com versao anterior do codigo) -> erro pedindo retreino.
+"""
 from __future__ import annotations
 
 from datetime import datetime
-from time import perf_counter
-from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any
 import base64
-import hashlib
 import html as html_lib
-import importlib
 import io
 import json
-import os
 import traceback
 
 import joblib
@@ -20,35 +24,26 @@ import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
-import pandas as pd
-import pyarrow as pa
-import pyarrow.parquet as pq
 from scipy.ndimage import gaussian_filter1d
 from scipy.signal import find_peaks
-from threadpoolctl import threadpool_limits
 from tqdm import tqdm
 
 from helpers import get_general_logger, log_execution_event
 
 from config import (
-	AUTO_TOKEN,
 	BENFORDREGRESSION_CONTAMINATION,
-	CONTAMINATION_ANALYSIS_MAX_ROWS,
 	COPOD_CONTAMINATION,
 	ECOD_CONTAMINATION,
 	EIF_CONTAMINATION,
 	FABOD_CONTAMINATION,
-	FEATURE_ABS_CLIP,
 	GMM_CONTAMINATION,
 	HBOS_CONTAMINATION,
 	ISOFOR_CONTAMINATION,
 	KDEADAPTIVE_CONTAMINATION,
+	KDEADAPTIVE_SIZE_BUCKET_MIN_GROUPS,
 	KNN_CONTAMINATION,
 	LOF_CONTAMINATION,
 	MCD_CONTAMINATION,
-	N_JOBS,
-	OOV_TOKEN,
-	RANDOM_SEED,
 )
 from paths import (
 	ANALYZE_DIR,
@@ -56,8 +51,6 @@ from paths import (
 	BENFORDREGRESSION_MODEL_PATH,
 	COPOD_META_PATH,
 	COPOD_MODEL_PATH,
-	DICT_ACCOUNT_IK_PATH,
-	DICT_UNIT_IK_PATH,
 	ECOD_META_PATH,
 	ECOD_MODEL_PATH,
 	EIF_META_PATH,
@@ -78,13 +71,8 @@ from paths import (
 	LOF_MODEL_PATH,
 	MCD_META_PATH,
 	MCD_MODEL_PATH,
-	PANEL_TEST_PATH,
-	PANEL_TRAIN_PATH,
 )
 
-
-_THIS = Path(__file__).resolve()
-SRC_DIR = _THIS.parent
 
 OUTPUT_DIR = ANALYZE_DIR
 TIMESTAMP = datetime.now().strftime("%Y%m%d_%H%M%S")
@@ -104,7 +92,7 @@ MODEL_PATHS: dict[str, Path] = {
 	"benfordregression": BENFORDREGRESSION_MODEL_PATH,
 }
 
-# <m>_meta.json de cada modelo: fonte do "threshold atual" exibido nos graficos (nao o quantil 1-c).
+# <m>_meta.json de cada modelo: fallback da contamination do artefato quando o payload nao a registra.
 MODEL_META_PATHS: dict[str, Path] = {
 	"isoforest": ISOFOREST_META_PATH,
 	"eif": EIF_META_PATH,
@@ -120,32 +108,20 @@ MODEL_META_PATHS: dict[str, Path] = {
 	"benfordregression": BENFORDREGRESSION_META_PATH,
 }
 
-# Modelos cujo decision_function segue a convencao sklearn (maior = mais normal); o score
-# analisado e negado para "maior = mais anomalo". LOF (novelty) esta nessa convencao.
-NEGATED_DECISION_MODELS = {"isoforest", "eif", "lof"}
-
-# Modelos que pontuam por grupo (no_conta_5d, area_depto) e usam o atipico_degree real do modulo
-# (threshold = 1.0 na escala do degree).
-GROUP_SCORED_MODELS = {"kdeadaptive", "benfordregression"}
-
-GROUP_A_MODELS = {"ecod", "hbos", "fastabod", "mcd", "gmm"}
-GROUP_B_MODELS = {"isoforest", "eif", "lof", "knn"}
-GROUP_C_MODELS = {"copod", "kdeadaptive", "benfordregression"}
-
-MODEL_GROUP_ORDER: list[tuple[str, list[str], int]] = [
-	("A", sorted(GROUP_A_MODELS), 3),
-	("B", sorted(GROUP_B_MODELS), 1),
-	("C", sorted(GROUP_C_MODELS), 2),
-]
-
-SCALAR_FEATURES = [
-	"mont_mi_z",
-	"tipo_doc_hot",
-	"sin_data",
-	"cos_data",
-	"dias_ultimo",
-	"e_primeiro",
-	"log1p_var_median_3m",
+# Ordem de processamento e do menu do analyze_contamination_single (indices estaveis).
+MODEL_ORDER: list[str] = [
+	"ecod",
+	"fastabod",
+	"gmm",
+	"hbos",
+	"mcd",
+	"eif",
+	"isoforest",
+	"knn",
+	"lof",
+	"benfordregression",
+	"copod",
+	"kdeadaptive",
 ]
 
 CONTAMINATION_CURRENT = {
@@ -163,145 +139,86 @@ CONTAMINATION_CURRENT = {
 	"benfordregression": BENFORDREGRESSION_CONTAMINATION,
 }
 
-PREFILTER_FULL_MODELS = ["ecod", "gmm", "hbos", "mcd", "isoforest", "eif"]
-# kdeadaptive e benfordregression pontuam por grupo (media de -log densidade; frequencias de
-# digitos): selecionar so as linhas mais anomalas segundo outros modelos viciaria as estatisticas
-# de grupo. Ficam fora do prefilter e recebem sempre o painel completo (fase "remaining").
-PREFILTER_CANDIDATE_MODELS = ["fastabod", "lof", "knn"]
-PREFILTER_TOP_FRACTION = 0.10
-PREFILTER_MIN_CANDIDATE_FRACTION = 0.05
-PREFILTER_MAX_CANDIDATE_FRACTION = 0.35
-
-# Fonte dos graus analisados: os dados de ajuste do modelo final (nunca o painel_score).
-FIT_DATA_LABEL = "painel_train+painel_test"
-# Unidade de amostragem = unidade de score de kdeadaptive/benfordregression (conta, area, mes-calendario).
-SAMPLING_UNIT_COLUMNS = ("no_conta_5d", "area_depto", "mes_lancto")
-SAMPLING_NO_DATE_TOKEN = "sem_data"
-MATRIX_CACHE_SCHEMA = "v3"
-KDE_SELF_INCLUSION_NOTE = (
-	"kdeadaptive: score_rows_atipico_degree nao aplica leave-one-out; nos dados de ajuste, linhas que sao kernels "
-	"do proprio grupo (ate KDEADAPTIVE_TRAIN_CAP_PER_ACCOUNT por conta) somam a propria contribuicao a densidade, "
-	"o que reduz o grau das unidades pequenas. O threshold do modulo usa o painel_test sob o KDE auxiliar "
-	"(leave-one-out do modelo final so como fallback): leia o cotovelo deste modelo como aproximado."
+RECALIBRATION_SCHEMA_VERSION = 1
+SOURCE_LABEL = "distribuicao de referencia persistida no treino"
+SOURCE_NOTE = (
+	"Graus lidos de payload['recalibration']['reference'] de cada artefato: a mesma distribuicao da qual o "
+	"limite de decisao sai como quantil 1-contamination (regra em recalibration.rule). Nenhum painel e lido e "
+	"nada e repontuado. A contamination escolhida e aplicada com set_contamination + `<modelo> --recalibrate` "
+	"(sem retreino) e depois `--score-only`."
 )
+DEFAULT_DEGREE_ORIENTATION = "maior = mais atipico"
+
+# Chaves de `recalibration` que podem nomear explicitamente a distribuicao primaria (a do limite final).
+PRIMARY_REFERENCE_HINT_KEYS = ("primary_reference", "reference_primary", "threshold_reference", "primary")
+# kdeadaptive (regra em recalibration.rule): `threshold` = quantil 1-c do score_raw das unidades (grupo, mes) COM
+# modelo proprio do painel_test sob o auxiliar (reference.holdout_score_raw, mascara ~holdout_is_fallback) quando
+# ha >= KDEADAPTIVE_SIZE_BUCKET_MIN_GROUPS delas; senao das unidades com modelo do leave-one-out do modelo final
+# (reference.loo_score_raw, ~loo_is_fallback; todas, se nenhuma). threshold_global/thresholds_by_size sao
+# variantes por fallback/faixa de n_obs do mesmo score.
+KDE_HOLDOUT_KEY = "holdout_score_raw"
+KDE_LOO_KEY = "loo_score_raw"
+# Modelos com mais de uma distribuicao em `reference`: nomes (em ordem de preferencia) da que define o limite
+# final. benfordregression: degree K-fold combinado, do qual sai `threshold_final` (os MAD 1d/2d so definem
+# t1/t2, que normalizam o degree; sem o degree persistido, ele e reconstruido deles).
+PRIMARY_REFERENCE_PREFERENCE: dict[str, tuple[str, ...]] = {
+	"benfordregression": (
+		"final",
+		"threshold_final",
+		"degree",
+		"degree_oof",
+		"degree_final",
+		"oof_degree",
+	),
+}
+
+
+class RecalibrationMissingError(RuntimeError):
+	"""Artefato sem `recalibration` utilizavel (treinado com versao anterior do codigo): exige retreino."""
 
 
 def main(logger: Any | None = None) -> None:
 	active_logger = logger or get_general_logger(__file__)
 	OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
-	total_steps = 9 + len(MODEL_PATHS)
-	total_stage_count = 21
-	model_stage_map = {name: idx for idx, name in enumerate(_ordered_model_names(), start=5)}
-	with tqdm(total=total_steps, desc="Pipeline Analyze Contamination", unit="etapa") as pbar:
+	model_names = _ordered_model_names()
+	total_stage_count = 5 + len(model_names)
+	with tqdm(total=total_stage_count, desc="Pipeline Analyze Contamination", unit="etapa") as pbar:
 		step_start = datetime.now()
 		_validate_inputs()
-		pbar.set_postfix_str("inputs validados")
+		pbar.set_postfix_str("artefatos presentes")
 		pbar.update(1)
 		log_execution_event(
 			active_logger,
 			executed_file=__file__,
-			process_step=f"1/{total_stage_count} - validar inputs",
+			process_step=f"1/{total_stage_count} - validar inputs (artefatos dos modelos)",
 			start_time=step_start,
 			end_time=datetime.now(),
 			result="inputs_ok",
 		)
 
-		step_start = datetime.now()
-		# Dados de ajuste do modelo final (painel_train + painel_test), nunca o painel_score: contamination e
-		# um hiperparametro de treino (fracao de outliers do treino; threshold = quantil dos graus de treino).
-		score_df, source_info = _load_fit_panel()
-		sampling = source_info["sampling"]
-		pbar.set_postfix_str(f"{FIT_DATA_LABEL}={source_info['rows_analyzed']:,}/{source_info['rows_total']:,}")
-		pbar.update(1)
-		log_execution_event(
-			active_logger,
-			executed_file=__file__,
-			process_step=f"2/{total_stage_count} - carregar, preparar e amostrar {FIT_DATA_LABEL} (dados de ajuste)",
-			start_time=step_start,
-			end_time=datetime.now(),
-			result=(
-				f"rows_total={source_info['rows_total']}; rows_analyzed={source_info['rows_analyzed']}; "
-				f"sampling_applied={sampling['applied']}; max_rows={sampling['max_rows']}; seed={sampling['seed']}; "
-				f"units={sampling['units_sampled']}/{sampling['units_total']}"
-			),
-		)
-
-		step_start = datetime.now()
-		# isoforest/eif/knn/lof sao treinados com os dicionarios IK (train_embedding_ik.py).
-		account_dict = _load_embedding_dict(DICT_ACCOUNT_IK_PATH)
-		unit_dict = _load_embedding_dict(DICT_UNIT_IK_PATH)
-		pbar.set_postfix_str(
-			f"embeddings conta={account_dict['embedding_dim']}, area={unit_dict['embedding_dim']}"
-		)
-		pbar.update(1)
-		log_execution_event(
-			active_logger,
-			executed_file=__file__,
-			process_step=f"3/{total_stage_count} - carregar dicionarios de embedding IK",
-			start_time=step_start,
-			end_time=datetime.now(),
-			result=f"account_dim={account_dict['embedding_dim']}; unit_dim={unit_dict['embedding_dim']}",
-		)
-
-		step_start = datetime.now()
-		precompute_t0 = perf_counter()
-		precomputed, cache_status = _load_or_build_precomputed_matrices(score_df, account_dict, unit_dict)
-		precompute_sec = perf_counter() - precompute_t0
-		pbar.set_postfix_str(f"matrizes em {precompute_sec:.1f}s | {cache_status}")
-		pbar.update(1)
-		log_execution_event(
-			active_logger,
-			executed_file=__file__,
-			process_step=f"4/{total_stage_count} - preparar matrizes precomputadas",
-			start_time=step_start,
-			end_time=datetime.now(),
-			result=f"elapsed_s={precompute_sec:.3f}; {cache_status}",
-		)
-
-		all_scores, errors, prefilter_summary = _collect_scores_by_group(
-			score_df=score_df,
-			account_dict=account_dict,
-			unit_dict=unit_dict,
-			precomputed=precomputed,
+		all_scores, errors = _collect_references(
+			model_names,
 			pbar=pbar,
 			logger=active_logger,
-			model_stage_map=model_stage_map,
+			first_stage=2,
+			total_stage_count=total_stage_count,
 		)
 
+		step = 2 + len(model_names)
 		step_start = datetime.now()
-		scores_df = _build_scores_frame(score_df, all_scores)
-		scores_parquet_path = _save_scores_parquet(scores_df, TIMESTAMP)
-		pbar.set_postfix_str(f"scores_cols={scores_df.shape[1]}")
-		pbar.update(1)
-		log_execution_event(
-			active_logger,
-			executed_file=__file__,
-			process_step=f"17/{total_stage_count} - persistir scores_raw",
-			start_time=step_start,
-			end_time=datetime.now(),
-			result=f"rows={scores_df.shape[0]}; cols={scores_df.shape[1]}; path={scores_parquet_path.name}",
-		)
-
-		step_start = datetime.now()
-		analysis = _compute_elbow_analysis(
-			all_scores=all_scores,
-			errors=errors,
-			timestamp=TIMESTAMP,
-			n_records_scored=len(score_df),
-			prefilter_summary=prefilter_summary,
-			source_info=source_info,
-		)
+		analysis = _compute_elbow_analysis(all_scores=all_scores, errors=errors, timestamp=TIMESTAMP)
 		pbar.set_postfix_str("elbow computado")
 		pbar.update(1)
 		log_execution_event(
 			active_logger,
 			executed_file=__file__,
-			process_step=f"18/{total_stage_count} - calcular analise elbow",
+			process_step=f"{step}/{total_stage_count} - calcular analise elbow",
 			start_time=step_start,
 			end_time=datetime.now(),
-			result=f"models_ok={len(all_scores)}; models_error={len(errors)}",
+			result=f"models_ok={len(all_scores)}; models_error={len(errors)}; source={SOURCE_LABEL}",
 		)
 
+		step += 1
 		step_start = datetime.now()
 		analysis_json_path = _save_analysis_json(analysis, TIMESTAMP)
 		pbar.set_postfix_str("json salvo")
@@ -309,12 +226,13 @@ def main(logger: Any | None = None) -> None:
 		log_execution_event(
 			active_logger,
 			executed_file=__file__,
-			process_step=f"19/{total_stage_count} - persistir contamination_elbow_analysis json",
+			process_step=f"{step}/{total_stage_count} - persistir contamination_elbow_analysis json",
 			start_time=step_start,
 			end_time=datetime.now(),
 			result=f"path={analysis_json_path.name}",
 		)
 
+		step += 1
 		step_start = datetime.now()
 		decisions_template_path = _save_decisions_template(analysis, TIMESTAMP)
 		pbar.set_postfix_str("template salvo")
@@ -322,12 +240,13 @@ def main(logger: Any | None = None) -> None:
 		log_execution_event(
 			active_logger,
 			executed_file=__file__,
-			process_step=f"20/{total_stage_count} - persistir contamination_decisions_template",
+			process_step=f"{step}/{total_stage_count} - persistir contamination_decisions_template",
 			start_time=step_start,
 			end_time=datetime.now(),
 			result=f"path={decisions_template_path.name}",
 		)
 
+		step += 1
 		step_start = datetime.now()
 		html_report_path = _generate_html_report(analysis, all_scores, timestamp=TIMESTAMP)
 		pbar.set_postfix_str("html salvo")
@@ -335,618 +254,341 @@ def main(logger: Any | None = None) -> None:
 		log_execution_event(
 			active_logger,
 			executed_file=__file__,
-			process_step=f"21/{total_stage_count} - persistir contamination_elbow_report html",
+			process_step=f"{step}/{total_stage_count} - persistir contamination_elbow_report html",
 			start_time=step_start,
 			end_time=datetime.now(),
 			result=f"path={html_report_path.name}",
 		)
 
 	print("\nArtifacts generated:")
-	print(f"  - {scores_parquet_path}")
 	print(f"  - {analysis_json_path}")
 	print(f"  - {decisions_template_path}")
 	print(f"  - {html_report_path}")
 
 
-def _file_sha256(path: Path) -> str:
-	digest = hashlib.sha256()
-	with open(path, "rb") as fp:
-		for chunk in iter(lambda: fp.read(1 << 20), b""):
-			digest.update(chunk)
-	return digest.hexdigest()
+def _ordered_model_names() -> list[str]:
+	return list(MODEL_ORDER)
 
 
-def _source_panel_paths() -> list[tuple[str, Path]]:
-	"""Paineis de ajuste do modelo final, na ordem do concat dos modelos (painel_train, depois painel_test)."""
-	return [("painel_train", PANEL_TRAIN_PATH), ("painel_test", PANEL_TEST_PATH)]
+def _model_script(model_name: str) -> str:
+	return f"src/models/_{model_name}.py"
 
 
-def _resolve_max_rows() -> int:
-	"""Limite de linhas da analise: CONTAMINATION_ANALYSIS_MAX_ROWS (<= 0 desativa a amostragem)."""
-	return int(CONTAMINATION_ANALYSIS_MAX_ROWS)
-
-
-def _cache_key_inputs() -> str:
-	"""Chave do cache de matrizes: paineis de ajuste (tamanho/mtime) + amostragem + conteudo dos dicionarios IK + schema.
-
-	Os dicionarios IK entram por sha256 do conteudo (arquivos pequenos): retreinar o IK invalida o cache
-	mesmo que tamanho e mtime coincidam. v2: montante sempre em mont_mi_z (sem fallback para mont_mi_wz).
-	v3: fonte = painel_train + painel_test (dados de ajuste), amostrados por unidade com limite e seed.
-	"""
-	parts: list[str] = [str(path.resolve()) for _name, path in _source_panel_paths()]
-	parts.extend(
-		[
-			str(DICT_ACCOUNT_IK_PATH.resolve()),
-			str(DICT_UNIT_IK_PATH.resolve()),
-			f"feature_abs_clip={FEATURE_ABS_CLIP}",
-			f"max_rows={_resolve_max_rows()}",
-			f"seed={int(RANDOM_SEED)}",
-			f"matrix_cache_schema={MATRIX_CACHE_SCHEMA}",
-		]
+def _retrain_hint(model_name: str) -> str:
+	return (
+		f"retreine o modelo com a versao atual do codigo (python {_model_script(model_name)} --train-only) "
+		"para persistir a distribuicao de referencia"
 	)
-	for _name, path in _source_panel_paths():
-		st = path.stat()
-		parts.append(f"{path.name}:{st.st_size}:{st.st_mtime_ns}")
-	for path in (DICT_ACCOUNT_IK_PATH, DICT_UNIT_IK_PATH):
-		parts.append(f"{path.name}:sha256={_file_sha256(path)}")
-	return "|".join(parts)
 
 
-def _matrix_cache_path() -> Path:
-	key = _cache_key_inputs().encode("utf-8")
-	digest = hashlib.sha256(key).hexdigest()[:16]
-	return OUTPUT_DIR / f"matrix_cache_{digest}.npz"
+def _validate_inputs(model_names: list[str] | None = None) -> None:
+	"""Artefatos (.joblib) dos modelos analisados; paineis e dicionarios IK nao sao lidos."""
+	names = _ordered_model_names() if model_names is None else list(model_names)
+	missing = [f"{name}: {MODEL_PATHS[name]} (rode {_model_script(name)} --train-only)" for name in names if not MODEL_PATHS[name].exists()]
+	if missing:
+		formatted = "\n".join(f"- {item}" for item in missing)
+		raise FileNotFoundError(f"Missing required files:\n{formatted}")
 
 
-def _load_or_build_precomputed_matrices(
-	score_df: pd.DataFrame,
-	account_dict: dict[str, Any],
-	unit_dict: dict[str, Any],
-) -> tuple[dict[str, np.ndarray], str]:
-	cache_disabled = os.getenv("ANALYZE_CONTAMINATION_DISABLE_CACHE", "0").strip().lower() in {"1", "true", "yes"}
-	# Chave so com o cache ativo (le os paineis de ajuste e os dicionarios IK para o hash).
-	cache_path = None if cache_disabled else _matrix_cache_path()
-
-	if cache_path is not None and cache_path.exists():
-		try:
-			with np.load(cache_path, allow_pickle=False) as data:
-				scalar_matrix = np.asarray(data["scalar_matrix"], dtype=np.float32)
-				model_matrix_unscaled = np.asarray(data["model_matrix_unscaled"], dtype=np.float32)
-			if scalar_matrix.shape[0] == len(score_df) and model_matrix_unscaled.shape[0] == len(score_df):
-				return {
-					"scalar_matrix": scalar_matrix,
-					"model_matrix_unscaled": model_matrix_unscaled,
-				}, f"cache hit ({cache_path.name})"
-			print(
-				f"WARN: cache de matrizes {cache_path.name} com numero de linhas divergente "
-				f"({scalar_matrix.shape[0]} vs {len(score_df)}); reconstruindo."
-			)
-		except Exception as exc:
-			print(f"WARN: cache de matrizes {cache_path.name} ilegivel ({type(exc).__name__}: {exc}); reconstruindo.")
-
-	scalar_matrix = _prepare_scalar_matrix(score_df)
-	model_matrix_unscaled = _prepare_model_matrix(score_df, account_dict, unit_dict)
-
-	if cache_path is not None:
-		tmp_path = cache_path.with_suffix(".tmp.npz")
-		np.savez(tmp_path, scalar_matrix=scalar_matrix, model_matrix_unscaled=model_matrix_unscaled)
-		os.replace(tmp_path, cache_path)
-		cache_msg = f"cache miss -> saved ({cache_path.name})"
-	else:
-		cache_msg = "cache disabled"
-
-	return {
-		"scalar_matrix": scalar_matrix,
-		"model_matrix_unscaled": model_matrix_unscaled,
-	}, cache_msg
-
-
-def _resolve_parallel_workers() -> int:
-	# auto = 1: o LOF sozinho ocupa todas as threads (ArgKmin/OpenMP) e domina o tempo total;
-	# sobrepor outros modelos nao compensa. Valores > 1 limitam BLAS/OpenMP via threadpool_limits.
-	raw = os.getenv("ANALYZE_CONTAMINATION_PARALLEL_WORKERS", "auto").strip().lower()
-	if raw in {"", "auto"}:
-		return 1
+def _load_model_payload(path: Path) -> dict[str, Any]:
+	# Le o arquivo inteiro em memoria antes do joblib.load (evita finalizer do lz4 sobre handle aberto).
+	with open(path, "rb") as fp:
+		blob = fp.read()
 	try:
-		value = int(raw)
-	except ValueError:
-		return 1
-	return max(1, min(value, 8))
+		payload = joblib.load(io.BytesIO(blob))
+	except AttributeError as exc:
+		# Artefatos com classes serializadas em __main__ (EIF antigo) sao anteriores a `recalibration`.
+		if "__main__" not in str(exc):
+			raise
+		raise RecalibrationMissingError(
+			f"{path.name}: artefato legado (classes serializadas em __main__), sem distribuicao de referencia; "
+			"retreine o modelo com a versao atual do codigo."
+		) from exc
+	if not isinstance(payload, dict):
+		raise RecalibrationMissingError(f"{path.name}: payload em formato inesperado ({type(payload).__name__}); retreine o modelo.")
+	return payload
 
 
-def _threads_per_worker(workers: int) -> int:
-	return max(1, int(N_JOBS) // max(1, int(workers)))
-
-
-def _prefilter_enabled() -> bool:
-	raw = os.getenv("ANALYZE_CONTAMINATION_PREFILTER_ENABLED", "1").strip().lower()
-	return raw in {"1", "true", "yes", "on"}
-
-
-def _resolve_prefilter_top_fraction() -> float:
-	raw = os.getenv("ANALYZE_CONTAMINATION_PREFILTER_TOP_FRACTION", str(PREFILTER_TOP_FRACTION)).strip()
+def _load_model_meta(model_name: str) -> dict[str, Any] | None:
+	path = MODEL_META_PATHS.get(model_name)
+	if path is None or not path.exists():
+		return None
 	try:
-		value = float(raw)
-	except ValueError:
-		value = PREFILTER_TOP_FRACTION
-	return min(max(value, 0.01), 0.80)
+		with open(path, "r", encoding="utf-8-sig") as fp:
+			meta = json.load(fp)
+	except Exception as exc:
+		print(f"WARN: {model_name}: meta.json ilegivel ({type(exc).__name__}: {exc}); contamination do artefato sem meta.")
+		return None
+	return meta if isinstance(meta, dict) else None
 
 
-def _build_prefilter_mask(
-	collected_so_far: dict[str, dict[str, Any]],
-	n_total: int,
-	top_fraction: float,
-) -> tuple[np.ndarray, np.ndarray]:
-	mask = np.zeros((n_total,), dtype=bool)
-	k = max(1, int(n_total * top_fraction))
-
-	available = [m for m in PREFILTER_FULL_MODELS if m in collected_so_far]
-	if not available:
-		mask[:] = True
-		return mask, np.flatnonzero(mask)
-
-	for model_name in available:
-		scores = np.asarray(collected_so_far[model_name].get("scores", np.array([], dtype=np.float64)), dtype=np.float64)
-		if scores.shape[0] != n_total:
-			continue
-		kk = min(k, n_total)
-		idx = np.argpartition(scores, -kk)[-kk:]
-		mask[idx] = True
-
-	if not np.any(mask):
-		mask[:] = True
-
-	return mask, np.flatnonzero(mask)
-
-
-def _score_floor_value(scores: np.ndarray) -> float:
-	arr = np.asarray(scores, dtype=np.float64)
-	arr = arr[np.isfinite(arr)]
-	if arr.size == 0:
-		return -1e12
-	min_v = float(np.min(arr))
-	eps = max(abs(min_v) * 1e-6, 1e-12)
-	return min_v - eps
-
-
-def _expand_candidate_scores(scores: np.ndarray, n_total: int, candidate_indices: np.ndarray) -> np.ndarray:
-	arr = np.asarray(scores, dtype=np.float64)
-	if arr.shape[0] != candidate_indices.shape[0]:
-		raise ValueError(
-			f"Candidate score length mismatch: got {arr.shape[0]}, expected {candidate_indices.shape[0]}."
+def _extract_recalibration(model_name: str, payload: dict[str, Any], artifact_path: Path | None = None) -> dict[str, Any]:
+	"""payload["recalibration"] validado (schema 1, `reference` nao vazio); senao RecalibrationMissingError."""
+	artifact = (artifact_path or MODEL_PATHS[model_name]).name
+	recal = payload.get("recalibration")
+	if not isinstance(recal, dict):
+		raise RecalibrationMissingError(
+			f"{model_name}: artefato {artifact} sem a chave 'recalibration' (treinado com versao anterior do codigo); "
+			f"{_retrain_hint(model_name)}."
 		)
-	floor_v = _score_floor_value(arr)
-	expanded = np.full((n_total,), floor_v, dtype=np.float64)
-	expanded[candidate_indices] = arr
-	return expanded
+	version = recal.get("schema_version", payload.get("recalibration_schema_version"))
+	try:
+		version_ok = version is not None and int(version) == RECALIBRATION_SCHEMA_VERSION
+	except (TypeError, ValueError):
+		version_ok = False
+	if not version_ok:
+		raise RecalibrationMissingError(
+			f"{model_name}: artefato {artifact} com recalibration.schema_version={version!r} (esperado "
+			f"{RECALIBRATION_SCHEMA_VERSION}); {_retrain_hint(model_name)}."
+		)
+	reference = recal.get("reference")
+	if not isinstance(reference, dict) or not reference:
+		raise RecalibrationMissingError(
+			f"{model_name}: artefato {artifact} sem distribuicao em recalibration.reference; {_retrain_hint(model_name)}."
+		)
+	return recal
 
 
-def _run_model_collection_phase(
-	*,
-	phase_models: set[str],
-	score_df: pd.DataFrame,
-	account_dict: dict[str, Any],
-	unit_dict: dict[str, Any],
-	precomputed: dict[str, np.ndarray],
-	pbar: tqdm,
-	logger: Any,
-	model_stage_map: dict[str, int],
-	all_scores: dict[str, dict[str, Any]],
-	errors: dict[str, str],
-	n_total: int,
-	candidate_indices: np.ndarray | None = None,
-) -> None:
-	base_workers = _resolve_parallel_workers()
-	phase_label = "candidates" if candidate_indices is not None else "full"
-
-	for group_name, model_names, group_cap in MODEL_GROUP_ORDER:
-		target_names = [m for m in model_names if m in phase_models]
-		if not target_names:
+def _reference_arrays(model_name: str, recal: dict[str, Any]) -> dict[str, np.ndarray]:
+	"""Distribuicoes de `reference` como vetores float64 (ordem de insercao do payload)."""
+	arrays: dict[str, np.ndarray] = {}
+	for key, value in recal["reference"].items():
+		if value is None:
 			continue
-
-		loaded_payloads: dict[str, dict[str, Any]] = {}
-		model_started_at: dict[str, datetime] = {}
-		for model_name in target_names:
-			model_started_at[model_name] = datetime.now()
-			try:
-				loaded_payloads[model_name] = _load_model_payload(MODEL_PATHS[model_name])
-			except Exception as exc:
-				errors[model_name] = f"{type(exc).__name__}: {exc}"
-				print(f"ERROR: {model_name} -> {errors[model_name]}")
-				traceback.print_exc()
-				pbar.set_postfix_str(f"grupo {group_name} | falha no load de {model_name}")
-				pbar.update(1)
-				log_execution_event(
-					logger,
-					executed_file=__file__,
-					process_step=f"{model_stage_map[model_name]}/21 - coletar scores {model_name}",
-					start_time=model_started_at[model_name],
-					end_time=datetime.now(),
-					result=f"erro load ({phase_label}): {errors[model_name]}",
-				)
-
-		ready_model_names = [m for m in target_names if m in loaded_payloads]
-		if not ready_model_names:
-			continue
-
-		workers = max(1, min(base_workers, group_cap, len(ready_model_names)))
-
-		def _materialize_result(model_name: str, data: dict[str, Any]) -> dict[str, Any]:
-			if candidate_indices is None:
-				return data
-			if not data.get("aligned", False):
-				return data
-			data_out = dict(data)
-			data_out["scores"] = _expand_candidate_scores(data_out.get("scores", np.array([], dtype=np.float64)), n_total, candidate_indices)
-			data_out["prefilter_applied"] = True
-			data_out["prefilter_candidate_count"] = int(candidate_indices.shape[0])
-			data_out["prefilter_total_count"] = int(n_total)
-			return data_out
-
-		def _finalize_model_result(model_name: str, data_or_exc: dict[str, Any] | Exception, elapsed: float) -> None:
-			if isinstance(data_or_exc, Exception):
-				errors[model_name] = f"{type(data_or_exc).__name__}: {data_or_exc}"
-				print(f"ERROR: {model_name} -> {errors[model_name]}")
-				traceback.print_exc()
-				pbar.set_postfix_str(f"grupo {group_name} | falha em {model_name}")
-				result = f"erro score ({phase_label}): {errors[model_name]}"
-			else:
-				data = data_or_exc
-				all_scores[model_name] = _materialize_result(model_name, data)
-				print(f"OK: {model_name} ({elapsed:.2f}s)")
-				pbar.set_postfix_str(f"grupo {group_name} | {model_name} em {elapsed:.1f}s")
-				result = f"ok; phase={phase_label}; elapsed_s={elapsed:.3f}; score_source={data.get('score_source', 'unknown')}"
-
-			pbar.update(1)
-			log_execution_event(
-				logger,
-				executed_file=__file__,
-				process_step=f"{model_stage_map[model_name]}/21 - coletar scores {model_name}",
-				start_time=model_started_at[model_name],
-				end_time=datetime.now(),
-				result=result,
-			)
-
-		if workers == 1:
-			for model_name in ready_model_names:
-				model_t0 = perf_counter()
-				try:
-					data = _collect_scores(
-						model_name,
-						score_df,
-						account_dict,
-						unit_dict,
-						precomputed=precomputed,
-						payload=loaded_payloads[model_name],
-					)
-					elapsed = perf_counter() - model_t0
-					_finalize_model_result(model_name, data, elapsed)
-				except Exception as exc:
-					elapsed = perf_counter() - model_t0
-					_finalize_model_result(model_name, exc, elapsed)
-			continue
-
-		def _run_one(model_name: str) -> tuple[str, dict[str, Any], float]:
-			model_t0 = perf_counter()
-			data = _collect_scores(
-				model_name,
-				score_df,
-				account_dict,
-				unit_dict,
-				precomputed=precomputed,
-				payload=loaded_payloads[model_name],
-			)
-			return model_name, data, perf_counter() - model_t0
-
-		# Com mais de um worker, o total de threads BLAS/OpenMP fica em N_JOBS: cada worker recebe
-		# N_JOBS // workers (minimo 1), evitando oversubscription (workers x threads internas).
-		with threadpool_limits(limits=_threads_per_worker(workers)), ThreadPoolExecutor(
-			max_workers=workers, thread_name_prefix=f"acont_{group_name}"
-		) as pool:
-			futures = {pool.submit(_run_one, model_name): model_name for model_name in ready_model_names}
-			for fut in as_completed(futures):
-				model_name = futures[fut]
-				try:
-					name, data, elapsed = fut.result()
-					_finalize_model_result(name, data, elapsed)
-				except Exception as exc:
-					_finalize_model_result(model_name, exc, 0.0)
+		try:
+			arr = np.asarray(value, dtype=np.float64).reshape(-1)
+		except (TypeError, ValueError) as exc:
+			raise RecalibrationMissingError(
+				f"{model_name}: recalibration.reference[{key!r}] nao numerico ({exc}); {_retrain_hint(model_name)}."
+			) from exc
+		arrays[str(key)] = arr
+	if not arrays:
+		raise RecalibrationMissingError(f"{model_name}: recalibration.reference sem vetores; {_retrain_hint(model_name)}.")
+	return arrays
 
 
-def _collect_scores_by_group(
-	score_df: pd.DataFrame,
-	account_dict: dict[str, Any],
-	unit_dict: dict[str, Any],
-	precomputed: dict[str, np.ndarray],
-	pbar: tqdm,
-	logger: Any,
-	model_stage_map: dict[str, int],
+def _kde_units_with_model(scores: np.ndarray, is_fallback: Any) -> np.ndarray:
+	"""Mascara das unidades finitas com modelo proprio (sem mascara valida: todas as finitas)."""
+	finite = np.isfinite(scores)
+	if is_fallback is None:
+		return finite
+	mask = np.asarray(is_fallback, dtype=bool).reshape(-1)
+	return finite & ~mask if mask.shape == scores.shape else finite
 
-) -> tuple[dict[str, dict[str, Any]], dict[str, str], dict[str, Any]]:
-	all_scores: dict[str, dict[str, Any]] = {}
-	errors: dict[str, str] = {}
-	n_total = len(score_df)
-	enabled = _prefilter_enabled()
-	top_fraction = _resolve_prefilter_top_fraction()
 
-	prefilter_summary: dict[str, Any] = {
-		"enabled": bool(enabled),
-		"top_fraction": float(top_fraction),
-		"full_models": list(PREFILTER_FULL_MODELS),
-		"candidate_models": list(PREFILTER_CANDIDATE_MODELS),
-		"candidate_count": int(n_total),
-		"candidate_fraction": 1.0,
-		"candidate_mode": "full_fallback",
-		"reason": "prefilter_disabled" if not enabled else "not_evaluated",
+def _kdeadaptive_reference(recal: dict[str, Any], arrays: dict[str, np.ndarray]) -> tuple[np.ndarray, dict[str, Any]] | None:
+	"""Unidades de onde sai o `threshold` do KDEAdaptive (mesma escolha de threshold_source do modulo)."""
+	min_groups = int(KDEADAPTIVE_SIZE_BUCKET_MIN_GROUPS)
+	holdout = arrays.get(KDE_HOLDOUT_KEY)
+	if holdout is not None:
+		with_model = _kde_units_with_model(holdout, recal.get("holdout_is_fallback"))
+		if int(with_model.sum()) >= min_groups:
+			return holdout[with_model], {
+				"reference_key": f"{KDE_HOLDOUT_KEY}[~holdout_is_fallback]",
+				"reference_selection": (
+					f"threshold_source=holdout_painel_test: unidades com modelo proprio no painel_test sob o auxiliar "
+					f"({int(with_model.sum())} >= min_groups={min_groups})"
+				),
+			}
+	loo = arrays.get(KDE_LOO_KEY)
+	if loo is None:
+		return None
+	with_model = _kde_units_with_model(loo, recal.get("loo_is_fallback"))
+	if not np.any(with_model):
+		with_model = np.isfinite(loo)
+	return loo[with_model], {
+		"reference_key": f"{KDE_LOO_KEY}[~loo_is_fallback]",
+		"reference_selection": (
+			f"threshold_source=loo_in_sample: leave-one-out do modelo final (unidades com modelo no painel_test < "
+			f"min_groups={min_groups})"
+		),
 	}
 
-	if not enabled:
-		_run_model_collection_phase(
-			phase_models=set(MODEL_PATHS.keys()),
-			score_df=score_df,
-			account_dict=account_dict,
-			unit_dict=unit_dict,
-			precomputed=precomputed,
-			pbar=pbar,
-			logger=logger,
-			model_stage_map=model_stage_map,
-			all_scores=all_scores,
-			errors=errors,
-			n_total=n_total,
-		)
+
+def _benford_1d_2d_keys(arrays: dict[str, np.ndarray]) -> tuple[str, str] | None:
+	"""Par (1d, 2d) de MADs K-fold da BenfordRegression em `reference`, quando existirem."""
+	key_1d = next((k for k in arrays if "1d" in k.lower()), None)
+	key_2d = next((k for k in arrays if "2d" in k.lower()), None)
+	if key_1d is None or key_2d is None or arrays[key_1d].shape != arrays[key_2d].shape:
+		return None
+	return key_1d, key_2d
+
+
+def _benford_final_degree(mad_1d: np.ndarray, mad_2d: np.ndarray, contamination: float) -> np.ndarray:
+	"""degree K-fold combinado da BenfordRegression com t1/t2 na contamination informada (regra do modulo)."""
+	from models._benfordregression import _combined_degree, _quantile_threshold
+
+	threshold_1d = _quantile_threshold(mad_1d, contamination)
+	threshold_2d = _quantile_threshold(mad_2d, contamination)
+	return np.asarray(_combined_degree(mad_1d, mad_2d, threshold_1d, threshold_2d), dtype=np.float64)
+
+
+def _select_reference(model_name: str, recal: dict[str, Any], contamination: float) -> tuple[np.ndarray, dict[str, Any]]:
+	"""Distribuicao analisada: a que define o limite final do modelo.
+
+	Uma unica distribuicao em `reference` -> ela. Varias: a nomeada por uma chave de indicacao em `recalibration`
+	(PRIMARY_REFERENCE_HINT_KEYS); no KDEAdaptive, as unidades com modelo proprio de holdout_score_raw ou
+	loo_score_raw (mesma escolha de threshold_source do modulo); senao o primeiro nome de
+	PRIMARY_REFERENCE_PREFERENCE presente; na BenfordRegression, sem o degree final persistido, ele e reconstruido
+	dos MADs 1d/2d com a regra do modulo (t1/t2 = quantil 1-c, c = contamination do artefato). Sem nenhum desses:
+	a primeira chave (registrado).
+	"""
+	arrays = _reference_arrays(model_name, recal)
+	info: dict[str, Any] = {"reference_keys": {k: int(v.size) for k, v in arrays.items()}}
+	if len(arrays) == 1:
+		key = next(iter(arrays))
+		info.update({"reference_key": key, "reference_selection": "unica distribuicao em reference"})
+		return arrays[key], info
+	for hint in PRIMARY_REFERENCE_HINT_KEYS:
+		named = recal.get(hint)
+		if isinstance(named, str) and named in arrays:
+			info.update({"reference_key": named, "reference_selection": f"indicada em recalibration.{hint}"})
+			return arrays[named], info
+	if model_name == "kdeadaptive":
+		selected = _kdeadaptive_reference(recal, arrays)
+		if selected is not None:
+			info.update(selected[1])
+			return selected[0], info
+	for name in PRIMARY_REFERENCE_PREFERENCE.get(model_name, ()):
+		if name in arrays:
+			info.update({"reference_key": name, "reference_selection": "distribuicao do limite final (preferencia do modelo)"})
+			return arrays[name], info
+	if model_name == "benfordregression":
+		pair = _benford_1d_2d_keys(arrays)
+		if pair is not None:
+			key_1d, key_2d = pair
+			degree = _benford_final_degree(arrays[key_1d], arrays[key_2d], contamination)
+			info.update(
+				{
+					"reference_key": f"degree({key_1d}, {key_2d})",
+					"reference_selection": (
+						f"degree combinado mean({key_1d}/t1, {key_2d}/t2), t1/t2 = quantil 1-c (c = {contamination:g}); "
+						"threshold_final = quantil 1-c desse degree"
+					),
+				}
+			)
+			return degree, info
+	key = next(iter(arrays))
+	info.update({"reference_key": key, "reference_selection": "primeira chave de reference (sem indicacao de primaria)"})
+	return arrays[key], info
+
+
+def _as_contamination(value: Any) -> float | None:
+	if isinstance(value, bool) or value is None:
+		return None
+	try:
+		out = float(value)
+	except (TypeError, ValueError):
+		return None
+	return out if np.isfinite(out) and 0.0 < out < 1.0 else None
+
+
+def _artifact_contamination(
+	model_name: str,
+	payload: dict[str, Any],
+	recal: dict[str, Any],
+	meta: dict[str, Any] | None,
+) -> tuple[float, str]:
+	"""Contamination com que o limite gravado no artefato foi calculado (treino ou ultimo --recalibrate)."""
+	parameters = (meta or {}).get("parameters") if isinstance(meta, dict) else None
+	candidates = [
+		(payload.get("contamination"), "payload.contamination"),
+		((meta or {}).get("contamination"), "meta.contamination"),
+		(recal.get("contamination"), "recalibration.contamination"),
+		(parameters.get("contamination") if isinstance(parameters, dict) else None, "meta.parameters.contamination"),
+	]
+	for raw, source in candidates:
+		value = _as_contamination(raw)
+		if value is not None:
+			return value, source
+	return float(CONTAMINATION_CURRENT[model_name]), "config (artefato sem contamination registrada)"
+
+
+def _quantile_threshold(values: np.ndarray, contamination: float) -> float | None:
+	arr = np.asarray(values, dtype=np.float64)
+	arr = arr[np.isfinite(arr)]
+	if arr.size == 0:
+		return None
+	return float(np.quantile(arr, min(max(1.0 - float(contamination), 0.0), 1.0)))
+
+
+def _collect_reference(model_name: str, payload: dict[str, Any] | None = None) -> dict[str, Any]:
+	"""Distribuicao de referencia persistida no treino (graus, maior = mais atipico) e metadados para o relatorio."""
+	artifact_path = MODEL_PATHS[model_name]
+	payload_obj = payload if payload is not None else _load_model_payload(artifact_path)
+	recal = _extract_recalibration(model_name, payload_obj, artifact_path)
+	contamination_artifact, contamination_source = _artifact_contamination(model_name, payload_obj, recal, _load_model_meta(model_name))
+	scores, selection = _select_reference(model_name, recal, contamination_artifact)
+	holdout = recal.get("holdout")
+	holdout_keys = (
+		{str(k): int(np.asarray(v).size) for k, v in holdout.items() if v is not None} if isinstance(holdout, dict) else None
+	)
+	return {
+		"scores": scores,
+		"score_source": f"recalibration.reference[{selection['reference_key']}] de {artifact_path.name}",
+		"score_signal": str(recal.get("degree_orientation") or DEFAULT_DEGREE_ORIENTATION),
+		"rule": str(recal.get("rule") or ""),
+		"artifact_path": str(artifact_path),
+		**selection,
+		"contamination_artifact": contamination_artifact,
+		"contamination_artifact_source": contamination_source,
+		"threshold_current": _quantile_threshold(scores, contamination_artifact),
+		"threshold_current_source": f"quantil 1-c da distribuicao analisada (c do artefato = {contamination_artifact:g})",
+		"holdout_keys": holdout_keys,
+	}
+
+
+def _collect_references(
+	model_names: list[str],
+	*,
+	pbar: Any,
+	logger: Any,
+	first_stage: int,
+	total_stage_count: int,
+) -> tuple[dict[str, dict[str, Any]], dict[str, str]]:
+	"""Le a distribuicao de referencia de cada artefato, um por vez (o payload e liberado em seguida).
+
+	Artefatos sem `recalibration` sao reunidos e geram um unico RecalibrationMissingError (retreino) antes de
+	qualquer relatorio; outras falhas ficam registradas por modelo (como erro no JSON/HTML).
+	"""
+	all_scores: dict[str, dict[str, Any]] = {}
+	errors: dict[str, str] = {}
+	missing: list[str] = []
+	for offset, model_name in enumerate(model_names):
+		started = datetime.now()
+		try:
+			data = _collect_reference(model_name)
+			all_scores[model_name] = data
+			result = (
+				f"ok; reference={data['reference_key']}; n={int(np.asarray(data['scores']).size)}; "
+				f"contamination_artifact={data['contamination_artifact']:g}"
+			)
+			pbar.set_postfix_str(f"{model_name}: n={int(np.asarray(data['scores']).size):,}")
+		except RecalibrationMissingError as exc:
+			missing.append(str(exc))
+			result = f"erro: {exc}"
+			pbar.set_postfix_str(f"{model_name}: sem recalibration")
+		except Exception as exc:
+			errors[model_name] = f"{type(exc).__name__}: {exc}"
+			print(f"ERROR: {model_name} -> {errors[model_name]}")
+			traceback.print_exc()
+			result = f"erro: {errors[model_name]}"
+			pbar.set_postfix_str(f"{model_name}: falha")
+		pbar.update(1)
 		log_execution_event(
 			logger,
 			executed_file=__file__,
-			process_step="prefilter - resumo",
-			start_time=datetime.now(),
+			process_step=f"{first_stage + offset}/{total_stage_count} - ler distribuicao de referencia {model_name}",
+			start_time=started,
 			end_time=datetime.now(),
-			result=f"enabled=False; candidates={n_total}/{n_total} (100.00%)",
+			result=result,
 		)
-		return all_scores, errors, prefilter_summary
-
-	_run_model_collection_phase(
-		phase_models=set(PREFILTER_FULL_MODELS),
-		score_df=score_df,
-		account_dict=account_dict,
-		unit_dict=unit_dict,
-		precomputed=precomputed,
-		pbar=pbar,
-		logger=logger,
-		model_stage_map=model_stage_map,
-		all_scores=all_scores,
-		errors=errors,
-		n_total=n_total,
-	)
-
-	_candidate_mask, candidate_indices = _build_prefilter_mask(all_scores, n_total, top_fraction)
-	candidate_count = int(candidate_indices.shape[0])
-	candidate_fraction = float(candidate_count / max(1, n_total))
-
-	reason = "union_of_fast_models"
-	if candidate_fraction < PREFILTER_MIN_CANDIDATE_FRACTION or candidate_fraction > PREFILTER_MAX_CANDIDATE_FRACTION:
-		candidate_indices = np.arange(n_total, dtype=np.int64)
-		_candidate_mask = np.ones((n_total,), dtype=bool)
-		candidate_count = int(n_total)
-		candidate_fraction = 1.0
-		reason = "guardrail_fallback_full"
-
-	prefilter_summary = {
-		"enabled": True,
-		"top_fraction": float(top_fraction),
-		"full_models": list(PREFILTER_FULL_MODELS),
-		"candidate_models": list(PREFILTER_CANDIDATE_MODELS),
-		"candidate_count": int(candidate_count),
-		"candidate_fraction": float(candidate_fraction),
-		"candidate_mode": "reduced" if candidate_count < n_total else "full_fallback",
-		"reason": reason,
-	}
-
-	log_execution_event(
-		logger,
-		executed_file=__file__,
-		process_step="prefilter - resumo",
-		start_time=datetime.now(),
-		end_time=datetime.now(),
-		result=(
-			f"enabled=True; top_fraction={top_fraction:.4f}; "
-			f"candidates={candidate_count}/{n_total} ({candidate_fraction:.2%}); "
-			f"mode={prefilter_summary['candidate_mode']}; reason={reason}"
-		),
-	)
-
-	score_df_candidates = score_df.iloc[candidate_indices]
-	precomputed_candidates = {
-		"scalar_matrix": precomputed["scalar_matrix"][candidate_indices],
-		"model_matrix_unscaled": precomputed["model_matrix_unscaled"][candidate_indices],
-	}
-
-	_run_model_collection_phase(
-		phase_models=set(PREFILTER_CANDIDATE_MODELS),
-		score_df=score_df_candidates,
-		account_dict=account_dict,
-		unit_dict=unit_dict,
-		precomputed=precomputed_candidates,
-		pbar=pbar,
-		logger=logger,
-		model_stage_map=model_stage_map,
-		all_scores=all_scores,
-		errors=errors,
-		n_total=n_total,
-		candidate_indices=candidate_indices,
-	)
-
-	remaining = [m for m in MODEL_PATHS if m not in PREFILTER_FULL_MODELS and m not in PREFILTER_CANDIDATE_MODELS]
-	if remaining:
-		_run_model_collection_phase(
-			phase_models=set(remaining),
-			score_df=score_df,
-			account_dict=account_dict,
-			unit_dict=unit_dict,
-			precomputed=precomputed,
-			pbar=pbar,
-			logger=logger,
-			model_stage_map=model_stage_map,
-			all_scores=all_scores,
-			errors=errors,
-			n_total=n_total,
-		)
-
-	return all_scores, errors, prefilter_summary
-
-
-def _ordered_model_names() -> list[str]:
-	ordered: list[str] = []
-	for _group_name, model_names, _group_cap in MODEL_GROUP_ORDER:
-		ordered.extend(model_names)
-	return ordered
-
-
-def _to_float32_feature(series: pd.Series, fill_value: float) -> np.ndarray:
-	values = pd.to_numeric(series, errors="coerce").to_numpy(dtype=np.float64, copy=False)
-	values = np.nan_to_num(values, nan=fill_value, posinf=fill_value, neginf=fill_value)
-	return values.astype(np.float32, copy=False)
-
-
-def _normalize_category_series(series: pd.Series, fill_auto: bool) -> pd.Series:
-	# strip; nulo/vazio -> AUTO (area_depto) ou OOV (no_conta_5d), como nos modelos.
-	fill = AUTO_TOKEN if fill_auto else OOV_TOKEN
-	text = series.astype("string").str.strip()
-	missing = text.isna() | (text == "")
-	return text.mask(missing, fill).astype(str)
-
-
-def _prepare_reference_keys(df: pd.DataFrame) -> pd.DataFrame:
-	out = df.copy()
-	out["no_conta_5d"] = out["no_conta_5d"].astype(str)
-	out["area_depto"] = _normalize_category_series(out["area_depto"], fill_auto=True)
-	out["no_conta_1d"] = out["no_conta_5d"].str[0]
-	if "data_lancto" in out.columns:
-		out["data_lancto"] = pd.to_datetime(out["data_lancto"], errors="coerce")
-
-	if "id" not in out.columns:
-		out["id"] = out.index.astype(str)
-
-	return out
-
-
-# Valor de preenchimento de NaN por feature escalar (mesmos valores dos modelos).
-SCALAR_FILL_VALUES: dict[str, float] = {
-	"mont_mi_z": 0.0,
-	"tipo_doc_hot": 0.0,
-	"sin_data": 0.0,
-	"cos_data": 0.0,
-	"dias_ultimo": -1.0,
-	"e_primeiro": 0.0,
-	"log1p_var_median_3m": 0.0,
-}
-
-
-def _base_scalar_block(df: pd.DataFrame) -> np.ndarray:
-	"""Matriz (n, 7) das features escalares em SCALAR_FEATURES, sem escala.
-
-	Contrato de features: o montante e sempre `mont_mi_z` (bruto padronizado pela regua do painel de
-	treino), a mesma coluna usada pelos modelos no treino e no score. Sem fallback para mont_mi_wz.
-	"""
-	missing = [c for c in SCALAR_FEATURES if c not in df.columns]
 	if missing:
-		raise KeyError(
-			f"painel sem as colunas de features {missing}; regenere os paineis com src/features.py "
-			"(contrato atual: montante em mont_mi_z)."
+		details = "\n".join(f"- {item}" for item in missing)
+		raise RecalibrationMissingError(
+			"Artefatos sem distribuicao de referencia persistida (recalibration); retreine-os antes da analise:\n" + details
 		)
-	return np.column_stack(
-		[_to_float32_feature(df[name], SCALAR_FILL_VALUES[name]) for name in SCALAR_FEATURES]
-	).astype(np.float32, copy=False)
-
-
-def _prepare_scalar_matrix(df: pd.DataFrame) -> np.ndarray:
-	matrix = _base_scalar_block(df)
-	np.clip(matrix, -FEATURE_ABS_CLIP, FEATURE_ABS_CLIP, out=matrix)
-	return matrix
-
-
-def _load_embedding_dict(path: Path) -> dict[str, Any]:
-	raw_bytes = Path(path).read_bytes()
-	payload = json.loads(raw_bytes.decode("utf-8-sig"))
-
-	if "category_to_vector" not in payload:
-		raise KeyError(f"Invalid embedding dictionary format in {path}: missing 'category_to_vector'.")
-
-	raw = payload["category_to_vector"]
-	vectors: dict[str, list[float]] = {}
-	for token, vec in raw.items():
-		vectors[str(token)] = [float(x) for x in vec]
-
-	if OOV_TOKEN not in vectors:
-		raise KeyError(f"Required token '{OOV_TOKEN}' is missing in {path}.")
-	if AUTO_TOKEN not in vectors:
-		vectors[AUTO_TOKEN] = list(vectors[OOV_TOKEN])
-
-	emb_dim = int(len(vectors[OOV_TOKEN]))
-	for token, vec in vectors.items():
-		if len(vec) != emb_dim:
-			raise ValueError(f"Embedding dim mismatch in {path} for token '{token}'.")
-
-	return {
-		"embedding_dim": emb_dim,
-		"category_to_vector": vectors,
-		# sha256 dos bytes do arquivo: comparado com payload["embedding_dict_sha256"] dos modelos com IK.
-		"sha256": hashlib.sha256(raw_bytes).hexdigest(),
-	}
-
-
-def _extract_embedding_matrix(
-	series: pd.Series,
-	category_to_vector: dict[str, list[float]],
-	embedding_dim: int,
-	fill_auto: bool,
-) -> np.ndarray:
-	fallback_oov = np.asarray(category_to_vector[OOV_TOKEN], dtype=np.float32)
-	normalized = _normalize_category_series(series, fill_auto=fill_auto).to_numpy(dtype=object)
-	unique_tokens, inverse_idx = np.unique(normalized, return_inverse=True)
-
-	lookup = np.empty((len(unique_tokens), embedding_dim), dtype=np.float32)
-	for idx, token in enumerate(unique_tokens):
-		vec = category_to_vector.get(str(token))
-		if vec is None:
-			lookup[idx] = fallback_oov
-		else:
-			lookup[idx] = np.asarray(vec, dtype=np.float32)
-
-	rows = lookup[inverse_idx]
-	return rows
-
-
-def _prepare_model_matrix(
-	df: pd.DataFrame,
-	account_dict: dict[str, Any],
-	unit_dict: dict[str, Any],
-) -> np.ndarray:
-	"""[7 escalares | embedding IK da conta | embedding IK da area], SEM escala.
-
-	Os scalers persistidos pelos modelos (feature_scaler; scaler legado do LOF) sao aplicados por
-	modelo em _score_group_b, sobre esta matriz (reaproveitada entre modelos via cache).
-	"""
-	base = _base_scalar_block(df)
-
-	account_dim = int(account_dict["embedding_dim"])
-	unit_dim = int(unit_dict["embedding_dim"])
-	account_embeddings = _extract_embedding_matrix(
-		df["no_conta_5d"],
-		account_dict["category_to_vector"],
-		account_dim,
-		fill_auto=False,
-	)
-	unit_embeddings = _extract_embedding_matrix(
-		df["area_depto"],
-		unit_dict["category_to_vector"],
-		unit_dim,
-		fill_auto=True,
-	)
-
-	matrix = np.concatenate([base, account_embeddings, unit_embeddings], axis=1).astype(np.float32, copy=False)
-	matrix = np.nan_to_num(matrix, nan=0.0, posinf=0.0, neginf=0.0)
-	np.clip(matrix, -FEATURE_ABS_CLIP, FEATURE_ABS_CLIP, out=matrix)
-	return matrix
+	return all_scores, errors
 
 
 ELBOW_PERCENTILE_START = 95.0
@@ -1176,634 +818,80 @@ def compute_elbow_candidates(scores: np.ndarray, k_values: tuple[int, int, int] 
 	}
 
 
-def _validate_inputs() -> None:
-	missing: list[str] = []
-	# Dados de ajuste (painel_train + painel_test); o painel_score nao e lido por esta analise.
-	for _name, path in _source_panel_paths():
-		if not path.exists():
-			missing.append(f"{path} (rode src/features.py)")
-	# Dicionarios IK (isoforest/eif/knn/lof); os do autoencoder nao sao usados aqui.
-	for path in (DICT_ACCOUNT_IK_PATH, DICT_UNIT_IK_PATH):
-		if not path.exists():
-			missing.append(f"{path} (rode src/train_embedding_ik.py)")
-	for model_name, model_path in MODEL_PATHS.items():
-		if not model_path.exists():
-			missing.append(f"{model_name}: {model_path}")
-
-	if missing:
-		formatted = "\n".join(f"- {item}" for item in missing)
-		raise FileNotFoundError(f"Missing required files:\n{formatted}")
-
-
-def _load_panel(path: Path) -> pd.DataFrame:
-	table = pq.read_table(path)
-	return table.to_pandas(types_mapper=pd.ArrowDtype)
-
-
-def _sampling_unit_codes(df: pd.DataFrame) -> tuple[np.ndarray, int]:
-	"""Codigo da unidade (no_conta_5d, area_depto, mes de data_lancto) de cada linha; sem data -> 'sem_data'.
-
-	Chaves normalizadas como em _prepare_reference_keys (aceita o painel bruto, antes do preparo). Codigos em
-	ordem lexicografica das chaves (sort=True): a amostragem depende so do conteudo, nao da ordem das linhas.
-	"""
-	dates = pd.to_datetime(pd.Series(df["data_lancto"].to_numpy(), index=df.index), errors="coerce")
-	month = dates.dt.strftime("%Y-%m").astype(object)
-	month = month.where(dates.notna(), SAMPLING_NO_DATE_TOKEN).astype(str)
-	account = df["no_conta_5d"].astype(str)
-	area = _normalize_category_series(df["area_depto"], fill_auto=True)
-	key = account + "|" + area + "|" + month
-	codes, uniques = pd.factorize(key.to_numpy(dtype=object), sort=True)
-	return np.asarray(codes, dtype=np.int64), int(len(uniques))
-
-
-def _sample_fit_units(df: pd.DataFrame, max_rows: int, seed: int) -> tuple[np.ndarray, dict[str, Any]]:
-	"""Posicoes (ordem original) de uma amostra deterministica de unidades inteiras com ate max_rows linhas.
-
-	Unidade = (no_conta_5d, area_depto, mes): kdeadaptive e benfordregression atribuem a cada linha o grau da
-	sua unidade, calculado com todas as linhas dela; amostrar linhas soltas mudaria esses graus (e deixaria
-	grupos Benford abaixo do minimo). Para os modelos por linha, a amostra por unidades e nao viesada para a
-	distribuicao dos graus. Unidades em ordem de np.random.RandomState(seed).permutation, incluidas enquanto
-	couberem no limite (unidades maiores que o saldo sao puladas). max_rows <= 0 ou painel dentro do limite:
-	todas as linhas.
-	"""
-	n_rows = int(len(df))
-	codes, n_units = _sampling_unit_codes(df) if n_rows else (np.empty((0,), dtype=np.int64), 0)
-	info: dict[str, Any] = {
-		"applied": False,
-		"method": "unidades inteiras (no_conta_5d, area_depto, mes); permutacao np.random.RandomState(seed)",
-		"unit_columns": list(SAMPLING_UNIT_COLUMNS),
-		"max_rows": int(max_rows),
-		"seed": int(seed),
-		"rows_total": n_rows,
-		"rows_sampled": n_rows,
-		"units_total": int(n_units),
-		"units_sampled": int(n_units),
+def _model_analysis_block(model_name: str, model_info: dict[str, Any], elbow: dict[str, Any]) -> dict[str, Any]:
+	"""Bloco do modelo no JSON da analise (compartilhado com analyze_contamination_single)."""
+	threshold_current = model_info.get("threshold_current")
+	contamination_current = float(CONTAMINATION_CURRENT[model_name])
+	contamination_artifact = model_info.get("contamination_artifact")
+	block: dict[str, Any] = {
+		"contamination_current": contamination_current,
+		"contamination_artifact": None if contamination_artifact is None else float(contamination_artifact),
+		"contamination_artifact_source": model_info.get("contamination_artifact_source", "indisponivel"),
+		"score_source": model_info.get("score_source", "unknown"),
+		"score_signal": model_info.get("score_signal", DEFAULT_DEGREE_ORIENTATION),
+		"reference_key": model_info.get("reference_key"),
+		"reference_selection": model_info.get("reference_selection"),
+		"reference_keys": model_info.get("reference_keys", {}),
+		"rule": model_info.get("rule", ""),
+		"holdout_keys": model_info.get("holdout_keys"),
+		"artifact_path": model_info.get("artifact_path"),
+		"threshold_current": None if threshold_current is None else float(threshold_current),
+		"threshold_current_source": model_info.get("threshold_current_source", "indisponivel"),
+		"scores_stats": elbow["scores_stats"],
+		"delta_stats": elbow["delta_stats"],
+		"candidates": elbow["candidates"],
+		"fallback_used_central": bool(elbow["candidates"].get("central", {}).get("fallback_used", False)),
+		"requires_retrain_if_changed": False,
+		"apply_with": f"python {_model_script(model_name)} --recalibrate (depois --score-only)",
 	}
-	if max_rows <= 0 or n_rows <= max_rows:
-		return np.arange(n_rows, dtype=np.int64), info
-
-	counts = np.bincount(codes, minlength=n_units).astype(np.int64)
-	order = np.random.RandomState(int(seed)).permutation(n_units)
-	selected = np.zeros((n_units,), dtype=bool)
-	remaining = int(max_rows)
-	min_count = int(counts.min()) if n_units else 0
-	for unit in order.tolist():
-		size = int(counts[unit])
-		if size <= remaining:
-			selected[unit] = True
-			remaining -= size
-			if remaining < min_count:
-				break
-	positions = np.flatnonzero(selected[codes]).astype(np.int64, copy=False)
-	info.update(
-		{
-			"applied": True,
-			"rows_sampled": int(positions.size),
-			"units_sampled": int(selected.sum()),
-		}
-	)
-	return positions, info
-
-
-def _load_fit_panel(max_rows: int | None = None, seed: int | None = None) -> tuple[pd.DataFrame, dict[str, Any]]:
-	"""painel_train + painel_test (dados de ajuste do modelo final), preparados e amostrados por unidade.
-
-	Retorna (df, source_info). df tem a coluna `source_panel` (painel de origem de cada linha) e indice
-	0..n-1; source_info registra paineis, linhas e amostragem (vai para o JSON/HTML da analise). O painel_score
-	nao e lido: a contamination e escolhida na mesma distribuicao em que o modelo calcula o threshold.
-	"""
-	limit = _resolve_max_rows() if max_rows is None else int(max_rows)
-	rng_seed = int(RANDOM_SEED) if seed is None else int(seed)
-	frames: list[pd.DataFrame] = []
-	panels: list[dict[str, Any]] = []
-	for name, path in _source_panel_paths():
-		frame = _load_panel(path)
-		frame = frame.assign(source_panel=name)
-		frames.append(frame)
-		panels.append({"name": name, "path": str(path), "rows": int(len(frame))})
-	fit_df = pd.concat(frames, axis=0, ignore_index=True)
-	del frames
-	if "id" not in fit_df.columns:
-		# Posicao no concat (painel_train, depois painel_test): estavel sob a amostragem.
-		fit_df["id"] = fit_df.index.astype(str)
-	# Amostra antes do preparo (copia) para nao duplicar o painel completo em memoria.
-	positions, sampling = _sample_fit_units(fit_df, limit, rng_seed)
-	if sampling["applied"]:
-		fit_df = fit_df.iloc[positions].reset_index(drop=True)
-	fit_df = _prepare_reference_keys(fit_df)
-	sampled_by_panel = fit_df["source_panel"].astype(str).value_counts().to_dict() if len(fit_df) else {}
-	for panel in panels:
-		panel["rows_analyzed"] = int(sampled_by_panel.get(panel["name"], 0))
-	source_info: dict[str, Any] = {
-		"source": FIT_DATA_LABEL,
-		"source_panels": panels,
-		"rows_total": int(sampling["rows_total"]),
-		"rows_analyzed": int(len(fit_df)),
-		"sampling": sampling,
-	}
-	return fit_df, source_info
-
-
-def _register_legacy_main_symbols() -> None:
-	# Compatibilidade com payloads serializados quando as classes EIF viviam em __main__.
-	# Artefatos novos referenciam models._eif_core (importado pelo joblib diretamente); importa-se de
-	# models._eif, que re-exporta as classes, para tolerar a ausencia de _eif_core em ambientes antigos.
-	import __main__ as main_mod
-
-	eif_mod = importlib.import_module("models._eif")
-	legacy_symbols = {
-		"EIFTree": getattr(eif_mod, "EIFTree", None),
-		"ExtendedIsolationForest": getattr(eif_mod, "ExtendedIsolationForest", None),
-	}
-	for name, symbol in legacy_symbols.items():
-		if symbol is not None and not hasattr(main_mod, name):
-			setattr(main_mod, name, symbol)
-
-
-def _load_model_payload(path: Path) -> dict[str, Any]:
-	# Le o arquivo inteiro em memoria antes do joblib.load (evita finalizer do lz4 sobre handle aberto).
-	with open(path, "rb") as fp:
-		blob = fp.read()
-	buffer = io.BytesIO(blob)
-	try:
-		return joblib.load(buffer)
-	except AttributeError as exc:
-		# Legacy models may reference custom classes as __main__.ClassName.
-		if "__main__" not in str(exc):
-			raise
-		_register_legacy_main_symbols()
-		buffer.seek(0)
-		return joblib.load(buffer)
-
-
-_SCALAR_FEATURE_INDEX: dict[str, int] = {name: idx for idx, name in enumerate(SCALAR_FEATURES)}
-
-
-def _feature_indices(model_name: str, feature_names: list[str]) -> list[int]:
-	unknown = [str(f) for f in feature_names if str(f) not in _SCALAR_FEATURE_INDEX]
-	if unknown:
-		raise ValueError(
-			f"Features desconhecidas no payload de {model_name}: {unknown} (esperado subconjunto de "
-			f"{SCALAR_FEATURES}; artefatos com mont_mi_wz sao anteriores ao contrato mont_mi_z: retreine o modelo)."
+	if contamination_artifact is not None and abs(float(contamination_artifact) - contamination_current) > 1e-12:
+		block["artifact_config_mismatch_note"] = (
+			f"config ({contamination_current:g}) difere da contamination do artefato ({float(contamination_artifact):g}): "
+			f"rode python {_model_script(model_name)} --recalibrate antes do --score-only."
 		)
-	return [_SCALAR_FEATURE_INDEX[str(f)] for f in feature_names]
-
-
-def _selected_scalar_features(model_name: str, payload: dict[str, Any]) -> list[str]:
-	"""Features escalares (e ordem) que o modelo recebeu no treino.
-
-	- ecod/hbos: `active_features` (lista compacta das ativas) e/ou `active_mask` (sobre `feature_names`
-	  ou sobre as 7 features). `active_features` com o mesmo tamanho da mascara e tratado como a lista
-	  completa filtrada pela mascara; com tamanho igual ao numero de ativas, como a lista compacta.
-	- demais (mcd/gmm/fastabod): `scalar_features` ou, na falta, `feature_names` do payload (ex.: MCD/GMM
-	  so com as continuas); ausentes -> as 7 features.
-	"""
-	if model_name in {"ecod", "hbos"}:
-		raw_mask = payload.get("active_mask")
-		mask = None if raw_mask is None else np.asarray(raw_mask, dtype=bool).reshape(-1)
-		active_features = payload.get("active_features")
-		if isinstance(active_features, (list, tuple)) and len(active_features) > 0:
-			names = [str(f) for f in active_features]
-			if mask is not None and mask.shape[0] == len(names):
-				selected = [f for f, keep in zip(names, mask) if keep]
-			elif mask is None or int(mask.sum()) == len(names):
-				selected = names
-			else:
-				raise ValueError(
-					f"Invalid active_mask for {model_name}: active_features ({len(names)}) incompativel com "
-					f"active_mask (len={mask.shape[0]}, ativas={int(mask.sum())})."
-				)
-		elif mask is not None:
-			feature_names = payload.get("feature_names")
-			if isinstance(feature_names, (list, tuple)) and len(feature_names) == mask.shape[0]:
-				base_names = [str(f) for f in feature_names]
-			elif mask.shape[0] == len(SCALAR_FEATURES):
-				base_names = list(SCALAR_FEATURES)
-			else:
-				raise ValueError(
-					f"Invalid active_mask for {model_name}: expected len={len(SCALAR_FEATURES)} or valid active_features."
-				)
-			selected = [f for f, keep in zip(base_names, mask) if keep]
-		else:
-			selected = list(SCALAR_FEATURES)
-		if not selected:
-			raise ValueError(f"Invalid active_mask for {model_name}: no active features after mapping.")
-		return selected
-
-	for key in ("scalar_features", "feature_names"):
-		names = payload.get(key)
-		if isinstance(names, (list, tuple)) and len(names) > 0:
-			return [str(f) for f in names]
-	return list(SCALAR_FEATURES)
-
-
-def _apply_feature_scaler(
-	model_name: str,
-	payload: dict[str, Any],
-	X: np.ndarray,
-	column_names: list[str],
-) -> np.ndarray:
-	"""Aplica o `feature_scaler` persistido (StandardScaler ajustado no treino) quando existir.
-
-	kNN/LOF/EIF/FastABOD padronizam as features escalares com um scaler ajustado na matriz de treino;
-	`scaled_feature_names` lista as colunas escaladas (na ordem do ajuste). Sem a chave, assume-se as
-	colunas escalares da matriz. Embeddings nunca sao escalados. Retorna copia (a matriz precomputada
-	e compartilhada entre modelos).
-	"""
-	scaler = payload.get("feature_scaler")
-	if scaler is None:
-		return X
-	scaled_names = payload.get("scaled_feature_names")
-	if not isinstance(scaled_names, (list, tuple)) or not scaled_names:
-		scaled_names = [c for c in column_names if c in _SCALAR_FEATURE_INDEX]
-	scaled_names = [str(c) for c in scaled_names]
-	missing = [c for c in scaled_names if c not in column_names]
-	if missing:
-		raise ValueError(f"{model_name}: scaled_feature_names {missing} ausentes da matriz ({column_names}).")
-	n_in = getattr(scaler, "n_features_in_", None)
-	if n_in is not None and int(n_in) != len(scaled_names):
-		raise ValueError(
-			f"{model_name}: feature_scaler ajustado com {int(n_in)} colunas, mas scaled_feature_names tem {len(scaled_names)}."
-		)
-	cols = [column_names.index(c) for c in scaled_names]
-	out = np.array(X, dtype=np.float32, copy=True)
-	out[:, cols] = np.asarray(scaler.transform(out[:, cols]), dtype=np.float32)
-	np.nan_to_num(out, nan=0.0, posinf=0.0, neginf=0.0, copy=False)
-	np.clip(out, -FEATURE_ABS_CLIP, FEATURE_ABS_CLIP, out=out)
-	return out
-
-
-def _score_group_a(model_name: str, payload: dict[str, Any], score_df: pd.DataFrame | np.ndarray) -> np.ndarray:
-	model = payload["model"]
-	X_full = score_df if isinstance(score_df, np.ndarray) else _prepare_scalar_matrix(score_df)
-	selected = _selected_scalar_features(model_name, payload)
-	idx = _feature_indices(model_name, selected)
-	X = X_full if idx == list(range(X_full.shape[1])) else X_full[:, np.asarray(idx, dtype=np.int64)]
-	# FastABOD (novo contrato) persiste feature_scaler; ECOD/HBOS/MCD/GMM nao escalam.
-	X = _apply_feature_scaler(model_name, payload, X, selected)
-	scores_raw = model.decision_function(X)
-	return np.asarray(scores_raw, dtype=np.float64)
-
-
-def _score_group_b(
-	model_name: str,
-	payload: dict[str, Any],
-	score_df: pd.DataFrame | np.ndarray,
-	account_dict: dict[str, Any],
-	unit_dict: dict[str, Any],
-) -> np.ndarray:
-	model = payload["model"]
-	if isinstance(score_df, np.ndarray):
-		X = score_df
-	else:
-		X = _prepare_model_matrix(score_df, account_dict, unit_dict)
-	_check_embedding_sizes(model_name, payload, account_dict, unit_dict)
-	_check_embedding_hashes(model_name, payload, account_dict, unit_dict)
-	column_names = list(SCALAR_FEATURES) + [f"_emb_{i}" for i in range(X.shape[1] - len(SCALAR_FEATURES))]
-	if payload.get("feature_scaler") is not None:
-		# kNN/LOF/EIF: StandardScaler nas 7 escalares, ajustado no treino (embeddings sem escala).
-		X = _apply_feature_scaler(model_name, payload, X, column_names)
-	elif model_name == "lof":
-		# Artefato LOF anterior ao feature_scaler: RobustScaler so em log1p_var_median_3m (chave `scaler`).
-		robust_scaler = payload.get("scaler")
-		if robust_scaler is None:
-			raise KeyError("LOF payload missing feature_scaler (or legacy scaler).")
-		X = np.array(X, dtype=np.float32, copy=True)
-		scale_idx = SCALAR_FEATURES.index("log1p_var_median_3m")
-		X[:, scale_idx] = robust_scaler.transform(X[:, [scale_idx]]).reshape(-1)
-		np.clip(X, -FEATURE_ABS_CLIP, FEATURE_ABS_CLIP, out=X)
-	# Polaridade "maior = mais anomalo". isoforest/lof (sklearn) e eif seguem a convencao
-	# decision_function = score_samples - offset_ (maior = mais normal), logo sao negados.
-	# Para isoforest/lof usa-se -score_samples quando disponivel: e exatamente o atipico_degree do
-	# modulo, entao threshold_degree do meta.json aplica-se na mesma escala.
-	if model_name in NEGATED_DECISION_MODELS:
-		score_fn = getattr(model, "score_samples", None) if model_name in {"isoforest", "lof"} else None
-		if score_fn is not None:
-			return -np.asarray(score_fn(X), dtype=np.float64)
-		return -np.asarray(model.decision_function(X), dtype=np.float64)
-	return np.asarray(model.decision_function(X), dtype=np.float64)
-
-
-def _check_embedding_hashes(
-	model_name: str,
-	payload: dict[str, Any],
-	account_dict: dict[str, Any],
-	unit_dict: dict[str, Any],
-) -> None:
-	"""Dicionario IK diferente do usado no treino (sha256 em payload["embedding_dict_sha256"]) -> erro.
-
-	Mesmo criterio do score-only dos modelos: os embeddings entram na matriz, entao o modelo e o threshold
-	deixam de corresponder a eles. Payload sem a chave (artefato antigo) ou dicionario sem sha256 (testes)
-	nao sao verificados.
-	"""
-	expected = payload.get("embedding_dict_sha256")
-	if not isinstance(expected, dict) or not expected:
-		return
-	current = {"dict_account_ik": account_dict.get("sha256"), "dict_unit_ik": unit_dict.get("sha256")}
-	changed = [name for name, digest in current.items() if digest is not None and expected.get(name) != digest]
-	if changed:
-		raise RuntimeError(
-			f"{model_name}: dicionario(s) IK alterado(s) desde o treino: {changed} (sha256 atual difere do "
-			"registrado no artefato); retreine o modelo."
-		)
-
-
-def _check_embedding_sizes(
-	model_name: str,
-	payload: dict[str, Any],
-	account_dict: dict[str, Any],
-	unit_dict: dict[str, Any],
-) -> None:
-	"""Falha com mensagem clara quando as dimensoes dos dicionarios IK atuais diferem das do treino."""
-	sizes = payload.get("embedding_sizes")
-	if not isinstance(sizes, dict):
-		return
-	current = {"no_conta_5d": int(account_dict["embedding_dim"]), "area_depto": int(unit_dict["embedding_dim"])}
-	trained = {k: int(v) for k, v in sizes.items() if k in current}
-	if any(trained[k] != current[k] for k in trained):
-		raise RuntimeError(
-			f"{model_name}: dimensoes dos dicionarios IK atuais {current} diferem das do treino {trained}; "
-			"retreine o modelo com os dicionarios atuais."
-		)
-
-
-def _score_copod(payload: dict[str, Any]) -> np.ndarray:
-	model = payload["model"]
-	decision_scores = getattr(model, "decision_scores_", None)
-	if decision_scores is None:
-		raise AttributeError("COPOD payload has no decision_scores_ in model.")
-	return np.asarray(decision_scores, dtype=np.float64)
-
-
-def _score_kdeadaptive(payload: dict[str, Any], score_df: pd.DataFrame) -> np.ndarray:
-	"""atipico_degree por linha, como no modulo: cada lancamento herda o grau da unidade (conta, area, MES) do seu mes.
-
-	Delegado a models._kdeadaptive.score_rows_atipico_degree (thresholds reais do payload, limiar 1.0 para todas as
-	unidades, individuais e fallback); alinhado por linha do painel analisado, inclusive com varios meses e linhas
-	sem data (unidade (grupo, sem_data)). Sobre os dados de ajuste, as linhas que sao kernels do seu grupo entram
-	na propria densidade (sem leave-one-out): ver KDE_SELF_INCLUSION_NOTE.
-	"""
-	from models._kdeadaptive import score_rows_atipico_degree
-
-	return np.asarray(score_rows_atipico_degree(score_df, payload), dtype=np.float64)
-
-
-def _score_benfordregression(payload: dict[str, Any], score_df: pd.DataFrame) -> np.ndarray:
-	"""atipico_degree por linha, como no modulo: cada lancamento herda o grupo (conta, area, MES) do seu mes.
-
-	Delegado a models._benfordregression.score_rows_atipico_degree (aceita o payload bruto do joblib;
-	exige mont_mi, mont_mi_z, data_lancto e tipo_doc_hot). Threshold real do payload: limiar 1.0.
-	"""
-	from models._benfordregression import score_rows_atipico_degree
-
-	return np.asarray(score_rows_atipico_degree(score_df, payload), dtype=np.float64)
-
-
-def _load_model_meta(model_name: str) -> dict[str, Any] | None:
-	path = MODEL_META_PATHS.get(model_name)
-	if path is None or not path.exists():
-		return None
-	try:
-		with open(path, "r", encoding="utf-8-sig") as fp:
-			meta = json.load(fp)
-	except Exception as exc:
-		print(f"WARN: {model_name}: meta.json ilegivel ({type(exc).__name__}: {exc}); threshold atual sem meta.")
-		return None
-	return meta if isinstance(meta, dict) else None
-
-
-def _resolve_current_threshold(model_name: str, payload: dict[str, Any], meta: dict[str, Any] | None) -> tuple[float | None, str]:
-	"""Threshold vigente na MESMA escala do score analisado.
-
-	- kdeadaptive/benfordregression: score = atipico_degree do modulo -> limiar 1.0.
-	- demais: threshold_degree do <m>_meta.json (escala de decision_function / -score_samples);
-	  fallback para o proprio payload (threshold_/ -offset_) quando o meta nao existe.
-	"""
-	if model_name in GROUP_SCORED_MODELS:
-		return 1.0, "atipico_degree (limiar 1.0)"
-	if meta is not None:
-		raw = meta.get("threshold_degree")
-		if raw is not None:
-			value = float(raw)
-			if np.isfinite(value):
-				return value, f"{MODEL_META_PATHS[model_name].name}:threshold_degree"
-	model = payload.get("model")
-	raw = payload.get("threshold_degree")
-	if raw is None and model is not None:
-		if model_name in {"isoforest", "lof"} and getattr(model, "offset_", None) is not None:
-			raw = -float(model.offset_)
-		elif getattr(model, "threshold_", None) is not None:
-			raw = model.threshold_
-	if raw is not None:
-		value = float(raw)
-		if np.isfinite(value):
-			return value, "payload"
-	return None, "indisponivel (quantil 1-contamination_current)"
-
-
-def _collect_scores(
-	model_name: str,
-	score_df: pd.DataFrame,
-	account_dict: dict[str, Any],
-	unit_dict: dict[str, Any],
-	precomputed: dict[str, np.ndarray] | None = None,
-	payload: dict[str, Any] | None = None,
-) -> dict[str, Any]:
-	payload_obj = payload if payload is not None else _load_model_payload(MODEL_PATHS[model_name])
-	signal = "normalizado: maior = mais anomalo"
-
-	if model_name in GROUP_A_MODELS:
-		scalar_matrix = precomputed.get("scalar_matrix") if precomputed else None
-		source = scalar_matrix if scalar_matrix is not None else score_df
-		arr = _score_group_a(model_name, payload_obj, source)
-		result = {
-			"scores": arr,
-			"aligned": True,
-			"score_source": f"decision_function({FIT_DATA_LABEL})",
-			"score_signal": signal,
-		}
-	elif model_name in GROUP_B_MODELS:
-		model_matrix = precomputed.get("model_matrix_unscaled") if precomputed else None
-		source = model_matrix if model_matrix is not None else score_df
-		arr = _score_group_b(model_name, payload_obj, source, account_dict, unit_dict)
-		if model_name in {"isoforest", "lof"} and hasattr(payload_obj.get("model"), "score_samples"):
-			score_source = f"-score_samples({FIT_DATA_LABEL}) (= atipico_degree do modulo)"
-		elif model_name in NEGATED_DECISION_MODELS:
-			score_source = f"-decision_function({FIT_DATA_LABEL})"
-		else:
-			score_source = f"decision_function({FIT_DATA_LABEL})"
-		result = {
-			"scores": arr,
-			"aligned": True,
-			"score_source": score_source,
-			"score_signal": signal,
-		}
-	elif model_name == "copod":
-		arr = _score_copod(payload_obj)
-		result = {
-			"scores": arr,
-			"aligned": False,
-			"score_source": "decision_scores_ da amostra de ajuste do COPOD (proxy)",
-			"score_signal": signal,
-			"copod_proxy": True,
-			"copod_proxy_note": (
-				"COPOD: decision_scores_ da amostra de ajuste do proprio modelo (mesma distribuicao do threshold); "
-				"nao alinhavel por registro com as linhas analisadas, entao fica fora do parquet de scores."
-			),
-		}
-	elif model_name == "kdeadaptive":
-		arr = _score_kdeadaptive(payload_obj, score_df)
-		result = {
-			"scores": arr,
-			"aligned": True,
-			"kde_self_inclusion_note": KDE_SELF_INCLUSION_NOTE,
-			"score_source": f"score_rows_atipico_degree({FIT_DATA_LABEL}; unidades conta, area, mes inteiras) -> atipico_degree (thresholds do payload)",
-			"score_signal": signal,
-		}
-	elif model_name == "benfordregression":
-		arr = _score_benfordregression(payload_obj, score_df)
-		result = {
-			"scores": arr,
-			"aligned": True,
-			"score_source": f"score_rows_atipico_degree({FIT_DATA_LABEL}; grupos conta, area, mes inteiros) -> atipico_degree (thresholds do payload)",
-			"score_signal": signal,
-		}
-	else:
-		raise ValueError(f"Unknown model: {model_name}")
-
-	threshold_current, threshold_source = _resolve_current_threshold(model_name, payload_obj, _load_model_meta(model_name))
-	result["threshold_current"] = threshold_current
-	result["threshold_current_source"] = threshold_source
-	return result
-
-
-def _scores_frame_key_columns(score_df: pd.DataFrame) -> list[str]:
-	"""Colunas de identificacao do parquet de scores (+ painel de origem, quando presente)."""
-	cols = ["id", "no_conta_5d", "area_depto"]
-	if "source_panel" in score_df.columns:
-		cols.append("source_panel")
-	return cols
-
-
-def _build_scores_frame(score_df: pd.DataFrame, all_scores: dict[str, dict[str, Any]]) -> pd.DataFrame:
-	out = score_df[_scores_frame_key_columns(score_df)].copy()
-	n_rows = len(out)
-	if n_rows == 0:
-		return out
-
-	# Ordem deterministica das colunas: ordem de MODEL_PATHS, nao a ordem de conclusao dos workers.
-	for model_name in MODEL_PATHS:
-		data = all_scores.get(model_name)
-		if data is None or not data.get("aligned", False):
-			continue
-
-		scores = np.asarray(data.get("scores", np.array([], dtype=np.float64)), dtype=np.float64)
-		if scores.shape[0] != n_rows:
-			raise ValueError(
-				f"Aligned score length mismatch for {model_name}: got {scores.shape[0]}, expected {n_rows}."
-			)
-
-		out[f"score_{model_name}"] = scores.astype(np.float32, copy=False)
-
-	return out
-
-
-def _save_scores_parquet(scores_df: pd.DataFrame, timestamp: str) -> Path:
-	output_path = OUTPUT_DIR / f"scores_raw_{timestamp}.parquet"
-	table = pa.Table.from_pandas(scores_df, preserve_index=False)
-	pq.write_table(table, output_path, compression="snappy")
-	return output_path
+	return block
 
 
 def _compute_elbow_analysis(
 	all_scores: dict[str, dict[str, Any]],
 	errors: dict[str, str],
 	timestamp: str,
-	n_records_scored: int,
-	prefilter_summary: dict[str, Any] | None = None,
-	source_info: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
 	analysis: dict[str, Any] = {
 		"generated_at": datetime.now().isoformat(timespec="seconds"),
 		"timestamp": timestamp,
-		**_source_fields(source_info, n_records_scored),
-		"n_records_scored": int(n_records_scored),
+		**_source_fields(),
 		"method": METHOD_NAME,
 		"method_description": METHOD_DESCRIPTION,
 		"method_note": "Heuristica de apoio a decisao humana; nao e calibracao automatica.",
-		"prefilter": prefilter_summary or {"enabled": False, "reason": "not_reported"},
 		"models": {},
 	}
 
 	for model_name in MODEL_PATHS:
-		if model_name in errors:
+		if model_name in errors or model_name not in all_scores:
 			analysis["models"][model_name] = {
 				"contamination_current": float(CONTAMINATION_CURRENT[model_name]),
-				"error": errors[model_name],
-				"requires_retrain_if_changed": True,
+				"error": errors.get(model_name, "model not processed"),
+				"requires_retrain_if_changed": False,
 			}
 			continue
 
-		model_info = all_scores.get(model_name)
-		if model_info is None:
-			analysis["models"][model_name] = {
-				"contamination_current": float(CONTAMINATION_CURRENT[model_name]),
-				"error": "model not processed",
-				"requires_retrain_if_changed": True,
-			}
-			continue
-
+		model_info = all_scores[model_name]
 		scores = np.asarray(model_info.get("scores", np.array([], dtype=np.float64)), dtype=np.float64)
 		elbow = compute_elbow_candidates(scores)
 		# A curva percentil/delta e reaproveitada pelos graficos e tabelas do HTML (calculo unico).
 		model_info["curve"] = elbow.get("curve")
-		threshold_current = model_info.get("threshold_current")
-		analysis["models"][model_name] = {
-			"contamination_current": float(CONTAMINATION_CURRENT[model_name]),
-			"score_source": model_info.get("score_source", "unknown"),
-			"score_signal": model_info.get("score_signal", "normalizado: maior = mais anomalo"),
-			"threshold_current": None if threshold_current is None else float(threshold_current),
-			"threshold_current_source": model_info.get("threshold_current_source", "indisponivel"),
-			"scores_stats": elbow["scores_stats"],
-			"delta_stats": elbow["delta_stats"],
-			"candidates": elbow["candidates"],
-			"fallback_used_central": bool(elbow["candidates"].get("central", {}).get("fallback_used", False)),
-			"copod_proxy": bool(model_info.get("copod_proxy", False)),
-			"requires_retrain_if_changed": True,
-		}
-		if model_info.get("kde_self_inclusion_note"):
-			analysis["models"][model_name]["kde_self_inclusion_note"] = model_info["kde_self_inclusion_note"]
-		if model_name == "copod":
-			analysis["models"][model_name]["copod_proxy_note"] = model_info.get(
-				"copod_proxy_note",
-				"COPOD proxy analysis from training decision scores.",
-			)
-			analysis["models"][model_name]["included_in_scores_parquet"] = False
+		analysis["models"][model_name] = _model_analysis_block(model_name, model_info, elbow)
 
 	return analysis
 
 
-def _source_fields(source_info: dict[str, Any] | None, n_records_scored: int) -> dict[str, Any]:
-	"""Campos da fonte no JSON da analise: dados de ajuste (source_panels, linhas, amostragem)."""
-	if source_info is None:
-		# Sem informacao do carregamento (uso direto em testes): paineis esperados, sem amostragem registrada.
-		source_info = {
-			"source": FIT_DATA_LABEL,
-			"source_panels": [{"name": name, "path": str(path), "rows": None, "rows_analyzed": None} for name, path in _source_panel_paths()],
-			"rows_total": None,
-			"rows_analyzed": int(n_records_scored),
-			"sampling": {"applied": None, "max_rows": _resolve_max_rows(), "seed": int(RANDOM_SEED)},
-		}
+def _source_fields() -> dict[str, Any]:
+	"""Campos da fonte no JSON da analise (compartilhado com o modo single)."""
 	return {
-		"source": str(source_info.get("source", FIT_DATA_LABEL)),
-		"source_note": (
-			"contamination escolhida nos dados de ajuste do modelo final (painel_train + painel_test), a mesma "
-			"distribuicao em que o threshold e o quantil 1-contamination; o painel_score nao e lido."
-		),
-		"source_panels": list(source_info.get("source_panels", [])),
-		"source_rows_total": source_info.get("rows_total"),
-		"source_rows_analyzed": source_info.get("rows_analyzed", int(n_records_scored)),
-		"sampling": dict(source_info.get("sampling", {})),
+		"source": SOURCE_LABEL,
+		"source_note": SOURCE_NOTE,
+		"recalibration_schema_version": RECALIBRATION_SCHEMA_VERSION,
 	}
 
 
@@ -1918,13 +1006,12 @@ def _plot_model_panel(
 	scores_at_pct = curve["scores_at_pct"]
 
 	candidates = model_analysis.get("candidates", {})
-	# "threshold atual" = threshold_degree do meta.json (mesma escala do score); quantil so como fallback.
+	# "threshold atual" = quantil 1-c da distribuicao analisada, c = contamination gravada no artefato.
 	if current_threshold is None:
 		current_threshold = float(np.percentile(arr, 100.0 * (1.0 - float(contamination_current))))
-		threshold_label = "threshold atual (quantil 1-c, meta indisponivel)"
 	else:
 		current_threshold = float(current_threshold)
-		threshold_label = "threshold atual (meta.json)"
+	threshold_label = f"threshold atual (quantil 1-c, c={float(contamination_current):g})"
 
 	fig = plt.figure(figsize=(14, 11))
 	gs = fig.add_gridspec(3, 1, height_ratios=[1.0, 1.0, 1.0], hspace=0.35)
@@ -1937,8 +1024,8 @@ def _plot_model_panel(
 		ax1.axvline(thr_plot, color="#d62728", linestyle="--", linewidth=2.0, label=threshold_label)
 		ax1.legend(loc="best")
 	ax1.set_xscale("log")
-	ax1.set_title(f"{model_name} - Histograma de scores (escala log no eixo X)")
-	xlabel = "score normalizado"
+	ax1.set_title(f"{model_name} - Histograma da distribuicao de referencia (escala log no eixo X)")
+	xlabel = "grau (maior = mais atipico)"
 	if shift > 0.0:
 		xlabel += f" (shift +{shift:.6g} para log)"
 	ax1.set_xlabel(xlabel)
@@ -2020,54 +1107,42 @@ def _build_top_percentiles_table(scores: np.ndarray, top_n: int = 20, curve: dic
 
 
 def _source_html(analysis: dict[str, Any]) -> str:
-	"""Bloco HTML da fonte dos graus: paineis de ajuste, linhas e amostragem (compartilhado com o modo single)."""
-	panels = analysis.get("source_panels") or []
-	items: list[str] = []
-	for panel in panels:
-		if not isinstance(panel, dict):
-			continue
-		items.append(
-			f"<li>{html_lib.escape(str(panel.get('name', 'n/a')))}: {html_lib.escape(str(panel.get('path', 'n/a')))} "
-			f"(linhas={panel.get('rows', 'n/a')}; analisadas={panel.get('rows_analyzed', 'n/a')})</li>"
-		)
-	sampling = analysis.get("sampling") or {}
-	if sampling.get("applied"):
-		sampling_text = (
-			f"sim: {sampling.get('rows_sampled', 'n/a')} de {sampling.get('rows_total', 'n/a')} linhas; "
-			f"{sampling.get('units_sampled', 'n/a')} de {sampling.get('units_total', 'n/a')} unidades "
-			f"(max_rows={sampling.get('max_rows', 'n/a')}; seed={sampling.get('seed', 'n/a')}; "
-			f"{html_lib.escape(str(sampling.get('method', 'n/a')))})"
-		)
-	elif sampling.get("applied") is False:
-		sampling_text = f"nao (linhas dentro do limite max_rows={sampling.get('max_rows', 'n/a')} ou limite desativado)"
-	else:
-		sampling_text = "n/a"
+	"""Bloco HTML da fonte dos graus (compartilhado com o modo single)."""
 	return (
 		"<div class=\"source\">"
-		f"<p><strong>Fonte (dados de ajuste):</strong> {html_lib.escape(str(analysis.get('source', FIT_DATA_LABEL)))}; "
-		"o painel_score nao e lido.</p>"
-		f"<ul>{''.join(items)}</ul>"
-		f"<p><strong>Linhas analisadas:</strong> {analysis.get('source_rows_analyzed', 'n/a')} de "
-		f"{analysis.get('source_rows_total', 'n/a')}</p>"
-		f"<p><strong>Amostragem:</strong> {sampling_text}</p>"
+		f"<p><strong>Fonte:</strong> {html_lib.escape(str(analysis.get('source', SOURCE_LABEL)))} "
+		f"(recalibration schema {html_lib.escape(str(analysis.get('recalibration_schema_version', RECALIBRATION_SCHEMA_VERSION)))})</p>"
+		f"<p>{html_lib.escape(str(analysis.get('source_note', SOURCE_NOTE)))}</p>"
 		"</div>"
 	)
+
+
+def _model_notes_html(model_info: dict[str, Any]) -> str:
+	"""Regra, distribuicoes de reference, contamination do artefato e avisos do bloco do modelo (HTML)."""
+	keys = model_info.get("reference_keys") or {}
+	keys_text = ", ".join(f"{html_lib.escape(str(k))} (n={v})" for k, v in keys.items()) or "n/a"
+	holdout = model_info.get("holdout_keys")
+	holdout_text = "nao persistido" if not holdout else ", ".join(f"{html_lib.escape(str(k))} (n={v})" for k, v in holdout.items())
+	artifact_c = model_info.get("contamination_artifact")
+	artifact_c_text = "n/a" if artifact_c is None else f"{float(artifact_c):.6f}"
+	parts = [
+		f"<p><strong>Regra do limite:</strong> {html_lib.escape(str(model_info.get('rule') or 'n/a'))}</p>",
+		f"<p><strong>Distribuicoes em reference:</strong> {keys_text}; analisada: "
+		f"{html_lib.escape(str(model_info.get('reference_key', 'n/a')))} "
+		f"({html_lib.escape(str(model_info.get('reference_selection', 'n/a')))})</p>",
+		f"<p><strong>Holdout (diagnostico):</strong> {holdout_text}</p>",
+		f"<p><strong>Contamination do artefato:</strong> {artifact_c_text} "
+		f"({html_lib.escape(str(model_info.get('contamination_artifact_source', 'n/a')))}); config: "
+		f"{float(model_info.get('contamination_current', np.nan)):.6f}</p>",
+	]
+	if model_info.get("artifact_config_mismatch_note"):
+		parts.append(f"<p class='note'><strong>Recalibrar:</strong> {html_lib.escape(str(model_info['artifact_config_mismatch_note']))}</p>")
+	return "".join(parts)
 
 
 def _generate_html_report(analysis: dict[str, Any], all_scores: dict[str, dict[str, Any]], timestamp: str) -> Path:
 	output_path = OUTPUT_DIR / f"contamination_elbow_report_{timestamp}.html"
 	model_rows: list[str] = []
-	prefilter = analysis.get("prefilter", {}) if isinstance(analysis, dict) else {}
-	prefilter_enabled = bool(prefilter.get("enabled", False))
-	prefilter_top_fraction = prefilter.get("top_fraction", "n/a")
-	prefilter_candidate_count = prefilter.get("candidate_count", "n/a")
-	prefilter_candidate_fraction = prefilter.get("candidate_fraction", "n/a")
-	prefilter_mode = prefilter.get("candidate_mode", "n/a")
-	prefilter_reason = prefilter.get("reason", "n/a")
-	if isinstance(prefilter_candidate_fraction, (float, int)):
-		prefilter_candidate_fraction_text = f"{float(prefilter_candidate_fraction):.2%}"
-	else:
-		prefilter_candidate_fraction_text = str(prefilter_candidate_fraction)
 
 	for model_name in MODEL_PATHS:
 		model_info = analysis["models"].get(model_name, {})
@@ -2089,17 +1164,19 @@ def _generate_html_report(analysis: dict[str, Any], all_scores: dict[str, dict[s
 				"<tr>"
 				f"<td>{model_name}</td>"
 				f"<td>{float(model_info.get('contamination_current', np.nan)):.6f}</td>"
-				"<td colspan='4'>erro</td>"
-				f"<td>{str(err)}</td>"
+				"<td colspan='5'>erro</td>"
+				f"<td>{html_lib.escape(str(err))}</td>"
 				"</tr>"
 			)
 		else:
 			central_block = cand.get("central", {}) if isinstance(cand, dict) else {}
 			fallback_text = "sim" if central_block.get("fallback_used") else "nao"
+			n_ref = (model_info.get("scores_stats") or {}).get("n", "n/a")
 			model_rows.append(
 				"<tr>"
 				f"<td>{model_name}</td>"
 				f"<td>{float(model_info.get('contamination_current', np.nan)):.6f}</td>"
+				f"<td>{n_ref}</td>"
 				f"<td>{_fmt_candidate('conservador')}</td>"
 				f"<td>{_fmt_candidate('central')}</td>"
 				f"<td>{_fmt_candidate('agressivo')}</td>"
@@ -2115,7 +1192,7 @@ def _generate_html_report(analysis: dict[str, Any], all_scores: dict[str, dict[s
 			panels.append(
 				"<section class='panel'>"
 				f"<h3>{model_name}</h3>"
-				f"<p><strong>Erro:</strong> {model_info['error']}</p>"
+				f"<p><strong>Erro:</strong> {html_lib.escape(str(model_info['error']))}</p>"
 				"</section>"
 			)
 			continue
@@ -2125,7 +1202,7 @@ def _generate_html_report(analysis: dict[str, Any], all_scores: dict[str, dict[s
 			panels.append(
 				"<section class='panel'>"
 				f"<h3>{model_name}</h3>"
-				"<p>Sem dados de score.</p>"
+				"<p>Sem distribuicao de referencia.</p>"
 				"</section>"
 			)
 			continue
@@ -2136,22 +1213,14 @@ def _generate_html_report(analysis: dict[str, Any], all_scores: dict[str, dict[s
 		image_b64 = _plot_model_panel(
 			model_name=model_name,
 			scores=score_array,
-			contamination_current=float(model_info.get("contamination_current", 0.0025)),
+			contamination_current=float(model_info.get("contamination_artifact") or model_info.get("contamination_current", 0.0025)),
 			model_analysis=model_info,
 			current_threshold=None if threshold_current is None else float(threshold_current),
 			curve=curve,
 		)
 		top_table = _build_top_percentiles_table(score_array, top_n=20, curve=curve)
 
-		note_html = ""
-		if model_name == "copod":
-			note_html = (
-				"<p class='note'><strong>COPOD proxy:</strong> "
-				"score baseado em decision_scores_ da amostra de ajuste do proprio modelo. "
-				"Nao ha coluna por registro no parquet de scores (opcao A).</p>"
-			)
-		if model_info.get("kde_self_inclusion_note"):
-			note_html += f"<p class='note'><strong>Aproximacao:</strong> {html_lib.escape(str(model_info['kde_self_inclusion_note']))}</p>"
+		note_html = _model_notes_html(model_info)
 		central_block = model_info.get("candidates", {}).get("central", {}) if isinstance(model_info.get("candidates"), dict) else {}
 		if central_block.get("fallback_used"):
 			note_html += (
@@ -2163,9 +1232,9 @@ def _generate_html_report(analysis: dict[str, Any], all_scores: dict[str, dict[s
 		panels.append(
 			"<section class='panel'>"
 			f"<h3>{model_name}</h3>"
-			f"<p><strong>Fonte:</strong> {model_info.get('score_source', 'n/a')}</p>"
-			f"<p><strong>Sinal:</strong> {model_info.get('score_signal', 'n/a')}</p>"
-			f"<p><strong>Threshold atual:</strong> {threshold_text} ({model_info.get('threshold_current_source', 'n/a')})</p>"
+			f"<p><strong>Fonte:</strong> {html_lib.escape(str(model_info.get('score_source', 'n/a')))}</p>"
+			f"<p><strong>Sinal:</strong> {html_lib.escape(str(model_info.get('score_signal', 'n/a')))}</p>"
+			f"<p><strong>Threshold atual:</strong> {threshold_text} ({html_lib.escape(str(model_info.get('threshold_current_source', 'n/a')))})</p>"
 			f"{note_html}"
 			f"<img alt='panel-{model_name}' src='data:image/png;base64,{image_b64}' />"
 			"<h4>Top-20 percentis</h4>"
@@ -2184,7 +1253,6 @@ def _generate_html_report(analysis: dict[str, Any], all_scores: dict[str, dict[s
 	body {{ font-family: 'Segoe UI', Tahoma, sans-serif; margin: 20px; color: #222; background: #f8f9fb; }}
 	h1, h2, h3, h4 {{ margin: 0.2rem 0 0.6rem; }}
 	.meta {{ padding: 12px; background: #eef3fb; border: 1px solid #d5e1f3; border-radius: 8px; }}
-	.prefilter {{ margin-top: 10px; padding: 10px; background: #f7fbf7; border: 1px solid #cfe7cf; border-radius: 8px; }}
 	.source {{ margin-top: 10px; padding: 10px; background: #fbfaf2; border: 1px solid #e6e0b8; border-radius: 8px; }}
 	table {{ border-collapse: collapse; width: 100%; margin: 8px 0 18px; background: #fff; }}
 	th, td {{ border: 1px solid #d7dce5; padding: 6px 8px; text-align: left; font-size: 13px; }}
@@ -2203,17 +1271,9 @@ def _generate_html_report(analysis: dict[str, Any], all_scores: dict[str, dict[s
   <div class=\"meta\">
 	<p><strong>Generated at:</strong> {analysis['generated_at']}</p>
 	{_source_html(analysis)}
-	<p><strong>Records scored:</strong> {analysis['n_records_scored']}</p>
 	<p><strong>Method:</strong> {analysis.get('method', 'n/a')}</p>
 	<p><strong>Description:</strong> {analysis.get('method_description', 'n/a')}</p>
 	<p><strong>Note:</strong> {analysis.get('method_note', 'n/a')}</p>
-	<div class="prefilter">
-	  <p><strong>Prefilter enabled:</strong> {prefilter_enabled}</p>
-	  <p><strong>Top fraction:</strong> {prefilter_top_fraction}</p>
-	  <p><strong>Candidates:</strong> {prefilter_candidate_count} ({prefilter_candidate_fraction_text})</p>
-	  <p><strong>Mode:</strong> {prefilter_mode}</p>
-	  <p><strong>Reason:</strong> {prefilter_reason}</p>
-	</div>
   </div>
 
   <h2>Executive Summary</h2>
@@ -2222,6 +1282,7 @@ def _generate_html_report(analysis: dict[str, Any], all_scores: dict[str, dict[s
 	  <tr>
 		<th>Model</th>
 		<th>Current</th>
+		<th>n (reference)</th>
 		<th>Conservador</th>
 		<th>Central</th>
 		<th>Agressivo</th>
@@ -2241,10 +1302,9 @@ def _generate_html_report(analysis: dict[str, Any], all_scores: dict[str, dict[s
   <ul>
 	<li>Metodo heuristico para suporte a decisao humana; nao e calibracao automatica.</li>
 	<li>Quando nao ha salto robusto, o candidato e marcado como fallback e o template deixa contamination_new vazio.</li>
-	<li>"Threshold atual" e o threshold_degree do meta.json do modelo, na mesma escala do score analisado (kdeadaptive/benfordregression: atipico_degree, limiar 1.0).</li>
-	<li>Os graus sao calculados nos dados de ajuste do modelo final (painel_train + painel_test, amostrados por unidade conta, area, mes quando excedem o limite): no pyod, contamination e a fracao de outliers do treino e o threshold e o quantil 1-contamination desses graus. O painel_score nao entra na escolha.</li>
-	<li>COPOD usa os decision_scores_ da sua amostra de ajuste e e reportado sem coluna por registro no parquet.</li>
-	<li>Quando prefilter estiver ativo, fastabod/lof/knn sao avaliados apenas nos candidatos e expandidos para o total com piso seguro por modelo; kdeadaptive e benfordregression (score por grupo) usam sempre o painel completo.</li>
+	<li>Os graus analisados sao a distribuicao de referencia persistida no treino (payload['recalibration']['reference']): a mesma da qual o limite de decisao sai como quantil 1-contamination (kdeadaptive: unidades do painel_test sob o KDE auxiliar; benfordregression: degree K-fold). Nenhum painel e lido e nada e repontuado.</li>
+	<li>"Threshold atual" e o quantil 1-c dessa distribuicao, com c = contamination gravada no artefato (treino ou ultimo --recalibrate).</li>
+	<li>Aplicar a decisao nao exige retreino: set_contamination, depois python src/models/_&lt;modelo&gt;.py --recalibrate e --score-only.</li>
   </ul>
 </body>
 </html>

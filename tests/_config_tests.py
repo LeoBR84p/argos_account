@@ -62,7 +62,7 @@ ONE_TO_ONE_TEST_FILES = [
 # Smoke selection: one representative test method per 1:1 file.
 SMOKE_TEST_BY_FILE = {
     "test_analyze_ia.py": "test_resolve_output_paths_without_timestamp",
-    "test_analyze_contamination.py": "test_prepare_reference_keys_normalizes_and_adds_columns",
+    "test_analyze_contamination.py": "test_extract_recalibration_errors",
     "test_analyze_contamination_single.py": "test_resolve_model_argument_accepts_name_and_index",
     "test_analyze_embedding.py": "test_compute_entity_profiles_shapes_and_exclusions",
     "test_autoencoder.py": "test_normalize_category",

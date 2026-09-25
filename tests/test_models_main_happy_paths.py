@@ -212,7 +212,7 @@ class TestModelsMainHappyPaths(unittest.TestCase):
         train, test, score = _base_df(4), _base_df(3), _base_df(3)
         result = _result_df(3)
 
-        copod_model = types.SimpleNamespace(threshold_=0.5, n_jobs=-1)
+        copod_model = types.SimpleNamespace(threshold_=0.5, n_jobs=-1, decision_scores_=np.array([0.1]))
 
         det = types.SimpleNamespace(
             converged_=True,
@@ -236,16 +236,16 @@ class TestModelsMainHappyPaths(unittest.TestCase):
         )
 
         modules = [
-            (copod, {"_fit_copod": copod_model, "_score_copod": (result, 0.5)}),
-            (ecod, {"_fit_ecod": simple_model, "_predict_ecod": (result, 0.5)}),
+            (copod, {"_fit_copod": copod_model, "_score_copod": (result, 0.5), "_score_holdout_test": np.array([0.1, 0.2, 0.3])}),
+            (ecod, {"_fit_ecod": simple_model, "_predict_ecod": (result, 0.5), "_score_holdout_test": np.array([0.1, 0.2, 0.3])}),
             (eif, {"_predict_eif": result}),
-            (hbos, {"_fit_hbos": (simple_model, "auto", "2.0.7"), "_predict_hbos": (result, 0.5)}),
-            (fabod, {"_fit_fabod": simple_model, "_predict_fabod": result}),
-            (gmm, {"_fit_gmm": (gmm_model, {"n_components_selected": 1, "candidates": [1], "bic_by_k": {"1": 1.0}, "aic_by_k": {"1": 1.0}, "converged_by_k": {"1": True}}), "_predict_gmm": result}),
-            (mcd, {"_fit_mcd": simple_model, "_predict_mcd": result}),
+            (hbos, {"_fit_hbos": (simple_model, "auto", "2.0.7"), "_predict_hbos": (result, 0.5), "_score_holdout_test": np.array([0.1, 0.2, 0.3])}),
+            (fabod, {"_fit_fabod": simple_model, "_predict_fabod": result, "_holdout_test_scores": np.array([0.1, 0.2, 0.3])}),
+            (gmm, {"_fit_gmm": (gmm_model, {"n_components_selected": 1, "candidates": [1], "bic_by_k": {"1": 1.0}, "aic_by_k": {"1": 1.0}, "converged_by_k": {"1": True}}), "_predict_gmm": result, "_holdout_test_scores": np.array([0.1, 0.2, 0.3])}),
+            (mcd, {"_fit_mcd": simple_model, "_predict_mcd": result, "_holdout_test_scores": np.array([0.1, 0.2, 0.3])}),
             (knn, {"_fit_knn": simple_model, "_predict_knn": result}),
-            (lof, {"_fit_lof": simple_model, "_predict_lof": (result, 0.5)}),
-            (isofor, {"_fit_isolation_forest": (simple_model, 1), "_predict_isolation_forest": (result, 0.5)}),
+            (lof, {"_fit_lof": types.SimpleNamespace(offset_=np.float32(-0.5), negative_outlier_factor_=np.array([-0.1], dtype=np.float32)), "_predict_lof": (result, 0.5)}),
+            (isofor, {"_fit_isolation_forest": (simple_model, 1, np.array([0.1, 0.2, 0.3])), "_predict_isolation_forest": (result, 0.5)}),
         ]
 
         for mod, cfg in modules:
@@ -346,7 +346,7 @@ class TestModelsMainHappyPaths(unittest.TestCase):
                     },
                 ),
             ),
-            patch("models._kdeadaptive._compute_decision_thresholds", return_value=(1.0, 1.0, {"enabled": False, "thresholds": {}, "cuts": {}}, 1)),
+            patch("models._kdeadaptive._loo_unit_arrays", return_value={"score_raw": np.array([1.0]), "is_fallback": np.zeros(1, dtype=bool), "n_obs": np.array([40])}),
             patch("models._kdeadaptive._compute_holdout_calibration", return_value={"keys": [], "score_raw": np.empty(0), "is_fallback": np.empty(0, dtype=bool), "n_obs": np.empty(0, dtype=np.int64), "holdout": kde._holdout_diagnostics_block(enabled=False)}),
             patch("models._kdeadaptive._report_problem"),
             patch("models._kdeadaptive._build_score_groups", return_value=score_groups),

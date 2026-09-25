@@ -80,7 +80,7 @@ Este grupo controla o detector kNN do PyOD, incluindo tamanho da vizinhanca, est
 **Referência (ABNT):**
 > Decisão de dominio - cap computacional para treino em escala.
 
-#### KNN_RANDOM_STATE = 103
+#### KNN_RANDOM_STATE = 67 (= RANDOM_SEED)
 
 **Intuição:** semente de reproducibilidade para downsample sob cap.
 **Efeito de aumentar/diminuir:** altera amostragem, mantendo reproducibilidade quando fixo.
@@ -97,10 +97,21 @@ Este grupo controla o detector kNN do PyOD, incluindo tamanho da vizinhanca, est
 **Referência (ABNT):**
 > Decisão de dominio - regra de monitoramento interno no meta/log.
 
+#### KNN_HOLDOUT_TEST_SAMPLE = 250000
+
+**Intuição:** maximo de linhas do painel_test pontuadas pelo kNN auxiliar no diagnostico fora da amostra (amostra estratificada por periodo/no_conta_1d com KNN_RANDOM_STATE; <= 0 = painel inteiro). O auxiliar continua ajustado em ate KNN_TRAINING_ROWS_CAP linhas do painel_train.
+**Efeito de aumentar:** diagnostico mais preciso, custo de distancias maior.
+**Efeito de diminuir:** treino mais rapido, diagnostico mais ruidoso.
+**Premissa subjacente:** e so diagnostico; modelo final, threshold de decisao e score nao dependem deste valor.
+**Referência (ABNT):**
+> Decisão de dominio - custo computacional do diagnostico fora da amostra.
+
 ### Como modificar com segurança
 
-- KNN_N_NEIGHBORS, KNN_CONTAMINATION, KNN_METHOD, KNN_ALGORITHM, KNN_N_JOBS, KNN_LEAF_SIZE: exigem retreino do src/models/_knn.py.
+- KNN_N_NEIGHBORS, KNN_METHOD, KNN_ALGORITHM, KNN_N_JOBS, KNN_LEAF_SIZE: exigem retreino do src/models/_knn.py.
 - KNN_TRAINING_ROWS_CAP e KNN_RANDOM_STATE: alteram base de ajuste e podem mudar threshold/score.
 - KNN_SCORE_BATCH_SIZE: altera estrategia de inferencia, requer reexecucao para novas saídas.
 - KNN_THRESHOLD_STABILITY_ALERT: altera critério de alerta no meta/log sem mudar previsão direta.
+- KNN_CONTAMINATION: nao entra no ajuste; aplicar com `python src/models/_knn.py --recalibrate` (sem retreino) antes do `--score-only`.
+- KNN_HOLDOUT_TEST_SAMPLE: so muda o bloco holdout_diagnostics do meta (e o tempo de treino); modelo final, threshold e score nao mudam.
 - Fluxo de contamination recomendado: iniciar com 0,25% (0.0025), analisar por src/analyze_contamination.py, aplicar novo valor com src/set_contamination.py (elbow) e reexecutar src/models/_knn.py.

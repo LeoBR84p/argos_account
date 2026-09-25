@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import Any
 import hashlib
 import json
+import os
 import sys
 import warnings
 
@@ -30,6 +31,7 @@ from config import (
 	HOLDOUT_DIAGNOSTICS,
 	KNN_ALGORITHM,
 	KNN_CONTAMINATION,
+	KNN_HOLDOUT_TEST_SAMPLE,
 	KNN_LEAF_SIZE,
 	KNN_METHOD,
 	KNN_N_JOBS,
@@ -68,6 +70,14 @@ OUTPUT_PARQUET_PATH = KNN_OUTPUT_PARQUET_PATH
 # 2: mont_mi_z em treino e score, StandardScaler das escalares, sha256 dos dicionarios IK e contamination no payload.
 SCORE_ONLY_SCHEMA_VERSION = 2
 RETRAIN_HINT = "Reexecute o treino: python src/models/_knn.py"
+RECALIBRATE_HINT = "Para aplicar o valor do config sem retreinar: python src/models/_knn.py --recalibrate"
+# Graus de referencia persistidos para --recalibrate (recalcula threshold_ sem retreino).
+RECALIBRATION_SCHEMA_VERSION = 1
+RECALIBRATION_RULE = (
+	"threshold_degree = np.percentile(reference['train_degree'], 100 * (1 - contamination)) (mesma formula do "
+	"BaseDetector._process_decision_scores do pyod 2.0.7 sobre decision_scores_ do conjunto de ajuste, float64); "
+	"atipico = atipico_degree > threshold_degree"
+)
 
 SCALAR_FEATURES = [
 	"mont_mi_z",
@@ -114,18 +124,47 @@ REQUIRED_COLUMNS = ["id", "emp", "no_doc", "tipo_doc", "no_conta_5d", "area_dept
 LOAD_COLUMNS = sorted(set(OUTPUT_COLUMNS + SCALAR_FEATURES))
 _BRL_TRANSLATION = str.maketrans({",": ".", ".": ","})
 HOLDOUT_METHOD = "modelo auxiliar ajustado so no painel_train; painel_test = ultimos TEST_HOLDOUT_MONTHS meses"
+HOLDOUT_SAMPLING = (
+	"amostras estratificadas proporcionais por periodo (YYYY-MM) e no_conta_1d (sampling_seed): ate "
+	"KNN_TRAINING_ROWS_CAP linhas do painel_train no ajuste do auxiliar e ate KNN_HOLDOUT_TEST_SAMPLE linhas "
+	"do painel_test pontuadas; quantil e taxa calculados na amostra pontuada"
+)
+# Campos do bloco holdout_diagnostics que dependem da contamination (recalculados no --recalibrate).
+HOLDOUT_CONTAMINATION_KEYS = [
+	"threshold_train_only",
+	"threshold_test_calibrated",
+	"anomaly_rate_test",
+	"contamination",
+	"threshold_delta_abs",
+	"threshold_delta_rel",
+	"threshold_stability_warning",
+	"n_test",
+]
+# Chaves top-level do meta que repetem o bloco holdout_diagnostics (compatibilidade).
+HOLDOUT_TOP_LEVEL_KEYS = {
+	"threshold_test_calibrated": "threshold_test_calibrated",
+	"n_test_calibrated": "n_test",
+	"anomaly_rate_test": "anomaly_rate_test",
+	"threshold_delta_abs": "threshold_delta_abs",
+	"threshold_delta_rel": "threshold_delta_rel",
+	"threshold_stability_warning": "threshold_stability_warning",
+}
 # O kNN consulta k vizinhos entre os pontos de ajuste (pyod exige n_ajuste > k).
 HOLDOUT_MIN_TRAIN_ROWS = int(KNN_N_NEIGHBORS) + 1
 
 
-def main(score_only: bool = False, train_only: bool = False) -> None:
+def main(score_only: bool = False, train_only: bool = False, recalibrate: bool = False) -> None:
 	"""Padrao: treino (painel_train + painel_test) e depois score do painel_score.
 
 	`score_only` pontua com o artefato existente; `train_only` so treina e persiste o artefato (nao le
-	painel_score). `train_only` seguido de `score_only` equivale a execucao padrao.
+	painel_score). `train_only` seguido de `score_only` equivale a execucao padrao. `recalibrate` recalcula
+	threshold_ do artefato com a KNN_CONTAMINATION do config, sem retreinar nem ler paineis.
 	"""
-	if score_only and train_only:
-		raise ValueError("score_only e train_only sao mutuamente exclusivos")
+	if sum(bool(flag) for flag in (score_only, train_only, recalibrate)) > 1:
+		raise ValueError("score_only, train_only e recalibrate sao mutuamente exclusivos")
+	if recalibrate:
+		recalibrate_pipeline()
+		return
 	if score_only:
 		score_pipeline()
 		return
@@ -213,8 +252,9 @@ def train_pipeline() -> None:
 
 		# Antes do ajuste final: o auxiliar e descartado aqui, entao nunca ha dois modelos em memoria.
 		step_start = datetime.now()
+		holdout_degrees: dict[str, np.ndarray] | None = None
 		if HOLDOUT_DIAGNOSTICS:
-			holdout = _compute_holdout_diagnostics(
+			holdout, holdout_degrees = _compute_holdout_diagnostics(
 				_prepare_reference_keys(train_df),
 				_prepare_reference_keys(test_df),
 				account_dict,
@@ -239,7 +279,7 @@ def train_pipeline() -> None:
 		del X_train
 		train_scores = np.asarray(model.decision_scores_, dtype=np.float64)
 		threshold_train_model = float(getattr(model, "threshold_", 0.0))
-		anomaly_rate_train = float((train_scores > threshold_train_model).mean()) if train_scores.size > 0 else 0.0
+		anomaly_rate_train = _anomaly_rate_train(train_scores, threshold_train_model)
 		_log_step(
 			6,
 			"treinar knn final (train+test)",
@@ -264,6 +304,7 @@ def train_pipeline() -> None:
 			threshold_train_model=threshold_train_model,
 			anomaly_rate_train=anomaly_rate_train,
 			holdout_diagnostics=holdout,
+			recalibration=_build_recalibration(train_scores, holdout_degrees),
 		)
 		_log_step(7, "persistir modelo", step_start, f"threshold_train_model={threshold_train_model:.6f}")
 		pbar.update(1)
@@ -306,7 +347,7 @@ def score_pipeline() -> None:
 				(
 					f"KNN_CONTAMINATION do config ({float(KNN_CONTAMINATION)}) difere da contamination do artefato "
 					f"({artifact_contamination}); o threshold do artefato (calibrado com {artifact_contamination}) sera usado. "
-					f"Para aplicar o valor do config: {RETRAIN_HINT}"
+					f"{RECALIBRATE_HINT}"
 				),
 			)
 		_log_step(1, "carregar artefato", step_start, f"modelo={MODEL_PATH}; treinado_em={meta.get('created_at')}; threshold_train_model={threshold_train_model:.6f}")
@@ -400,6 +441,109 @@ def score_pipeline() -> None:
 	print(f"Parquet salvo: {OUTPUT_PARQUET_PATH}")
 	print(f"Total de registros atipicos: {len(result_df):,}")
 	print(f"Score (artefato: {MODEL_PATH}; treinado em {meta.get('created_at')})")
+
+
+def recalibrate_pipeline() -> None:
+	"""Recalcula threshold_ (e o bloco holdout) com a KNN_CONTAMINATION do config, sem retreinar.
+
+	Le so o artefato (payload + meta; nenhum painel), aplica _threshold_from_reference aos graus de referencia
+	persistidos no treino e regrava payload e meta atomicamente. Contamination igual a do artefato: no-op.
+	"""
+	logger = get_general_logger(__file__)
+	step_start = datetime.now()
+	process_step = "recalibrate - recalcular threshold com a contamination do config"
+	for path in [MODEL_PATH, MODEL_META_PATH]:
+		if not path.exists():
+			raise FileNotFoundError(f"Arquivo nao encontrado: {path}")
+	payload = joblib.load(MODEL_PATH)
+	try:
+		recalibration = _require_recalibration(payload)
+	except RuntimeError as exc:
+		_report_error(logger, process_step, exc)
+		raise
+	with open(MODEL_META_PATH, "r", encoding="utf-8-sig") as fp:
+		meta = json.load(fp)
+	old_contamination = float(payload["contamination"])
+	new_contamination = float(KNN_CONTAMINATION)
+	old_threshold = float(payload["threshold_degree"])
+	if new_contamination == old_contamination:
+		message = f"contamination do config ({new_contamination}) igual a do artefato; nada a recalibrar (threshold_degree={old_threshold:.6f})"
+		print(f"Recalibracao: {message}")
+		log_execution_event(logger, executed_file=__file__, process_step=process_step, start_time=step_start, end_time=datetime.now(), result=f"no-op: {message}")
+		return
+
+	train_scores = np.asarray(recalibration["reference"]["train_degree"], dtype=np.float64)
+	new_threshold = _threshold_from_reference(train_scores, new_contamination)
+	if not np.isfinite(new_threshold):
+		raise ValueError(f"Valor nao finito em threshold_degree={new_threshold}; artefato nao alterado.")
+	_apply_threshold(payload["model"], train_scores, new_threshold, new_contamination)
+	payload["threshold_degree"] = new_threshold
+	payload["contamination"] = new_contamination
+
+	holdout = dict(meta.get("holdout_diagnostics") or {})
+	if recalibration.get("holdout") is not None:
+		recomputed = _holdout_from_degrees(recalibration["holdout"], new_contamination)
+		for key in HOLDOUT_CONTAMINATION_KEYS:
+			holdout[key] = recomputed[key]
+	elif "contamination" in holdout:
+		holdout["contamination"] = new_contamination
+	for key in ["threshold_train_only", "threshold_test_calibrated", "anomaly_rate_test", "threshold_delta_abs", "threshold_delta_rel"]:
+		if holdout.get(key) is not None and not np.isfinite(float(holdout[key])):
+			raise ValueError(f"Valor nao finito em holdout_diagnostics.{key}={holdout[key]}; artefato nao alterado.")
+
+	recalibrated_at = datetime.now().isoformat(timespec="seconds")
+	meta["threshold_degree"] = new_threshold
+	meta["threshold_train_model"] = new_threshold
+	meta["anomaly_rate_train"] = _anomaly_rate_train(train_scores, new_threshold)
+	meta["contamination"] = new_contamination
+	meta.setdefault("parameters", {})["contamination"] = new_contamination
+	meta["holdout_diagnostics"] = holdout
+	for top_key, block_key in HOLDOUT_TOP_LEVEL_KEYS.items():
+		meta[top_key] = holdout.get(block_key)
+	meta["recalibrated_at"] = recalibrated_at
+	meta["recalibration_history"] = list(meta.get("recalibration_history") or []) + [
+		{
+			"at": recalibrated_at,
+			"contamination_anterior": old_contamination,
+			"threshold_anterior": old_threshold,
+			"contamination_nova": new_contamination,
+			"threshold_novo": new_threshold,
+		}
+	]
+	_atomic_write_artifacts(payload, meta)
+	result = (
+		f"recalibrado: contamination {old_contamination} -> {new_contamination}; "
+		f"threshold_degree {old_threshold:.6f} -> {new_threshold:.6f}; holdout_recalculado={recalibration.get('holdout') is not None}"
+	)
+	log_execution_event(logger, executed_file=__file__, process_step=process_step, start_time=step_start, end_time=datetime.now(), result=result)
+	print(f"Recalibrado: contamination {old_contamination} -> {new_contamination}; threshold_degree {old_threshold:.6f} -> {new_threshold:.6f} ({MODEL_PATH})")
+
+
+def _require_recalibration(payload: dict[str, Any]) -> dict[str, Any]:
+	recalibration = payload.get("recalibration")
+	if not isinstance(recalibration, dict) or recalibration.get("schema_version") != RECALIBRATION_SCHEMA_VERSION:
+		found = recalibration.get("schema_version") if isinstance(recalibration, dict) else None
+		raise RuntimeError(
+			f"Artefato {MODEL_PATH} sem dados de recalibracao (recalibration.schema_version={found}, exigido "
+			f"{RECALIBRATION_SCHEMA_VERSION}). {RETRAIN_HINT}"
+		)
+	return recalibration
+
+
+def _atomic_write_artifacts(payload: dict[str, Any], meta: dict[str, Any]) -> None:
+	"""Regrava payload e meta via arquivo temporario + os.replace (nunca deixa arquivo parcial)."""
+	tmp_model = MODEL_PATH.with_name(MODEL_PATH.name + ".tmp")
+	tmp_meta = MODEL_META_PATH.with_name(MODEL_META_PATH.name + ".tmp")
+	try:
+		joblib.dump(payload, tmp_model, compress=("lz4", 3))  # type: ignore[arg-type]
+		with open(tmp_meta, "w", encoding="utf-8") as fp:
+			json.dump(meta, fp, ensure_ascii=True, indent=2, allow_nan=False)
+		os.replace(tmp_model, MODEL_PATH)
+		os.replace(tmp_meta, MODEL_META_PATH)
+	finally:
+		for tmp in (tmp_model, tmp_meta):
+			if tmp.exists():
+				tmp.unlink()
 
 
 def _load_panels() -> tuple[pd.DataFrame, pd.DataFrame]:
@@ -558,16 +702,21 @@ def _stratum_labels(df: pd.DataFrame) -> pd.Series:
 	return stratum
 
 
-def _downsample_training_frame(train_full: pd.DataFrame) -> pd.DataFrame:
-	if KNN_TRAINING_ROWS_CAP <= 0 or len(train_full) <= KNN_TRAINING_ROWS_CAP:
-		return train_full
+def _stratified_sample(df: pd.DataFrame, cap: int, random_state: int) -> pd.DataFrame:
+	"""Amostra deterministica de ate `cap` linhas, estratificada proporcional por periodo (YYYY-MM) e no_conta_1d.
 
-	total_rows = len(train_full)
+	cap <= 0 ou len(df) <= cap devolve o proprio `df` (sem copia). Cotas por floor + maiores restos; em cada
+	estrato grp.sample(n, random_state). A ordem original das linhas e preservada (indice reiniciado).
+	"""
+	if cap <= 0 or len(df) <= cap:
+		return df
+
+	total_rows = len(df)
 	# Estrato calculado como Series (sem copiar o painel): periodo YYYY-MM + no_conta_1d.
-	stratum = _stratum_labels(train_full)
+	stratum = _stratum_labels(df)
 
-	by_stratum = train_full.groupby(stratum, sort=False).size().reset_index(name="n")
-	target = int(KNN_TRAINING_ROWS_CAP)
+	by_stratum = df.groupby(stratum, sort=False).size().reset_index(name="n")
+	target = int(cap)
 	by_stratum["quota_float"] = by_stratum["n"] * (target / total_rows)
 	by_stratum["quota"] = np.floor(by_stratum["quota_float"]).astype(int)
 	by_stratum["quota"] = by_stratum[["quota", "n"]].min(axis=1)
@@ -590,20 +739,25 @@ def _downsample_training_frame(train_full: pd.DataFrame) -> pd.DataFrame:
 	quota_map = dict(zip(by_stratum["stratum"].astype(str).tolist(), by_stratum["quota"].astype(int).tolist()))
 	# Mesma amostragem de grp.sample(n, random_state) por estrato, sem materializar sub-DataFrames.
 	parts: list[pd.DataFrame] = []
-	for stratum_key, positions in train_full.groupby(stratum, sort=False).indices.items():
+	for stratum_key, positions in df.groupby(stratum, sort=False).indices.items():
 		n_take = int(quota_map.get(str(stratum_key), 0))
 		if n_take <= 0:
 			continue
-		grp = train_full.iloc[positions]
+		grp = df.iloc[positions]
 		if n_take >= len(positions):
 			parts.append(grp)
 		else:
-			parts.append(grp.sample(n=n_take, random_state=KNN_RANDOM_STATE))
+			parts.append(grp.sample(n=n_take, random_state=random_state))
 
-	sampled = pd.concat(parts, axis=0, ignore_index=False) if parts else train_full.iloc[0:0].copy()
+	sampled = pd.concat(parts, axis=0, ignore_index=False) if parts else df.iloc[0:0].copy()
 	if len(sampled) > target:
-		sampled = sampled.sample(n=target, random_state=KNN_RANDOM_STATE)
+		sampled = sampled.sample(n=target, random_state=random_state)
 	return sampled.sort_index(kind="stable").reset_index(drop=True)
+
+
+def _downsample_training_frame(train_full: pd.DataFrame) -> pd.DataFrame:
+	"""Linhas de ajuste: amostra estratificada de ate KNN_TRAINING_ROWS_CAP (KNN_RANDOM_STATE)."""
+	return _stratified_sample(train_full, int(KNN_TRAINING_ROWS_CAP), int(KNN_RANDOM_STATE))
 
 
 def _to_float32_feature(series: pd.Series, fill_value: float) -> np.ndarray:
@@ -739,6 +893,27 @@ def _thread_limits():
 	return threadpool_limits(limits=n_threads) if n_threads > 0 else nullcontext()
 
 
+def _threshold_from_reference(train_degree: np.ndarray, contamination: float) -> float:
+	"""threshold_ do kNN a partir dos graus do conjunto de ajuste (decision_scores_, float64).
+
+	Mesma formula do BaseDetector._process_decision_scores do pyod 2.0.7:
+	percentile(decision_scores_, 100 * (1 - contamination)). Usada no treino (final e auxiliar) e no --recalibrate.
+	"""
+	return float(np.percentile(np.asarray(train_degree, dtype=np.float64), 100 * (1 - float(contamination))))
+
+
+def _apply_threshold(model: Any, train_degree: np.ndarray, threshold: float, contamination: float) -> None:
+	"""Atualiza threshold_, labels_ e contamination do modelo pyod como o fit faria com essa contamination."""
+	model.threshold_ = float(threshold)
+	model.labels_ = (np.asarray(train_degree) > model.threshold_).astype("int").ravel()
+	model.contamination = float(contamination)
+
+
+def _anomaly_rate_train(train_scores: np.ndarray, threshold: float) -> float:
+	scores = np.asarray(train_scores, dtype=np.float64)
+	return float((scores > float(threshold)).mean()) if scores.size > 0 else 0.0
+
+
 def _fit_knn(X_train: np.ndarray) -> KNN:
 	with warnings.catch_warnings():
 		# pyod 2.0.7 emite FutureWarning para algorithm fora de auto/ball_tree, mas repassa o valor ao
@@ -758,6 +933,9 @@ def _fit_knn(X_train: np.ndarray) -> KNN:
 	# decision_function nao usa (consulta neigh_): removido para nao ocupar memoria nem o artefato.
 	if getattr(getattr(model, "neigh_", None), "_tree", None) is None and hasattr(model, "tree_"):
 		del model.tree_
+	# Mesmo valor que o pyod acabou de calcular, pela funcao compartilhada com o --recalibrate.
+	train_scores = np.asarray(model.decision_scores_, dtype=np.float64)
+	_apply_threshold(model, train_scores, _threshold_from_reference(train_scores, float(KNN_CONTAMINATION)), float(KNN_CONTAMINATION))
 	return model
 
 
@@ -801,8 +979,16 @@ def _holdout_diagnostics_block(
 	anomaly_rate_test: float | None = None,
 	n_test: int | None = None,
 	skipped_reason: str | None = None,
+	train_rows_total: int | None = None,
+	train_rows_used: int | None = None,
+	test_rows_total: int | None = None,
+	test_rows_scored: int | None = None,
 ) -> dict[str, Any]:
-	"""Bloco holdout_diagnostics do meta; campos de diagnostico ficam None quando desativados, pulados ou indefinidos."""
+	"""Bloco holdout_diagnostics do meta; campos de diagnostico ficam None quando desativados, pulados ou indefinidos.
+
+	train_rows_* / test_rows_*: linhas do painel_train (total / usadas no ajuste do auxiliar) e do painel_test
+	(total / pontuadas na amostra). sampling_seed e os caps so sao registrados com o diagnostico ativo.
+	"""
 	threshold_delta_abs: float | None = None
 	threshold_delta_rel: float | None = None
 	threshold_stability_warning: bool | None = None
@@ -824,6 +1010,14 @@ def _holdout_diagnostics_block(
 		"threshold_delta_rel": threshold_delta_rel,
 		"threshold_stability_warning": threshold_stability_warning,
 		"n_test": None if n_test is None else int(n_test),
+		"sampling": HOLDOUT_SAMPLING if enabled else None,
+		"sampling_seed": int(KNN_RANDOM_STATE) if enabled else None,
+		"train_rows_cap": int(KNN_TRAINING_ROWS_CAP) if enabled else None,
+		"test_sample_cap": int(KNN_HOLDOUT_TEST_SAMPLE) if enabled else None,
+		"train_rows_total": None if train_rows_total is None else int(train_rows_total),
+		"train_rows_used": None if train_rows_used is None else int(train_rows_used),
+		"test_rows_total": None if test_rows_total is None else int(test_rows_total),
+		"test_rows_scored": None if test_rows_scored is None else int(test_rows_scored),
 	}
 
 
@@ -836,41 +1030,55 @@ def _format_holdout_log(holdout: dict[str, Any]) -> str:
 		parts.append(f"{key}={'None' if value is None else f'{float(value):.6f}'}")
 	parts.append(f"threshold_stability_warning={holdout.get('threshold_stability_warning')}")
 	parts.append(f"n_test={holdout.get('n_test')}")
+	parts.append(f"train_rows_used={holdout.get('train_rows_used')}/{holdout.get('train_rows_total')}")
+	parts.append(f"test_rows_scored={holdout.get('test_rows_scored')}/{holdout.get('test_rows_total')}")
 	return "; ".join(parts)
 
 
-def _evaluate_holdout_panel(
+def _score_holdout_panel(
 	model: Any,
 	test_df: pd.DataFrame,
 	account_dict: dict[str, Any],
 	unit_dict: dict[str, Any],
 	feature_scaler: StandardScaler | None,
-	threshold_reference: float,
-) -> tuple[float | None, int, float | None]:
-	"""Graus do painel_test pelo modelo auxiliar (mesma funcao de score do modulo).
-
-	Retorna (quantil 1-contamination dos graus, n de graus finitos, fracao com grau > threshold_reference).
-	"""
+) -> np.ndarray:
+	"""Graus (atipico_degree, float32) da amostra do painel_test pelo modelo auxiliar (mesma funcao de score)."""
 	if len(test_df) == 0:
-		return None, 0, None
+		return np.empty(0, dtype=np.float32)
 	scored = _predict_knn(
 		model=model,
 		score_df=test_df,
 		account_dict=account_dict,
 		unit_dict=unit_dict,
 		feature_scaler=feature_scaler,
-		threshold_train_model=float(threshold_reference),
+		threshold_train_model=float(getattr(model, "threshold_", 0.0)),
 	)
-	degrees = pd.to_numeric(scored["atipico_degree"], errors="coerce").to_numpy(dtype=np.float64)
-	finite = np.isfinite(degrees)
-	n_test = int(finite.sum())
+	return pd.to_numeric(scored["atipico_degree"], errors="coerce").to_numpy(dtype=np.float32, copy=True)
+
+
+def _holdout_from_degrees(holdout_degrees: dict[str, np.ndarray], contamination: float, **sizes: int) -> dict[str, Any]:
+	"""Bloco holdout_diagnostics a partir dos graus do auxiliar (treino e --recalibrate usam esta mesma funcao).
+
+	threshold_train_only = threshold_ do auxiliar (_threshold_from_reference sobre aux_train_degree); test_degree =
+	graus da amostra do painel_test pelo auxiliar (float32, como atipico_degree): threshold_test_calibrated = quantil
+	1-contamination dos finitos e anomaly_rate_test = fracao dos finitos com grau > threshold_train_only.
+	`sizes` (train_rows_total, ...) vai direto para o bloco.
+	"""
+	threshold_train_only = _threshold_from_reference(holdout_degrees["aux_train_degree"], contamination)
+	degrees = np.asarray(holdout_degrees["test_degree"], dtype=np.float64)
+	degrees = degrees[np.isfinite(degrees)]
+	n_test = int(degrees.size)
 	if n_test == 0:
-		return None, 0, None
-	quantile = min(max(1.0 - float(KNN_CONTAMINATION), 0.0), 1.0)
-	threshold_test_calibrated = float(np.quantile(degrees[finite], q=quantile))
-	flags = pd.to_numeric(scored["atipico"], errors="coerce").fillna(0).to_numpy(dtype=np.int64)
-	anomaly_rate_test = float((flags[finite] == 1).mean())
-	return threshold_test_calibrated, n_test, anomaly_rate_test
+		return _holdout_diagnostics_block(enabled=True, threshold_train_only=threshold_train_only, n_test=0, **sizes)
+	quantile = min(max(1.0 - float(contamination), 0.0), 1.0)
+	return _holdout_diagnostics_block(
+		enabled=True,
+		threshold_train_only=threshold_train_only,
+		threshold_test_calibrated=float(np.quantile(degrees, q=quantile)),
+		anomaly_rate_test=float((degrees > threshold_train_only).mean()),
+		n_test=n_test,
+		**sizes,
+	)
 
 
 def _compute_holdout_diagnostics(
@@ -878,38 +1086,66 @@ def _compute_holdout_diagnostics(
 	test_df: pd.DataFrame,
 	account_dict: dict[str, Any],
 	unit_dict: dict[str, Any],
-) -> dict[str, Any]:
+) -> tuple[dict[str, Any], dict[str, np.ndarray] | None]:
 	"""Ajusta um kNN auxiliar SO no painel_train (mesmos parametros, cap, padronizacao e preparo) e mede o painel_test.
 
-	O auxiliar e descartado ao final; o modelo final (train+test) e o threshold de decisao nao dependem dele.
-	painel_train com menos de k+1 linhas: diagnostico pulado (skipped_reason), sem abortar o treino.
+	So diagnostico, com amostras estratificadas deterministicas (KNN_RANDOM_STATE): o auxiliar e ajustado em ate
+	KNN_TRAINING_ROWS_CAP linhas do painel_train e pontua ate KNN_HOLDOUT_TEST_SAMPLE linhas do painel_test
+	(cap <= 0 = sem amostragem); threshold_test_calibrated e anomaly_rate_test sao calculados na amostra.
+	O auxiliar e descartado ao final; o modelo final (train+test), o threshold de decisao e o score nao dependem dele.
+	Devolve (bloco, graus do auxiliar para o --recalibrate: aux_train_degree float64 e test_degree float32).
+	painel_train com menos de k+1 linhas: diagnostico pulado (skipped_reason, graus None), sem abortar o treino.
 	"""
+	train_rows_total = int(len(train_df))
+	test_rows_total = int(len(test_df))
 	aux_fit_df = _downsample_training_frame(train_df)
-	if len(aux_fit_df) < HOLDOUT_MIN_TRAIN_ROWS:
+	train_rows_used = int(len(aux_fit_df))
+	if train_rows_used < HOLDOUT_MIN_TRAIN_ROWS:
 		return _holdout_diagnostics_block(
 			enabled=True,
 			skipped_reason=(
-				f"painel_train com {len(aux_fit_df)} linhas (< n_neighbors + 1 = {HOLDOUT_MIN_TRAIN_ROWS}); "
+				f"painel_train com {train_rows_used} linhas (< n_neighbors + 1 = {HOLDOUT_MIN_TRAIN_ROWS}); "
 				"diagnostico fora da amostra nao calculado"
 			),
-		)
+			train_rows_total=train_rows_total,
+			train_rows_used=train_rows_used,
+			test_rows_total=test_rows_total,
+			test_rows_scored=0,
+		), None
 	aux_scaler = _fit_feature_scaler(aux_fit_df)
 	X_aux, _, _ = _prepare_model_matrix(aux_fit_df, account_dict, unit_dict, aux_scaler)
 	del aux_fit_df
 	aux_model = _fit_knn(X_aux)
 	del X_aux
-	threshold_train_only = float(getattr(aux_model, "threshold_", 0.0))
-	threshold_test_calibrated, n_test, anomaly_rate_test = _evaluate_holdout_panel(
-		aux_model, test_df, account_dict, unit_dict, aux_scaler, threshold_train_only
+	aux_train_degree = np.array(aux_model.decision_scores_, dtype=np.float64)
+	test_sample = _stratified_sample(test_df, int(KNN_HOLDOUT_TEST_SAMPLE), int(KNN_RANDOM_STATE))
+	test_rows_scored = int(len(test_sample))
+	holdout_degrees = {
+		"aux_train_degree": aux_train_degree,
+		"test_degree": _score_holdout_panel(aux_model, test_sample, account_dict, unit_dict, aux_scaler),
+	}
+	del aux_model, test_sample
+	block = _holdout_from_degrees(
+		holdout_degrees,
+		float(KNN_CONTAMINATION),
+		train_rows_total=train_rows_total,
+		train_rows_used=train_rows_used,
+		test_rows_total=test_rows_total,
+		test_rows_scored=test_rows_scored,
 	)
-	del aux_model
-	return _holdout_diagnostics_block(
-		enabled=True,
-		threshold_train_only=threshold_train_only,
-		threshold_test_calibrated=threshold_test_calibrated,
-		anomaly_rate_test=anomaly_rate_test,
-		n_test=n_test,
-	)
+	return block, holdout_degrees
+
+
+def _build_recalibration(train_degree: np.ndarray, holdout_degrees: dict[str, np.ndarray] | None) -> dict[str, Any]:
+	"""Bloco `recalibration` do payload: decision_scores_ do ajuste final (float64, reproduzem threshold_ exatamente)
+	e graus do auxiliar do diagnostico (None se desativado ou pulado)."""
+	return {
+		"schema_version": RECALIBRATION_SCHEMA_VERSION,
+		"degree_orientation": "maior = mais atipico",
+		"reference": {"train_degree": np.array(train_degree, dtype=np.float64)},
+		"rule": RECALIBRATION_RULE,
+		"holdout": None if holdout_degrees is None else dict(holdout_degrees),
+	}
 
 
 def _compute_degree_stats(values: np.ndarray) -> dict[str, float]:
@@ -1066,6 +1302,7 @@ def _persist_model(
 	threshold_train_model: float,
 	anomaly_rate_train: float,
 	holdout_diagnostics: dict[str, Any],
+	recalibration: dict[str, Any] | None = None,
 ) -> None:
 	MODEL_ARTIFACTS_DIR.mkdir(parents=True, exist_ok=True)
 	threshold_degree = float(model.threshold_)
@@ -1103,6 +1340,9 @@ def _persist_model(
 		"embedding_sizes": embedding_sizes,
 		"embedding_dict_sha256": dict(embedding_hashes),
 	}
+	if recalibration is not None:
+		payload["recalibration"] = recalibration
+		payload["recalibration_schema_version"] = RECALIBRATION_SCHEMA_VERSION
 	joblib.dump(payload, MODEL_PATH, compress=("lz4", 3))  # type: ignore[arg-type]
 
 	parameters: dict[str, Any] = {
@@ -1124,6 +1364,7 @@ def _persist_model(
 		"created_at": datetime.now().isoformat(timespec="seconds"),
 		"score_only_schema_version": SCORE_ONLY_SCHEMA_VERSION,
 		"threshold_degree": threshold_degree,
+		"contamination": float(KNN_CONTAMINATION),
 		"global_avg": global_avg,
 		"global_median": global_median,
 		"reference_base_column": REFERENCE_BASE_COLUMN,
@@ -1175,6 +1416,9 @@ def _persist_model(
 		"score_definition": "atipico_degree = decision_function(x) (distancia ao k-esimo vizinho); maior = mais anomalo",
 		"embedding_dicts_required": ["dict_account_ik.json", "dict_unit_ik.json"],
 	}
+	if recalibration is not None:
+		meta["recalibration_schema_version"] = RECALIBRATION_SCHEMA_VERSION
+		meta["recalibration_rule"] = RECALIBRATION_RULE
 	with open(MODEL_META_PATH, "w", encoding="utf-8") as fp:
 		json.dump(meta, fp, ensure_ascii=True, indent=2, allow_nan=False)
 
@@ -1213,7 +1457,7 @@ def _format_brl_series(series: pd.Series) -> pd.Series:
 if __name__ == "__main__":
 	import argparse
 
-	parser = argparse.ArgumentParser(description="Pipeline kNN: treino e score (padrao), apenas treino com --train-only ou apenas score com --score-only.")
+	parser = argparse.ArgumentParser(description="Pipeline kNN: treino e score (padrao), apenas treino com --train-only, apenas score com --score-only ou recalibracao do threshold com --recalibrate.")
 	mode = parser.add_mutually_exclusive_group()
 	mode.add_argument(
 		"--score-only",
@@ -1225,5 +1469,10 @@ if __name__ == "__main__":
 		action="store_true",
 		help="Treina e persiste o artefato em model_artifacts/, sem ler o painel_score nem gravar saidas.",
 	)
+	mode.add_argument(
+		"--recalibrate",
+		action="store_true",
+		help="Recalcula threshold_ do artefato com KNN_CONTAMINATION do config, sem retreinar nem ler paineis.",
+	)
 	args = parser.parse_args()
-	main(score_only=args.score_only, train_only=args.train_only)
+	main(score_only=args.score_only, train_only=args.train_only, recalibrate=args.recalibrate)

@@ -20,11 +20,12 @@ Parametros do autoencoder temporal convolucional (TCN) com janelas deslizantes p
 | TCN_AUTOENCODER_CONFIG.kernel_size | 3 | largura do kernel conv1d | maior -> contexto local maior | baseline robusto | Conv1D practice |
 | TCN_AUTOENCODER_CONFIG.dropout | 0.10 | regularizacao temporal | reduz overfit | robustez | Deep Learning practice |
 | TCN_AUTOENCODER_CONFIG.batch_size | 3072 | lote de treino | maior -> throughput/memoria | tuning local | Decisão de dominio |
-| TCN_AUTOENCODER_CONFIG.epochs | 80 | maximo de epocas | teto de custo | controle operacional | Decisão de dominio |
+| TCN_AUTOENCODER_CONFIG.epochs | 20 | maximo de epocas | teto de custo | controle operacional (cada epoca usa `train_windows_per_epoch` janelas) | Decisão de dominio |
+| TCN_AUTOENCODER_CONFIG.train_windows_per_epoch | 2000000 | janelas de treino sorteadas por epoca (sem reposicao, semente `random_state + epoca`); <= 0 usa todas | menor -> epoca mais curta, mais epocas cabem no tempo | ~17 M janelas levavam ~2 h por epoca | Decisão de dominio |
 | TCN_AUTOENCODER_CONFIG.learning_rate | 7e-4 | passo otimização | impacto na convergencia | baseline TCN | AdamW |
 | TCN_AUTOENCODER_CONFIG.scheduler_factor | 0.3 | fator de reducao LR | ajuste fino | estabilidade | ReduceLROnPlateau |
 | TCN_AUTOENCODER_CONFIG.scheduler_patience | 2 | paciencia scheduler | resposta rápida | treino longo por epoca | ReduceLROnPlateau |
-| TCN_AUTOENCODER_CONFIG.patience | 6 | early stopping | interrompe estagnacao | custo de treino temporal | Decisão de dominio |
+| TCN_AUTOENCODER_CONFIG.patience | 3 | early stopping | interrompe estagnacao | custo de treino temporal | Decisão de dominio |
 | TCN_AUTOENCODER_CONFIG.weight_decay | 0.0 | regularizacao L2 | controla suavizacao | baseline atual | AdamW |
 | TCN_AUTOENCODER_CONFIG.gradient_clip | 1.0 | limite de gradiente | evita explosao de gradientes | estabilidade numerica | Deep Learning practice |
 | TCN_AUTOENCODER_CONFIG.anomaly_significance_level | 0.005 | quantil de threshold | controla taxa de corte | alinhamento operacional | Decisão de dominio |

@@ -1,6 +1,6 @@
 ﻿# doc_set_contamination.md
 
-Última versão em: 23/09/2026
+Última versão em: 25/09/2026
 
 ## 1. Identificação
 
@@ -52,13 +52,15 @@ Observacao: quando houver alteracao opcional de KDEAdaptive, o audit registra os
 
 ## 7. Fluxo recomendado
 
-1. Rodar analyze_contamination.py.
+1. Rodar analyze_contamination.py (le a distribuicao de referencia persistida no treino de cada modelo).
 2. Revisar/editar decisions template.
 3. Marcar approved=true.
 4. Executar set_contamination.py em dry_run.
 5. Executar set_contamination.py real.
-6. Retreinar modelos alterados.
-7. Se KDEAdaptive recebeu ajuste de size buckets, retreinar KDEAdaptive para regenerar threshold(s) e meta coerentes.
+6. Recalibrar os modelos alterados, sem retreino: `python src/run_pipeline.py models --recalibrate --models <lista>` (ou `python src/models/_<modelo>.py --recalibrate`). O limite e recalculado da distribuicao de referencia do artefato com a nova contamination; os size buckets do KDEAdaptive tambem sao lidos do config no `--recalibrate`.
+7. Pontuar: `python src/run_pipeline.py models --score-only` (ou `full --from score`).
+
+O audit (`audit_schema_version = 3`) registra `models_to_recalibrate` e `recalibrate_note` (antes `models_to_retrain`/`retrain_note`), e o resumo impresso mostra o comando de recalibracao.
 
 ## 8. Logging
 

@@ -101,7 +101,7 @@ Calibracao de decisao fora da amostra (`threshold_source = "holdout_painel_test"
 1. Executar com o valor atual de KDEADAPTIVE_CONTAMINATION.
 2. Avaliar em src/analyze_contamination.py.
 3. Persistir ajuste em src/set_contamination.py.
-4. Reexecutar src/models/_kdeadaptive.py.
+4. `python src/models/_kdeadaptive.py --recalibrate`: recalcula todos os thresholds do artefato com o novo valor, sem retreino (secao 14); depois `--score-only`.
 
 ## 7. Dados de entrada
 
@@ -195,7 +195,7 @@ As secoes 8.1+ deste arquivo registram os deltas as-is do modelo sobre esse cont
 
 | Arquivo de teste | Número de testes | O que cobre |
 | --- | --- | --- |
-| tests/test_kdeadaptive.py | 58 | estabilidade numerica, fallback de conta nova, regra atipico_degree>1, integridade do merge, metadados obrigatorios, equivalencia com a implementacao anterior, leave-one-out (igual ao reajuste sem o ponto; experimento da auditoria: mediana do treino = do painel novo e taxa << 100%), painel diferente do ajuste rejeitado, faixas por n_obs e cortes degenerados com aviso, Scott sem dimensoes constantes, is_new_account/is_small_group, contrato mont_mi_z sem fallback, CSV BRL, score-only (schema >= 3; versoes 1 e 2 rejeitadas), calibracao no painel_test (experimento da auditoria na proporcao real: taxa no painel novo ~ contamination, acima dela so com leave-one-out; poucas unidades -> leave-one-out com aviso; faixas pelo n_obs do modelo final; treino sem START_SCORE/END_SCORE; unidades sem data fora dos quantis), unidade (grupo, mes) (6 meses de uma vez = concatenacao de 6 scores mensais, linha a linha e por unidade; paralelo = sequencial; cada linha com o grau da unidade do seu mes; linhas sem data em unidade propria, nao descartadas, com aviso) e diagnostico (auxiliar so com o painel_train e ajustado mesmo com a flag False; score identico com a flag True/False); treino apartado do score (`--train-only` sem painel_score, meta sem contagens do score, dispatch de main) |
+| tests/test_kdeadaptive.py | 63 | estabilidade numerica, fallback de conta nova, regra atipico_degree>1, integridade do merge, metadados obrigatorios, equivalencia com a implementacao anterior, leave-one-out (igual ao reajuste sem o ponto; experimento da auditoria: mediana do treino = do painel novo e taxa << 100%), painel diferente do ajuste rejeitado, faixas por n_obs e cortes degenerados com aviso, Scott sem dimensoes constantes, is_new_account/is_small_group, contrato mont_mi_z sem fallback, CSV BRL, score-only (schema >= 3; versoes 1 e 2 rejeitadas), calibracao no painel_test (experimento da auditoria na proporcao real: taxa no painel novo ~ contamination, acima dela so com leave-one-out; poucas unidades -> leave-one-out com aviso; faixas pelo n_obs do modelo final; treino sem START_SCORE/END_SCORE; unidades sem data fora dos quantis), unidade (grupo, mes) (6 meses de uma vez = concatenacao de 6 scores mensais, linha a linha e por unidade; paralelo = sequencial; cada linha com o grau da unidade do seu mes; linhas sem data em unidade propria, nao descartadas, com aviso) e diagnostico (auxiliar so com o painel_train e ajustado mesmo com a flag False; score identico com a flag True/False); treino apartado do score (`--train-only` sem painel_score, meta sem contagens do score, dispatch de main); recalibracao sem retreino (`--recalibrate`: limites exatos, igual ao treino do zero, sem paineis, sem `recalibration` -> erro, no-op) |
 
 ### 11.1 Como monitorar o desempenho do modelo
 
@@ -220,3 +220,19 @@ As secoes 8.1+ deste arquivo registram os deltas as-is do modelo sobre esse cont
 - O meta do treino nao guarda nada derivado do painel_score: contagens `score_groups*`/`score_units_no_date`/`score_rows_no_date`, `score_rows`, `score_rows_after_merge`, `anomaly_rows`, `anomaly_groups`, `drift_stats_all`/`drift_stats_anomalies` e `input_files.score` sairam do meta e ficam no drift log do score (`stage = "score_only"`, gravado tambem na execucao padrao).
 - Orquestrador: `python src/run_pipeline.py models --models kdeadaptive --train-only` (nao exige painel_score).
 - Teste: `tests/test_score_only_roundtrip.py -k kdeadaptive` (`test_train_only_without_score_panel_then_score_only`: `--train-only` com o painel_score removido e depois `--score-only` reproduz o output da execucao padrao).
+
+## 14. Recalibracao de contamination sem retreino (`--recalibrate`)
+
+A contamination nao entra no ajuste dos KDEs: so define os quantis dos thresholds sobre os score_raw por unidade (grupo, mes). `python src/models/_kdeadaptive.py --recalibrate` (mutuamente exclusivo com `--train-only`/`--score-only`; `main(recalibrate=True)`) recalcula TODOS os limites (threshold, thresholds_by_size, threshold_global, fallback leave-one-out e a escolha de threshold_source/threshold_global_source) sem ler paineis nem pontuar:
+
+- **Payload (`kdeadaptive.joblib`)**: `contamination`, `recalibration_schema_version = 1` e `recalibration` com:
+  - `reference.holdout_score_raw` (float64): unidades datadas do painel_test sob o auxiliar; `holdout_is_fallback` (bool) e `holdout_final_n_obs` (int64, n_obs do MODELO FINAL do grupo, base das faixas);
+  - `reference.loo_score_raw` (float64): unidades datadas de train+test no modelo final com densidade leave-one-out; `loo_is_fallback`, `loo_n_obs` (fallback `loo_in_sample`);
+  - `n_months`, `units_no_date_excluded` (campos de `threshold_calibration`);
+  - `holdout` (diagnostico, None com HOLDOUT_DIAGNOSTICS=False): `aux_loo_score_raw`/`aux_loo_is_fallback`/`aux_loo_n_obs` (leave-one-out do auxiliar no painel_train) e `test_aux_n_obs` (n_obs do auxiliar nas unidades do painel_test);
+  - `degree_orientation = "maior = mais atipico"` (score_raw) e `rule`.
+  Tamanho: ~(8 + 1 + 8) bytes por unidade (grupo x mes) em cada conjunto, isto e, dezenas/centenas de KB para dezenas de milhares de unidades. O meta registra `recalibration_schema_version`, `recalibration_rule` e `contamination`.
+- **Regra**: `_thresholds_from_recalibration` (a mesma funcao usada no treino; reproduz os thresholds exatamente) calcula os thresholds leave-one-out (`_decision_thresholds_from_arrays`) e aplica `_holdout_decision_thresholds` (>= KDEADAPTIVE_SIZE_BUCKET_MIN_GROUPS unidades com modelo no painel_test: holdout_painel_test, senao loo_in_sample; threshold_global idem com as unidades em fallback). O bloco `holdout_diagnostics` e recalculado por `_holdout_block_from_arrays` (a mesma do treino).
+- **Gravacao**: le KDEADAPTIVE_CONTAMINATION do config; igual a do artefato -> no-op com mensagem (exit 0). Senao atualiza no payload `threshold`, `threshold_global`, `thresholds_by_size`, `threshold_degree`, `contamination`; no meta as mesmas chaves + `threshold_source`, `threshold_global_source`, `threshold_calibration`, `holdout_diagnostics` (e chaves de compatibilidade), `parameters.contamination`, `recalibrated_at` e `recalibration_history` (`{at, contamination_anterior, threshold_anterior, contamination_nova, threshold_novo, threshold_global_novo, threshold_source}`); gravacao atomica (temporario + `os.replace`), avisos de loo_in_sample/faixas degeneradas, evento JSON no pipeline_log e print curto.
+- **Artefato sem `recalibration`** (ou outro schema): `RuntimeError` pedindo retreino.
+- Testes: `tests/test_kdeadaptive.py::TestKdeadaptiveRecalibrate` (mesma contamination reproduz threshold/threshold_global/faixas/threshold_source/holdout; fallback loo_in_sample; outra contamination == treino do zero, inclusive output do score-only e decisao por unidade; sem paineis; sem `recalibration` -> RuntimeError; no-op).

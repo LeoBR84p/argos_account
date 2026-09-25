@@ -3,32 +3,45 @@
 Cada script continua gerando seus proprios artefatos e outputs (model_artifacts/<m>.*, output/<m>.*),
 exatamente como quando executado manualmente. O orquestrador so cuida de:
 - ordem e dependencias entre etapas (modo `full`);
-- execucao paralela dos modelos (modo `models`), N processos x T threads por processo;
+- execucao paralela dos modelos (modo `models` e etapas models/recalibrate/score do `full`), N processos x
+  T threads por processo;
 - limite de threads por processo (CONTABIL_N_JOBS, OMP/OPENBLAS/MKL/NUMEXPR, LOKY_MAX_CPU_COUNT);
 - log individual por script em log/run/<timestamp>/ e resumo final (tambem no pipeline_log.jsonl).
 
+Fluxo do `full` (STAGE_ORDER):
+    ingestion -> features -> analyze_embedding -> set_embedding -> train_embedding_ik -> general_ledger
+    -> benford (--train-only) -> models (--train-only, sem score) -> analyze_contamination
+    -> set_contamination -> recalibrate (modelos com contamination, --recalibrate, sem retreino)
+    -> score (modelos --score-only + benford --score-only) -> probability -> outcome_reader
+Contamination nao entra no ajuste de nenhum modelo: so define o limite (quantil da distribuicao de
+referencia persistida no treino). Por isso analyze_contamination le essa distribuicao dos artefatos e
+mudar contamination exige so `--recalibrate` + `--score-only`, nunca retreino.
+
 Uso (maquina alvo: 4 nucleos fisicos / 8 threads, 16 GB):
-    python src/run_pipeline.py models                       # 15 modelos, 2 processos x 2 threads
-    python src/run_pipeline.py models --score-only          # so inferencia com artefatos existentes
+    python src/run_pipeline.py models                       # 15 modelos (treino + score), 2 processos x 2 threads
     python src/run_pipeline.py models --train-only          # so treino (nao exige nem le painel_score)
+    python src/run_pipeline.py models --recalibrate         # 12 modelos: limite com a contamination atual, sem retreino
+    python src/run_pipeline.py models --score-only          # so inferencia com artefatos existentes
     python src/run_pipeline.py models --models lof,knn,eif --workers 1 --threads-per-worker 4
     python src/run_pipeline.py full                         # ingestion -> ... -> outcome_reader
     python src/run_pipeline.py full --from models --to analyze_contamination
     python src/run_pipeline.py full --from set_contamination --decisions-contamination Y.json
+    python src/run_pipeline.py full --from recalibrate      # apos mudar contamination a mao: recalibra e pontua
     python src/run_pipeline.py full --decisions-embedding X.json --decisions-contamination Y.json
-    python src/run_pipeline.py full --score-only            # inferencia; pula as etapas de contamination
-    python src/run_pipeline.py full --train-only            # so treino; pula probability e outcome_reader
+    python src/run_pipeline.py full --score-only            # so inferencia: pula treino, analise, set e recalibrate
+    python src/run_pipeline.py full --train-only            # ate recalibrate; pula score, probability e outcome_reader
     python src/run_pipeline.py plan                         # mostra o plano sem executar
 
 Etapas com decisao humana (set_embedding, set_contamination) so sao executadas quando o arquivo de
 decisoes e informado; caso contrario o modo `full` para antes delas com instrucoes. Quando o proprio
 `full` gera a analise de contamination (etapa analyze_contamination), o `_metadata.analysis_file` da
 decisao precisa apontar para ESSA analise (senao a execucao falha antes de set_contamination: preencha o
-template gerado e retome com `--from set_contamination`). Com `--score-only`, analyze_contamination,
-set_contamination e models_rescore sao pulados com aviso: mudar contamination exige retreino. Com
-`--train-only` (exclusivo com `--score-only`) os modelos e o benford recebem `--train-only`, nenhuma etapa
-exige painel_score e probability/outcome_reader (que leem os outputs do score) sao pulados com aviso;
-depois, `--score-only` gera os mesmos outputs da execucao padrao.
+template gerado e retome com `--from set_contamination`). Com `--score-only` (so inferencia) o full pula,
+com aviso, as etapas de embedding (analyze/set/train_embedding_ik: o score exige os dicionarios IK do treino),
+benford/models (treino), analyze_contamination, set_contamination e recalibrate; features roda so o
+build_score. Com `--train-only` (exclusivo com `--score-only`) o full vai ate recalibrate e pula score,
+probability e outcome_reader (nenhuma etapa exige painel_score); depois, `full --score-only` (ou
+`--from score`) gera os mesmos outputs da execucao padrao. `--recalibrate` so vale no modo `models`.
 summary.json (log/run/<timestamp>/) e o evento no pipeline_log.jsonl sao gravados tambem em falha.
 """
 from __future__ import annotations
@@ -104,15 +117,36 @@ STAGE_ORDER = [
     "models",
     "analyze_contamination",
     "set_contamination",
-    "models_rescore",
+    "recalibrate",
+    "score",
     "probability",
     "outcome_reader",
 ]
 HUMAN_DECISION_STAGES = {"set_embedding", "set_contamination"}
-# Etapas que so fazem sentido com retreino: com --score-only o modo full as pula (com aviso).
-SCORE_ONLY_SKIPPED_STAGES = ("analyze_contamination", "set_contamination", "models_rescore")
-# Etapas que consomem os outputs do score (output/<m>.parquet + painel_score): com --train-only sao puladas (com aviso).
-TRAIN_ONLY_SKIPPED_STAGES = ("probability", "outcome_reader")
+# Treino, analises, decisoes e calibracao do limite: com --score-only (so inferencia) o modo full as pula (com
+# aviso). Os embeddings IK tambem: o score exige os mesmos dicionarios do treino (sha256 no artefato).
+SCORE_ONLY_SKIPPED_STAGES = (
+    "analyze_embedding",
+    "set_embedding",
+    "train_embedding_ik",
+    "benford",
+    "models",
+    "analyze_contamination",
+    "set_contamination",
+    "recalibrate",
+)
+# Etapas que pontuam ou consomem os outputs do score (output/<m>.parquet + painel_score): com --train-only sao
+# puladas (com aviso).
+TRAIN_ONLY_SKIPPED_STAGES = ("score", "probability", "outcome_reader")
+
+# Modo de execucao dos scripts de modelo -> argumento repassado (e ao benford).
+MODEL_MODE_ARGS: dict[str, list[str]] = {
+    "default": [],
+    "train": ["--train-only"],
+    "score": ["--score-only"],
+    "recalibrate": ["--recalibrate"],
+}
+MODEL_MODE_LABELS = {"default": "treino+score", "train": "train-only", "score": "score-only", "recalibrate": "recalibrate"}
 
 
 @dataclass
@@ -143,6 +177,7 @@ class RunConfig:
     threads_per_worker: int = DEFAULT_THREADS_PER_WORKER
     score_only: bool = False
     train_only: bool = False
+    recalibrate: bool = False
     continue_on_error: bool = False
     dry_run: bool = False
     run_dir: Path = field(default_factory=lambda: LOG_DIR / "run" / datetime.now().strftime("%Y%m%d_%H%M%S"))
@@ -218,14 +253,16 @@ def _tail(path: Path, n_lines: int) -> str:
 # Modelos em paralelo
 # ---------------------------------------------------------------------------
 
-def resolve_models(spec: str | None, *, rescore: bool = False) -> list[str]:
+def resolve_models(spec: str | None, *, contamination_only: bool = False) -> list[str]:
+    """Modelos de `--models` (default: todos). contamination_only (recalibrate): so os 12 com contamination;
+    os demais aceitariam --recalibrate como no-op, entao ficam fora."""
     if spec:
         names = [s.strip() for s in spec.split(",") if s.strip()]
         unknown = [n for n in names if n not in MODEL_SCRIPTS]
         if unknown:
             raise ValueError(f"Modelos desconhecidos: {unknown}. Validos: {sorted(MODEL_SCRIPTS)}")
-        return names
-    if rescore:
+        return [n for n in names if n in CONTAMINATION_MODELS] if contamination_only else names
+    if contamination_only:
         return list(CONTAMINATION_MODELS)
     return list(MODEL_SCRIPTS)
 
@@ -234,15 +271,20 @@ def order_by_cost(names: Sequence[str]) -> list[str]:
     return sorted(names, key=lambda n: -MODEL_SCRIPTS[n][1])
 
 
-def check_model_inputs(names: Sequence[str], score_only: bool, train_only: bool = False) -> list[str]:
+def check_model_inputs(names: Sequence[str], mode: str = "default") -> list[str]:
     """Falha cedo (sem gastar horas de treino) quando faltam entradas obrigatorias.
 
-    painel_score so e exigido quando ha score (padrao ou --score-only); com --train-only nao. O IQR nao
-    treina (--train-only e no-op), entao so ele com --train-only nao exige nada.
+    mode (MODEL_MODE_ARGS): painel_score so e exigido quando ha score ("default" ou "score"); com "train" nao.
+    O IQR nao treina (--train-only e no-op), entao so ele com "train" nao exige nada. "recalibrate" le so o
+    artefato de cada modelo (model_artifacts/), sem paineis nem dicionarios: nada a verificar aqui.
     """
+    if mode not in MODEL_MODE_ARGS:
+        raise ValueError(f"modo de modelo desconhecido: {mode}")
+    if mode == "recalibrate":
+        return []
     problems: list[str] = []
-    trains = not score_only and any(n != "iqr" for n in names)
-    required = [] if train_only else [PANEL_SCORE_PATH, DICT_IQR_PATH]
+    trains = mode in ("default", "train") and any(n != "iqr" for n in names)
+    required = [PANEL_SCORE_PATH, DICT_IQR_PATH] if mode in ("default", "score") else []
     if trains:
         if DICT_IQR_PATH not in required:
             required.append(DICT_IQR_PATH)
@@ -257,24 +299,37 @@ def check_model_inputs(names: Sequence[str], score_only: bool, train_only: bool 
     return problems
 
 
-def run_models(names: Sequence[str], cfg: RunConfig, results: list[RunResult] | None = None) -> list[RunResult]:
+def run_models(
+    names: Sequence[str],
+    cfg: RunConfig,
+    results: list[RunResult] | None = None,
+    *,
+    mode: str | None = None,
+) -> list[RunResult]:
     """Executa os scripts de modelo em ate `cfg.workers` processos simultaneos (maiores primeiro).
 
+    mode (MODEL_MODE_ARGS; default = o do cfg, ver `models_mode`) define o argumento repassado. Com
+    "recalibrate" (barato: le o artefato e regrava o limite) roda em workers x threads processos de 1 thread.
     Com falha e sem --continue-on-error, os modelos ainda nao iniciados sao cancelados e entram no
     resultado com cancelled=True (antes, fut.result() de um futuro cancelado levantava CancelledError e
     o resumo nao era gravado). `results` (opcional) recebe os resultados a medida que chegam.
     """
+    mode = models_mode(cfg) if mode is None else mode
     ordered = order_by_cost(names)
-    args = _mode_args(cfg)
+    args = list(MODEL_MODE_ARGS[mode])
     results = [] if results is None else results
     if not cfg.dry_run:
-        problems = check_model_inputs(ordered, cfg.score_only, cfg.train_only)
+        problems = check_model_inputs(ordered, mode)
         if problems:
             raise FileNotFoundError("; ".join(problems))
-    print(f"[run_pipeline] modelos: {ordered} | workers={cfg.workers} threads/worker={cfg.threads_per_worker} | {_mode_label(cfg)}")
-    with ThreadPoolExecutor(max_workers=max(1, cfg.workers), thread_name_prefix="model") as pool:
+    if mode == "recalibrate":
+        workers, threads = max(1, cfg.workers * cfg.threads_per_worker), 1
+    else:
+        workers, threads = max(1, cfg.workers), cfg.threads_per_worker
+    print(f"[run_pipeline] modelos: {ordered} | workers={workers} threads/worker={threads} | {MODEL_MODE_LABELS[mode]}")
+    with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="model") as pool:
         futures = {
-            pool.submit(run_script, name, MODEL_SCRIPTS[name][0], args, cfg.threads_per_worker, cfg): name
+            pool.submit(run_script, name, MODEL_SCRIPTS[name][0], args, threads, cfg): name
             for name in ordered
         }
         for fut in as_completed(futures):
@@ -296,17 +351,15 @@ def run_models(names: Sequence[str], cfg: RunConfig, results: list[RunResult] | 
     return results
 
 
-def _mode_args(cfg: RunConfig) -> list[str]:
-    """Argumento de modo repassado aos scripts de modelo (e ao benford)."""
+def models_mode(cfg: RunConfig) -> str:
+    """Modo dos scripts de modelo no modo `models` (flags --score-only/--train-only/--recalibrate)."""
     if cfg.score_only:
-        return ["--score-only"]
+        return "score"
     if cfg.train_only:
-        return ["--train-only"]
-    return []
-
-
-def _mode_label(cfg: RunConfig) -> str:
-    return "score-only" if cfg.score_only else ("train-only" if cfg.train_only else "treino+score")
+        return "train"
+    if cfg.recalibrate:
+        return "recalibrate"
+    return "default"
 
 
 def _print_result(res: RunResult) -> None:
@@ -352,11 +405,24 @@ def build_stages(cfg: RunConfig, *, models_spec: str | None, decisions_embedding
         c.generated["contamination_analysis"] = None if c.dry_run else _latest_analysis_since(started)
         return results
 
-    def _models(rescore: bool) -> Callable[[RunConfig], list[RunResult]]:
+    def _models(mode: str, *, contamination_only: bool = False) -> Callable[[RunConfig], list[RunResult]]:
         def _run(c: RunConfig) -> list[RunResult]:
-            return run_models(resolve_models(models_spec, rescore=rescore), c)
+            names = resolve_models(models_spec, contamination_only=contamination_only)
+            if not names:
+                msg = f"pulado: nenhum modelo com contamination em --models {models_spec}"
+                print(f"[run_pipeline] AVISO: {msg}")
+                now = datetime.now()
+                return [RunResult(mode, "", [], 0, now, now, c.run_dir / f"{mode}.log", skipped=True, message=msg)]
+            return run_models(names, c, mode=mode)
 
         return _run
+
+    def _score(c: RunConfig) -> list[RunResult]:
+        # Modelos --score-only (limites ja recalibrados) e depois o benford --score-only.
+        results = _models("score")(c)
+        if any(not r.ok for r in results) and not c.continue_on_error:
+            return results
+        return results + _single("benford_score", "src/models/_benford.py", ["--score-only"])(c)
 
     def _decision(script: str, decisions: Path | None, stage: str) -> Callable[[RunConfig], list[RunResult]]:
         def _run(c: RunConfig) -> list[RunResult]:
@@ -376,8 +442,8 @@ def build_stages(cfg: RunConfig, *, models_spec: str | None, decisions_embedding
 
         return _run
 
-    # painel_score so e exigido pelas etapas que pontuam; com --train-only nenhuma etapa o exige.
-    score_panel = [] if cfg.train_only else [PANEL_SCORE_PATH]
+    # Treino (benford/models) nao exige painel_score; analyze_contamination e recalibrate leem so os artefatos;
+    # so a etapa score (e as que leem seus outputs) exige painel_score. Com --train-only score e pulada.
     return {
         "ingestion": Stage("ingestion", _single("ingestion", "src/ingestion.py")),
         "features": Stage("features", _single("features", "src/features.py", ["--score-only"] if cfg.score_only else []), requires=[RAW_LEDGER_PATH]),
@@ -385,11 +451,12 @@ def build_stages(cfg: RunConfig, *, models_spec: str | None, decisions_embedding
         "set_embedding": Stage("set_embedding", _decision("set_embedding.py", decisions_embedding, "set_embedding"), human_decision=True),
         "train_embedding_ik": Stage("train_embedding_ik", _single("train_embedding_ik", "src/train_embedding_ik.py"), requires=[PANEL_TRAIN_PATH, PANEL_TEST_PATH]),
         "general_ledger": Stage("general_ledger", _single("general_ledger", "src/general_ledger.py")),
-        "benford": Stage("benford", _single("benford", "src/models/_benford.py", _mode_args(cfg)), requires=[RAW_LEDGER_PATH]),
-        "models": Stage("models", _models(rescore=False), requires=[*score_panel, DICT_IQR_PATH, RULER_PATH]),
-        "analyze_contamination": Stage("analyze_contamination", _analyze_contamination, requires=[PANEL_TRAIN_PATH, PANEL_TEST_PATH]),
+        "benford": Stage("benford", _single("benford", "src/models/_benford.py", ["--train-only"]), requires=[RAW_LEDGER_PATH]),
+        "models": Stage("models", _models("train"), requires=[PANEL_TRAIN_PATH, PANEL_TEST_PATH, DICT_IQR_PATH, RULER_PATH]),
+        "analyze_contamination": Stage("analyze_contamination", _analyze_contamination),
         "set_contamination": Stage("set_contamination", _decision("set_contamination.py", decisions_contamination, "set_contamination"), human_decision=True),
-        "models_rescore": Stage("models_rescore", _models(rescore=True), requires=[*score_panel, DICT_IQR_PATH]),
+        "recalibrate": Stage("recalibrate", _models("recalibrate", contamination_only=True)),
+        "score": Stage("score", _score, requires=[PANEL_SCORE_PATH, DICT_IQR_PATH, RULER_PATH, RAW_LEDGER_PATH]),
         "probability": Stage("probability", _single("probability", "src/probability.py")),
         "outcome_reader": Stage("outcome_reader", _single("outcome_reader", "src/outcome_reader.py")),
     }
@@ -478,13 +545,13 @@ def run_full(
     for name in stage_names:
         stage = stages[name]
         if cfg.score_only and name in SCORE_ONLY_SKIPPED_STAGES:
-            msg = "pulado: --score-only (mudar contamination exige retreino dos modelos)"
+            msg = "pulado: --score-only (so inferencia; treino, analise, set e recalibrate ficam de fora)"
             print(f"[run_pipeline] AVISO: etapa {name} {msg}")
             now = datetime.now()
             all_results.append(RunResult(name, "", [], 0, now, now, cfg.run_dir / f"{name}.log", skipped=True, message=msg))
             continue
         if cfg.train_only and name in TRAIN_ONLY_SKIPPED_STAGES:
-            msg = "pulado: --train-only (sem outputs do score; rode depois com --score-only)"
+            msg = "pulado: --train-only (sem score; rode depois full --score-only ou --from score)"
             print(f"[run_pipeline] AVISO: etapa {name} {msg}")
             now = datetime.now()
             all_results.append(RunResult(name, "", [], 0, now, now, cfg.run_dir / f"{name}.log", skipped=True, message=msg))
@@ -517,6 +584,7 @@ def write_summary(results: Sequence[RunResult], cfg: RunConfig, mode: str, error
         "threads_per_worker": cfg.threads_per_worker,
         "score_only": cfg.score_only,
         "train_only": cfg.train_only,
+        "recalibrate": cfg.recalibrate,
         "results": [
             {
                 "name": r.name,
@@ -544,10 +612,11 @@ def write_summary(results: Sequence[RunResult], cfg: RunConfig, mode: str, error
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("mode", choices=["models", "full", "plan"], help="models: modelos em paralelo; full: pipeline encadeado; plan: mostra o plano")
-    parser.add_argument("--models", default=None, help="lista separada por virgula (default: todos; em models_rescore: os 12 que dependem de contamination)")
+    parser.add_argument("--models", default=None, help="lista separada por virgula (default: todos; em recalibrate: os 12 que dependem de contamination)")
     mode = parser.add_mutually_exclusive_group()
-    mode.add_argument("--score-only", action="store_true", help="modelos em modo inferencia (artefatos existentes); em full, features roda so build_score")
-    mode.add_argument("--train-only", action="store_true", help="modelos (e benford) so treinam, sem ler painel_score; em full, pula probability/outcome_reader")
+    mode.add_argument("--score-only", action="store_true", help="models: so inferencia (artefatos existentes); full: so inferencia (features build_score, score, probability, outcome_reader)")
+    mode.add_argument("--train-only", action="store_true", help="models: so treino, sem ler painel_score; full: ate recalibrate, pula score/probability/outcome_reader")
+    mode.add_argument("--recalibrate", action="store_true", help="so no modo models: recalcula o limite dos 12 modelos com a contamination atual do config, sem retreino")
     parser.add_argument("--workers", type=int, default=DEFAULT_WORKERS, help=f"processos simultaneos (default {DEFAULT_WORKERS})")
     parser.add_argument("--threads-per-worker", type=int, default=DEFAULT_THREADS_PER_WORKER, help=f"threads BLAS/joblib/torch por processo (default {DEFAULT_THREADS_PER_WORKER})")
     parser.add_argument("--from", dest="stage_from", choices=STAGE_ORDER, default=None)
@@ -556,7 +625,10 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--decisions-contamination", type=Path, default=None, help="JSON de decisao para set_contamination.py")
     parser.add_argument("--continue-on-error", action="store_true")
     parser.add_argument("--dry-run", action="store_true", help="nao executa nada; mostra o plano")
-    return parser.parse_args(argv)
+    args = parser.parse_args(argv)
+    if args.recalibrate and args.mode != "models":
+        parser.error("--recalibrate so vale no modo models (no full, a etapa recalibrate ja roda; use --from recalibrate)")
+    return args
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -566,6 +638,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         threads_per_worker=max(1, args.threads_per_worker),
         score_only=args.score_only,
         train_only=args.train_only,
+        recalibrate=args.recalibrate,
         continue_on_error=args.continue_on_error,
         dry_run=args.dry_run or args.mode == "plan",
     )
@@ -581,7 +654,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     error: str | None = None
     try:
         if mode == "models":
-            run_models(resolve_models(args.models), cfg, results=results)
+            run_models(resolve_models(args.models, contamination_only=cfg.recalibrate), cfg, results=results)
         else:
             stages = build_stages(cfg, models_spec=args.models, decisions_embedding=args.decisions_embedding, decisions_contamination=args.decisions_contamination)
             names = select_stages(args.stage_from, args.stage_to)
@@ -594,8 +667,11 @@ def main(argv: Sequence[str] | None = None) -> int:
                     if cfg.train_only and n in TRAIN_ONLY_SKIPPED_STAGES:
                         tag += " (pulada com --train-only)"
                     print(f"  - {n}{tag}")
-                if any(n in {"models", "models_rescore"} for n in names):
+                runs_models = ("models" in names and not cfg.score_only) or ("score" in names and not cfg.train_only)
+                if runs_models:
                     print(f"  modelos ({cfg.workers} x {cfg.threads_per_worker} threads), ordem: {order_by_cost(resolve_models(args.models))}")
+                if "recalibrate" in names and not cfg.score_only:
+                    print(f"  recalibrate ({cfg.workers * cfg.threads_per_worker} x 1 thread): {order_by_cost(resolve_models(args.models, contamination_only=True))}")
                 return 0
             run_full(names, stages, cfg, results=results)
     except Exception as exc:

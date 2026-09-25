@@ -449,6 +449,49 @@ class TestBenfordMainEndToEnd(_BenfordRunMixin, unittest.TestCase):
 			benford.main(score_only=True, train_only=True)
 
 
+class TestBenfordRecalibrateNoop(unittest.TestCase):
+    """--recalibrate e no-op por paridade (Benford nao usa contamination): mensagem + evento JSON, sem ler entradas."""
+
+    def test_recalibrate_is_noop_without_reading_panels_or_artifacts(self):
+        import contextlib
+        import io
+        from unittest.mock import MagicMock as _MagicMock
+
+        forbidden = AssertionError("--recalibrate nao deve ler paineis nem artefatos")
+        stdout = io.StringIO()
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(patch("models._benford.get_general_logger", return_value=_MagicMock()))
+            log_mock = stack.enter_context(patch("models._benford.log_execution_event"))
+            for target in ('models._benford._run_train', 'models._benford._run_score', 'models._benford._load_reference', 'models._benford._require_ledger'):
+                stack.enter_context(patch(target, side_effect=forbidden))
+            stack.enter_context(patch("builtins.open", side_effect=forbidden))
+            stack.enter_context(patch("pandas.read_parquet", side_effect=forbidden))
+            stack.enter_context(contextlib.redirect_stdout(stdout))
+            benford.main(recalibrate=True)
+        out = stdout.getvalue()
+        self.assertIn("Modo: recalibrate. Benford nao usa contamination (limite: faixas de MAD", out)
+        self.assertIn("nada a fazer.", out)
+        self.assertEqual(log_mock.call_count, 1)
+        self.assertEqual(log_mock.call_args.kwargs["process_step"], "recalibrate - sem contamination (no-op)")
+        self.assertIn("nao usa contamination", log_mock.call_args.kwargs["result"])
+
+    def test_recalibrate_is_mutually_exclusive(self):
+        for kwargs in ({"score_only": True}, {"train_only": True}, {"score_only": True, "train_only": True}):
+            with self.subTest(**kwargs), self.assertRaises(ValueError):
+                benford.main(recalibrate=True, **kwargs)
+
+    def test_cli_recalibrate_conflicts_with_other_modes(self):
+        import subprocess
+        import sys
+
+        script = Path(__file__).resolve().parents[1] / "src" / "models" / "_benford.py"
+        proc = subprocess.run(
+            [sys.executable, str(script), "--recalibrate", "--score-only"], capture_output=True, text=True, timeout=300
+        )
+        self.assertEqual(proc.returncode, 2, proc.stderr)
+        self.assertIn("--recalibrate", proc.stderr)
+
+
 if __name__ == "__main__":
     __import__("helpers").run_logged_unittest_main(module_name=__name__, module_file=__file__)
 

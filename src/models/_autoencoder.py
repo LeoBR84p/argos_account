@@ -198,14 +198,18 @@ class ReconstructionErrorDenseModel(nn.Module):
         return ((recon - scalar_target) ** 2).mean(dim=1, keepdim=True)
 
 
-def main(score_only: bool = False, train_only: bool = False) -> None:
+def main(score_only: bool = False, train_only: bool = False, recalibrate: bool = False) -> None:
     """Padrao: treino (painel_train + painel_test) e depois score do painel_score.
 
     `score_only` pontua com o artefato existente; `train_only` so treina e persiste o artefato (nao le
-    painel_score). `train_only` seguido de `score_only` equivale a execucao padrao.
+    painel_score). `train_only` seguido de `score_only` equivale a execucao padrao. `recalibrate` e no-op por
+    paridade (o autoencoder nao usa contamination; o limite e o quantil 1 - anomaly_significance_level).
     """
-    if score_only and train_only:
-        raise ValueError("score_only e train_only sao mutuamente exclusivos")
+    if sum(bool(flag) for flag in (score_only, train_only, recalibrate)) > 1:
+        raise ValueError("score_only, train_only e recalibrate sao mutuamente exclusivos")
+    if recalibrate:
+        _recalibrate_noop()
+        return
     if score_only:
         score_pipeline()
         return
@@ -213,6 +217,22 @@ def main(score_only: bool = False, train_only: bool = False) -> None:
     if train_only:
         return
     score_pipeline()
+
+
+def _recalibrate_noop() -> None:
+    """--recalibrate por paridade com os modelos com contamination: Autoencoder nao usa contamination, entao so
+    imprime a mensagem e registra o evento JSON; nao le paineis nem artefatos e nao grava nada."""
+    now = datetime.now()
+    message = f"Autoencoder nao usa contamination (limite: quantil 1 - anomaly_significance_level = {1.0 - float(AUTOENCODER_CONFIG.anomaly_significance_level):g} do erro de reconstrucao na validacao); nada a fazer."
+    log_execution_event(
+        get_general_logger(__file__),
+        executed_file=__file__,
+        process_step="recalibrate - sem contamination (no-op)",
+        start_time=now,
+        end_time=now,
+        result=message,
+    )
+    print(f"Modo: recalibrate. {message}")
 
 
 def train_pipeline() -> None:
@@ -1720,7 +1740,7 @@ def _seed_everything(seed: int) -> None:
 if __name__ == "__main__":
     import argparse
 
-    parser = argparse.ArgumentParser(description="Autoencoder para deteccao de lancamentos atipicos (treino e score, --train-only ou --score-only).")
+    parser = argparse.ArgumentParser(description="Autoencoder para deteccao de lancamentos atipicos (treino e score, --train-only, --score-only ou --recalibrate no-op).")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument(
         "--score-only",
@@ -1732,5 +1752,10 @@ if __name__ == "__main__":
         action="store_true",
         help="Treina e persiste o artefato em model_artifacts/, sem ler o painel_score nem gravar saidas.",
     )
+    mode.add_argument(
+        "--recalibrate",
+        action="store_true",
+        help="No-op por paridade com os modelos com contamination: o autoencoder nao usa contamination (limite = quantil 1 - anomaly_significance_level); nao le paineis nem artefatos.",
+    )
     args = parser.parse_args()
-    main(score_only=args.score_only, train_only=args.train_only)
+    main(score_only=args.score_only, train_only=args.train_only, recalibrate=args.recalibrate)

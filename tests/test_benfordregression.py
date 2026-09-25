@@ -1,9 +1,11 @@
 ﻿import json
+import shutil
 import sys
 import tempfile
 import unittest
+from contextlib import ExitStack
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import joblib
 import numpy as np
@@ -160,6 +162,18 @@ class TestBenfordRegression(unittest.TestCase):
             b1, b2 = br._extract_leading_digits(values)
         np.testing.assert_array_equal(b1, full1)
         np.testing.assert_array_equal(b2, full2)
+
+    def test_extract_leading_digits_non_positive_batch_is_single_pass(self):
+        """BENFORDREGRESSION_DIGIT_BATCH_ROWS <= 0 desativa os lotes (antes: 0 quebrava e negativo nao inicializava)."""
+        rng = np.random.default_rng(1)
+        values = np.concatenate([rng.lognormal(6, 3, 1_001) * rng.choice([-1, 1], 1_001), [0.0, np.nan, np.inf, 5.0, 0.0045]])
+        with patch.object(br, "BENFORDREGRESSION_DIGIT_BATCH_ROWS", 10**9):
+            full1, full2 = br._extract_leading_digits(values)
+        for batch in (0, -1, -5_000):
+            with patch.object(br, "BENFORDREGRESSION_DIGIT_BATCH_ROWS", batch):
+                b1, b2 = br._extract_leading_digits(values)
+            np.testing.assert_array_equal(b1, full1)
+            np.testing.assert_array_equal(b2, full2)
 
     def test_quantile_threshold_clamps_contamination(self):
         values = np.array([0.0, 1.0, 2.0, 3.0], dtype=np.float64)
@@ -710,7 +724,11 @@ class TestBenfordRegressionScoreOnly(unittest.TestCase):
     def test_main_dispatches_to_score_pipeline_or_train_pipeline(self):
         """main(): treino e depois score; score_only so score; train_only so treino; ambos juntos e erro."""
         calls: list[str] = []
-        with patch.object(br, "train_pipeline", side_effect=lambda: calls.append("train")), patch.object(br, "score_pipeline", side_effect=lambda: calls.append("score")):
+        with (
+            patch.object(br, "train_pipeline", side_effect=lambda: calls.append("train")),
+            patch.object(br, "score_pipeline", side_effect=lambda: calls.append("score")),
+            patch.object(br, "recalibrate_pipeline", side_effect=lambda: calls.append("recalibrate")),
+        ):
             br.main()
             self.assertEqual(calls, ["train", "score"])
             calls.clear()
@@ -721,6 +739,12 @@ class TestBenfordRegressionScoreOnly(unittest.TestCase):
             self.assertEqual(calls, ["train"])
             with self.assertRaises(ValueError):
                 br.main(score_only=True, train_only=True)
+            calls.clear()
+            br.main(recalibrate=True)
+            self.assertEqual(calls, ["recalibrate"])
+            for flags in ({"score_only": True}, {"train_only": True}):
+                with self.assertRaises(ValueError):
+                    br.main(recalibrate=True, **flags)
 
 
 def _benford_panel(n: int, start: str, end: str, seed: int, deviant: bool = False) -> pd.DataFrame:
@@ -1086,6 +1110,169 @@ class TestBenfordRegressionRound4(unittest.TestCase):
             br._save_csv_brl(df, path)
             row = path.read_text(encoding="utf-8").splitlines()[1].split(";")
         self.assertEqual(row, ["1", "03/04/2026", "-1.234.567,89", "", "1", "1,00", "False", "", "2,00"])
+
+
+def _runtime_patches(root: Path) -> list:
+    art = root / "model_artifacts"
+    proc = root / "input" / "processed"
+    out = root / "output"
+    targets = {
+        "TRAIN_PATH": proc / "painel_train.parquet",
+        "TEST_PATH": proc / "painel_test.parquet",
+        "SCORE_PATH": proc / "painel_score.parquet",
+        "DICT_IQR_PATH": art / "dict_iqr.json",
+        "MODEL_ARTIFACTS_DIR": art,
+        "MODEL_PATH": art / "benfordregression.joblib",
+        "MODEL_META_PATH": art / "benfordregression_meta.json",
+        "OUTPUT_DIR": out,
+        "OUTPUT_CSV_PATH": out / "benfordregression.csv",
+        "OUTPUT_PARQUET_PATH": out / "benfordregression.parquet",
+    }
+    patches = [patch.object(br, name, value) for name, value in targets.items()]
+    patches += [
+        patch.object(br, "get_general_logger", return_value=MagicMock()),
+        patch.object(br, "get_drift_logger", return_value=MagicMock()),
+        patch.object(br, "log_drift_event"),
+        patch.object(br, "BENFORDREGRESSION_RF_N_ESTIMATORS", 20),
+    ]
+    return patches
+
+
+class TestBenfordRegressionRecalibrate(unittest.TestCase):
+    """--recalibrate: threshold_1d/2d/final (MADs K-fold) recalculados sem retreino nem paineis."""
+
+    NEW_CONTAMINATION = 0.05
+
+    @classmethod
+    def setUpClass(cls):
+        tests_dir = str(Path(__file__).resolve().parent)
+        if tests_dir not in sys.path:
+            sys.path.insert(0, tests_dir)
+        from _score_only_fixture import build_runtime_root
+
+        cls._tmp = Path(tempfile.mkdtemp(prefix="breg_recal_"))
+        cls.base_root = build_runtime_root(cls._tmp / "base")
+        cls._run(cls.base_root, train_only=True)
+        cls.fresh_root = cls._tmp / "fresh"
+        shutil.copytree(cls.base_root, cls.fresh_root)
+        cls._run(cls.fresh_root, patch.object(br, "BENFORDREGRESSION_CONTAMINATION", cls.NEW_CONTAMINATION))
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls._tmp, ignore_errors=True)
+
+    @staticmethod
+    def _run(root: Path, *extra, **kwargs) -> None:
+        with ExitStack() as stack:
+            for p in [*_runtime_patches(root), *extra]:
+                stack.enter_context(p)
+            with patch("builtins.print"):
+                br.main(**kwargs)
+
+    def _copy_root(self, name: str) -> Path:
+        root = self._tmp / name
+        shutil.copytree(self.base_root, root)
+        return root
+
+    @staticmethod
+    def _artifacts(root: Path) -> tuple[dict, dict]:
+        payload = joblib.load(root / "model_artifacts" / "benfordregression.joblib")
+        meta = json.loads((root / "model_artifacts" / "benfordregression_meta.json").read_text(encoding="utf-8"))
+        return payload, meta
+
+    def test_same_contamination_reproduces_training_thresholds(self):
+        payload, meta = self._artifacts(self.base_root)
+        recal = payload["recalibration"]
+        self.assertEqual(recal["schema_version"], 1)
+        self.assertEqual(payload["recalibration_schema_version"], 1)
+        self.assertEqual(meta["recalibration_schema_version"], 1)
+        self.assertEqual(recal["reference"]["mad_1d"].dtype, np.float64)
+        self.assertEqual(len(recal["reference"]["mad_1d"]), meta["train_groups"])
+        self.assertIsNotNone(recal["holdout"])
+        contamination = payload["contamination"]
+        th = br._thresholds_from_mads(recal["reference"]["mad_1d"], recal["reference"]["mad_2d"], contamination)
+        for key in ("threshold_1d", "threshold_2d", "threshold_final"):
+            self.assertEqual(th[key], payload[key], key)
+            self.assertEqual(th[key], meta[key], key)
+        self.assertEqual(th["oof_anomaly_rate"], meta["threshold_calibration"]["oof_anomaly_rate"])
+        with patch.object(br, "BENFORDREGRESSION_CONTAMINATION", contamination):
+            holdout = br._holdout_from_mads(recal["holdout"], contamination)
+        self.assertEqual(holdout, meta["holdout_diagnostics"])
+
+    def test_recalibrate_equals_training_from_scratch_and_score_only_output(self):
+        root = self._copy_root("recal")
+        processed = root / "input" / "processed"
+        hidden = self._tmp / "recal_hidden"
+        hidden.mkdir()
+        for name in ("painel_train.parquet", "painel_test.parquet", "painel_score.parquet"):
+            (processed / name).rename(hidden / name)
+        self._run(root, patch.object(br, "BENFORDREGRESSION_CONTAMINATION", self.NEW_CONTAMINATION), recalibrate=True)
+        for name in ("painel_train.parquet", "painel_test.parquet", "painel_score.parquet"):
+            (hidden / name).rename(processed / name)
+
+        payload, meta = self._artifacts(root)
+        fresh_payload, fresh_meta = self._artifacts(self.fresh_root)
+        base_payload, _ = self._artifacts(self.base_root)
+        self.assertNotEqual(payload["threshold_final"], base_payload["threshold_final"])
+        for key in ("threshold_1d", "threshold_2d", "threshold_final", "contamination"):
+            self.assertEqual(payload[key], fresh_payload[key], key)
+        for key in (
+            "threshold_1d",
+            "threshold_2d",
+            "threshold_final",
+            "threshold_calibration",
+            "holdout_diagnostics",
+            "threshold_test_calibrated_1d",
+            "threshold_delta_rel_2d",
+            "threshold_stability_warning",
+            "contamination",
+        ):
+            self.assertEqual(meta[key], fresh_meta[key], key)
+        self.assertEqual(meta["parameters"]["contamination"], self.NEW_CONTAMINATION)
+        self.assertIn("recalibrated_at", meta)
+        history = meta["recalibration_history"]
+        self.assertEqual(len(history), 1)
+        self.assertEqual(history[0]["contamination_anterior"], float(br.BENFORDREGRESSION_CONTAMINATION))
+        self.assertEqual(history[0]["threshold_novo"], payload["threshold_final"])
+
+        self._run(root, patch.object(br, "BENFORDREGRESSION_CONTAMINATION", self.NEW_CONTAMINATION), score_only=True)
+        expected = pd.read_parquet(self.fresh_root / "output" / "benfordregression.parquet")
+        actual = pd.read_parquet(root / "output" / "benfordregression.parquet")
+        pd.testing.assert_frame_equal(actual, expected)
+        # Decisao por grupo (o painel sintetico de score pode nao ter atipicos no output filtrado).
+        groups = {}
+        for name, run_root in (("recal", root), ("fresh", self.fresh_root)):
+            with ExitStack() as stack:
+                for p in _runtime_patches(run_root):
+                    stack.enter_context(p)
+                art_payload, _ = br._load_score_artifacts()
+                score_df = br._prepare_reference_keys(br._load_score_panel())
+                groups[name], _ = br._score_panel_from_payload(score_df, art_payload)
+        self.assertGreater(len(groups["recal"]), 0)
+        pd.testing.assert_frame_equal(groups["recal"], groups["fresh"])
+
+    def test_recalibrate_without_recalibration_block_raises(self):
+        root = self._copy_root("legacy")
+        model_path = root / "model_artifacts" / "benfordregression.joblib"
+        payload = joblib.load(model_path)
+        payload.pop("recalibration")
+        joblib.dump(payload, model_path)
+        with patch("sys.stderr"):
+            with self.assertRaises(RuntimeError) as ctx:
+                self._run(root, patch.object(br, "BENFORDREGRESSION_CONTAMINATION", self.NEW_CONTAMINATION), recalibrate=True)
+        self.assertIn("python src/models/_benfordregression.py", str(ctx.exception))
+
+    def test_same_contamination_is_noop(self):
+        root = self._copy_root("noop")
+        art = root / "model_artifacts"
+        before = {name: (art / name).read_bytes() for name in ("benfordregression.joblib", "benfordregression_meta.json")}
+        with ExitStack() as stack:
+            for p in _runtime_patches(root):
+                stack.enter_context(p)
+            with patch("builtins.print") as print_mock:
+                br.main(recalibrate=True)
+        self.assertIn("nada a recalibrar", " ".join(str(c.args[0]) for c in print_mock.call_args_list if c.args))
+        self.assertEqual({name: (art / name).read_bytes() for name in before}, before)
 
 
 if __name__ == "__main__":

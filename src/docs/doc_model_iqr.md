@@ -173,7 +173,7 @@ Complexidade aproximada:
 
 | Arquivo de teste | Número de testes | O que cobre |
 | --- | --- | --- |
-| tests/test_iqr.py | 20 | validação de colunas, preparo de chaves (strip de area, NaN sem sinal), carga de dicionario (feature bruta, coluna n), fallback por n < IQR_MIN_GROUP_N, no_match contado e nunca atipico, sinal do mont_mi bruto, deteccao, formatacao BRL e main (contagens no log); treino apartado do score (`--train-only` sem painel_score, meta sem contagens do score, dispatch de main) |
+| tests/test_iqr.py | 23 | validação de colunas, preparo de chaves (strip de area, NaN sem sinal), carga de dicionario (feature bruta, coluna n), fallback por n < IQR_MIN_GROUP_N, no_match contado e nunca atipico, sinal do mont_mi bruto, deteccao, formatacao BRL e main (contagens no log); treino apartado do score (`--train-only` sem painel_score, meta sem contagens do score, dispatch de main; `--recalibrate` no-op e exclusivo) |
 
 ### 12.1 Como monitorar o desempenho do modelo
 
@@ -186,5 +186,6 @@ Complexidade aproximada:
 
 - O IQR nao tem treino neste modulo: os limites (n/q1/q3 por grupo) vem de `model_artifacts/dict_iqr.json`, gerado por `src/features.py` sobre o painel de treino. O "treino" do IQR e, portanto, o features.py.
 - `python src/models/_iqr.py --train-only` e um no-op coerente com os demais modelos: imprime `Modo: train-only. IQR sem treino neste modulo ...`, registra um evento no pipeline_log e termina sem ler `painel_score` (pode nem existir) e sem gravar `output/iqr.*`. E mutuamente exclusivo com `--score-only` (que, como a execucao padrao, aplica o dict_iqr ao painel_score).
+- `--recalibrate` tambem e no-op por paridade (o IQR nao usa contamination; o limite e Q1/Q3 -/+ `IQR_MULTIPLIER` x IQR do dict_iqr.json): imprime `Modo: recalibrate. IQR nao usa contamination ...; nada a fazer.`, registra um evento JSON (`recalibrate - sem contamination (no-op)`) e sai com 0, sem ler painel_score nem dict_iqr; exclusivo com `--train-only`/`--score-only`.
 - `--train-only` seguido de `--score-only` gera o mesmo output da execucao padrao; o orquestrador (`python src/run_pipeline.py models --train-only`) nao exige painel_score nem dict_iqr so para o IQR.
 - Teste: `tests/test_iqr.py` (no-op sem painel_score) e `tests/test_score_only_roundtrip.py -k iqr` (`test_train_only_without_score_panel_then_score_only`).

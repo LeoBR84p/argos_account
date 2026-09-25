@@ -1237,6 +1237,127 @@ class TestTcnAutoencoder(unittest.TestCase):
                 d._account_idx_cache = None
                 d._unit_idx_cache = None
 
+    def test_epoch_train_indices_sample_size_determinism_and_variation(self):
+        """Amostra por epoca: tamanho min(per_epoch, total), sem reposicao, deterministica por epoca e diferente entre epocas."""
+        total, per_epoch, seed = 1000, 100, 42
+        e1 = tcn._epoch_train_indices(total, per_epoch, seed, 1)
+        e1_again = tcn._epoch_train_indices(total, per_epoch, seed, 1)
+        e2 = tcn._epoch_train_indices(total, per_epoch, seed, 2)
+        self.assertEqual(e1.shape, (per_epoch,))
+        self.assertEqual(e1.dtype, np.int64)
+        self.assertEqual(len(np.unique(e1)), per_epoch)
+        self.assertTrue(((e1 >= 0) & (e1 < total)).all())
+        np.testing.assert_array_equal(e1, e1_again)
+        self.assertFalse(np.array_equal(np.sort(e1), np.sort(e2)))
+        # semente = seed + epoca: (seed, epoca) com a mesma soma reproduz a mesma amostra.
+        np.testing.assert_array_equal(tcn._epoch_train_indices(total, per_epoch, seed + 1, 1), e2)
+
+    def test_epoch_train_indices_non_positive_or_large_uses_all_windows(self):
+        """``<= 0`` (ou valor >= total) usa todas as janelas, em ordem embaralhada e deterministica por epoca."""
+        total = 50
+        for per_epoch in (0, -1, total, total + 10):
+            with self.subTest(per_epoch=per_epoch):
+                self.assertEqual(tcn._epoch_train_sample_size(total, per_epoch), total)
+                idx = tcn._epoch_train_indices(total, per_epoch, 7, 3)
+                np.testing.assert_array_equal(np.sort(idx), np.arange(total))
+                np.testing.assert_array_equal(idx, tcn._epoch_train_indices(total, per_epoch, 7, 3))
+        self.assertFalse(np.array_equal(tcn._epoch_train_indices(total, 0, 7, 1), tcn._epoch_train_indices(total, 0, 7, 2)))
+        self.assertEqual(tcn._epoch_train_sample_size(total, 20), 20)
+
+    def test_epoch_subset_sampler_follows_set_epoch(self):
+        """O sampler do DataLoader de treino devolve os indices da epoca corrente, com ``len`` igual ao tamanho da amostra."""
+        sampler = tcn._EpochSubsetSampler(total=30, train_windows_per_epoch=8, seed=3)
+        self.assertEqual(len(sampler), 8)
+        sampler.set_epoch(1)
+        first = list(sampler)
+        self.assertEqual(first, list(sampler))
+        self.assertEqual(first, tcn._epoch_train_indices(30, 8, 3, 1).tolist())
+        self.assertTrue(all(isinstance(i, int) for i in first))
+        sampler.set_epoch(2)
+        self.assertEqual(list(sampler), tcn._epoch_train_indices(30, 8, 3, 2).tolist())
+        self.assertEqual(len(tcn._EpochSubsetSampler(total=30, train_windows_per_epoch=0, seed=3)), 30)
+
+    def test_train_model_samples_train_windows_per_epoch_and_resumes_same_sequence(self):
+        """Cada epoca treina em ``train_windows_per_epoch`` janelas sorteadas por epoca; ao retomar o checkpoint,
+        as epocas restantes recebem exatamente os mesmos lotes do treino sem interrupcao."""
+        cfg = self._tiny_cfg(epochs=3, patience=10, scheduler_patience=10, batch_size=2, train_windows_per_epoch=4)
+        original_indices = tcn._epoch_train_indices
+
+        def _run(tmp: Path, ckpt: Path, resume: bool, crash_at_epoch: int | None = None):
+            batches: list[list[int]] = []
+            epochs_called: list[int] = []
+            train_ds = _single_group_dataset(tmp / "train", n_rows=14, seq=3, seed=0)
+            val_ds = _single_group_dataset(tmp / "val", n_rows=6, seq=3, seed=1)
+            original_collate = train_ds.collate_endpoints
+
+            def _collate(batch_endpoints):
+                batches.append([int(v) for v in batch_endpoints])
+                return original_collate(batch_endpoints)
+
+            train_ds.collate_endpoints = _collate
+
+            def _indices(total, per_epoch, seed, epoch):
+                if crash_at_epoch is not None and int(epoch) == crash_at_epoch:
+                    raise RuntimeError("interrupcao simulada")
+                epochs_called.append(int(epoch))
+                return original_indices(total, per_epoch, seed, epoch)
+
+            torch_seed_model = self._tiny_model()
+            tcn.torch.manual_seed(0)
+            history = None
+            with (
+                patch("models._tcnautoencoder.CHECKPOINT_PATH", ckpt),
+                patch("models._tcnautoencoder.tqdm", _tqdm_passthrough),
+                patch("models._tcnautoencoder.log_execution_event"),
+                patch("models._tcnautoencoder._epoch_train_indices", side_effect=_indices),
+            ):
+                try:
+                    history = tcn._train_model(
+                        torch_seed_model, train_ds, val_ds, cfg, tcn.torch.device("cpu"), logger=MagicMock(), total_steps=13, resume_from_checkpoint=resume
+                    )
+                except RuntimeError as exc:
+                    self.assertIn("interrupcao simulada", str(exc))
+            _release(train_ds, val_ds)
+            return batches, epochs_called, history
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            for sub in ("ref/train", "ref/val", "run/train", "run/val"):
+                (tmp / sub).mkdir(parents=True)
+            ref_batches, ref_epochs, ref_history = _run(tmp / "ref", tmp / "ref" / "ckpt.pt", resume=False)
+            crash_ckpt = tmp / "run" / "ckpt.pt"
+            crash_batches, crash_epochs, _ = _run(tmp / "run", crash_ckpt, resume=False, crash_at_epoch=2)
+            self.assertTrue(crash_ckpt.exists(), "checkpoint da epoca 1 deve existir apos a interrupcao")
+            resume_batches, resume_epochs, resume_history = _run(tmp / "run", crash_ckpt, resume=True)
+
+        # 12 janelas de treino, 4 por epoca, lotes de 2 -> 2 lotes por epoca, todos com janelas distintas na epoca.
+        self.assertEqual(ref_epochs, [1, 2, 3])
+        self.assertEqual(len(ref_batches), 6)
+        for epoch_i in range(3):
+            epoch_endpoints = ref_batches[2 * epoch_i] + ref_batches[2 * epoch_i + 1]
+            self.assertEqual(len(set(epoch_endpoints)), 4)
+        self.assertNotEqual(sorted(ref_batches[0] + ref_batches[1]), sorted(ref_batches[2] + ref_batches[3]))
+        self.assertEqual(ref_history["train_windows_per_epoch"], 4)
+        self.assertEqual(ref_history["train_windows_total"], 12)
+        # Retomada: epoca 1 veio do checkpoint; epocas 2 e 3 repetem os mesmos lotes do treino de referencia.
+        self.assertEqual(crash_epochs, [1])
+        self.assertEqual(crash_batches, ref_batches[:2])
+        self.assertEqual(resume_epochs, [2, 3])
+        self.assertEqual(resume_batches, ref_batches[2:])
+        self.assertEqual(resume_history["epochs_ran"], 3)
+
+    def test_checkpoint_fingerprint_includes_train_windows_per_epoch(self):
+        """Mudar ``train_windows_per_epoch`` muda o fingerprint (checkpoint de outra amostragem nao e retomado)."""
+        model = self._tiny_model()
+        with tempfile.TemporaryDirectory() as tmpdir:
+            ds = _single_group_dataset(Path(tmpdir), n_rows=6)
+            fp_a = tcn._checkpoint_fingerprint(model, ds, ds, self._tiny_cfg(train_windows_per_epoch=4))
+            fp_b = tcn._checkpoint_fingerprint(model, ds, ds, self._tiny_cfg(train_windows_per_epoch=5))
+            fp_a2 = tcn._checkpoint_fingerprint(model, ds, ds, self._tiny_cfg(train_windows_per_epoch=4))
+            _release(ds)
+        self.assertNotEqual(fp_a, fp_b)
+        self.assertEqual(fp_a, fp_a2)
+
     def test_prompt_checkpoint_resume_non_interactive_env(self):
         """Verifica CONTABIL_TCN_RESUME sem TTY e CONTABIL_NONINTERACTIVE=1 com TTY (sem chamar input())."""
         import os
@@ -1668,6 +1789,49 @@ class TestTcnTrainOnly(unittest.TestCase):
             (split_root / "output" / "tcnautoencoder.csv").read_bytes(),
             (default_root / "output" / "tcnautoencoder.csv").read_bytes(),
         )
+
+
+class TestTcnAutoencoderRecalibrateNoop(unittest.TestCase):
+    """--recalibrate e no-op por paridade (TCN Autoencoder nao usa contamination): mensagem + evento JSON, sem ler entradas."""
+
+    def test_recalibrate_is_noop_without_reading_panels_or_artifacts(self):
+        import contextlib
+        import io
+        from unittest.mock import MagicMock as _MagicMock
+
+        forbidden = AssertionError("--recalibrate nao deve ler paineis nem artefatos")
+        stdout = io.StringIO()
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(patch("models._tcnautoencoder.get_general_logger", return_value=_MagicMock()))
+            log_mock = stack.enter_context(patch("models._tcnautoencoder.log_execution_event"))
+            for target in ('models._tcnautoencoder.train_pipeline', 'models._tcnautoencoder.score_pipeline', 'models._tcnautoencoder.torch.load'):
+                stack.enter_context(patch(target, side_effect=forbidden))
+            stack.enter_context(patch("builtins.open", side_effect=forbidden))
+            stack.enter_context(patch("pandas.read_parquet", side_effect=forbidden))
+            stack.enter_context(contextlib.redirect_stdout(stdout))
+            tcn.main(recalibrate=True)
+        out = stdout.getvalue()
+        self.assertIn("Modo: recalibrate. TCN Autoencoder nao usa contamination (limite: quantil 1 - anomaly_significance_level = 0.995", out)
+        self.assertIn("nada a fazer.", out)
+        self.assertEqual(log_mock.call_count, 1)
+        self.assertEqual(log_mock.call_args.kwargs["process_step"], "recalibrate - sem contamination (no-op)")
+        self.assertIn("nao usa contamination", log_mock.call_args.kwargs["result"])
+
+    def test_recalibrate_is_mutually_exclusive(self):
+        for kwargs in ({"score_only": True}, {"train_only": True}, {"score_only": True, "train_only": True}):
+            with self.subTest(**kwargs), self.assertRaises(ValueError):
+                tcn.main(recalibrate=True, **kwargs)
+
+    def test_cli_recalibrate_conflicts_with_other_modes(self):
+        import subprocess
+        import sys
+
+        script = Path(__file__).resolve().parents[1] / "src" / "models" / "_tcnautoencoder.py"
+        proc = subprocess.run(
+            [sys.executable, str(script), "--recalibrate", "--score-only"], capture_output=True, text=True, timeout=300
+        )
+        self.assertEqual(proc.returncode, 2, proc.stderr)
+        self.assertIn("--recalibrate", proc.stderr)
 
 
 if __name__ == "__main__":

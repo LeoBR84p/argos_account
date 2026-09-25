@@ -22,6 +22,7 @@ for _p in (str(SRC), str(TESTS_DIR)):
         sys.path.insert(0, _p)
 
 from models import _lof as lof  # noqa: E402
+from config import LOF_CONTAMINATION  # noqa: E402
 from _score_only_fixture import build_runtime_root  # noqa: E402
 
 
@@ -372,6 +373,7 @@ class TestLofAdditionalBranches(unittest.TestCase):
                 self.kwargs = kwargs
             def fit(self, X):
                 self.fitted = np.asarray(X)
+                self.negative_outlier_factor_ = -np.ones(len(X), dtype=np.float32)
                 return self
 
         with patch("models._lof.LocalOutlierFactor", _DummyLOF), patch("models._lof.LOF_ALGORITHM", 2):
@@ -511,6 +513,24 @@ class TestLofVectorizedEquivalence(unittest.TestCase):
         with patch("models._lof.LOF_TRAINING_ROWS_CAP", 1000):
             self.assertIs(lof._downsample_training_frame(df), df)
 
+    def test_stratified_sample_respects_cap_and_is_deterministic(self):
+        """Amostra do diagnostico: <= cap, deterministica pela seed, subconjunto na ordem original; sem cap = proprio df."""
+        df = _synthetic_training_frame()
+        for cap in (1, 37, 250):
+            first = lof._stratified_sample(df, cap, lof.LOF_RANDOM_STATE)
+            second = lof._stratified_sample(df, cap, lof.LOF_RANDOM_STATE)
+            self.assertEqual(len(first), cap)
+            pd.testing.assert_frame_equal(first, second)
+            positions = pd.Index(df["id"]).get_indexer(first["id"])
+            self.assertTrue((positions >= 0).all())  # subconjunto do painel
+            self.assertTrue(np.all(np.diff(positions) > 0))  # ordem original preservada
+        self.assertFalse(lof._stratified_sample(df, 37, lof.LOF_RANDOM_STATE)["id"].equals(lof._stratified_sample(df, 37, lof.LOF_RANDOM_STATE + 1)["id"]))
+        for cap in (0, -1, len(df), len(df) + 1):
+            self.assertIs(lof._stratified_sample(df, cap, lof.LOF_RANDOM_STATE), df)
+        # O ajuste do modelo final segue identico: _downsample_training_frame = _stratified_sample(LOF_TRAINING_ROWS_CAP)
+        with patch("models._lof.LOF_TRAINING_ROWS_CAP", 123):
+            pd.testing.assert_frame_equal(lof._downsample_training_frame(df), lof._stratified_sample(df, 123, lof.LOF_RANDOM_STATE))
+
     def test_format_brl_series_matches_legacy(self):
         series = pd.Series([0.0, 1.5, -1234567.891, np.nan, 1e12, 0.005, -0.5, None], dtype=object)
         expected = series.map(_legacy_format_brl_number).tolist()
@@ -630,6 +650,17 @@ class TestLofScoreOnly(unittest.TestCase):
             self.assertEqual(calls, ["train"])
             with self.assertRaises(ValueError):
                 lof.main(score_only=True, train_only=True)
+        calls.clear()
+        with (
+            patch("models._lof.train_pipeline", side_effect=lambda: calls.append("train")),
+            patch("models._lof.score_pipeline", side_effect=lambda: calls.append("score")),
+            patch("models._lof.recalibrate_pipeline", side_effect=lambda: calls.append("recalibrate")),
+        ):
+            lof.main(recalibrate=True)
+            self.assertEqual(calls, ["recalibrate"])
+            for flags in ({"score_only": True}, {"train_only": True}):
+                with self.assertRaises(ValueError):
+                    lof.main(recalibrate=True, **flags)
 
 
 class _FakeLofModel:
@@ -638,7 +669,8 @@ class _FakeLofModel:
     def __init__(self, X):
         X = np.asarray(X, dtype=np.float64)
         self.center_ = X.mean(axis=0)
-        self.offset_ = -float(np.quantile(-self.score_samples(X), 1.0 - float(lof.LOF_CONTAMINATION)))
+        self.negative_outlier_factor_ = self.score_samples(X).astype(np.float32)
+        self.offset_ = np.percentile(self.negative_outlier_factor_, 100.0 * float(lof.LOF_CONTAMINATION))
 
     def score_samples(self, X):
         return -np.linalg.norm(np.asarray(X, dtype=np.float64) - self.center_, axis=1)
@@ -672,8 +704,8 @@ def _pipeline_panel(n: int, start: str, end: str, seed: int) -> pd.DataFrame:
 class TestLofHoldoutDiagnostics(unittest.TestCase):
     """Diagnostico fora da amostra: auxiliar so no painel_train, final em train+test, score independente da flag."""
 
-    def _run(self, holdout_enabled: bool, n_train: int = 60) -> tuple[list[int], dict, pd.DataFrame]:
-        """Treino (sem painel_score) + score pelo main() padrao."""
+    def _run(self, holdout_enabled: bool, n_train: int = 60, extra: tuple = ()) -> tuple[list[int], dict, pd.DataFrame]:
+        """Treino (sem painel_score) + score pelo main() padrao; `extra` sao patches adicionais."""
         train = _pipeline_panel(n_train, "2025-01-01", "2025-09-30", seed=1)
         test = _pipeline_panel(25, "2025-10-01", "2025-12-31", seed=2)
         score = _pipeline_panel(30, "2026-01-01", "2026-03-31", seed=3)
@@ -719,7 +751,10 @@ class TestLofHoldoutDiagnostics(unittest.TestCase):
                 patch("models._lof.get_drift_logger"),
                 patch("models._lof.log_execution_event"),
                 patch("models._lof.log_drift_event"),
+                ExitStack() as stack,
             ):
+                for extra_patch in extra:
+                    stack.enter_context(extra_patch)
                 lof.main()
             meta = json.loads((tmp / "lof_meta.json").read_text(encoding="utf-8"))
             output = pd.read_parquet(tmp / "lof.parquet")
@@ -735,12 +770,44 @@ class TestLofHoldoutDiagnostics(unittest.TestCase):
         for key in ["threshold_train_only", "threshold_test_calibrated", "anomaly_rate_test", "threshold_delta_abs", "threshold_delta_rel"]:
             self.assertIsNotNone(block[key])
         self.assertNotEqual(block["threshold_train_only"], meta["threshold_degree"])
+        # Caps nao atingidos: painel_train e painel_test inteiros (mesmo diagnostico de antes da amostragem).
+        self.assertEqual((block["train_rows_total"], block["train_rows_used"]), (60, 60))
+        self.assertEqual((block["test_rows_total"], block["test_rows_scored"]), (25, 25))
+        self.assertEqual(block["sampling_seed"], int(lof.LOF_RANDOM_STATE))
+        self.assertEqual(block["train_rows_cap"], int(lof.LOF_HOLDOUT_TRAIN_CAP))
+        self.assertEqual(block["test_sample_cap"], int(lof.LOF_HOLDOUT_TEST_SAMPLE))
+
+    def test_holdout_caps_sample_train_and_test_and_meta_records_sizes(self):
+        """Caps do diagnostico atingidos: auxiliar em LOF_HOLDOUT_TRAIN_CAP linhas, LOF_HOLDOUT_TEST_SAMPLE pontuadas.
+
+        O ajuste final (train+test, LOF_TRAINING_ROWS_CAP), o threshold de decisao e o score nao mudam.
+        """
+        caps = (patch("models._lof.LOF_HOLDOUT_TRAIN_CAP", 40), patch("models._lof.LOF_HOLDOUT_TEST_SAMPLE", 10))
+        fit_rows, meta, out = self._run(holdout_enabled=True, extra=caps)
+        self.assertEqual(fit_rows, [40, 85])
+        block = meta["holdout_diagnostics"]
+        self.assertEqual((block["train_rows_total"], block["train_rows_used"]), (60, 40))
+        self.assertEqual((block["test_rows_total"], block["test_rows_scored"]), (25, 10))
+        self.assertEqual(block["n_test"], 10)
+        self.assertEqual((block["train_rows_cap"], block["test_sample_cap"]), (40, 10))
+        self.assertEqual(block["sampling_seed"], int(lof.LOF_RANDOM_STATE))
+        self.assertIn("estratificadas", block["sampling"])
+        self.assertIn("test_rows_scored=10/25", lof._format_holdout_log(block))
+        # Deterministico: mesma seed -> mesmo diagnostico.
+        _, meta_again, _ = self._run(holdout_enabled=True, extra=(patch("models._lof.LOF_HOLDOUT_TRAIN_CAP", 40), patch("models._lof.LOF_HOLDOUT_TEST_SAMPLE", 10)))
+        for key in ["threshold_train_only", "threshold_test_calibrated", "anomaly_rate_test", "n_test", "test_rows_scored"]:
+            self.assertEqual(meta_again["holdout_diagnostics"][key], block[key])
+        _, meta_off, out_off = self._run(holdout_enabled=False)
+        self.assertEqual(meta["threshold_degree"], meta_off["threshold_degree"])
+        pd.testing.assert_frame_equal(out.reset_index(drop=True), out_off.reset_index(drop=True))
 
     def test_disabled_skips_auxiliary_fit(self):
         fit_rows, meta, _ = self._run(holdout_enabled=False)
         self.assertEqual(fit_rows, [85])
         self.assertFalse(meta["holdout_diagnostics"]["enabled"])
         self.assertIsNone(meta["holdout_diagnostics"]["anomaly_rate_test"])
+        for key in ["sampling_seed", "train_rows_used", "test_rows_total", "test_rows_scored"]:
+            self.assertIsNone(meta["holdout_diagnostics"][key])
 
     def test_small_train_panel_skips_diagnostic_without_aborting(self):
         with patch("builtins.print") as print_mock:
@@ -748,6 +815,8 @@ class TestLofHoldoutDiagnostics(unittest.TestCase):
         self.assertEqual(fit_rows, [35])  # so o ajuste final
         self.assertIn("n_neighbors + 1", meta["holdout_diagnostics"]["skipped_reason"])
         self.assertTrue(any("AVISO" in str(c.args[0]) for c in print_mock.call_args_list if c.args))
+        self.assertEqual(meta["holdout_diagnostics"]["train_rows_used"], 10)
+        self.assertEqual(meta["holdout_diagnostics"]["test_rows_scored"], 0)
 
     def test_score_is_identical_with_flag_on_or_off(self):
         _, meta_on, out_on = self._run(holdout_enabled=True)
@@ -917,12 +986,217 @@ def _heavy_tail_panel(n: int, seed: int, n_plant: int = 0) -> tuple[pd.DataFrame
     return df, planted
 
 
+class TestLofHoldoutSamplingKeepsFinalModel(unittest.TestCase):
+    """LOF real (fixture pequena): a amostragem do diagnostico nao altera modelo final, threshold nem score.
+
+    Caps nao atingidos -> diagnostico igual ao calculo anterior (auxiliar no painel_train inteiro, painel_test inteiro).
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        cls._tmp = Path(tempfile.mkdtemp(prefix="lof_hs_"))
+        cls.root = build_runtime_root(cls._tmp / "base", n_train=900, n_test=300, n_score=200)
+        cls.runs = {
+            "off": cls._train(patch("models._lof.HOLDOUT_DIAGNOSTICS", False)),
+            "no_cap_hit": cls._train(),
+            "caps_hit": cls._train(patch("models._lof.LOF_HOLDOUT_TRAIN_CAP", 200), patch("models._lof.LOF_HOLDOUT_TEST_SAMPLE", 80)),
+        }
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls._tmp, ignore_errors=True)
+
+    @classmethod
+    def _train(cls, *extra: Any) -> tuple[dict, dict, pd.DataFrame]:
+        with ExitStack() as stack:
+            for p in [*_runtime_patches(cls.root, MagicMock()), *extra]:
+                stack.enter_context(p)
+            lof.main()
+        art = cls.root / "model_artifacts"
+        payload = joblib.load(art / "lof.joblib")
+        meta = json.loads((art / "lof_meta.json").read_text(encoding="utf-8"))
+        return payload, meta, pd.read_parquet(cls.root / "output" / "lof.parquet")
+
+    def test_final_payload_threshold_and_score_identical(self):
+        ref_payload, ref_meta, ref_out = self.runs["off"]
+        for name in ("no_cap_hit", "caps_hit"):
+            payload, meta, out = self.runs[name]
+            with self.subTest(run=name):
+                self.assertEqual(payload["threshold_degree"], ref_payload["threshold_degree"])
+                self.assertEqual(meta["threshold_degree"], ref_meta["threshold_degree"])
+                self.assertEqual(payload["model"].offset_, ref_payload["model"].offset_)
+                np.testing.assert_array_equal(payload["model"]._fit_X, ref_payload["model"]._fit_X)
+                np.testing.assert_array_equal(payload["model"].negative_outlier_factor_, ref_payload["model"].negative_outlier_factor_)
+                np.testing.assert_array_equal(payload["feature_scaler"].mean_, ref_payload["feature_scaler"].mean_)
+                np.testing.assert_array_equal(payload["feature_scaler"].scale_, ref_payload["feature_scaler"].scale_)
+                self.assertEqual(meta["training_rows_fit"], ref_meta["training_rows_fit"])
+                self.assertGreater(len(out), 0)
+                pd.testing.assert_frame_equal(out.reset_index(drop=True), ref_out.reset_index(drop=True))
+
+    def test_holdout_without_cap_hit_matches_full_panel_diagnostic(self):
+        block = self.runs["no_cap_hit"][1]["holdout_diagnostics"]
+        self.assertEqual((block["train_rows_used"], block["train_rows_total"]), (900, 900))
+        self.assertEqual((block["test_rows_scored"], block["test_rows_total"]), (300, 300))
+        # Calculo anterior a amostragem: auxiliar no painel_train inteiro e painel_test inteiro pontuado.
+        proc = self.root / "input" / "processed"
+        acc = lof._load_embedding_dictionary(self.root / "model_artifacts" / "dict_account_ik.json", "no_conta_5d")
+        unit = lof._load_embedding_dictionary(self.root / "model_artifacts" / "dict_unit_ik.json", "area_depto")
+        train_df = lof._prepare_reference_keys(lof._read_panel(proc / "painel_train.parquet"))
+        test_df = lof._prepare_reference_keys(lof._read_panel(proc / "painel_test.parquet"))
+        scaler = lof._fit_feature_scaler(train_df)
+        X_aux, _, _ = lof._prepare_model_matrix(train_df, acc, unit, scaler)
+        scored, threshold_train_only = lof._predict_lof(lof._fit_lof(X_aux), test_df, acc, unit, scaler)
+        degrees = scored["atipico_degree"].to_numpy(dtype=np.float64)
+        self.assertEqual(block["threshold_train_only"], threshold_train_only)
+        self.assertEqual(block["threshold_test_calibrated"], float(np.quantile(degrees, 1.0 - float(lof.LOF_CONTAMINATION))))
+        self.assertEqual(block["anomaly_rate_test"], float((degrees > threshold_train_only).mean()))
+        self.assertEqual(block["n_test"], 300)
+
+    def test_holdout_with_caps_hit_records_sample_sizes(self):
+        block = self.runs["caps_hit"][1]["holdout_diagnostics"]
+        self.assertIsNone(block["skipped_reason"])
+        self.assertEqual((block["train_rows_used"], block["train_rows_total"]), (200, 900))
+        self.assertEqual((block["test_rows_scored"], block["test_rows_total"]), (80, 300))
+        self.assertEqual(block["n_test"], 80)
+        self.assertEqual(block["sampling_seed"], int(lof.LOF_RANDOM_STATE))
+        self.assertIsNotNone(block["threshold_test_calibrated"])
+
+
+class TestLofRecalibrate(unittest.TestCase):
+    """--recalibrate: threshold recalculado com a contamination do config, sem retreino nem paineis (contrato RECALIBRATE)."""
+
+    C_NEW = 0.05
+
+    @classmethod
+    def setUpClass(cls):
+        cls._tmp = Path(tempfile.mkdtemp(prefix="lof_recal_"))
+        cls.base_root = build_runtime_root(cls._tmp / "base", n_train=900, n_test=300, n_score=200)
+        cls._main(cls.base_root, train_only=True)
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls._tmp, ignore_errors=True)
+
+    @classmethod
+    def _main(cls, root: Path, *extra: Any, **kwargs: Any) -> None:
+        with ExitStack() as stack:
+            for p in [*_runtime_patches(root, MagicMock()), *extra]:
+                stack.enter_context(p)
+            lof.main(**kwargs)
+
+    def _copy_root(self, name: str) -> Path:
+        root = self._tmp / name
+        shutil.copytree(self.base_root, root)
+        return root
+
+    @staticmethod
+    def _artifacts(root: Path) -> tuple[dict, dict]:
+        art = root / "model_artifacts"
+        return joblib.load(art / "lof.joblib"), json.loads((art / "lof_meta.json").read_text(encoding="utf-8"))
+
+    def test_payload_has_recalibration_and_same_contamination_reproduces_threshold(self):
+        payload, meta = self._artifacts(self.base_root)
+        recal = payload["recalibration"]
+        self.assertEqual((recal["schema_version"], payload["recalibration_schema_version"], meta["recalibration_schema_version"]), (1, 1, 1))
+        self.assertEqual(recal["degree_orientation"], "maior = mais atipico")
+        self.assertEqual(recal["rule"], lof.RECALIBRATION_RULE)
+        self.assertEqual(meta["contamination"], float(LOF_CONTAMINATION))
+        reference = recal["reference"]["train_degree"]
+        self.assertEqual(reference.size, meta["training_rows_fit"])
+        self.assertEqual(reference.dtype, np.float32)
+        np.testing.assert_array_equal(reference, -payload["model"].negative_outlier_factor_)
+        offset = lof._offset_from_reference(reference, float(LOF_CONTAMINATION))
+        self.assertEqual(offset, payload["model"].offset_)
+        self.assertEqual(float(-offset), payload["threshold_degree"])
+        # formula do sklearn 1.7.2 (LocalOutlierFactor.fit)
+        self.assertEqual(offset, np.percentile(payload["model"].negative_outlier_factor_, 100.0 * float(LOF_CONTAMINATION)))
+        # Holdout: graus do auxiliar (amostras) reproduzem o bloco do meta com a mesma funcao do treino.
+        holdout = recal["holdout"]
+        self.assertEqual(holdout["aux_train_degree"].size, meta["holdout_diagnostics"]["train_rows_used"])
+        self.assertEqual(holdout["test_degree"].size, meta["holdout_diagnostics"]["test_rows_scored"])
+        recomputed = lof._holdout_from_degrees(holdout, float(LOF_CONTAMINATION))
+        for key in lof.HOLDOUT_CONTAMINATION_KEYS:
+            self.assertEqual(recomputed[key], meta["holdout_diagnostics"][key], key)
+
+    def test_recalibrate_equals_training_from_scratch_and_score_only_output(self):
+        recal_root = self._copy_root("recal")
+        scratch_root = self._copy_root("scratch")
+        new_c = patch("models._lof.LOF_CONTAMINATION", self.C_NEW)
+        with patch("builtins.print") as print_mock:
+            self._main(recal_root, new_c, recalibrate=True)
+        self.assertTrue(any("Recalibrado" in str(c.args[0]) for c in print_mock.call_args_list if c.args))
+        self._main(scratch_root, patch("models._lof.LOF_CONTAMINATION", self.C_NEW), train_only=True)
+        rp, rm = self._artifacts(recal_root)
+        sp, sm = self._artifacts(scratch_root)
+        self.assertEqual(rp["contamination"], self.C_NEW)
+        self.assertEqual(rp["threshold_degree"], sp["threshold_degree"])
+        self.assertEqual(rm["threshold_degree"], sm["threshold_degree"])
+        self.assertEqual(rm["parameters"]["contamination"], sm["parameters"]["contamination"])
+        self.assertEqual(rm["holdout_diagnostics"], sm["holdout_diagnostics"])
+        self.assertNotEqual(rm["threshold_degree"], self._artifacts(self.base_root)[1]["threshold_degree"])
+        self._assert_same_model(rp["model"], sp["model"], rm, sm)
+        history = rm["recalibration_history"]
+        self.assertEqual(len(history), 1)
+        self.assertEqual(history[0]["contamination_anterior"], float(LOF_CONTAMINATION))
+        self.assertEqual(history[0]["contamination_nova"], self.C_NEW)
+        self.assertEqual(history[0]["threshold_novo"], rm["threshold_degree"])
+        self.assertEqual(rm["recalibrated_at"], history[0]["at"])
+        # score-only apos recalibrar: mesma saida do treino do zero e sem aviso de contamination.
+        with patch("builtins.print") as print_mock:
+            self._main(recal_root, patch("models._lof.LOF_CONTAMINATION", self.C_NEW), score_only=True)
+        self.assertFalse(any("AVISO" in str(c.args[0]) and "contamination" in str(c.args[0]) for c in print_mock.call_args_list if c.args))
+        self._main(scratch_root, patch("models._lof.LOF_CONTAMINATION", self.C_NEW), score_only=True)
+        expected = pd.read_parquet(scratch_root / "output" / "lof.parquet")
+        actual = pd.read_parquet(recal_root / "output" / "lof.parquet")
+        self.assertGreater(len(expected), 0)
+        pd.testing.assert_frame_equal(actual, expected)
+        self.assertEqual((recal_root / "output" / "lof.csv").read_bytes(), (scratch_root / "output" / "lof.csv").read_bytes())
+        self.assertFalse(list((recal_root / "model_artifacts").glob("*.tmp")))
+
+    def _assert_same_model(self, recal_model, scratch_model, recal_meta, scratch_meta):
+        self.assertEqual(recal_model.offset_, scratch_model.offset_)
+        self.assertEqual(type(recal_model.offset_), type(scratch_model.offset_))
+        self.assertEqual(recal_model.contamination, scratch_model.contamination)
+        np.testing.assert_array_equal(recal_model.negative_outlier_factor_, scratch_model.negative_outlier_factor_)
+
+    def test_recalibrate_does_not_read_panels(self):
+        root = self._copy_root("no_panels")
+        for panel in (root / "input" / "processed").glob("*.parquet"):
+            panel.unlink()
+        out_before = {p.name: p.read_bytes() for p in (root / "output").glob("lof.*")}
+        with (
+            patch("models._lof._read_panel", side_effect=AssertionError("painel lido no --recalibrate")),
+            patch("builtins.print"),
+        ):
+            self._main(root, patch("models._lof.LOF_CONTAMINATION", self.C_NEW), recalibrate=True)
+        self.assertEqual(self._artifacts(root)[0]["contamination"], self.C_NEW)
+        self.assertEqual({p.name: p.read_bytes() for p in (root / "output").glob("lof.*")}, out_before)
+
+    def test_artifact_without_recalibration_raises(self):
+        root = self._copy_root("legacy")
+        model_path = root / "model_artifacts" / "lof.joblib"
+        payload = joblib.load(model_path)
+        del payload["recalibration"]
+        joblib.dump(payload, model_path)
+        with self.assertRaises(RuntimeError) as ctx, patch("sys.stderr"):
+            self._main(root, patch("models._lof.LOF_CONTAMINATION", self.C_NEW), recalibrate=True)
+        self.assertIn("recalibration", str(ctx.exception))
+        self.assertIn("Reexecute o treino", str(ctx.exception))
+
+    def test_noop_when_contamination_equal(self):
+        root = self._copy_root("noop")
+        art = root / "model_artifacts"
+        before = {name: (art / name).read_bytes() for name in ("lof.joblib", "lof_meta.json")}
+        with patch("builtins.print") as print_mock:
+            self._main(root, recalibrate=True)
+        self.assertEqual({name: (art / name).read_bytes() for name in ("lof.joblib", "lof_meta.json")}, before)
+        self.assertTrue(any("nada a recalibrar" in str(c.args[0]) for c in print_mock.call_args_list if c.args))
+
+
 class TestLofMontMiZPassthrough(unittest.TestCase):
     """mont_mi_z ja vem padronizado pela regua winsorizada do painel_train: fica fora da reescala (identidade)."""
 
     def test_scaler_identity_on_mont_mi_z_and_score_only_roundtrip(self):
-        import analyze_contamination as ac
-
         df, _ = _heavy_tail_panel(600, seed=5)
         df = lof._prepare_reference_keys(df)
         scaler = lof._fit_feature_scaler(df)
@@ -942,12 +1216,7 @@ class TestLofMontMiZPassthrough(unittest.TestCase):
         X_module, _, _ = lof._prepare_model_matrix(df, acc, unit, loaded)
         raw, _, _ = lof._prepare_model_matrix(df, acc, unit, None)
         np.testing.assert_array_equal(X_module[:, z_idx], raw[:, z_idx])
-        # analyze_contamination aplica o mesmo scaler persistido (contrato de 7 colunas inalterado)
-        X_raw_ac = ac._prepare_model_matrix(ac._prepare_reference_keys(df.copy()), acc, unit)
-        n_scalar = len(lof.SCALAR_FEATURES)
-        column_names = list(ac.SCALAR_FEATURES) + [f"_emb_{i}" for i in range(X_raw_ac.shape[1] - n_scalar)]
-        X_ac = ac._apply_feature_scaler("lof", payload, X_raw_ac, column_names)
-        np.testing.assert_allclose(X_ac[:, :n_scalar], X_module[:, :n_scalar], rtol=0, atol=1e-6)
+        # analyze_contamination nao reaplica o scaler: le os graus de recalibration.reference do artefato.
 
     def test_passthrough_recovers_moderate_amount_deviations(self):
         """Evidencia (scratchpad passthrough/evidence_knn_lof.py): com cauda pesada (|z| em milhares) o desvio bruto

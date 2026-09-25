@@ -21,6 +21,7 @@ for _p in (str(SRC), str(TESTS_DIR)):
         sys.path.insert(0, _p)
 
 from models import _knn as knn  # noqa: E402
+from config import KNN_CONTAMINATION  # noqa: E402
 from _score_only_fixture import build_runtime_root  # noqa: E402
 
 
@@ -184,31 +185,39 @@ class TestKNN(unittest.TestCase):
         self.assertTrue((out["atipico"] == np.array([0, 1, 1], dtype=np.int8)).all())
         self.assertTrue(np.allclose(out["atipico_degree"].to_numpy(dtype=np.float32), np.array([0.2, 0.8, 1.6], dtype=np.float32)))
 
-    def test_evaluate_holdout_panel_outputs(self):
-        """Verifica quantil dos graus do painel_test, n_test e taxa acima do threshold de referencia (score em lotes)."""
+    def test_score_holdout_panel_and_holdout_from_degrees(self):
+        """Graus do painel_test pelo auxiliar (score em lotes) e bloco: quantil, n_test e taxa acima do threshold do auxiliar."""
         test_df = self._build_minimal_score_df().loc[np.arange(3).repeat(2)].reset_index(drop=True)
         account_dict, unit_dict = self._build_embedding_dicts()
 
         class Model:
+            threshold_ = 0.0
+
             def decision_function(self, X):
                 return np.abs(np.asarray(X, dtype=np.float64)).sum(axis=1)
 
         X_full, _, _ = knn._prepare_model_matrix(test_df, account_dict, unit_dict, None)
         scores = Model().decision_function(X_full)
-        reference = float(np.median(scores))
         with patch("models._knn.KNN_SCORE_BATCH_SIZE", 4):
-            threshold, n_test, rate = knn._evaluate_holdout_panel(Model(), test_df.copy(), account_dict, unit_dict, None, reference)
-        degrees = scores.astype(np.float32).astype(np.float64)
-        self.assertEqual(n_test, 6)
-        self.assertAlmostEqual(threshold, float(np.quantile(degrees, 1.0 - float(knn.KNN_CONTAMINATION))), places=10)
-        self.assertAlmostEqual(rate, float((scores > reference).mean()), places=12)
+            test_degree = knn._score_holdout_panel(Model(), test_df.copy(), account_dict, unit_dict, None)
+        np.testing.assert_array_equal(test_degree, scores.astype(np.float32))
+        aux_train_degree = np.array([0.1, 0.2, 0.3, 5.0], dtype=np.float64)
+        block = knn._holdout_from_degrees({"aux_train_degree": aux_train_degree, "test_degree": test_degree}, 0.25)
+        threshold_train_only = float(np.percentile(aux_train_degree, 75.0))
+        degrees = test_degree.astype(np.float64)
+        self.assertEqual(block["threshold_train_only"], threshold_train_only)
+        self.assertEqual(block["n_test"], 6)
+        self.assertEqual(block["threshold_test_calibrated"], float(np.quantile(degrees, 0.75)))
+        self.assertEqual(block["anomaly_rate_test"], float((degrees > threshold_train_only).mean()))
 
         class _WrongSize:
+            threshold_ = 0.0
+
             def decision_function(self, X):
                 return np.zeros(len(X) + 1, dtype=np.float64)
 
         with self.assertRaises(ValueError):
-            knn._evaluate_holdout_panel(_WrongSize(), test_df.copy(), account_dict, unit_dict, None, 0.0)
+            knn._score_holdout_panel(_WrongSize(), test_df.copy(), account_dict, unit_dict, None)
 
     def test_holdout_block_uses_abs_denominator_and_none_when_disabled(self):
         block = knn._holdout_diagnostics_block(enabled=True, threshold_train_only=-2.0, threshold_test_calibrated=-1.0, anomaly_rate_test=0.01, n_test=10)
@@ -392,6 +401,24 @@ class TestKnnVectorizedEquivalence(unittest.TestCase):
             pd.testing.assert_frame_equal(new.reset_index(drop=True), legacy.reset_index(drop=True))
         with patch("models._knn.KNN_TRAINING_ROWS_CAP", 1000):
             self.assertIs(knn._downsample_training_frame(df), df)
+
+    def test_stratified_sample_respects_cap_and_is_deterministic(self):
+        """Amostra do diagnostico: <= cap, deterministica pela seed, subconjunto na ordem original; sem cap = proprio df."""
+        df = _synthetic_training_frame()
+        for cap in (1, 37, 250):
+            first = knn._stratified_sample(df, cap, knn.KNN_RANDOM_STATE)
+            second = knn._stratified_sample(df, cap, knn.KNN_RANDOM_STATE)
+            self.assertEqual(len(first), cap)
+            pd.testing.assert_frame_equal(first, second)
+            positions = pd.Index(df["id"]).get_indexer(first["id"])
+            self.assertTrue((positions >= 0).all())  # subconjunto do painel
+            self.assertTrue(np.all(np.diff(positions) > 0))  # ordem original preservada
+        self.assertFalse(knn._stratified_sample(df, 37, knn.KNN_RANDOM_STATE)["id"].equals(knn._stratified_sample(df, 37, knn.KNN_RANDOM_STATE + 1)["id"]))
+        for cap in (0, -1, len(df), len(df) + 1):
+            self.assertIs(knn._stratified_sample(df, cap, knn.KNN_RANDOM_STATE), df)
+        # O ajuste do modelo final segue identico: _downsample_training_frame = _stratified_sample(KNN_TRAINING_ROWS_CAP)
+        with patch("models._knn.KNN_TRAINING_ROWS_CAP", 123):
+            pd.testing.assert_frame_equal(knn._downsample_training_frame(df), knn._stratified_sample(df, 123, knn.KNN_RANDOM_STATE))
 
     def test_stratum_labels_treat_invalid_date_and_null_account(self):
         df = pd.DataFrame({"data_lancto": [pd.NaT, "2024-03-05", "2024-03-06"], "no_conta_5d": ["11001", None, "21002"]})
@@ -583,6 +610,17 @@ class TestKnnScoreOnly(unittest.TestCase):
             self.assertEqual(calls, ["train"])
             with self.assertRaises(ValueError):
                 knn.main(score_only=True, train_only=True)
+        calls.clear()
+        with (
+            patch("models._knn.train_pipeline", side_effect=lambda: calls.append("train")),
+            patch("models._knn.score_pipeline", side_effect=lambda: calls.append("score")),
+            patch("models._knn.recalibrate_pipeline", side_effect=lambda: calls.append("recalibrate")),
+        ):
+            knn.main(recalibrate=True)
+            self.assertEqual(calls, ["recalibrate"])
+            for flags in ({"score_only": True}, {"train_only": True}):
+                with self.assertRaises(ValueError):
+                    knn.main(recalibrate=True, **flags)
 
 
 class TestKnnMainRaisesWhenMissing(unittest.TestCase):
@@ -623,29 +661,39 @@ class TestKnnAdditionalBranches(unittest.TestCase):
         with self.assertRaises(KeyError):
             knn._prepare_reference_keys(df)
 
-    def test_evaluate_holdout_panel_edge_cases(self):
+    def test_holdout_panel_edge_cases(self):
+        """painel_test vazio ou so com graus NaN: n_test = 0 e quantil/taxa None (threshold do auxiliar mantido)."""
         account_dict = {"embedding_dim": 10, "category_to_vector": {"OOV": [0.0] * 10, "AUTO": [0.0] * 10, "10000": [0.1] * 10}}
         unit_dict = {"embedding_dim": 10, "category_to_vector": {"OOV": [0.0] * 10, "AUTO": [0.0] * 10, "ADM": [0.2] * 10}}
 
-        self.assertEqual(knn._evaluate_holdout_panel(object(), pd.DataFrame(), account_dict, unit_dict, None, 0.0), (None, 0, None))
+        self.assertEqual(knn._score_holdout_panel(object(), pd.DataFrame(), account_dict, unit_dict, None).size, 0)
 
         df = TestKNN()._build_minimal_score_df().head(1)
 
         class _BadModel:
+            threshold_ = 0.0
+
             def decision_function(self, X):
                 _ = X
                 return np.array([np.nan], dtype=np.float64)
 
-        self.assertEqual(knn._evaluate_holdout_panel(_BadModel(), df, account_dict, unit_dict, None, 0.0), (None, 0, None))
+        test_degree = knn._score_holdout_panel(_BadModel(), df, account_dict, unit_dict, None)
+        block = knn._holdout_from_degrees({"aux_train_degree": np.array([1.0, 2.0]), "test_degree": test_degree}, 0.1)
+        self.assertEqual(block["n_test"], 0)
+        self.assertIsNone(block["threshold_test_calibrated"])
+        self.assertIsNone(block["anomaly_rate_test"])
+        self.assertIsNotNone(block["threshold_train_only"])
 
     def test_holdout_skipped_when_train_panel_smaller_than_k_plus_1(self):
         """painel_train com < n_neighbors+1 linhas: diagnostico pulado (sem ajustar o auxiliar), treino nao aborta."""
         df = knn._prepare_reference_keys(TestKNN()._build_minimal_score_df())
         acc, unit = TestKNN()._build_embedding_dicts()
         with patch("models._knn._fit_knn") as fit_mock:
-            block = knn._compute_holdout_diagnostics(df, df.copy(), acc, unit)
-            empty_block = knn._compute_holdout_diagnostics(df.iloc[0:0], df.copy(), acc, unit)
+            block, degrees = knn._compute_holdout_diagnostics(df, df.copy(), acc, unit)
+            empty_block, empty_degrees = knn._compute_holdout_diagnostics(df.iloc[0:0], df.copy(), acc, unit)
         fit_mock.assert_not_called()
+        self.assertIsNone(degrees)
+        self.assertIsNone(empty_degrees)
         for b in (block, empty_block):
             self.assertTrue(b["enabled"])
             self.assertIn("n_neighbors + 1", b["skipped_reason"])
@@ -834,8 +882,8 @@ class TestKnnFormatBrlEmpty(unittest.TestCase):
 class TestKnnHoldoutDiagnostics(unittest.TestCase):
     """Diagnostico fora da amostra: auxiliar so no painel_train, final em train+test, score independente da flag."""
 
-    def _run(self, holdout_enabled: bool) -> tuple[list[int], dict, pd.DataFrame]:
-        """Treino (sem painel_score) + score pelo main() padrao."""
+    def _run(self, holdout_enabled: bool, extra: tuple = ()) -> tuple[list[int], dict, pd.DataFrame]:
+        """Treino (sem painel_score) + score pelo main() padrao; `extra` sao patches adicionais."""
         train = _pipeline_panel(60, "2025-01-01", "2025-09-30", seed=1)
         test = _pipeline_panel(25, "2025-10-01", "2025-12-31", seed=2)
         score = _pipeline_panel(30, "2026-01-01", "2026-03-31", seed=3)
@@ -881,7 +929,10 @@ class TestKnnHoldoutDiagnostics(unittest.TestCase):
                 patch("models._knn.get_drift_logger"),
                 patch("models._knn.log_execution_event"),
                 patch("models._knn.log_drift_event"),
+                ExitStack() as stack,
             ):
+                for extra_patch in extra:
+                    stack.enter_context(extra_patch)
                 knn.main()
             meta = json.loads((tmp / "knn_meta.json").read_text(encoding="utf-8"))
             output = pd.read_parquet(tmp / "knn.parquet")
@@ -898,6 +949,31 @@ class TestKnnHoldoutDiagnostics(unittest.TestCase):
             self.assertIsNotNone(block[key])
         self.assertEqual(meta["threshold_test_calibrated"], block["threshold_test_calibrated"])
         self.assertNotEqual(block["threshold_train_only"], meta["threshold_degree"])
+        # Caps nao atingidos: painel_train e painel_test inteiros (mesmo diagnostico de antes da amostragem).
+        self.assertEqual((block["train_rows_total"], block["train_rows_used"]), (60, 60))
+        self.assertEqual((block["test_rows_total"], block["test_rows_scored"]), (25, 25))
+        self.assertEqual(block["sampling_seed"], int(knn.KNN_RANDOM_STATE))
+        self.assertEqual(block["test_sample_cap"], int(knn.KNN_HOLDOUT_TEST_SAMPLE))
+
+    def test_holdout_test_sample_cap_and_meta_records_sizes(self):
+        """KNN_HOLDOUT_TEST_SAMPLE atingido: auxiliar pontua so a amostra; modelo final, threshold e score nao mudam."""
+        fit_rows, meta, out = self._run(holdout_enabled=True, extra=(patch("models._knn.KNN_HOLDOUT_TEST_SAMPLE", 10),))
+        self.assertEqual(fit_rows, [60, 85])
+        block = meta["holdout_diagnostics"]
+        self.assertEqual((block["train_rows_total"], block["train_rows_used"]), (60, 60))
+        self.assertEqual((block["test_rows_total"], block["test_rows_scored"]), (25, 10))
+        self.assertEqual(block["n_test"], 10)
+        self.assertEqual(block["test_sample_cap"], 10)
+        self.assertEqual(block["sampling_seed"], int(knn.KNN_RANDOM_STATE))
+        self.assertIn("estratificadas", block["sampling"])
+        self.assertEqual(meta["anomaly_rate_test"], block["anomaly_rate_test"])
+        self.assertIn("test_rows_scored=10/25", knn._format_holdout_log(block))
+        _, meta_again, _ = self._run(holdout_enabled=True, extra=(patch("models._knn.KNN_HOLDOUT_TEST_SAMPLE", 10),))
+        for key in ["threshold_train_only", "threshold_test_calibrated", "anomaly_rate_test", "n_test", "test_rows_scored"]:
+            self.assertEqual(meta_again["holdout_diagnostics"][key], block[key])
+        _, meta_off, out_off = self._run(holdout_enabled=False)
+        self.assertEqual(meta["threshold_degree"], meta_off["threshold_degree"])
+        pd.testing.assert_frame_equal(out.reset_index(drop=True), out_off.reset_index(drop=True))
 
     def test_disabled_skips_auxiliary_fit_and_records_disabled_block(self):
         fit_rows, meta, _ = self._run(holdout_enabled=False)
@@ -905,6 +981,8 @@ class TestKnnHoldoutDiagnostics(unittest.TestCase):
         self.assertFalse(meta["holdout_diagnostics"]["enabled"])
         self.assertIsNone(meta["holdout_diagnostics"]["threshold_test_calibrated"])
         self.assertIsNone(meta["threshold_test_calibrated"])
+        for key in ["sampling_seed", "train_rows_used", "test_rows_total", "test_rows_scored"]:
+            self.assertIsNone(meta["holdout_diagnostics"][key])
         self.assertIsNone(meta["anomaly_rate_test"])
 
     def test_score_is_identical_with_flag_on_or_off(self):
@@ -1024,6 +1102,8 @@ class TestKnnRuntimeScoreOnly(unittest.TestCase):
         meta = json.loads((root / "model_artifacts" / "knn_meta.json").read_text(encoding="utf-8"))
         self.assertIn("n_neighbors + 1", meta["holdout_diagnostics"]["skipped_reason"])
         self.assertIsNone(meta["holdout_diagnostics"]["threshold_train_only"])
+        self.assertEqual(meta["holdout_diagnostics"]["train_rows_used"], 10)
+        self.assertEqual(meta["holdout_diagnostics"]["test_rows_scored"], 0)
 
     def _main(self, root: Path, **kwargs: Any) -> None:
         with ExitStack() as stack:
@@ -1060,6 +1140,215 @@ class TestKnnRuntimeScoreOnly(unittest.TestCase):
         self.assertEqual((split_root / "output" / "knn.csv").read_bytes(), (default_root / "output" / "knn.csv").read_bytes())
 
 
+class TestKnnHoldoutSamplingKeepsFinalModel(unittest.TestCase):
+    """kNN real (fixture pequena): a amostragem do painel_test no diagnostico nao altera modelo final, threshold nem score.
+
+    Cap nao atingido -> diagnostico igual ao calculo anterior (painel_test inteiro pontuado pelo auxiliar).
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        cls._tmp = Path(tempfile.mkdtemp(prefix="knn_hs_"))
+        cls.root = build_runtime_root(cls._tmp / "base", n_train=900, n_test=300, n_score=200)
+        cls.runs = {
+            "off": cls._train(patch("models._knn.HOLDOUT_DIAGNOSTICS", False)),
+            "no_cap_hit": cls._train(),
+            "cap_hit": cls._train(patch("models._knn.KNN_HOLDOUT_TEST_SAMPLE", 80)),
+        }
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls._tmp, ignore_errors=True)
+
+    @classmethod
+    def _train(cls, *extra: Any) -> tuple[dict, dict, pd.DataFrame]:
+        with ExitStack() as stack:
+            for p in [*_runtime_patches(cls.root, MagicMock()), *extra]:
+                stack.enter_context(p)
+            knn.main()
+        art = cls.root / "model_artifacts"
+        payload = joblib.load(art / "knn.joblib")
+        meta = json.loads((art / "knn_meta.json").read_text(encoding="utf-8"))
+        return payload, meta, pd.read_parquet(cls.root / "output" / "knn.parquet")
+
+    def test_final_payload_threshold_and_score_identical(self):
+        ref_payload, ref_meta, ref_out = self.runs["off"]
+        for name in ("no_cap_hit", "cap_hit"):
+            payload, meta, out = self.runs[name]
+            with self.subTest(run=name):
+                self.assertEqual(payload["threshold_degree"], ref_payload["threshold_degree"])
+                self.assertEqual(meta["threshold_degree"], ref_meta["threshold_degree"])
+                self.assertEqual(payload["model"].threshold_, ref_payload["model"].threshold_)
+                np.testing.assert_array_equal(payload["model"].decision_scores_, ref_payload["model"].decision_scores_)
+                np.testing.assert_array_equal(payload["feature_scaler"].mean_, ref_payload["feature_scaler"].mean_)
+                np.testing.assert_array_equal(payload["feature_scaler"].scale_, ref_payload["feature_scaler"].scale_)
+                self.assertEqual(meta["training_rows_fit"], ref_meta["training_rows_fit"])
+                self.assertGreater(len(out), 0)
+                pd.testing.assert_frame_equal(out.reset_index(drop=True), ref_out.reset_index(drop=True))
+
+    def test_holdout_without_cap_hit_matches_full_panel_diagnostic(self):
+        block = self.runs["no_cap_hit"][1]["holdout_diagnostics"]
+        self.assertEqual((block["train_rows_used"], block["train_rows_total"]), (900, 900))
+        self.assertEqual((block["test_rows_scored"], block["test_rows_total"]), (300, 300))
+        # Calculo anterior a amostragem: auxiliar no painel_train (cap de ajuste) e painel_test inteiro pontuado.
+        proc = self.root / "input" / "processed"
+        acc = knn._load_embedding_dictionary(self.root / "model_artifacts" / "dict_account_ik.json", "no_conta_5d")
+        unit = knn._load_embedding_dictionary(self.root / "model_artifacts" / "dict_unit_ik.json", "area_depto")
+        train_df = knn._prepare_reference_keys(knn._read_panel(proc / "painel_train.parquet"))
+        test_df = knn._prepare_reference_keys(knn._read_panel(proc / "painel_test.parquet"))
+        scaler = knn._fit_feature_scaler(train_df)
+        X_aux, _, _ = knn._prepare_model_matrix(train_df, acc, unit, scaler)
+        aux = knn._fit_knn(X_aux)
+        scored = knn._predict_knn(model=aux, score_df=test_df, account_dict=acc, unit_dict=unit, feature_scaler=scaler, threshold_train_model=float(aux.threshold_))
+        degrees = scored["atipico_degree"].to_numpy(dtype=np.float64)
+        self.assertEqual(block["threshold_train_only"], float(aux.threshold_))
+        self.assertEqual(block["threshold_test_calibrated"], float(np.quantile(degrees, 1.0 - float(knn.KNN_CONTAMINATION))))
+        self.assertEqual(block["anomaly_rate_test"], float((degrees > float(aux.threshold_)).mean()))
+        self.assertEqual(block["n_test"], 300)
+
+    def test_holdout_with_cap_hit_records_sample_sizes(self):
+        meta = self.runs["cap_hit"][1]
+        block = meta["holdout_diagnostics"]
+        self.assertIsNone(block["skipped_reason"])
+        self.assertEqual((block["train_rows_used"], block["train_rows_total"]), (900, 900))
+        self.assertEqual((block["test_rows_scored"], block["test_rows_total"]), (80, 300))
+        self.assertEqual(block["n_test"], 80)
+        self.assertEqual(block["sampling_seed"], int(knn.KNN_RANDOM_STATE))
+        self.assertEqual(meta["threshold_test_calibrated"], block["threshold_test_calibrated"])
+
+
+class TestKnnRecalibrate(unittest.TestCase):
+    """--recalibrate: threshold recalculado com a contamination do config, sem retreino nem paineis (contrato RECALIBRATE)."""
+
+    C_NEW = 0.05
+
+    @classmethod
+    def setUpClass(cls):
+        cls._tmp = Path(tempfile.mkdtemp(prefix="knn_recal_"))
+        cls.base_root = build_runtime_root(cls._tmp / "base", n_train=900, n_test=300, n_score=200)
+        cls._main(cls.base_root, train_only=True)
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls._tmp, ignore_errors=True)
+
+    @classmethod
+    def _main(cls, root: Path, *extra: Any, **kwargs: Any) -> None:
+        with ExitStack() as stack:
+            for p in [*_runtime_patches(root, MagicMock()), *extra]:
+                stack.enter_context(p)
+            knn.main(**kwargs)
+
+    def _copy_root(self, name: str) -> Path:
+        root = self._tmp / name
+        shutil.copytree(self.base_root, root)
+        return root
+
+    @staticmethod
+    def _artifacts(root: Path) -> tuple[dict, dict]:
+        art = root / "model_artifacts"
+        return joblib.load(art / "knn.joblib"), json.loads((art / "knn_meta.json").read_text(encoding="utf-8"))
+
+    def test_payload_has_recalibration_and_same_contamination_reproduces_threshold(self):
+        payload, meta = self._artifacts(self.base_root)
+        recal = payload["recalibration"]
+        self.assertEqual((recal["schema_version"], payload["recalibration_schema_version"], meta["recalibration_schema_version"]), (1, 1, 1))
+        self.assertEqual(recal["degree_orientation"], "maior = mais atipico")
+        self.assertEqual(recal["rule"], knn.RECALIBRATION_RULE)
+        self.assertEqual(meta["contamination"], float(KNN_CONTAMINATION))
+        reference = recal["reference"]["train_degree"]
+        self.assertEqual(reference.size, meta["training_rows_fit"])
+        self.assertEqual(reference.dtype, np.float64)
+        np.testing.assert_array_equal(reference, payload["model"].decision_scores_)
+        threshold = knn._threshold_from_reference(reference, float(KNN_CONTAMINATION))
+        self.assertEqual(threshold, payload["threshold_degree"])
+        self.assertEqual(threshold, payload["model"].threshold_)
+        # formula do pyod 2.0.7 (BaseDetector._process_decision_scores)
+        self.assertEqual(threshold, float(np.percentile(payload["model"].decision_scores_, 100 * (1 - float(KNN_CONTAMINATION)))))
+        # Holdout: graus do auxiliar (amostras) reproduzem o bloco do meta com a mesma funcao do treino.
+        holdout = recal["holdout"]
+        self.assertEqual(holdout["aux_train_degree"].size, meta["holdout_diagnostics"]["train_rows_used"])
+        self.assertEqual(holdout["test_degree"].size, meta["holdout_diagnostics"]["test_rows_scored"])
+        recomputed = knn._holdout_from_degrees(holdout, float(KNN_CONTAMINATION))
+        for key in knn.HOLDOUT_CONTAMINATION_KEYS:
+            self.assertEqual(recomputed[key], meta["holdout_diagnostics"][key], key)
+
+    def test_recalibrate_equals_training_from_scratch_and_score_only_output(self):
+        recal_root = self._copy_root("recal")
+        scratch_root = self._copy_root("scratch")
+        new_c = patch("models._knn.KNN_CONTAMINATION", self.C_NEW)
+        with patch("builtins.print") as print_mock:
+            self._main(recal_root, new_c, recalibrate=True)
+        self.assertTrue(any("Recalibrado" in str(c.args[0]) for c in print_mock.call_args_list if c.args))
+        self._main(scratch_root, patch("models._knn.KNN_CONTAMINATION", self.C_NEW), train_only=True)
+        rp, rm = self._artifacts(recal_root)
+        sp, sm = self._artifacts(scratch_root)
+        self.assertEqual(rp["contamination"], self.C_NEW)
+        self.assertEqual(rp["threshold_degree"], sp["threshold_degree"])
+        self.assertEqual(rm["threshold_degree"], sm["threshold_degree"])
+        self.assertEqual(rm["parameters"]["contamination"], sm["parameters"]["contamination"])
+        self.assertEqual(rm["holdout_diagnostics"], sm["holdout_diagnostics"])
+        self.assertNotEqual(rm["threshold_degree"], self._artifacts(self.base_root)[1]["threshold_degree"])
+        self._assert_same_model(rp["model"], sp["model"], rm, sm)
+        history = rm["recalibration_history"]
+        self.assertEqual(len(history), 1)
+        self.assertEqual(history[0]["contamination_anterior"], float(KNN_CONTAMINATION))
+        self.assertEqual(history[0]["contamination_nova"], self.C_NEW)
+        self.assertEqual(history[0]["threshold_novo"], rm["threshold_degree"])
+        self.assertEqual(rm["recalibrated_at"], history[0]["at"])
+        # score-only apos recalibrar: mesma saida do treino do zero e sem aviso de contamination.
+        with patch("builtins.print") as print_mock:
+            self._main(recal_root, patch("models._knn.KNN_CONTAMINATION", self.C_NEW), score_only=True)
+        self.assertFalse(any("AVISO" in str(c.args[0]) and "contamination" in str(c.args[0]) for c in print_mock.call_args_list if c.args))
+        self._main(scratch_root, patch("models._knn.KNN_CONTAMINATION", self.C_NEW), score_only=True)
+        expected = pd.read_parquet(scratch_root / "output" / "knn.parquet")
+        actual = pd.read_parquet(recal_root / "output" / "knn.parquet")
+        self.assertGreater(len(expected), 0)
+        pd.testing.assert_frame_equal(actual, expected)
+        self.assertEqual((recal_root / "output" / "knn.csv").read_bytes(), (scratch_root / "output" / "knn.csv").read_bytes())
+        self.assertFalse(list((recal_root / "model_artifacts").glob("*.tmp")))
+
+    def _assert_same_model(self, recal_model, scratch_model, recal_meta, scratch_meta):
+        self.assertEqual(recal_model.threshold_, scratch_model.threshold_)
+        self.assertEqual(recal_model.contamination, scratch_model.contamination)
+        np.testing.assert_array_equal(recal_model.labels_, scratch_model.labels_)
+        for key in ["threshold_train_model", "anomaly_rate_train", "contamination", "threshold_test_calibrated", "n_test_calibrated", "anomaly_rate_test", "threshold_delta_abs", "threshold_delta_rel", "threshold_stability_warning"]:
+            self.assertEqual(recal_meta[key], scratch_meta[key], key)
+
+    def test_recalibrate_does_not_read_panels(self):
+        root = self._copy_root("no_panels")
+        for panel in (root / "input" / "processed").glob("*.parquet"):
+            panel.unlink()
+        out_before = {p.name: p.read_bytes() for p in (root / "output").glob("knn.*")}
+        with (
+            patch("models._knn._read_panel", side_effect=AssertionError("painel lido no --recalibrate")),
+            patch("builtins.print"),
+        ):
+            self._main(root, patch("models._knn.KNN_CONTAMINATION", self.C_NEW), recalibrate=True)
+        self.assertEqual(self._artifacts(root)[0]["contamination"], self.C_NEW)
+        self.assertEqual({p.name: p.read_bytes() for p in (root / "output").glob("knn.*")}, out_before)
+
+    def test_artifact_without_recalibration_raises(self):
+        root = self._copy_root("legacy")
+        model_path = root / "model_artifacts" / "knn.joblib"
+        payload = joblib.load(model_path)
+        del payload["recalibration"]
+        joblib.dump(payload, model_path)
+        with self.assertRaises(RuntimeError) as ctx, patch("sys.stderr"):
+            self._main(root, patch("models._knn.KNN_CONTAMINATION", self.C_NEW), recalibrate=True)
+        self.assertIn("recalibration", str(ctx.exception))
+        self.assertIn("Reexecute o treino", str(ctx.exception))
+
+    def test_noop_when_contamination_equal(self):
+        root = self._copy_root("noop")
+        art = root / "model_artifacts"
+        before = {name: (art / name).read_bytes() for name in ("knn.joblib", "knn_meta.json")}
+        with patch("builtins.print") as print_mock:
+            self._main(root, recalibrate=True)
+        self.assertEqual({name: (art / name).read_bytes() for name in ("knn.joblib", "knn_meta.json")}, before)
+        self.assertTrue(any("nada a recalibrar" in str(c.args[0]) for c in print_mock.call_args_list if c.args))
+
+
 def _heavy_tail_panel(n: int, seed: int, n_plant: int = 0) -> tuple[pd.DataFrame, np.ndarray]:
     """Painel sintetico: mont_mi_z ~ N(0,1) (regua robusta), 0.5% de cauda com |z| em [200, 5000] e, opcionalmente,
     n_plant desvios moderados plantados (|z| ~ U(4, 6), demais features tipicas)."""
@@ -1090,8 +1379,6 @@ class TestKnnMontMiZPassthrough(unittest.TestCase):
     """mont_mi_z ja vem padronizado pela regua winsorizada do painel_train: fica fora da reescala (identidade)."""
 
     def test_scaler_identity_on_mont_mi_z_and_score_only_roundtrip(self):
-        import analyze_contamination as ac
-
         df, _ = _heavy_tail_panel(600, seed=5)
         df = knn._prepare_reference_keys(df)
         scaler = knn._fit_feature_scaler(df)
@@ -1111,12 +1398,7 @@ class TestKnnMontMiZPassthrough(unittest.TestCase):
         X_module, _, _ = knn._prepare_model_matrix(df, acc, unit, loaded)
         raw, _, _ = knn._prepare_model_matrix(df, acc, unit, None)
         np.testing.assert_array_equal(X_module[:, z_idx], raw[:, z_idx])
-        # analyze_contamination aplica o mesmo scaler persistido (contrato de 7 colunas inalterado)
-        X_raw_ac = ac._prepare_model_matrix(ac._prepare_reference_keys(df.copy()), acc, unit)
-        n_scalar = len(knn.SCALAR_FEATURES)
-        column_names = list(ac.SCALAR_FEATURES) + [f"_emb_{i}" for i in range(X_raw_ac.shape[1] - n_scalar)]
-        X_ac = ac._apply_feature_scaler("knn", payload, X_raw_ac, column_names)
-        np.testing.assert_allclose(X_ac[:, :n_scalar], X_module[:, :n_scalar], rtol=0, atol=1e-6)
+        # analyze_contamination nao reaplica o scaler: le os graus de recalibration.reference do artefato.
 
     def test_passthrough_recovers_moderate_amount_deviations(self):
         """Evidencia (scratchpad passthrough/evidence_knn_lof.py): com cauda pesada (|z| em milhares) o desvio bruto
