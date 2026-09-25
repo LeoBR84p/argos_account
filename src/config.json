@@ -2,9 +2,9 @@
   "_meta": {
     "generator": "convert_config2json.py",
     "source": "config.py",
-    "generated_at": "2026-09-23T22:19:47",
+    "generated_at": "2026-09-25T13:33:26",
     "description": "Parametros globais e por modelo extraidos de config.py",
-    "config_sha256": "31e0e119b21699515ccc2b48a51ed79aa3d75268fe480586fc59630582a30b8b"
+    "config_sha256": "fbdc0ad98ed5b4310e4037a843e41974e89360ff2c0f273d3e73a61fd1f78409"
   },
   "globals": {
     "autoencoder_oov_train_rate": 0.01,
@@ -342,6 +342,7 @@
     },
     "benfordregression": {
       "contamination": 0.0078,
+      "digit_batch_rows": 500000,
       "min_lancamentos": 30,
       "random_state": 67,
       "rf_max_depth": 8,
