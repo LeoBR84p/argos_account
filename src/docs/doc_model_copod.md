@@ -40,7 +40,7 @@ No pyod, o score de dados novos recalcula a ECDF sobre treino + lote, e o grau d
 ## 4. Adaptações para o contexto BNDES
 
 1. Uso de 7 features escalares (sem embeddings).
-2. Inclusao explicita de sin_data/cos_data/e_primeiro por racional de dependencia no código.
+2. Inclusao explicita de e_primeiro; sin_data/cos_data excluidas (falso positivo sazonal na virada de trimestre, secao 9.3).
 3. Score em lotes (`COPOD_SCORE_BATCH_SIZE`, config.py): a ECDF fixada no treino torna o grau independente do lote.
 4. Contrato de montante: a feature e `mont_mi_z = (mont_mi bruto - media) / desvio` da regua (winsorizado do painel_train), a MESMA coluna no treino e no score (sem fallback para `mont_mi_wz`); o modelo ve as caudas naturais no treino e `contamination` fica calibrada na escala do score. `mont_mi` bruto define `sign` (NaN sem sinal) e as referencias avg/median.
 5. Diagnosticos fora da amostra: COPOD auxiliar ajustado so no painel_train e avaliado no painel_test (ultimos `TEST_HOLDOUT_MONTHS` meses), com threshold_delta e anomaly_rate_test (secao 9.4).
@@ -62,7 +62,7 @@ No pyod, o score de dados novos recalcula a ECDF sobre treino + lote, e o grau d
 | random_state | 67 | COPOD_RANDOM_STATE (= RANDOM_SEED) | reproducibilidade da amostragem |
 | threshold_stability_alert | 0.10 | COPOD_THRESHOLD_STABILITY_ALERT | alerta de estabilidade do threshold fora da amostra |
 
-O `EcdfOutlierScorer` pontua com `searchsorted` single-thread: nao ha `n_jobs`.
+O `EcdfOutlierScorer` pontua com `searchsorted` single-thread (nos valores distintos do treino, secao 15): nao ha `n_jobs`.
 
 ### 6.1 Fluxo de calibração de contamination na rodada
 
@@ -75,7 +75,7 @@ O `EcdfOutlierScorer` pontua com `searchsorted` single-thread: nao ha `n_jobs`.
 
 | Dataset | Colunas utilizadas | Motivo |
 | --- | --- | --- |
-| painel_train.parquet + painel_test.parquet | mont_mi (bruto), mont_mi_z, tipo_doc_hot, sin_data, cos_data, dias_ultimo, e_primeiro, log1p_var_median_3m | Treino |
+| painel_train.parquet + painel_test.parquet | mont_mi (bruto), mont_mi_z, tipo_doc_hot, dias_ultimo, e_primeiro, log1p_var_median_3m | Treino |
 | painel_score.parquet | mesmas + campos base | Inferencia |
 | dict_iqr.json | avg/median por grupo/fallback | Enriquecimento |
 
@@ -99,7 +99,7 @@ As secoes 8.1+ deste arquivo registram os deltas as-is do modelo sobre esse cont
 | output/copod.parquet | Parquet snappy | Registros atipicos com degree |
 | output/copod.csv | CSV BRL | Saída operacional |
 | model_artifacts/copod.joblib | joblib lz4 | Modelo + features ativas |
-| model_artifacts/copod_meta.json | JSON | `threshold_degree`, bloco `holdout_diagnostics` (deltas e anomaly_rate_test fora da amostra), `amount_contract`, `feature_fill_values` e `score_only_schema_version = 3` (sem contagens do score: secao 13) |
+| model_artifacts/copod_meta.json | JSON | `threshold_degree`, bloco `holdout_diagnostics` (deltas e anomaly_rate_test fora da amostra), `amount_contract`, `feature_fill_values` e `score_only_schema_version = 4` (sem contagens do score: secao 13) |
 
 ### 8.2 Campos de output
 
@@ -145,13 +145,15 @@ As secoes 8.1+ deste arquivo registram os deltas as-is do modelo sobre esse cont
 
 ### 9.3 Features utilizadas
 
-- 7 escalares: mont_mi_z, tipo_doc_hot, sin_data, cos_data, dias_ultimo, e_primeiro, log1p_var_median_3m (NaN/inf -> `feature_fill_values` do meta: 0.0, ou -1.0 em dias_ultimo).
+- 5 escalares (`COPOD_FEATURE_COLUMNS`, _copod.py): mont_mi_z, tipo_doc_hot, dias_ultimo, e_primeiro, log1p_var_median_3m.
+- sin_data/cos_data ficam fora: a cauda da ECDF de uma codificacao ciclica cai nos dias de virada de trimestre (falso positivo sazonal). Evidencia (datas uniformes, 1M de treino 2024-2025, 600k de score em abril/2026): com sin/cos a taxa de 01-03/abr foi 4,8%/13,9%/6,1% (ECOD, contamination 1,11%) e 5,2%/15,3%/6,5% (COPOD, 0,71%), taxa do mes 1,86%/1,95%; sem sin/cos 0,95%/1,12%/1,26% e 0,57%/0,69%/0,75%, taxa do mes 1,10%/0,70% (= contamination). Em datas uniformes (1M linhas), a razao entre a maior e a menor taxa diaria de alertas cai de 45x (ECOD) e 143x (COPOD), concentrada nos dias 0/91/92/183/273/274, para 3,7x/3,9x (ruido amostral) sem sin/cos.
+- NaN/inf -> `feature_fill_values` do meta: 0.0, ou -1.0 em dias_ultimo).
 - Sem embeddings.
 
 ### 9.4 Diagnosticos fora da amostra (HOLDOUT_DIAGNOSTICS)
 
 - O modelo final continua ajustado em painel_train + painel_test e o threshold de decisao (`threshold_degree`) e o do modelo final: o score (`atipico`, `atipico_degree`) e identico com a flag ligada ou desligada.
-- Com `HOLDOUT_DIAGNOSTICS = True` (config.py), um COPOD auxiliar e ajustado SO no painel_train, com os mesmos parametros, cap e preparo do modelo final (`_prepare_reference_keys`, `_downsample_training_frame`, `_prepare_scalar_matrix`, `_select_active_features`, `_fit_copod`). O painel_test (ultimos `TEST_HOLDOUT_MONTHS` meses do periodo de treino) e pontuado pelo auxiliar, que depois e descartado (nao e persistido).
+- Com `HOLDOUT_DIAGNOSTICS = True` (config.py), um COPOD auxiliar e ajustado SO no painel_train, com os mesmos parametros, cap e preparo do modelo final (`_downsample_training_frame`, `_prepare_scalar_matrix`, `_select_active_features`, `_fit_copod`). O painel_test (ultimos `TEST_HOLDOUT_MONTHS` meses do periodo de treino) e pontuado pelo auxiliar, que depois e descartado (nao e persistido).
 - Bloco `holdout_diagnostics` do meta (unico lugar desses valores; as antigas copias top-level e em `parameters` foram removidas):
   - `threshold_train_only`: threshold do auxiliar (ajustado so no painel_train);
   - `threshold_test_calibrated`: quantil (1 - contamination) dos graus do painel_test pelo auxiliar;
@@ -170,7 +172,7 @@ As secoes 8.1+ deste arquivo registram os deltas as-is do modelo sobre esse cont
 
 | Arquivo de teste | Número de testes | O que cobre |
 | --- | --- | --- |
-| tests/test_copod.py | 28 | features (mont_mi_z obrigatorio, sem fallback), constantes do config, exclusao de variancia zero, score em lotes, diagnosticos fora da amostra (quantil/taxa do painel_test, deltas com abs no denominador, auxiliar ajustado so no painel_train, flag desligada sem ajuste extra, score identico com a flag ligada ou desligada), metadados de threshold e score-only; treino apartado do score (`--train-only` sem painel_score, meta sem contagens do score, dispatch de main); recalibracao sem retreino (`--recalibrate`: reference reproduz o threshold do treino, treino(c0) + recalibrate(c1) == treino(c1) com mesmo limite/holdout/output do score-only, nao le paineis, sem `recalibration` -> `RuntimeError`, no-op com a mesma contamination, modos exclusivos) |
+| tests/test_copod.py | 33 | features (mont_mi_z obrigatorio, sem fallback), constantes do config, exclusao de variancia zero, score em lotes, diagnosticos fora da amostra (quantil/taxa do painel_test, deltas com abs no denominador, auxiliar ajustado so no painel_train, flag desligada sem ajuste extra, score identico com a flag ligada ou desligada), metadados de threshold e score-only; treino apartado do score (`--train-only` sem painel_score, meta sem contagens do score, dispatch de main); recalibracao sem retreino (`--recalibrate`: reference reproduz o threshold do treino, treino(c0) + recalibrate(c1) == treino(c1) com mesmo limite/holdout/output do score-only, nao le paineis, sem `recalibration` -> `RuntimeError`, no-op com a mesma contamination, modos exclusivos) |
 
 ### 11.1 Como monitorar o desempenho do modelo
 
@@ -182,7 +184,7 @@ As secoes 8.1+ deste arquivo registram os deltas as-is do modelo sobre esse cont
 ## 12. Modo score-only (inferencia com artefato existente)
 
 - `python src/models/_copod.py --score-only` carrega `model_artifacts/copod.joblib` + `copod_meta.json` (e `dict_iqr.json`), pontua apenas `painel_score` e grava `output/copod.csv|.parquet` e os logs, sem treinar e sem alterar nenhum artefato.
-- Exige artefato gerado pela versao atual do codigo (`score_only_schema_version >= 3` no meta, com `global_avg`, `global_median` e o threshold persistidos). Artefato antigo gera erro pedindo retreino.
+- Exige artefato gerado pela versao atual do codigo (`score_only_schema_version >= 4` no meta, com `global_avg`, `global_median` e o threshold persistidos). Artefato antigo gera erro pedindo retreino.
 - O threshold nunca e recalculado no score-only (mudar contamination sem retreino: `--recalibrate`, secao 14); o `painel_score` deve ter sido gerado com o mesmo `ruler.json`/`dict_iqr.json` do treino (`python src/features.py --score-only`).
 - Teste de ida e volta: `tests/test_score_only_roundtrip.py -k copod` (treino+score vs score-only com saida identica e artefato inalterado).
 - Execucao paralela com outros modelos: `python src/run_pipeline.py models --models copod,... [--score-only]` (ver README, passo 16).
@@ -209,3 +211,13 @@ A contamination nao entra no ajuste: so define o limite `threshold_degree` = qua
 - Equivalencia (testes `TestCopodRecalibrate`): treino(c0) + `--recalibrate`(c1) gera o mesmo `threshold_degree`, o mesmo `holdout_diagnostics` e o mesmo output do `--score-only` que treino(c1).
 - Mudanca no diagnostico: `threshold_test_calibrated` passa a ser o quantil dos graus float64 do painel_test (antes: graus ja convertidos para float32 na coluna `atipico_degree`; diferenca relativa ~1e-7). `anomaly_rate_test` nao muda (a comparacao ja era em float64).
 - Fluxo: `--train-only` -> analyze_contamination (le `recalibration.reference`) -> set_contamination -> `--recalibrate` -> `--score-only`.
+
+## 15. Robustez do treino e do score (rodada 6)
+
+- **Escrita atomica do artefato (treino):** `_persist_model` grava payload (`copod.joblib`) e meta (`copod_meta.json`) em arquivos temporarios no mesmo diretorio e so depois troca cada um com `os.replace` (meta por ultimo; `_write_atomic_many`, a mesma rotina do `--recalibrate`). Falha no meio (erro, disco cheio, interrupcao) deixa o par anterior intacto e sem temporarios: nunca payload novo com meta antigo/truncado (antes o score-only e o `--recalibrate` quebravam com `JSONDecodeError`).
+- **Treino sem `_prepare_reference_keys`:** as chaves de referencia (`sign`, `no_conta_1d`, `area_depto` normalizada) so sao montadas no score (enriquecimento com `dict_iqr`). O treino e o auxiliar do diagnostico usam o painel lido: os metadados leem `mont_mi` com `pd.to_numeric` e a amostragem deriva `no_conta_1d` de `no_conta_5d` (mesma matriz de ajuste e mesmo meta; sem a copia do painel inteiro, ~3x mais rapido no preparo em 5M linhas).
+- **Amostragem por posicoes:** `_downsample_training_frame` sorteia posicoes por estrato com `RandomState(seed).choice(len, n, replace=False)` (o mesmo sorteio de `DataFrame.sample(n, random_state=seed)`, variante ja usada em GMM/MCD/FastABOD) e fatia o painel uma unica vez: frame identico ao anterior (`DataFrame.equals`), sem `iloc`/`concat` por estrato.
+- **Validacao do painel_score antes da matriz (`_validate_score_features`, mesma regra do `_validate_score_artifact` do MCD):** feature ativa ausente ou sem nenhum valor numerico finito (coluna toda NaN/texto) -> `ValueError` antes de pontuar (antes virava o valor de preenchimento em todas as linhas e o score saia sem erro); feature ativa constante (mais de 1 linha) -> aviso + evento JSON `score_feature_constante` e o score segue.
+- **Scoring ~3,3x mais rapido, bit a bit identico (`EcdfOutlierScorer`):** `decision_function` consulta, por coluna, os valores distintos do treino (`u`) e tabelas `-log` pre-calculadas (`u_l_tab`, `u_r_tab`, a partir de `-log(linspace(1/n, 1, n))` e das contagens `#{treino <= x}`/`#{treino >= x}` de cada valor distinto) em vez de `searchsorted` na coluna ordenada inteira: mesmos inteiros de contagem e mesmos valores de log. 4,9M linhas x 7 colunas: ECOD 24,2 s -> 7,4 s, COPOD 28,2 s -> 8,6 s, `np.array_equal` com a versao anterior no treino e no score. As tabelas sao cache: calculadas no fit (via `decision_scores_`) ou, em artefato carregado, na primeira chamada; ficam fora do pickle (`__getstate__`), entao o artefato nao cresce e artefatos antigos funcionam (calculo lazy).
+- Artefato: `SCORE_ONLY_SCHEMA_VERSION = 4` (sin_data/cos_data fora das features, secao 9); artefato anterior -> `RuntimeError` pedindo retreino. O `--recalibrate` continua exato (recalibrar(c atual) == limite do treino; recalibrar(c1) == treinar com c1).
+- Testes: `TestCopodRound6` em `tests/test_copod.py` (falha simulada no meta e no payload, treino sem `_prepare_reference_keys`, painel_score com feature NaN/texto e constante, datas nao alteram o grau) e `TestScoringCoreRound6` em `tests/test_scoring_core.py` (tabelas vs `searchsorted`, pickle sem cache, artefato antigo lazy).

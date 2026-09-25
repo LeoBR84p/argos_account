@@ -55,6 +55,7 @@ class EcdfOutlierScorer:
 		# skew() devolve NaN em coluna constante; tratar como assimetria 0 (U_skew = U_l + U_r),
 		# o que reproduz os scores finitos do pyod nesse caso
 		self.skew_sign_ = np.sign(np.nan_to_num(skew(X, axis=0), nan=0.0)).astype(np.float64)
+		self._ecdf_tables_ = None  # refit: tabelas de consulta recalculadas a partir das novas colunas
 		self.decision_scores_ = self.decision_function(X)
 		self.threshold_ = float(np.percentile(self.decision_scores_, 100.0 * (1.0 - self.contamination)))
 		self.labels_ = (self.decision_scores_ > self.threshold_).astype(int).ravel()
@@ -64,25 +65,63 @@ class EcdfOutlierScorer:
 		# identico ao pyod.utils.stat_models.column_ecdf: probabilidades linspace(1/n, 1, n)
 		return np.linspace(1.0 / self.n_train_, 1.0, self.n_train_)
 
+	def __getstate__(self) -> dict[str, Any]:
+		# tabelas de consulta sao cache derivado de sorted_columns_ (ate ~2 floats64 por linha de treino e coluna):
+		# fora do pickle para nao inflar o artefato; recalculadas na primeira decision_function apos o load.
+		state = self.__dict__.copy()
+		state.pop("_ecdf_tables_", None)
+		return state
+
+	def _lookup_tables(self) -> list[tuple[np.ndarray, np.ndarray, np.ndarray]]:
+		"""Por coluna j: (u, u_l_tab, u_r_tab), com u = valores distintos do treino (ordenados),
+		u_l_tab[r] = -log(grid[max(#{treino <= x}, 1) - 1]) para r = #{u <= x} e
+		u_r_tab[l] = -log(grid[max(#{treino >= x}, 1) - 1]) para l = #{u < x}.
+
+		Mesmos inteiros de contagem de searchsorted em sorted_columns_ e mesmos valores de -log(grid) (log
+		elemento a elemento): decision_function bit a bit identica a versao com searchsorted na coluna inteira.
+		Calculadas no fit (via decision_scores_) ou, em artefato carregado, na primeira chamada (cache fora do pickle).
+		"""
+		tables = getattr(self, "_ecdf_tables_", None)
+		if tables is not None:
+			return tables
+		n = int(self.n_train_)
+		neglog = -np.log(self._probability_grid())
+		tables = []
+		for j in range(self.n_features_in_):
+			col = np.ascontiguousarray(self.sorted_columns_[:, j])
+			# coluna ja ordenada e finita (check_array no fit): inicio de cada bloco de valores iguais
+			is_first = np.empty(n, dtype=bool)
+			is_first[0] = True
+			np.not_equal(col[1:], col[:-1], out=is_first[1:])
+			first = np.flatnonzero(is_first)
+			u = col[first]
+			count_le = np.empty(first.size + 1, dtype=np.intp)  # #{treino <= x} para r = #{u <= x}
+			count_le[0] = 0
+			count_le[1:-1] = first[1:]
+			count_le[-1] = n
+			count_ge = np.empty(first.size + 1, dtype=np.intp)  # #{treino >= x} para l = #{u < x}
+			count_ge[:-1] = n - first
+			count_ge[-1] = 0
+			np.maximum(count_le, 1, out=count_le)
+			np.maximum(count_ge, 1, out=count_ge)
+			tables.append((u, neglog[count_le - 1], neglog[count_ge - 1]))
+		self._ecdf_tables_ = tables
+		return tables
+
 	def decision_function(self, X: np.ndarray) -> np.ndarray:
 		if not all(hasattr(self, attr) for attr in ("sorted_columns_", "skew_sign_", "n_train_")):
 			raise NotFittedError("EcdfOutlierScorer nao esta ajustado; chame fit(X) antes de decision_function.")
 		X = check_array(X, dtype=np.float32, ensure_2d=True)
 		if X.shape[1] != self.n_features_in_:
 			raise ValueError(f"X tem {X.shape[1]} colunas; o modelo foi treinado com {self.n_features_in_}.")
-		n = self.n_train_
-		grid = self._probability_grid()
+		tables = self._lookup_tables()
 		n_rows = X.shape[0]
 		scores = np.zeros(n_rows, dtype=np.float64)
 		for j in range(self.n_features_in_):
-			col = self.sorted_columns_[:, j]
+			u, u_l_tab, u_r_tab = tables[j]
 			x = X[:, j]
-			count_left = np.searchsorted(col, x, side="right")
-			count_right = n - np.searchsorted(col, x, side="left")
-			np.maximum(count_left, 1, out=count_left)
-			np.maximum(count_right, 1, out=count_right)
-			u_l = -np.log(grid[count_left - 1])
-			u_r = -np.log(grid[count_right - 1])
+			u_l = u_l_tab[np.searchsorted(u, x, side="right")]
+			u_r = u_r_tab[np.searchsorted(u, x, side="left")]
 			sk = float(self.skew_sign_[j])
 			if not np.isfinite(sk):  # artefatos gravados antes da correcao do NaN de skew
 				sk = 0.0
@@ -120,13 +159,59 @@ def _hbos_feature_scores(x: np.ndarray, edges: np.ndarray, hist: np.ndarray, alp
 	return result
 
 
+def _optimal_n_bins_sorted(x: np.ndarray, upper_bound: int | None = None, epsilon: float = 1) -> int:
+	"""Mesmo n_bins de pyod.utils.utility.get_optimal_n_bins (Birge-Rozenblac), sem um np.histogram por b.
+
+	Para cada b as bordas sao as de np.histogram (np.histogram_bin_edges so depende de min, max e dtype da
+	coluna, passados como o par [min, max]) e as contagens saem de searchsorted(side="left") na coluna ordenada,
+	com a ultima borda fechada: a mesma regra de np.histogram (bin k = [e_k, e_k+1), ultimo bin [e_b-1, e_b]).
+	Contagens inteiras identicas -> mesma verossimilhanca (mesma expressao) -> mesmo argmax, bit a bit.
+	"""
+	x = np.asarray(x)
+	n = x.shape[0]
+	if upper_bound is None:
+		upper_bound = int(np.sqrt(n))
+	xs = np.sort(x)
+	ends = xs[[0, -1]]
+	maximum_likelihood = np.zeros((upper_bound - 1, 1))
+	for i, b in enumerate(range(1, upper_bound)):
+		edges = np.histogram_bin_edges(ends, bins=b)
+		cum = np.searchsorted(xs, edges, side="left")
+		cum[-1] = n
+		histogram = np.diff(cum)
+		maximum_likelihood[i] = np.sum(histogram * np.log(b * histogram / n + epsilon) - (b - 1 + np.power(np.log(b), 2.5)))
+	return int(np.argmax(maximum_likelihood) + 1)
+
+
 if _PyodHBOS is not None:
 
 	class HBOSVectorized(_PyodHBOS):
 		"""pyod HBOS com `decision_function` vetorizada (np.digitize + np.where), numericamente
 		identica a `_calculate_outlier_scores_auto`/`_calculate_outlier_scores` do pyod
 		(modo 'auto' e inteiro), incluindo a regra de `tol` nas bordas e `min(log2(hist+alpha))`
-		fora do range. `fit` e herdado do pyod."""
+		fora do range. `fit` em n_bins='auto' reproduz o do pyod com o n_bins de `_optimal_n_bins_sorted`
+		(get_optimal_n_bins sem um np.histogram por b); n_bins inteiro usa o `fit` do pyod."""
+
+		def fit(self, X: np.ndarray, y: Any = None) -> "HBOSVectorized":
+			if not (isinstance(self.n_bins, str) and self.n_bins.lower() == "auto"):
+				return super().fit(X, y)
+			# mesmos passos de pyod.models.hbos.HBOS.fit (2.0.7) no modo 'auto'
+			X = check_array(X)
+			self._set_n_classes(y)
+			self.hist_ = []
+			self.bin_edges_ = []
+			for i in range(X.shape[1]):
+				n_bins = _optimal_n_bins_sorted(X[:, i])
+				hist, bin_edges = np.histogram(X[:, i], bins=n_bins, density=True)
+				self.hist_.append(hist)
+				self.bin_edges_.append(bin_edges)
+				# the sum of (width * height) should equal to 1 (mesma checagem do pyod)
+				if not np.isclose(1, np.sum(hist * np.diff(bin_edges)), atol=0.1):
+					raise AssertionError(f"histograma da coluna {i} nao integra a 1 (n_bins={n_bins})")
+			# _calculate_outlier_scores_auto + invert_order do pyod == decision_function vetorizada
+			self.decision_scores_ = self.decision_function(X)
+			self._process_decision_scores()
+			return self
 
 		def decision_function(self, X: np.ndarray) -> np.ndarray:
 			check_is_fitted(self, ["hist_", "bin_edges_"])

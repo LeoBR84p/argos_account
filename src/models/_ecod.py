@@ -64,7 +64,9 @@ OUTPUT_PARQUET_PATH = ECOD_OUTPUT_PARQUET_PATH
 
 # 2: artefato passa a conter EcdfOutlierScorer (ECDF do treino); artefatos com objeto pyod exigem retreino.
 # 3: contrato de montante (mont_mi_z bruto padronizado no treino e no score; sinal/referencias de mont_mi bruto).
-SCORE_ONLY_SCHEMA_VERSION = 3
+# 4: sin_data/cos_data fora das features (falso positivo sazonal nos dias de virada de trimestre); artefatos
+#    com essas colunas exigem retreino.
+SCORE_ONLY_SCHEMA_VERSION = 4
 IMPLEMENTATION_NOTE = "EcdfOutlierScorer (ECDF do treino, searchsorted)"
 BRL_TRANSLATION = str.maketrans({",": ".", ".": ","})
 HOLDOUT_METHOD_NOTE = "modelo auxiliar ajustado so no painel_train; painel_test = ultimos TEST_HOLDOUT_MONTHS meses"
@@ -87,8 +89,6 @@ AMOUNT_CONTRACT_NOTE = (
 FEATURE_FILL_VALUES = {
 	"mont_mi_z": 0.0,
 	"tipo_doc_hot": 0.0,
-	"sin_data": 0.0,
-	"cos_data": 0.0,
 	"dias_ultimo": -1.0,
 	"e_primeiro": 0.0,
 	"log1p_var_median_3m": 0.0,
@@ -114,8 +114,6 @@ LOAD_COLUMNS = sorted(
 		OUTPUT_COLUMNS
 		+ [
 			"tipo_doc_hot",
-			"sin_data",
-			"cos_data",
 			"dias_ultimo",
 			"e_primeiro",
 			"log1p_var_median_3m",
@@ -177,7 +175,8 @@ def train_pipeline() -> None:
 		# painel_train isolado so e mantido quando o modelo auxiliar dos diagnosticos fora da amostra sera ajustado
 		holdout_train_df = train_df if HOLDOUT_DIAGNOSTICS else None
 		del train_df
-		train_full = _prepare_reference_keys(train_full)
+		# sem _prepare_reference_keys no treino (so no score): sign/no_conta_1d/area_depto normalizada nao entram no
+		# ajuste; metadados leem mont_mi com pd.to_numeric e a amostragem deriva no_conta_1d de no_conta_5d.
 		training_meta = _collect_training_metadata(train_full)
 		train_fit_df = _downsample_training_frame(train_full)
 		del train_full
@@ -285,6 +284,7 @@ def score_pipeline() -> None:
 		step_start = datetime.now()
 		score_df = _load_score_panel()
 		_validate_required_columns(score_df, "painel_score")
+		_validate_score_features(score_df, active_features)
 		score_df = _prepare_reference_keys(score_df)
 		score_rows = int(len(score_df))
 		_log_step(2, "carregar painel_score", step_start, f"score={score_rows}")
@@ -412,10 +412,14 @@ def recalibrate_pipeline() -> None:
 		}
 	)
 	meta["recalibration_history"] = history
-	_write_atomic(MODEL_PATH, lambda path: joblib.dump(payload, path, compress="lz4"))  # type: ignore[arg-type]
-	_write_atomic(
-		MODEL_META_PATH,
-		lambda path: path.write_text(json.dumps(meta, ensure_ascii=True, indent=2, allow_nan=False), encoding="utf-8"),
+	_write_atomic_many(
+		[
+			(MODEL_PATH, lambda path: joblib.dump(payload, path, compress="lz4")),  # type: ignore[arg-type]
+			(
+				MODEL_META_PATH,
+				lambda path: path.write_text(json.dumps(meta, ensure_ascii=True, indent=2, allow_nan=False), encoding="utf-8"),
+			),
+		]
 	)
 	event["threshold_novo"] = threshold_new
 	_log_recalibration(logger, start_time, event)
@@ -498,14 +502,24 @@ def _log_recalibration(logger: Any, start_time: datetime, event: dict[str, Any])
 	)
 
 
-def _write_atomic(path: Path, writer: Any) -> None:
-	"""Grava em arquivo temporario no mesmo diretorio e troca com os.replace (o artefato nunca fica pela metade)."""
-	tmp_path = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+def _write_atomic_many(items: list[tuple[Path, Any]]) -> None:
+	"""Grava TODOS os arquivos em temporarios no mesmo diretorio e so depois troca cada um com os.replace, na ordem
+	dada (meta por ultimo). Falha em qualquer gravacao (erro, disco cheio, interrupcao) deixa o par payload/meta
+	anterior intacto e remove os temporarios; nunca sobra payload novo com meta antigo nem meta pela metade."""
+	tmp_paths = [path.with_name(f".{path.name}.{os.getpid()}.tmp") for path, _ in items]
 	try:
-		writer(tmp_path)
-		os.replace(tmp_path, path)
+		for (_, writer), tmp_path in zip(items, tmp_paths):
+			writer(tmp_path)
+		for (path, _), tmp_path in zip(items, tmp_paths):
+			os.replace(tmp_path, path)
 	finally:
-		tmp_path.unlink(missing_ok=True)
+		for tmp_path in tmp_paths:
+			tmp_path.unlink(missing_ok=True)
+
+
+def _write_json(path: Path, obj: Any) -> None:
+	with open(path, "w", encoding="utf-8") as fp:
+		json.dump(obj, fp, ensure_ascii=True, indent=2, allow_nan=False)
 
 
 def _load_score_artifacts() -> tuple[dict[str, Any], dict[str, Any]]:
@@ -549,6 +563,57 @@ def _load_score_artifacts() -> tuple[dict[str, Any], dict[str, Any]]:
 	return meta, payload
 
 
+def _validate_score_features(score_df: pd.DataFrame, active_features: list[str]) -> None:
+	"""Confere o painel_score REAL antes de montar a matriz (mesma regra do _validate_score_artifact do MCD).
+
+	- cada feature ativa do artefato existe no painel e tem ao menos um valor numerico finito (coluna inteira
+	  NaN/texto viraria o valor de preenchimento em todas as linhas e o score seria lixo silencioso) -> ValueError;
+	- feature ativa constante no painel (mais de 1 linha) gera aviso + evento: pode ser legitimo (ex.: painel
+	  curto), mas tambem pode indicar coluna quebrada na geracao do painel.
+	"""
+	missing = [name for name in active_features if name not in score_df.columns]
+	if missing:
+		raise ValueError(f"painel_score sem as features do artefato {MODEL_PATH}: {missing}. Reexecute src/features.py")
+	if len(score_df) == 0:
+		return
+	without_values: list[str] = []
+	constant: list[str] = []
+	for name in active_features:
+		values = pd.to_numeric(score_df[name], errors="coerce").to_numpy(dtype=np.float64)
+		finite = values[np.isfinite(values)]
+		if finite.size == 0:
+			without_values.append(name)
+		elif len(score_df) > 1 and float(finite.min()) == float(finite.max()):
+			constant.append(name)
+	if without_values:
+		raise ValueError(
+			f"painel_score com features sem nenhum valor numerico finito: {without_values}. Verifique src/features.py"
+		)
+	if constant:
+		_warn_event(
+			"score_feature_constante",
+			f"features constantes no painel_score ({len(score_df)} linhas): {constant}",
+			{"features": constant, "score_rows": int(len(score_df))},
+		)
+
+
+def _warn_event(evento: str, mensagem: str, extra: dict[str, Any] | None = None) -> None:
+	"""Aviso impresso e registrado como evento JSON (log_execution_event); nunca texto puro no log."""
+	print(f"AVISO [{Path(__file__).name}]: {mensagem}")
+	now = datetime.now()
+	result: dict[str, Any] = {"level": "WARNING", "evento": evento, "mensagem": mensagem}
+	if extra:
+		result.update(extra)
+	log_execution_event(
+		get_general_logger(__file__),
+		executed_file=__file__,
+		process_step=f"aviso - {evento}",
+		start_time=now,
+		end_time=now,
+		result=json.dumps(result, ensure_ascii=True, default=str),
+	)
+
+
 def _load_score_panel() -> pd.DataFrame:
 	if not SCORE_PATH.exists():
 		raise FileNotFoundError(f"Arquivo nao encontrado: {SCORE_PATH}")
@@ -582,8 +647,6 @@ def _validate_required_columns(df: pd.DataFrame, label: str) -> None:
 		"area_depto",
 		"data_lancto",
 		"tipo_doc_hot",
-		"sin_data",
-		"cos_data",
 		"dias_ultimo",
 		"e_primeiro",
 		"log1p_var_median_3m",
@@ -650,8 +713,7 @@ def _downsample_training_frame(train_full: pd.DataFrame) -> pd.DataFrame:
 	no_conta_1d = train_full["no_conta_5d"].astype(str).str[0]
 	stratum = (period_ym + "|" + no_conta_1d).rename("stratum")
 
-	grouped = train_full.groupby(stratum, sort=False)
-	by_stratum = grouped.size().reset_index(name="n")
+	by_stratum = stratum.to_frame().groupby("stratum", sort=False).size().reset_index(name="n")
 	stratum_order = by_stratum["stratum"].astype(str).tolist()
 	target = int(ECOD_TRAINING_ROWS_CAP)
 	by_stratum["quota_float"] = by_stratum["n"] * (target / total_rows)
@@ -679,23 +741,27 @@ def _downsample_training_frame(train_full: pd.DataFrame) -> pd.DataFrame:
 			by_stratum["quota"].to_numpy(dtype=np.int64, copy=False).tolist(),
 		)
 	)
-	group_positions = grouped.indices
-	parts: list[pd.DataFrame] = []
+	# Amostragem por posicoes (mesma variante de _gmm/_mcd/_fastabod): DataFrame.sample(n, random_state=int) e
+	# RandomState(seed).choice(len, n, replace=False) sobre as posicoes do estrato; os estratos sao percorridos na
+	# ordem de primeira aparicao e o frame e fatiado uma unica vez (sem iloc/concat por estrato).
+	group_positions = stratum.groupby(stratum, sort=False).indices
+	parts: list[np.ndarray] = []
 	for key in stratum_order:
-		n_take = quota_map.get(key, 0)
+		n_take = int(quota_map.get(key, 0))
 		if n_take <= 0:
 			continue
-		positions = group_positions[key]
-		grp = train_full.iloc[positions]
-		if n_take >= len(grp):
-			parts.append(grp)
+		positions = np.asarray(group_positions[key], dtype=np.intp)
+		if n_take >= len(positions):
+			parts.append(positions)
 		else:
-			parts.append(grp.sample(n=n_take, random_state=ECOD_RANDOM_STATE))
+			chosen = np.random.RandomState(ECOD_RANDOM_STATE).choice(len(positions), size=n_take, replace=False)
+			parts.append(positions[chosen])
 
-	sampled = pd.concat(parts, axis=0, ignore_index=False) if parts else train_full.iloc[0:0]
-	if len(sampled) > target:
-		sampled = sampled.sample(n=target, random_state=ECOD_RANDOM_STATE)
-	return sampled.sort_index(kind="stable").reset_index(drop=True)
+	selected = np.concatenate(parts) if parts else np.empty(0, dtype=np.intp)
+	if len(selected) > target:
+		chosen = np.random.RandomState(ECOD_RANDOM_STATE).choice(len(selected), size=target, replace=False)
+		selected = selected[chosen]
+	return train_full.iloc[selected].sort_index(kind="stable").reset_index(drop=True)
 
 
 def _resolve_feature_series(df: pd.DataFrame, feature_name: str) -> pd.Series:
@@ -861,9 +927,7 @@ def _compute_holdout_diagnostics(
 	Devolve (bloco holdout_diagnostics, graus do auxiliar {"train", "test"} para o --recalibrate ou None).
 	"""
 	n_test = int(len(test_df))
-	train_prepared = _prepare_reference_keys(train_df)
-	train_fit_df = _downsample_training_frame(train_prepared)
-	del train_prepared
+	train_fit_df = _downsample_training_frame(train_df)
 	X_all, feature_names = _prepare_scalar_matrix(train_fit_df)
 	del train_fit_df
 	X_aux, aux_active_features, _, _, _ = _select_active_features(X_all, feature_names)
@@ -1092,8 +1156,6 @@ def _persist_model(
 		"recalibration_schema_version": RECALIBRATION_SCHEMA_VERSION,
 		"recalibration": _build_recalibration(model.decision_scores_, holdout_reference),
 	}
-	joblib.dump(payload, MODEL_PATH, compress="lz4")  # type: ignore[arg-type]
-
 	meta = {
 		"model_type": "ECOD",
 		"created_at": datetime.now().isoformat(timespec="seconds"),
@@ -1147,8 +1209,14 @@ def _persist_model(
 		"anomaly_degree_definition": "decision_function: soma por feature de max(U_l, U_r, U_skew) com U = -log(ECDF do treino); maior = mais anomalo",
 		"output_filter": "apenas registros com atipico = 1",
 	}
-	with open(MODEL_META_PATH, "w", encoding="utf-8") as fp:
-		json.dump(meta, fp, ensure_ascii=True, indent=2, allow_nan=False)
+	# payload e meta gravados em temporarios e trocados com os.replace (meta por ultimo): falha no meio da escrita
+	# deixa o artefato anterior intacto, nunca payload novo com meta antigo/truncado.
+	_write_atomic_many(
+		[
+			(MODEL_PATH, lambda path: joblib.dump(payload, path, compress="lz4")),  # type: ignore[arg-type]
+			(MODEL_META_PATH, lambda path: _write_json(path, meta)),
+		]
+	)
 
 
 def _save_outputs(df: pd.DataFrame) -> None:

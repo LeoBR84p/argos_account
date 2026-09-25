@@ -132,7 +132,7 @@ As secoes 8.1+ deste arquivo registram os deltas as-is do modelo sobre esse cont
 1. Carrega paineis e valida colunas (inclui `mont_mi` e `mont_mi_z`).
 2. Prepara base e cap de treino.
 3. Monta matriz de 4 features e remove variância zero.
-4. Treina HBOS (`n_bins="auto"`).
+4. Treina HBOS (`n_bins="auto"`; n_bins por `_optimal_n_bins_sorted`, secao 15).
 5. Diagnosticos fora da amostra (se `HOLDOUT_DIAGNOSTICS`): ajusta HBOS auxiliar so no painel_train e calcula threshold_train_only, threshold_test_calibrated e anomaly_rate_test no painel_test (secao 9.4).
 6. Pontua painel_score em lotes.
 7. Loga drift + estatísticas de bins.
@@ -153,7 +153,7 @@ As secoes 8.1+ deste arquivo registram os deltas as-is do modelo sobre esse cont
 ### 9.4 Diagnosticos fora da amostra (HOLDOUT_DIAGNOSTICS)
 
 - O modelo final continua ajustado em painel_train + painel_test e o threshold de decisao (`threshold_degree`) e o do modelo final: o score (`atipico`, `atipico_degree`) e identico com a flag ligada ou desligada.
-- Com `HOLDOUT_DIAGNOSTICS = True` (config.py), um HBOS auxiliar e ajustado SO no painel_train, com os mesmos parametros, cap e preparo do modelo final (`_prepare_reference_keys`, `_downsample_training_frame`, `_prepare_scalar_matrix`, `_select_active_features`, `_fit_hbos`). O painel_test (ultimos `TEST_HOLDOUT_MONTHS` meses do periodo de treino) e pontuado pelo auxiliar, que depois e descartado (nao e persistido).
+- Com `HOLDOUT_DIAGNOSTICS = True` (config.py), um HBOS auxiliar e ajustado SO no painel_train, com os mesmos parametros, cap e preparo do modelo final (`_downsample_training_frame`, `_prepare_scalar_matrix`, `_select_active_features`, `_fit_hbos`). O painel_test (ultimos `TEST_HOLDOUT_MONTHS` meses do periodo de treino) e pontuado pelo auxiliar, que depois e descartado (nao e persistido).
 - Bloco `holdout_diagnostics` do meta (unico lugar desses valores; as antigas copias top-level e em `parameters` foram removidas):
   - `threshold_train_only`: threshold do auxiliar (ajustado so no painel_train);
   - `threshold_test_calibrated`: quantil (1 - contamination) dos graus do painel_test pelo auxiliar;
@@ -172,7 +172,7 @@ As secoes 8.1+ deste arquivo registram os deltas as-is do modelo sobre esse cont
 
 | Arquivo de teste | Número de testes | O que cobre |
 | --- | --- | --- |
-| tests/test_hbos.py | 32 | matriz 4 features (mont_mi_z obrigatorio, sem fallback), constante de estabilidade do config, clipping, bins, fallback, score em lote, diagnosticos fora da amostra (quantil/taxa do painel_test, deltas, auxiliar ajustado so no painel_train, flag desligada sem ajuste extra, score identico com a flag ligada ou desligada), metadados obrigatorios e score-only; treino apartado do score (`--train-only` sem painel_score, meta sem contagens do score, dispatch de main); recalibracao sem retreino (`--recalibrate`: reference reproduz o threshold do treino, treino(c0) + recalibrate(c1) == treino(c1) com mesmo limite/holdout/output do score-only, nao le paineis, sem `recalibration` -> `RuntimeError`, no-op com a mesma contamination, modos exclusivos) |
+| tests/test_hbos.py | 36 | matriz 4 features (mont_mi_z obrigatorio, sem fallback), constante de estabilidade do config, clipping, bins, fallback, score em lote, diagnosticos fora da amostra (quantil/taxa do painel_test, deltas, auxiliar ajustado so no painel_train, flag desligada sem ajuste extra, score identico com a flag ligada ou desligada), metadados obrigatorios e score-only; treino apartado do score (`--train-only` sem painel_score, meta sem contagens do score, dispatch de main); recalibracao sem retreino (`--recalibrate`: reference reproduz o threshold do treino, treino(c0) + recalibrate(c1) == treino(c1) com mesmo limite/holdout/output do score-only, nao le paineis, sem `recalibration` -> `RuntimeError`, no-op com a mesma contamination, modos exclusivos) |
 
 ### 11.1 Como monitorar o desempenho do modelo
 
@@ -211,3 +211,12 @@ A contamination nao entra no ajuste: so define o limite `threshold_degree` = qua
 - Equivalencia (testes `TestHbosRecalibrate`): treino(c0) + `--recalibrate`(c1) gera o mesmo `threshold_degree`, o mesmo `holdout_diagnostics` e o mesmo output do `--score-only` que treino(c1).
 - Mudanca no diagnostico: `threshold_test_calibrated` passa a ser o quantil dos graus float64 do painel_test (antes: graus ja convertidos para float32 na coluna `atipico_degree`; diferenca relativa ~1e-7). `anomaly_rate_test` nao muda (a comparacao ja era em float64).
 - Fluxo: `--train-only` -> analyze_contamination (le `recalibration.reference`) -> set_contamination -> `--recalibrate` -> `--score-only`.
+
+## 15. Robustez do treino e do score (rodada 6)
+
+- **Escrita atomica do artefato (treino):** `_persist_model` grava payload (`hbos.joblib`) e meta (`hbos_meta.json`) em arquivos temporarios no mesmo diretorio e so depois troca cada um com `os.replace` (meta por ultimo; `_write_atomic_many`, a mesma rotina do `--recalibrate`). Falha no meio (erro, disco cheio, interrupcao) deixa o par anterior intacto e sem temporarios: nunca payload novo com meta antigo/truncado (antes o score-only e o `--recalibrate` quebravam com `JSONDecodeError`).
+- **Treino sem `_prepare_reference_keys`:** as chaves de referencia (`sign`, `no_conta_1d`, `area_depto` normalizada) so sao montadas no score (enriquecimento com `dict_iqr`). O treino e o auxiliar do diagnostico usam o painel lido: os metadados leem `mont_mi` com `pd.to_numeric` e a amostragem deriva `no_conta_1d` de `no_conta_5d` (mesma matriz de ajuste e mesmo meta; sem a copia do painel inteiro, ~3x mais rapido no preparo em 5M linhas).
+- **Amostragem por posicoes:** `_downsample_training_frame` sorteia posicoes por estrato com `RandomState(seed).choice(len, n, replace=False)` (o mesmo sorteio de `DataFrame.sample(n, random_state=seed)`, variante ja usada em GMM/MCD/FastABOD) e fatia o painel uma unica vez: frame identico ao anterior (`DataFrame.equals`), sem `iloc`/`concat` por estrato.
+- **Validacao do painel_score antes da matriz (`_validate_score_features`, mesma regra do `_validate_score_artifact` do MCD):** feature ativa ausente ou sem nenhum valor numerico finito (coluna toda NaN/texto) -> `ValueError` antes de pontuar (antes virava o valor de preenchimento em todas as linhas e o score saia sem erro); feature ativa constante (mais de 1 linha) -> aviso + evento JSON `score_feature_constante` e o score segue.
+- **Ajuste ~60x mais rapido, bit a bit identico (`HBOSVectorized.fit`, n_bins='auto'):** o `get_optimal_n_bins` do pyod chama `np.histogram` para cada b = 1..sqrt(n) (~55 s por ajuste em 1M x 4). `_optimal_n_bins_sorted` ordena a coluna uma vez e, para cada b, usa as bordas de `np.histogram_bin_edges([min, max], b)` (identicas as do `np.histogram`: so dependem de min, max e dtype) e contagens por `searchsorted(side='left')` com a ultima borda fechada (a regra de bins do `np.histogram`): mesmas contagens inteiras, mesma verossimilhanca, mesmo argmax. Depois `np.histogram(density=True)` como o pyod, a mesma checagem de integral e `decision_scores_` pela `decision_function` vetorizada. 1M x 4 float32: 56,1 s -> 0,9 s; n_bins, bordas (valor e dtype), histogramas, `decision_scores_`, `threshold_` e `labels_` identicos (`np.array_equal`) ao `pyod.models.hbos.HBOS`. n_bins inteiro continua no `fit` do pyod. Resultado identico: `SCORE_ONLY_SCHEMA_VERSION` do HBOS nao muda (2).
+- Testes: `TestHbosRound6` em `tests/test_hbos.py` e `TestScoringCoreRound6` em `tests/test_scoring_core.py` (`_optimal_n_bins_sorted` == `get_optimal_n_bins` em float32/float64 e coluna constante; ajuste bit a bit igual ao pyod sem chamar `get_optimal_n_bins`).

@@ -155,7 +155,7 @@ As secoes 8.1+ deste arquivo registram os deltas as-is do modelo sobre esse cont
 ### 9.4 Diagnosticos fora da amostra (HOLDOUT_DIAGNOSTICS)
 
 - O modelo final continua ajustado em painel_train + painel_test e o threshold de decisao (`threshold_degree`) e o do modelo final: o score (`atipico`, `atipico_degree`) e identico com a flag ligada ou desligada.
-- Com `HOLDOUT_DIAGNOSTICS = True` (config.py), um MCD auxiliar e ajustado SO no painel_train, com os mesmos parametros, cap e preparo do modelo final (`_prepare_reference_keys`, `_downsample_training_frame`, `_prepare_scalar_matrix`, `_fit_mcd`). O painel_test (ultimos `TEST_HOLDOUT_MONTHS` meses do periodo de treino) e pontuado pelo auxiliar, que depois e descartado (nao e persistido).
+- Com `HOLDOUT_DIAGNOSTICS = True` (config.py), um MCD auxiliar e ajustado SO no painel_train, com os mesmos parametros, cap e preparo do modelo final (`_downsample_training_frame`, `_prepare_scalar_matrix`, `_fit_mcd`). O painel_test (ultimos `TEST_HOLDOUT_MONTHS` meses do periodo de treino) e pontuado pelo auxiliar, que depois e descartado (nao e persistido).
 - Bloco `holdout_diagnostics` do meta (unico lugar desses valores; as antigas copias top-level foram removidas):
   - `threshold_train_only`: threshold do auxiliar (ajustado so no painel_train);
   - `threshold_test_calibrated`: quantil (1 - contamination) dos graus do painel_test pelo auxiliar;
@@ -174,7 +174,7 @@ As secoes 8.1+ deste arquivo registram os deltas as-is do modelo sobre esse cont
 
 | Arquivo de teste | Número de testes | O que cobre |
 | --- | --- | --- |
-| tests/test_mcd.py | 33 | regra de score (float64, NaN), exclusao das binarias (subconjunto h com a classe rara; mediana do score por classe), validacao do painel real no score-only, diagnosticos fora da amostra (quantil/taxa do painel_test, bloco nulo com a flag desligada, auxiliar ajustado so no painel_train, flag desligada sem ajuste extra, score identico com a flag ligada ou desligada), batch scoring, matriz float64, delta relativo, colunas obrigatorias do contrato de montante, sinal e estatisticas globais do mont_mi bruto, downsample identico ao anterior, CSV BRL vetorizado, det singular -> null, metadados (suportes, `allow_nan=False`), score-only (chaves persistidas, erro sem schema, dispatch de main); treino apartado do score (`--train-only` sem painel_score, meta sem contagens do score, dispatch de main); recalibracao sem retreino (`--recalibrate`: reference reproduz o threshold do treino, treino(c0) + recalibrate(c1) == treino(c1) com mesmo limite/holdout/output do score-only, nao le paineis, sem `recalibration` -> `RuntimeError`, no-op com a mesma contamination, modos exclusivos) |
+| tests/test_mcd.py | 35 | regra de score (float64, NaN), exclusao das binarias (subconjunto h com a classe rara; mediana do score por classe), validacao do painel real no score-only, diagnosticos fora da amostra (quantil/taxa do painel_test, bloco nulo com a flag desligada, auxiliar ajustado so no painel_train, flag desligada sem ajuste extra, score identico com a flag ligada ou desligada), batch scoring, matriz float64, delta relativo, colunas obrigatorias do contrato de montante, sinal e estatisticas globais do mont_mi bruto, downsample identico ao anterior, CSV BRL vetorizado, det singular -> null, metadados (suportes, `allow_nan=False`), score-only (chaves persistidas, erro sem schema, dispatch de main); treino apartado do score (`--train-only` sem painel_score, meta sem contagens do score, dispatch de main); recalibracao sem retreino (`--recalibrate`: reference reproduz o threshold do treino, treino(c0) + recalibrate(c1) == treino(c1) com mesmo limite/holdout/output do score-only, nao le paineis, sem `recalibration` -> `RuntimeError`, no-op com a mesma contamination, modos exclusivos) |
 
 ### 11.1 Como monitorar o desempenho do modelo
 
@@ -217,3 +217,10 @@ A contamination nao entra no ajuste: so define o limite `threshold_degree` = qua
 - O `--score-only` avisa (print + evento JSON `contamination_divergente`) quando a `MCD_CONTAMINATION` do config difere da contamination do artefato; depois do `--recalibrate` o aviso some.
 - Equivalencia (testes `TestMCDRecalibrate`): treino(c0) + `--recalibrate`(c1) gera o mesmo `threshold_degree`, o mesmo `holdout_diagnostics` e o mesmo output do `--score-only` que treino(c1).
 - Fluxo: `--train-only` -> analyze_contamination (le `recalibration.reference`) -> set_contamination -> `--recalibrate` -> `--score-only`.
+
+## 15. Robustez do treino e do score (rodada 6)
+
+- **Escrita atomica do artefato (treino):** `_persist_model` grava payload (`mcd.joblib`) e meta (`mcd_meta.json`) em arquivos temporarios no mesmo diretorio e so depois troca cada um com `os.replace` (meta por ultimo; `_write_atomic_many`, a mesma rotina do `--recalibrate`). Falha no meio (erro, disco cheio, interrupcao) deixa o par anterior intacto e sem temporarios: nunca payload novo com meta antigo/truncado (antes o score-only e o `--recalibrate` quebravam com `JSONDecodeError`).
+- **Treino sem `_prepare_reference_keys`:** as chaves de referencia (`sign`, `no_conta_1d`, `area_depto` normalizada) so sao montadas no score (enriquecimento com `dict_iqr`). O treino e o auxiliar do diagnostico usam o painel lido: os metadados leem `mont_mi` com `pd.to_numeric` e a amostragem deriva `no_conta_1d` de `no_conta_5d` (mesma matriz de ajuste e mesmo meta; sem a copia do painel inteiro, ~3x mais rapido no preparo em 5M linhas).
+- Resultado identico (mesma matriz e mesmo meta): `SCORE_ONLY_SCHEMA_VERSION` nao muda.
+- Testes: `TestMcdRound6` em `tests/test_mcd.py` (falha simulada na escrita do meta e do payload preserva o par anterior; treino/auxiliar sem `_prepare_reference_keys`, chamado so no score).

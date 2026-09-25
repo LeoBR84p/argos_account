@@ -10,6 +10,7 @@ import pickle
 import sys
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 import numpy as np
 
@@ -199,6 +200,112 @@ class TestScoringCoreAgainstPyod(unittest.TestCase):
 
         with self.assertRaises(ValueError):
             EcdfOutlierScorer(mode="xyz", contamination=0.1)
+
+
+def _reference_ecdf_decision(scorer, X: np.ndarray) -> np.ndarray:
+    """decision_function anterior (searchsorted na coluna ordenada inteira), referencia bit a bit do item 30."""
+    X = np.asarray(X, dtype=np.float32)
+    n = scorer.n_train_
+    grid = np.linspace(1.0 / n, 1.0, n)
+    scores = np.zeros(X.shape[0], dtype=np.float64)
+    for j in range(scorer.n_features_in_):
+        col = scorer.sorted_columns_[:, j]
+        count_left = np.maximum(np.searchsorted(col, X[:, j], side="right"), 1)
+        count_right = np.maximum(n - np.searchsorted(col, X[:, j], side="left"), 1)
+        u_l = -np.log(grid[count_left - 1])
+        u_r = -np.log(grid[count_right - 1])
+        sk = float(scorer.skew_sign_[j])
+        sk = 0.0 if not np.isfinite(sk) else sk
+        u_skew = u_l * (-1.0 * np.sign(sk - 1.0)) + u_r * np.sign(sk + 1.0)
+        if scorer.mode == "ecod":
+            o = np.maximum(u_l, u_r)
+            np.maximum(u_skew, o, out=o)
+        else:
+            o = np.maximum(u_skew, (u_l + u_r) / 2.0)
+        scores += o
+    return scores
+
+
+class TestScoringCoreRound6(unittest.TestCase):
+    """Itens 29 (HBOS fit sem get_optimal_n_bins do pyod) e 30 (ECDF por tabelas de consulta), bit a bit."""
+
+    def _ecdf_data(self) -> tuple[np.ndarray, np.ndarray]:
+        X = _make_train(seed=11, n=6000)
+        X[:50, 0] = -0.0  # -0.0 e 0.0 empatados
+        X[50:100, 0] = 0.0
+        X_new = np.vstack([(X[:3000] * 1.3 - 0.2), X[:500], np.full((3, X.shape[1]), 1e9), np.full((3, X.shape[1]), -1e9)])
+        return X, X_new.astype(np.float32)
+
+    def test_ecdf_lookup_tables_bitwise_equal_to_searchsorted(self):
+        from models._scoring_core import EcdfOutlierScorer
+
+        X, X_new = self._ecdf_data()
+        for mode in ("ecod", "copod"):
+            scorer = EcdfOutlierScorer(mode=mode, contamination=0.05).fit(X)
+            self.assertIsNotNone(getattr(scorer, "_ecdf_tables_", None))
+            np.testing.assert_array_equal(scorer.decision_scores_, _reference_ecdf_decision(scorer, X))
+            np.testing.assert_array_equal(scorer.decision_function(X_new), _reference_ecdf_decision(scorer, X_new))
+
+    def test_ecdf_tables_not_pickled_and_rebuilt_lazily(self):
+        from models._scoring_core import EcdfOutlierScorer
+
+        X, X_new = self._ecdf_data()
+        scorer = EcdfOutlierScorer(mode="ecod", contamination=0.05).fit(X)
+        expected = scorer.decision_function(X_new)
+        restored = pickle.loads(pickle.dumps(scorer))
+        self.assertNotIn("_ecdf_tables_", restored.__dict__)  # artefato do tamanho de antes
+        np.testing.assert_array_equal(restored.decision_function(X_new), expected)
+        # artefato gravado antes das tabelas (sem o atributo): calculo lazy, mesmo resultado
+        legacy = EcdfOutlierScorer.__new__(EcdfOutlierScorer)
+        legacy.__dict__.update({k: v for k, v in scorer.__dict__.items() if k != "_ecdf_tables_"})
+        np.testing.assert_array_equal(legacy.decision_function(X_new), expected)
+        # refit no mesmo objeto recalcula as tabelas
+        scorer.fit(X[:3000] * 2.0)
+        np.testing.assert_array_equal(scorer.decision_function(X_new), _reference_ecdf_decision(scorer, X_new))
+
+    def _hbos_data(self) -> np.ndarray:
+        rng = np.random.default_rng(3)
+        n = 20_000
+        return np.column_stack(
+            [
+                np.clip(rng.standard_t(2, n) * 3, -1e6, 1e6),
+                np.where(rng.random(n) < 0.4, 0.0, np.log1p(rng.exponential(1, n)) * rng.choice([-1, 1], n)),
+                np.where(rng.random(n) < 0.5, 0, rng.geometric(0.05, n)) - (rng.random(n) < 0.02),
+                rng.integers(0, 2, n),
+                np.full(n, 2.5),
+            ]
+        ).astype(np.float32)
+
+    def test_optimal_n_bins_sorted_matches_pyod(self):
+        from pyod.utils.utility import get_optimal_n_bins
+
+        from models._scoring_core import _optimal_n_bins_sorted
+
+        X = self._hbos_data()
+        for i in range(X.shape[1]):
+            for col in (X[:, i], X[:, i].astype(np.float64)):
+                self.assertEqual(_optimal_n_bins_sorted(col), int(get_optimal_n_bins(col)))
+
+    def test_hbos_auto_fit_bitwise_equal_to_pyod_without_get_optimal_n_bins(self):
+        from pyod.models.hbos import HBOS
+
+        from models._scoring_core import HBOSVectorized
+
+        X = self._hbos_data()
+        reference = HBOS(n_bins="auto", contamination=0.0032).fit(X)
+        with patch("pyod.models.hbos.get_optimal_n_bins", side_effect=AssertionError("get_optimal_n_bins do pyod chamado")):
+            fitted = HBOSVectorized(n_bins="auto", contamination=0.0032).fit(X)
+        self.assertEqual([h.size for h in fitted.hist_], [h.size for h in reference.hist_])
+        for ref_edges, new_edges in zip(reference.bin_edges_, fitted.bin_edges_):
+            self.assertEqual(new_edges.dtype, ref_edges.dtype)
+            np.testing.assert_array_equal(new_edges, ref_edges)
+        for ref_hist, new_hist in zip(reference.hist_, fitted.hist_):
+            np.testing.assert_array_equal(new_hist, ref_hist)
+        np.testing.assert_array_equal(fitted.decision_scores_, reference.decision_scores_)
+        self.assertEqual(float(fitted.threshold_), float(reference.threshold_))
+        np.testing.assert_array_equal(fitted.labels_, reference.labels_)
+        X_new = (X[:3000] * 1.7 + 0.3).astype(np.float32)
+        np.testing.assert_array_equal(fitted.decision_function(X_new), reference.decision_function(X_new))
 
 
 if __name__ == "__main__":

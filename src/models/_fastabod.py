@@ -190,7 +190,8 @@ def train_pipeline() -> None:
 		# painel_train isolado so e mantido quando o modelo auxiliar dos diagnosticos fora da amostra sera ajustado
 		holdout_train_df = train_df if HOLDOUT_DIAGNOSTICS else None
 		del train_df
-		train_full = _prepare_reference_keys(train_full)
+		# sem _prepare_reference_keys no treino (so no score): sign/no_conta_1d/area_depto normalizada nao entram no
+		# ajuste; metadados leem mont_mi com pd.to_numeric e a amostragem deriva no_conta_1d de no_conta_5d.
 		training_meta = _collect_training_metadata(train_full)
 		train_fit_df = _downsample_training_frame(train_full)
 		del train_full
@@ -422,10 +423,14 @@ def recalibrate_pipeline() -> None:
 		}
 	)
 	meta["recalibration_history"] = history
-	_write_atomic(MODEL_PATH, lambda path: joblib.dump(payload, path, compress=("lz4", 3)))  # type: ignore[arg-type]
-	_write_atomic(
-		MODEL_META_PATH,
-		lambda path: path.write_text(json.dumps(meta, ensure_ascii=True, indent=2, allow_nan=False), encoding="utf-8"),
+	_write_atomic_many(
+		[
+			(MODEL_PATH, lambda path: joblib.dump(payload, path, compress=("lz4", 3))),  # type: ignore[arg-type]
+			(
+				MODEL_META_PATH,
+				lambda path: path.write_text(json.dumps(meta, ensure_ascii=True, indent=2, allow_nan=False), encoding="utf-8"),
+			),
+		]
 	)
 	event["threshold_novo"] = threshold_new
 	_log_recalibration(logger, start_time, event)
@@ -492,14 +497,24 @@ def _log_recalibration(logger: Any, start_time: datetime, event: dict[str, Any])
 	)
 
 
-def _write_atomic(path: Path, writer: Any) -> None:
-	"""Grava em arquivo temporario no mesmo diretorio e troca com os.replace (o artefato nunca fica pela metade)."""
-	tmp_path = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+def _write_atomic_many(items: list[tuple[Path, Any]]) -> None:
+	"""Grava TODOS os arquivos em temporarios no mesmo diretorio e so depois troca cada um com os.replace, na ordem
+	dada (meta por ultimo). Falha em qualquer gravacao (erro, disco cheio, interrupcao) deixa o par payload/meta
+	anterior intacto e remove os temporarios; nunca sobra payload novo com meta antigo nem meta pela metade."""
+	tmp_paths = [path.with_name(f".{path.name}.{os.getpid()}.tmp") for path, _ in items]
 	try:
-		writer(tmp_path)
-		os.replace(tmp_path, path)
+		for (_, writer), tmp_path in zip(items, tmp_paths):
+			writer(tmp_path)
+		for (path, _), tmp_path in zip(items, tmp_paths):
+			os.replace(tmp_path, path)
 	finally:
-		tmp_path.unlink(missing_ok=True)
+		for tmp_path in tmp_paths:
+			tmp_path.unlink(missing_ok=True)
+
+
+def _write_json(path: Path, obj: Any) -> None:
+	with open(path, "w", encoding="utf-8") as fp:
+		json.dump(obj, fp, ensure_ascii=True, indent=2, allow_nan=False)
 
 
 def _load_panels() -> tuple[pd.DataFrame, pd.DataFrame]:
@@ -882,9 +897,7 @@ def _compute_holdout_diagnostics(
 	ja saem do auxiliar com o scaler proprio dele: o --recalibrate nao precisa de nenhum scaler.
 	"""
 	n_test = int(len(test_df))
-	train_prepared = _prepare_reference_keys(train_df)
-	train_fit_df = _downsample_training_frame(train_prepared)
-	del train_prepared
+	train_fit_df = _downsample_training_frame(train_df)
 	X_aux, _ = _prepare_scalar_matrix(train_fit_df)
 	del train_fit_df
 	if X_aux.shape[0] == 0:
@@ -1145,8 +1158,6 @@ def _persist_model(
 		"recalibration_schema_version": RECALIBRATION_SCHEMA_VERSION,
 		"recalibration": _build_recalibration(model.decision_scores_, holdout_reference),
 	}
-	joblib.dump(payload, MODEL_PATH, compress=("lz4", 3))  # type: ignore[arg-type]
-
 	meta = {
 		"model_type": "FastABOD",
 		"algorithm_reference": "Kriegel, Schubert & Zimek 2008 - ABOD, variante fast (k vizinhos); reimplementacao vetorizada com a semantica do PyOD ABOD(method='fast')",
@@ -1210,8 +1221,14 @@ def _persist_model(
 		"duplicates_note": "linhas identicas do treino sao removidas antes do fit (n_duplicates_removed) para evitar pares de norma zero e scores NaN no proprio treino.",
 		"embedding_dicts_required": [],
 	}
-	with open(MODEL_META_PATH, "w", encoding="utf-8") as fp:
-		json.dump(meta, fp, ensure_ascii=True, indent=2, allow_nan=False)
+	# payload e meta gravados em temporarios e trocados com os.replace (meta por ultimo): falha no meio da escrita
+	# deixa o artefato anterior intacto, nunca payload novo com meta antigo/truncado.
+	_write_atomic_many(
+		[
+			(MODEL_PATH, lambda path: joblib.dump(payload, path, compress=("lz4", 3))),  # type: ignore[arg-type]
+			(MODEL_META_PATH, lambda path: _write_json(path, meta)),
+		]
+	)
 
 
 def _save_outputs(df: pd.DataFrame) -> None:

@@ -133,7 +133,7 @@ Treino (padrao e `--train-only`):
 
 1. Carrega raw ledger em START_TRAIN..END_TRAIN.
 2. Extrai digitos significativos de mont_mi e calcula frequencias, chi2 e MAD por grupo/teste.
-3. Persiste a referencia em model_artifacts/result_benford.json.
+3. Persiste a referencia em model_artifacts/result_benford.json atomicamente (`_write_json_atomic`: arquivo temporario no mesmo diretorio + `os.replace`; falha no meio da escrita deixa a referencia anterior intacta, nunca JSON truncado).
 
 Score (padrao, apos o treino, e `--score-only`):
 
@@ -161,7 +161,7 @@ A execucao padrao pontua a partir do artefato recem-gravado (mesmo caminho do sc
 
 | Arquivo de teste | Número de testes | O que cobre |
 | --- | --- | --- |
-| tests/test_benford.py | 28 | extracao exata de digitos (escalar e vetorizada), distribuicoes esperadas (2o digito = marginal exata), TEST_SPECS, classificação MAD (limites Nigrini 2012, insuficiente abaixo de BENFORD_MIN_N), estatisticas por grupo, main ponta a ponta (referencia do treino + score vs treino, sem prints de depuracao), janela de treino ignora dados do intervalo e do score, mudar START/END_SCORE nao altera o artefato, score-only reproduz a execucao padrao sem escrever em model_artifacts, train-only, e RuntimeError no score-only sem artefato ou com schema antigo; `--recalibrate` no-op e exclusivo |
+| tests/test_benford.py | 29 | extracao exata de digitos (escalar e vetorizada), distribuicoes esperadas (2o digito = marginal exata), TEST_SPECS, classificação MAD (limites Nigrini 2012, insuficiente abaixo de BENFORD_MIN_N), estatisticas por grupo, main ponta a ponta (referencia do treino + score vs treino, sem prints de depuracao), janela de treino ignora dados do intervalo e do score, mudar START/END_SCORE nao altera o artefato, score-only reproduz a execucao padrao sem escrever em model_artifacts, train-only, e RuntimeError no score-only sem artefato ou com schema antigo; `--recalibrate` no-op e exclusivo; falha simulada na escrita da referencia preserva o `result_benford.json` anterior |
 
 ### 11.1 Como monitorar o desempenho do modelo
 

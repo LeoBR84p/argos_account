@@ -16,6 +16,7 @@ Parametros do detector COPOD, com foco em score full-batch, controle de variânc
 | COPOD_TRAINING_ROWS_CAP | 1000000 | limite de treino | maior -> maior custo | cap para estabilidade | Decisão de dominio no config.py |
 | COPOD_ZERO_VARIANCE_EPSILON | 1e-12 | remover variância zero | maior -> mais exclusao de colunas | evita ruido numerico | Decisão de dominio no config.py |
 | COPOD_RANDOM_STATE | 79 | reproducibilidade de downsample | muda amostra sob cap | auditoria e repetibilidade | SCIKIT-LEARN random_state docs |
+| COPOD_FEATURE_COLUMNS | 5 features (mont_mi_z, tipo_doc_hot, dias_ultimo, e_primeiro, log1p_var_median_3m) | lista de entrada do modelo (definida em src/models/_copod.py) | altera espaco de score; exige retreino (schema 4) | sem sin_data/cos_data: falso positivo sazonal na virada de trimestre (doc_model_copod, secao 9.3) | src/models/_copod.py |
 | COPOD_SCORE_BATCH_SIZE | nao aplicavel | score full batch obrigatório | batching gera score inconsistente | contrato explicito em config.py | Comentario técnico em src/config.py |
 
 ### Como modificar com segurança

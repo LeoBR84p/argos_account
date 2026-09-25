@@ -17,7 +17,7 @@ Parametros do detector ECOD (Empirical Cumulative Distribution Outlier Detection
 | ECOD_SCORE_BATCH_SIZE | 250000 | lote de inferencia | maior -> maior pico de memoria | balanceio throughput/memoria | Decisão de dominio no config.py |
 | ECOD_RANDOM_STATE | 71 | reproducibilidade | muda amostra sob cap | auditoria exige repetibilidade | SCIKIT-LEARN DEVELOPERS. Controlling randomness. Disponivel em: <https://scikit-learn.org/stable/common_pitfalls.html#controlling-randomness>. Acesso em: 15 mar. 2026. |
 | ECOD_ZERO_VARIANCE_EPSILON | 1e-12 | filtro de variância zero | maior -> exclui mais colunas | evita instabilidade em colunas constantes | Decisão de dominio no config.py |
-| ECOD_FEATURE_COLUMNS | 7 features | lista de entrada do modelo | altera espaco de score | features escalares sao suficientes para ECOD | src/config.py |
+| ECOD_FEATURE_COLUMNS | 5 features (mont_mi_z, tipo_doc_hot, dias_ultimo, e_primeiro, log1p_var_median_3m) | lista de entrada do modelo | altera espaco de score | sem sin_data/cos_data: a cauda da ECDF da codificacao ciclica gera falso positivo sazonal na virada de trimestre (doc_model_ecod, secao 9.2) | src/config.py |
 
 ### Como modificar com segurança
 
