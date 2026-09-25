@@ -42,7 +42,7 @@ python src/convert_config2json.py
 
 ## Opção A: pipeline orquestrado (`run_pipeline.py`)
 
-Por padrão roda 2 processos × 2 threads, adequado para 4 núcleos e 16 GB. Cada execução grava os logs por script e um `summary.json` em `log/run/<data_hora>/`.
+Por padrão roda 2 processos × 2 threads, adequado para 4 núcleos e 16 GB. LOF e kNN são a exceção: rodam depois dos demais, um por vez, com as 4 threads, porque o custo deles cresce com o número de threads. Cada execução grava os logs por script e um `summary.json` em `log/run/<data_hora>/`.
 
 ### A1. Até a primeira decisão (embeddings)
 
@@ -245,4 +245,4 @@ Tempos observados em Ryzen 3 5400U, 16 GB, com treino de cerca de 20M linhas:
 | kNN, EIF | 1 a 1,5 h cada. |
 | Demais modelos | Minutos. |
 
-Para dar 4 threads ao LOF, rode-o à parte: `python src/run_pipeline.py models --models lof --workers 1 --threads-per-worker 4 --score-only`.
+No `run_pipeline`, LOF e kNN já rodam sozinhos com 4 threads, depois dos demais modelos. O total de threads é `--workers` × `--threads-per-worker`.

@@ -18,7 +18,8 @@ referencia persistida no treino). Por isso analyze_contamination le essa distrib
 mudar contamination exige so `--recalibrate` + `--score-only`, nunca retreino.
 
 Uso (maquina alvo: 4 nucleos fisicos / 8 threads, 16 GB):
-    python src/run_pipeline.py models                       # 15 modelos (treino + score), 2 processos x 2 threads
+    python src/run_pipeline.py models                       # 15 modelos (treino + score), 2 processos x 2 threads;
+                                                            # lof/knn depois, um por vez, com 4 threads
     python src/run_pipeline.py models --train-only          # so treino (nao exige nem le painel_score)
     python src/run_pipeline.py models --recalibrate         # 12 modelos: limite com a contamination atual, sem retreino
     python src/run_pipeline.py models --score-only          # so inferencia com artefatos existentes
@@ -80,6 +81,9 @@ from paths import (  # noqa: E402
 PHYSICAL_CORES_DEFAULT = 4
 DEFAULT_WORKERS = 2
 DEFAULT_THREADS_PER_WORKER = 2
+# Vizinhos exatos (brute/ArgKmin): o custo escala com threads; rodam depois do pool, um por vez, com todas as
+# threads (workers x threads_per_worker). Medido na base real: score do LOF (4,9M linhas) ~3h50 com 2 threads.
+EXCLUSIVE_MODELS = ("lof", "knn")
 
 # Custo relativo (minutos observados em log/pipeline_log.jsonl e performance_benchmark.md) usado apenas
 # para ordenar o escalonamento (maiores primeiro reduzem o makespan com N workers).
@@ -310,6 +314,8 @@ def run_models(
 
     mode (MODEL_MODE_ARGS; default = o do cfg, ver `models_mode`) define o argumento repassado. Com
     "recalibrate" (barato: le o artefato e regrava o limite) roda em workers x threads processos de 1 thread.
+    Nos demais modos, EXCLUSIVE_MODELS (vizinhos exatos, custo dominado por threads) rodam depois do pool,
+    um por vez, com todas as threads (workers x threads_per_worker).
     Com falha e sem --continue-on-error, os modelos ainda nao iniciados sao cancelados e entram no
     resultado com cancelled=True (antes, fut.result() de um futuro cancelado levantava CancelledError e
     o resumo nao era gravado). `results` (opcional) recebe os resultados a medida que chegam.
@@ -322,33 +328,67 @@ def run_models(
         problems = check_model_inputs(ordered, mode)
         if problems:
             raise FileNotFoundError("; ".join(problems))
+    all_threads = max(1, cfg.workers * cfg.threads_per_worker)
     if mode == "recalibrate":
-        workers, threads = max(1, cfg.workers * cfg.threads_per_worker), 1
+        phases = [(ordered, all_threads, 1)]
     else:
-        workers, threads = max(1, cfg.workers), cfg.threads_per_worker
-    print(f"[run_pipeline] modelos: {ordered} | workers={workers} threads/worker={threads} | {MODEL_MODE_LABELS[mode]}")
+        exclusive = [n for n in ordered if n in EXCLUSIVE_MODELS]
+        pooled = [n for n in ordered if n not in EXCLUSIVE_MODELS]
+        phases = [(pooled, max(1, cfg.workers), cfg.threads_per_worker), (exclusive, 1, all_threads)]
+    stop = False
+    for phase_names, workers, threads in phases:
+        if not phase_names:
+            continue
+        print(f"[run_pipeline] modelos: {phase_names} | workers={workers} threads/worker={threads} | {MODEL_MODE_LABELS[mode]}")
+        stop = _run_model_pool(phase_names, args, workers, threads, cfg, results, cancel_all=stop)
+    results.sort(key=lambda r: r.started_at)
+    return results
+
+
+def _cancelled_result(name: str, args: list[str], cfg: RunConfig) -> RunResult:
+    now = datetime.now()
+    return RunResult(
+        name, MODEL_SCRIPTS[name][0], list(args), -1, now, now, cfg.run_dir / f"{name}.log",
+        message="cancelado: outro modelo falhou (use --continue-on-error para seguir)", cancelled=True,
+    )
+
+
+def _run_model_pool(
+    names: Sequence[str],
+    args: list[str],
+    workers: int,
+    threads: int,
+    cfg: RunConfig,
+    results: list[RunResult],
+    *,
+    cancel_all: bool = False,
+) -> bool:
+    """Roda `names` em `workers` processos de `threads` threads; devolve True se houve falha que cancela o resto."""
+    if cancel_all:
+        for name in names:
+            res = _cancelled_result(name, args, cfg)
+            results.append(res)
+            _print_result(res)
+        return True
+    failed = False
     with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="model") as pool:
         futures = {
             pool.submit(run_script, name, MODEL_SCRIPTS[name][0], args, threads, cfg): name
-            for name in ordered
+            for name in names
         }
         for fut in as_completed(futures):
             name = futures[fut]
             try:
                 res = fut.result()
             except CancelledError:
-                now = datetime.now()
-                res = RunResult(
-                    name, MODEL_SCRIPTS[name][0], list(args), -1, now, now, cfg.run_dir / f"{name}.log",
-                    message="cancelado: outro modelo falhou (use --continue-on-error para seguir)", cancelled=True,
-                )
+                res = _cancelled_result(name, args, cfg)
             results.append(res)
             _print_result(res)
             if not res.ok and not cfg.continue_on_error:
+                failed = True
                 for other in futures:
                     other.cancel()
-    results.sort(key=lambda r: r.started_at)
-    return results
+    return failed
 
 
 def models_mode(cfg: RunConfig) -> str:

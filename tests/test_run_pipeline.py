@@ -201,6 +201,37 @@ class TestRodada4(_Base):
         self.assertTrue(cancelled)
         self.assertTrue(all(not r.ok for r in cancelled))
 
+    def test_exclusive_models_run_after_pool_with_all_threads(self) -> None:
+        """LOF/kNN (EXCLUSIVE_MODELS) rodam depois do pool, um por vez, com workers x threads threads."""
+        names = ["a", "b", "lof", "knn"]
+        with patch.object(rp, "MODEL_SCRIPTS", self._fake_models(names)), patch.object(rp, "check_model_inputs", return_value=[]):
+            results = rp.run_models(names, self.cfg, mode="score")
+        by_name = {r.name: r for r in results}
+        self.assertTrue(all(r.ok for r in results))
+        pool_end = max(by_name[n].finished_at for n in ("a", "b"))
+        for n in ("lof", "knn"):
+            self.assertGreaterEqual(by_name[n].started_at, pool_end)
+            self.assertIn("n_jobs=4", by_name[n].log_path.read_text(encoding="utf-8"))
+        self.assertIn("n_jobs=2", by_name["a"].log_path.read_text(encoding="utf-8"))
+        exclusive = sorted((by_name["lof"], by_name["knn"]), key=lambda r: r.started_at)
+        self.assertGreaterEqual(exclusive[1].started_at, exclusive[0].finished_at)
+
+    def test_pool_failure_cancels_exclusive_models(self) -> None:
+        names = ["a", "lof"]
+        self.cfg.extra_env = {"FAKE_RC": "3"}
+        with patch.object(rp, "MODEL_SCRIPTS", self._fake_models(names)), patch.object(rp, "check_model_inputs", return_value=[]):
+            results = rp.run_models(names, self.cfg, mode="score")
+        by_name = {r.name: r for r in results}
+        self.assertFalse(by_name["a"].ok)
+        self.assertTrue(by_name["lof"].cancelled)
+
+    def test_recalibrate_keeps_single_pool(self) -> None:
+        names = ["a", "lof"]
+        with patch.object(rp, "MODEL_SCRIPTS", self._fake_models(names)), patch.object(rp, "check_model_inputs", return_value=[]):
+            results = rp.run_models(names, self.cfg, mode="recalibrate")
+        for r in results:
+            self.assertIn("n_jobs=1", r.log_path.read_text(encoding="utf-8"))
+
     def test_main_models_writes_summary_with_cancelled(self) -> None:
         names = ["a", "b", "c"]
         with (
