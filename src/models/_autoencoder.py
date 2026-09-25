@@ -9,6 +9,7 @@ import json
 import os
 import random
 import sys
+import time
 import traceback
 
 _THIS = Path(__file__).resolve()
@@ -45,13 +46,6 @@ from paths import (
     OUTPUT_DIR,
 )
 
-try:
-    import shap
-except ImportError as exc:
-    raise ImportError(
-        "Dependencia ausente: shap. Instale com 'pip install shap' para gerar explicacoes."
-    ) from exc
-
 
 TRAIN_PATH = PANEL_TRAIN_PATH
 TEST_PATH = PANEL_TEST_PATH
@@ -66,8 +60,9 @@ CHECKPOINT_PATH = MODEL_PATH.with_name(f"{MODEL_PATH.stem}_checkpoint.pt")
 #   3 = montante sempre de mont_mi_z (valor bruto na regua do treino) nos tres paineis, embedding OOV treinado
 #       e referencias (sign, avg/median globais) em mont_mi bruto;
 #   4 = mont_mi_z entra como sign(z)*log1p(|z|) (amount_transform="signed_log1p") e fica fora da padronizacao
-#       (feature_mean=0, feature_std=1 nessa coluna).
-SCORE_ONLY_SCHEMA_VERSION = 4
+#       (feature_mean=0, feature_std=1 nessa coluna);
+#   5 = vocabulario com indices contiguos (o token OOV do painel nao abre buraco na numeracao) e escrita atomica.
+SCORE_ONLY_SCHEMA_VERSION = 5
 # Versao do checkpoint de treino: 3 = com fingerprint (dados + config de treino + esquema); checkpoints sem
 # fingerprint ou com fingerprint diferente sao ignorados (treino do zero).
 CHECKPOINT_SCHEMA_VERSION = 3
@@ -87,6 +82,10 @@ AMOUNT_FEATURE_COLUMN = "mont_mi_z"
 AMOUNT_TRANSFORM = "signed_log1p"
 # Base das referencias de saida (sign, avg/median globais), a mesma do dict_iqr: montante bruto.
 REFERENCE_BASE_COLUMN = "mont_mi"
+# SHAP (expected gradients, mesmo algoritmo e mesma sequencia de numeros aleatorios do shap.GradientExplainer; ver
+# _expected_gradients): amostras por alvo (default do shap) e amostras por forward/backward (so desempenho).
+SHAP_NSAMPLES = 200
+SHAP_GRAD_BATCH_SAMPLES = 4096
 SHAP_SCOPE_NOTE = (
     "shap_* cobrem apenas as 7 features escalares, no espaco de entrada do modelo: mont_mi_z como sign(z)*log1p(|z|) "
     "(fora da padronizacao), demais no espaco padronizado (feature_mean/feature_std); "
@@ -409,6 +408,8 @@ def train_pipeline() -> None:
             "runtime": {"torch_threads": thread_info, "train_rows": int(train_rows), "test_rows": int(test_rows)},
         }
         _persist_model(model, shap_feature_names, threshold, cfg, train_history, warm_start_info, training_meta=training_meta)
+        # Checkpoint removido so depois do artefato completo gravado (uma falha antes permite retomar sem retreinar).
+        _remove_checkpoint()
         _log_step(11, "persistir artefatos", step_start, f"modelo={MODEL_PATH}")
         pbar.update(1)
 
@@ -758,16 +759,16 @@ def _build_vocabs_from_train(train_df: pd.DataFrame) -> tuple[dict[str, int], di
     account_unique = sorted(set(account_tokens.tolist()))
     unit_unique = sorted(set(unit_tokens.tolist()) | {AUTO_TOKEN})
 
-    # OOV sempre no indice 0 (conta/area nao vista ou ausente); AUTO garantido no vocab de area.
+    # OOV sempre no indice 0 (conta/area nao vista ou ausente); AUTO garantido no vocab de area. Indices contiguos
+    # 1..n: o token OOV do painel (conta ausente) e retirado antes de numerar, sem buraco (antes, uma conta que
+    # ordenava depois de "OOV" recebia indice == len(vocab) e estourava o embedding).
     account_vocab = {OOV_TOKEN: 0}
-    for idx, token in enumerate(account_unique, start=1):
-        if token != OOV_TOKEN:
-            account_vocab[token] = idx
+    for idx, token in enumerate([t for t in account_unique if t != OOV_TOKEN], start=1):
+        account_vocab[token] = idx
 
     unit_vocab = {OOV_TOKEN: 0}
-    for idx, token in enumerate(unit_unique, start=1):
-        if token != OOV_TOKEN:
-            unit_vocab[token] = idx
+    for idx, token in enumerate([t for t in unit_unique if t != OOV_TOKEN], start=1):
+        unit_vocab[token] = idx
 
     return account_vocab, unit_vocab
 
@@ -1029,10 +1030,7 @@ def _train_autoencoder(
             "val_rows": int(len(val_scalar)),
             "rng_state": _capture_rng_state(),
         }
-        CHECKPOINT_PATH.parent.mkdir(parents=True, exist_ok=True)
-        temp_checkpoint_path = CHECKPOINT_PATH.with_suffix(CHECKPOINT_PATH.suffix + ".tmp")
-        torch.save(checkpoint_payload, temp_checkpoint_path)
-        os.replace(temp_checkpoint_path, CHECKPOINT_PATH)
+        _atomic_torch_save(checkpoint_payload, CHECKPOINT_PATH)
 
     def _iter_batches(tensors: tuple[torch.Tensor, ...], batch_size: int, shuffle: bool):
         """Lotes (scalar, account, unit, row_idx). Com num_workers == 0 fatia tensores residentes no proprio
@@ -1143,6 +1141,14 @@ def _train_autoencoder(
             history = []
             nonfinite_train_total = 0
             nonfinite_val_total = 0
+
+    if start_epoch > 0 and patience_counter >= cfg.early_stopping_patience:
+        # Checkpoint de um treino que ja parou por early stopping (ex.: falha depois do treino): nao treina mais epocas.
+        print(
+            f"Checkpoint com early stopping ja atingido (patience_counter={patience_counter} >= "
+            f"early_stopping_patience={cfg.early_stopping_patience}); sem novas epocas."
+        )
+        start_epoch = int(cfg.epochs)
 
     n_train_batches = (len(train_scalar) + cfg.batch_size - 1) // cfg.batch_size
     n_val_batches = (len(val_scalar) + cfg.batch_size - 1) // cfg.batch_size
@@ -1271,12 +1277,8 @@ def _train_autoencoder(
     if best_state is not None:
         model.load_state_dict(best_state)
 
-    if CHECKPOINT_PATH.exists():
-        try:
-            CHECKPOINT_PATH.unlink()
-        except OSError as exc:
-            print(f"Aviso: nao foi possivel remover checkpoint {CHECKPOINT_PATH}: {exc}")
-
+    # O checkpoint NAO e removido aqui: train_pipeline o remove (_remove_checkpoint) so depois de _persist_model
+    # concluir, para uma falha no threshold/SHAP/persistencia poder retomar sem retreinar.
     return {
         "best_val_loss": float(best_val),
         "best_epoch": int(best_epoch),
@@ -1432,6 +1434,64 @@ def _compute_degree_stats(values: np.ndarray) -> dict[str, float]:
     }
 
 
+def _expected_gradients(
+    wrapped: nn.Module,
+    background: torch.Tensor,
+    target_np: np.ndarray,
+    device: torch.device,
+    nsamples: int = SHAP_NSAMPLES,
+    grad_batch_samples: int = SHAP_GRAD_BATCH_SAMPLES,
+) -> np.ndarray:
+    """Expected gradients de ``wrapped`` (1 saida por amostra) para os alvos ``target_np``: o mesmo calculo de
+    ``shap.GradientExplainer(wrapped, background).shap_values(target)`` (PyTorch, local_smoothing=0), vetorizado.
+
+    Mesma sequencia de numeros aleatorios do shap (uma chamada = um bloco de alvos): ``rseed = np.random.randint(0,
+    1e6)``; ``np.random.seed(rseed)``; para cada alvo j e amostra k, ``rind = np.random.choice(n_bg)`` e ``t =
+    np.random.uniform()``. Entrada da amostra = t*x + (1-t)*bg[rind] em float32 (t e 1-t arredondados para float32 como
+    no shap, que multiplica escalares Python por tensores float32); delta = x - bg[rind]; phi_j = media_k(grad * delta)
+    em float64. Os gradientes saem em lotes de ate ``grad_batch_samples`` amostras (o shap: 50 amostras por vez e um
+    alvo por vez, com copias por amostra em Python). O estado final do RNG global do numpy e o mesmo do shap.
+    Equivalencia: identico bit a bit ao shap 0.52 nos testes (CPU, 1 e 4 threads); tolerancia documentada <= 1e-6
+    relativa ao max|phi| (lotes de tamanho diferente podem mudar o arredondamento do BLAS; o auditor mediu <= 3e-7).
+    Retorna float64 com a forma de ``target_np``.
+    """
+    target_np = np.asarray(target_np, dtype=np.float32)
+    n_targets = int(target_np.shape[0])
+    out = np.zeros(target_np.shape, dtype=np.float64)
+    if n_targets == 0:
+        return out
+    n_bg = int(background.shape[0])
+    nsamples = int(nsamples)
+    rseed = np.random.randint(0, 1e6)
+    np.random.seed(rseed)
+    rind = np.empty(n_targets * nsamples, dtype=np.int64)
+    t_values = np.empty(n_targets * nsamples, dtype=np.float64)
+    for i in range(n_targets * nsamples):
+        rind[i] = np.random.choice(n_bg)
+        t_values[i] = np.random.uniform()
+    broadcast = (-1,) + (1,) * (target_np.ndim - 1)
+    targets_per_batch = max(1, int(grad_batch_samples) // max(nsamples, 1))
+    was_training = wrapped.training
+    wrapped.eval()
+    try:
+        for start in range(0, n_targets, targets_per_batch):
+            stop = min(n_targets, start + targets_per_batch)
+            sample_slice = slice(start * nsamples, stop * nsamples)
+            idx = torch.from_numpy(rind[sample_slice]).to(background.device)
+            t32 = torch.from_numpy(t_values[sample_slice].astype(np.float32)).to(device).view(broadcast)
+            one_minus_t32 = torch.from_numpy((1.0 - t_values[sample_slice]).astype(np.float32)).to(device).view(broadcast)
+            x = torch.from_numpy(target_np[start:stop]).to(device).repeat_interleave(nsamples, dim=0)
+            bg = background[idx].to(device)
+            samples = (t32 * x + one_minus_t32 * bg).detach().requires_grad_()
+            output = wrapped(samples)
+            grad = torch.autograd.grad(output.reshape(output.shape[0], -1)[:, 0].sum(), samples)[0].detach().cpu().numpy()
+            delta = (x - bg).detach().cpu().numpy().astype(np.float64)
+            out[start:stop] = (grad * delta).reshape((stop - start, nsamples) + target_np.shape[1:]).mean(axis=1)
+    finally:
+        wrapped.train(was_training)
+    return out
+
+
 def _compute_shap_values_dense(
     model: Autoencoder,
     background_np: np.ndarray,
@@ -1445,13 +1505,12 @@ def _compute_shap_values_dense(
     model.eval()
     wrapped = ReconstructionErrorDenseModel(model).to(device)
     background_tensor = torch.from_numpy(background_np).to(device)
-    explainer = shap.GradientExplainer(wrapped, background_tensor)
 
     chunks: list[np.ndarray] = []
+    # Um bloco de batch_size alvos = uma chamada explainer.shap_values do shap (mesma sequencia de sementes).
     for start in tqdm(range(0, len(target_np), batch_size), desc="Calculando SHAP", unit="lote", leave=False):
         stop = min(start + batch_size, len(target_np))
-        target_tensor = torch.from_numpy(target_np[start:stop]).to(device)
-        shap_values = explainer.shap_values(target_tensor)
+        shap_values = _expected_gradients(wrapped, background_tensor, target_np[start:stop], device)
         if isinstance(shap_values, list):
             arr = np.asarray(shap_values[0], dtype=np.float32)
         else:
@@ -1494,8 +1553,7 @@ def _save_embedding_dict(path: Path, field: str, vocab: dict[str, int], embeddin
     }
 
     MODEL_ARTIFACTS_DIR.mkdir(parents=True, exist_ok=True)
-    with open(path, "w", encoding="utf-8") as fp:
-        json.dump(payload, fp, ensure_ascii=True, indent=2)
+    _atomic_write_json(path, payload, ensure_ascii=True, indent=2)
 
 
 def _load_iqr_dictionary(path: Path) -> tuple[pd.DataFrame, pd.DataFrame]:
@@ -1628,7 +1686,7 @@ def _persist_model(
             payload["shap_background"] = shap_background
         if shap_background_indices is not None:
             payload["shap_background_indices"] = shap_background_indices
-    torch.save(payload, MODEL_PATH)
+    _atomic_torch_save(payload, MODEL_PATH)
 
     meta = {
         "model_type": "Autoencoder",
@@ -1668,8 +1726,56 @@ def _persist_model(
             meta["runtime"] = training_meta["runtime"]
 
     # Nunca gravar NaN/Infinity no JSON: valores nao finitos do historico viram null; chaves criticas ja foram validadas.
-    with open(MODEL_META_PATH, "w", encoding="utf-8") as fp:
-        json.dump(_json_safe(meta), fp, ensure_ascii=True, indent=2, allow_nan=False)
+    _atomic_write_json(MODEL_META_PATH, _json_safe(meta), ensure_ascii=True, indent=2, allow_nan=False)
+
+
+def _atomic_replace(temp_path: Path, path: Path) -> None:
+    """``os.replace(temp_path, path)`` com ate 5 tentativas em ``PermissionError`` (arquivo aberto por outro processo no Windows)."""
+    last_exc: PermissionError | None = None
+    for attempt in range(5):
+        try:
+            os.replace(temp_path, path)
+            return
+        except PermissionError as exc:
+            last_exc = exc
+            time.sleep(0.2 * float(attempt + 1))
+    assert last_exc is not None
+    raise last_exc
+
+
+def _atomic_write_json(path: Path, obj: Any, **dump_kwargs: Any) -> None:
+    """Grava JSON de forma atomica: arquivo temporario ao lado (``<nome>.tmp``) e ``os.replace``; uma falha no meio nunca deixa ``path`` truncado."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temp_path = path.with_name(path.name + ".tmp")
+    try:
+        with open(temp_path, "w", encoding="utf-8") as fp:
+            json.dump(obj, fp, **dump_kwargs)
+        _atomic_replace(temp_path, path)
+    finally:
+        temp_path.unlink(missing_ok=True)
+
+
+def _atomic_torch_save(obj: Any, path: Path) -> None:
+    """``torch.save`` atomico (temporario + ``os.replace``)."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temp_path = path.with_name(path.name + ".tmp")
+    try:
+        torch.save(obj, temp_path)
+        _atomic_replace(temp_path, path)
+    finally:
+        temp_path.unlink(missing_ok=True)
+
+
+def _remove_checkpoint() -> None:
+    """Remove o checkpoint de treino. Chamado so depois de ``_persist_model`` concluir: se a persistencia falhar, o
+    checkpoint continua disponivel para retomar sem retreinar."""
+    if CHECKPOINT_PATH.exists():
+        try:
+            CHECKPOINT_PATH.unlink()
+        except OSError as exc:
+            print(f"Aviso: nao foi possivel remover checkpoint {CHECKPOINT_PATH}: {exc}")
 
 
 def _json_safe(value: Any) -> Any:

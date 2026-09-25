@@ -185,18 +185,10 @@ class TestTcnAutoencoder(unittest.TestCase):
             dtype=np.float32,
         )
 
-        class FakeExplainer:
-            def __init__(self, wrapped, background_tensor):
-                self.wrapped = wrapped
-                self.background_tensor = background_tensor
-
-            def shap_values(self, target_tensor):
-                return arr
-
         background_np = np.zeros((2, 3, 4), dtype=np.float32)
         target_np = np.zeros((2, 3, 4), dtype=np.float32)
 
-        with patch("shap.GradientExplainer", FakeExplainer):
+        with patch.object(tcn, "_expected_gradients", side_effect=lambda wrapped, background, target, device: arr):
             shap_values, peak_timestep, peak_contribution = tcn._compute_shap_values_temporal(
                 DummyModel(),
                 background_np,
@@ -645,7 +637,8 @@ class TestTcnAutoencoder(unittest.TestCase):
                     self.assertFalse(weights_zero)
                     warnings = [c.kwargs["result"] for c in log_mock.call_args_list if "ignorado" in str(c.kwargs.get("result", ""))]
                     self.assertEqual(len(warnings), 1)
-                    self.assertFalse(ckpt.exists(), "checkpoint deve ser removido ao concluir o treino")
+                    # O checkpoint so e removido por train_pipeline depois de _persist_model (item 22).
+                    self.assertTrue(ckpt.exists(), "checkpoint nao pode ser removido antes de persistir o artefato")
             _release(ds)
 
     def test_checkpoint_fingerprint_changes_with_data_and_config(self):
@@ -785,18 +778,10 @@ class TestTcnAutoencoder(unittest.TestCase):
             def forward_dense(self, x_full_seq):
                 return x_full_seq[:, :, : self.scalar_dim]
 
-        class FakeExplainer:
-            def __init__(self, wrapped, background_tensor):
-                _ = wrapped, background_tensor
-
-            def shap_values(self, target_tensor):
-                _ = target_tensor
-                return np.array([1.0, 2.0], dtype=np.float32)
-
         background_np = np.zeros((1, 3, 4), dtype=np.float32)
         target_np = np.zeros((1, 3, 4), dtype=np.float32)
 
-        with patch("shap.GradientExplainer", FakeExplainer):
+        with patch.object(tcn, "_expected_gradients", side_effect=lambda wrapped, background, target, device: np.array([1.0, 2.0], dtype=np.float32)):
             with self.assertRaises(RuntimeError):
                 tcn._compute_shap_values_temporal(
                     DummyModel(),
@@ -1469,20 +1454,16 @@ class TestTcnAutoencoder(unittest.TestCase):
         """Com positions, cada janela e explicada pelo erro do seu passo (um explainer por posicao distinta)."""
         seen_positions: list = []
 
-        class FakeExplainer:
-            def __init__(self, wrapped, background_tensor):
-                seen_positions.append(wrapped.position)
-                self.position = wrapped.position
-
-            def shap_values(self, target_tensor):
-                b = int(target_tensor.shape[0])
-                arr = np.zeros((b, 3, 4), dtype=np.float32)
-                arr[:, self.position, :] = 1.0 + self.position
-                return arr
+        def fake_expected_gradients(wrapped, background, target_np, device):
+            _ = background, device
+            seen_positions.append(wrapped.position)
+            arr = np.zeros((int(target_np.shape[0]), 3, 4), dtype=np.float32)
+            arr[:, wrapped.position, :] = 1.0 + wrapped.position
+            return arr
 
         model = self._tiny_model()
         target = np.zeros((3, 3, model.input_dim), dtype=np.float32)
-        with patch("shap.GradientExplainer", FakeExplainer):
+        with patch.object(tcn, "_expected_gradients", side_effect=fake_expected_gradients):
             values, peak_ts, peak_val = tcn._compute_shap_values_temporal(
                 model, np.zeros((2, 3, model.input_dim), dtype=np.float32), target, 16, tcn.torch.device("cpu"), positions=np.array([2, 0, 2])
             )
@@ -1624,10 +1605,11 @@ class TestTcnAmountTransform(unittest.TestCase):
             "state_dict": {}, "feature_names": list(tcn.SCALAR_FEATURES), "threshold": 0.5, "scalar_dim": 7,
             "sequence_length": 3, "bottleneck_channels": 2, "bottleneck_time": 1, "feature_mean": [0.0] * 7,
             "feature_std": [1.0] * 7, "score_only_schema_version": tcn.SCORE_ONLY_SCHEMA_VERSION, "amount_transform": "signed_log1p",
+            "position_thresholds": [0.5] * 3,
         }
         meta_ok = {
             "score_only_schema_version": tcn.SCORE_ONLY_SCHEMA_VERSION, "threshold": 0.5, "global_avg": 1.0, "global_median": 1.0,
-            "feature_mean": [0.0] * 7, "feature_std": [1.0] * 7, "amount_transform": "signed_log1p",
+            "feature_mean": [0.0] * 7, "feature_std": [1.0] * 7, "amount_transform": "signed_log1p", "position_thresholds": [0.5] * 3,
         }
         for case in ("ok", "meta", "payload"):
             with self.subTest(case=case), tempfile.TemporaryDirectory() as tmpdir:
@@ -1678,6 +1660,7 @@ def _tcn_runtime_patches(root: Path) -> list[Any]:
         "TRAIN_PATH": proc / "painel_train.parquet",
         "TEST_PATH": proc / "painel_test.parquet",
         "SCORE_PATH": proc / "painel_score.parquet",
+        "SCORE_CONTEXT_PATH": proc / "painel_score_context.parquet",
         "DICT_IQR_PATH": art / "dict_iqr.json",
         "MODEL_ARTIFACTS_DIR": art,
         "MODEL_PATH": art / "tcnautoencoder.pt",
@@ -1704,6 +1687,7 @@ def _tcn_runtime_patches(root: Path) -> list[Any]:
         batch_progress=False,
         log_epoch_metrics=False,
         anomaly_significance_level=0.05,
+        torch_num_threads=1,
     )
     patches = [patch(f"models._tcnautoencoder.{name}", value) for name, value in targets.items()]
     patches += [
@@ -1789,6 +1773,418 @@ class TestTcnTrainOnly(unittest.TestCase):
             (split_root / "output" / "tcnautoencoder.csv").read_bytes(),
             (default_root / "output" / "tcnautoencoder.csv").read_bytes(),
         )
+
+
+def _import_real_shap():
+    """Importa o shap real (este arquivo troca ``shap`` por um MagicMock) e devolve ``(modulo, restaurar)``; ``restaurar()``
+    devolve ao sys.modules as entradas originais. ``(None, restaurar)`` se o shap nao estiver instalado."""
+    saved = {name: mod for name, mod in sys.modules.items() if name == "shap" or name.startswith("shap.")}
+    for name in saved:
+        del sys.modules[name]
+
+    def _restore() -> None:
+        for name in [n for n in sys.modules if n == "shap" or n.startswith("shap.")]:
+            del sys.modules[name]
+        sys.modules.update(saved)
+
+    try:
+        import shap as real_shap
+    except ImportError:
+        return None, _restore
+    return real_shap, _restore
+
+
+def _simulate_lr_schedule(val_losses: list[float], lr: float, factor: float, scheduler_patience: int, patience: int) -> tuple[list[float], int | None]:
+    """Mesma logica de scheduler + early stopping de ``_train_model``: LR com que cada epoca treinou e epoca de parada."""
+    param = tcn.torch.nn.Parameter(tcn.torch.zeros(1))
+    optimizer = tcn.AdamW([param], lr=lr)
+    scheduler = tcn.ReduceLROnPlateau(optimizer, mode="min", factor=factor, patience=scheduler_patience)
+    best, bad, lrs = float("inf"), 0, []
+    for epoch, val in enumerate(val_losses, 1):
+        lrs.append(float(optimizer.param_groups[0]["lr"]))
+        scheduler.step(val)
+        if val < best:
+            best, bad = val, 0
+        else:
+            bad += 1
+        if bad >= patience:
+            return lrs, epoch
+    return lrs, None
+
+
+def _group_panel(groups: dict[str, int], start: str = "2024-01-01", seed: int = 0) -> pd.DataFrame:
+    """Painel minimo (chaves, data, id) com ``groups[conta]`` linhas por conta, datas diarias crescentes por grupo."""
+    rng = np.random.default_rng(seed)
+    parts = []
+    next_id = 0
+    for account, n in groups.items():
+        parts.append(
+            pd.DataFrame(
+                {
+                    "id": [str(next_id + i) for i in range(n)],
+                    "emp": "E1",
+                    "no_conta_5d": account,
+                    "area_depto": "A",
+                    "data_lancto": pd.date_range(start, periods=n, freq="D"),
+                    "mont_mi": 1.0,
+                }
+            )
+        )
+        next_id += n
+    df = pd.concat(parts, ignore_index=True)
+    return df.iloc[rng.permutation(len(df))].reset_index(drop=True)
+
+
+class TestTcnRound6(unittest.TestCase):
+    """Auditoria rodada 6: threshold por posicao (4), paciencia (8), contexto C2 (13), vocabulario (14), checkpoint e
+    escrita atomica (22) e SHAP vetorizado (31)."""
+
+    def setUp(self):
+        # 1 thread intra-op: resultados iguais e sem oversubscription em maquina carregada.
+        self._threads = tcn.torch.get_num_threads()
+        tcn.torch.set_num_threads(1)
+
+    def tearDown(self):
+        tcn.torch.set_num_threads(self._threads)
+
+    # ---- item 4: threshold por posicao --------------------------------------------------------------------------
+    def test_calibrate_position_thresholds_quantile_and_fallbacks(self):
+        seq, alpha = 4, 0.1
+        min_rows = tcn._position_threshold_min_rows(alpha, 20)
+        self.assertEqual(min_rows, 200)
+        rng = np.random.default_rng(0)
+        counts = [50, 60, 300, 500]  # posicoes 0 e 1 esparsas (juntas 110 < 200); 2 e 3 com dados proprios
+        errors = np.concatenate([rng.exponential(1.0 + p, n) for p, n in enumerate(counts)])
+        positions = np.repeat(np.arange(seq), counts)
+        errors_with_unscored = np.concatenate([errors, [np.nan, 5.0]])
+        positions_with_unscored = np.concatenate([positions, [2, -1]])
+        thr, rows, sources = tcn._calibrate_position_thresholds(errors_with_unscored, positions_with_unscored, seq, alpha, 20)
+        self.assertEqual(rows.tolist(), counts)
+        for p in (2, 3):
+            self.assertEqual(sources[p], "posicao")
+            self.assertAlmostEqual(thr[p], float(np.quantile(errors[positions == p], 0.9)), places=12)
+        # 0 e 1 esparsas e juntas abaixo do minimo: quantil global
+        self.assertEqual(sources[:2], ["global", "global"])
+        self.assertAlmostEqual(thr[0], float(np.quantile(errors, 0.9)), places=12)
+        # com as esparsas vizinhas juntas acima do minimo: agrupadas (a posicao rica 2 fica fora do grupo)
+        counts2 = [150, 120, 300, 500]
+        errors2 = np.concatenate([rng.exponential(1.0 + p, n) for p, n in enumerate(counts2)])
+        positions2 = np.repeat(np.arange(seq), counts2)
+        thr2, _, sources2 = tcn._calibrate_position_thresholds(errors2, positions2, seq, alpha, 20)
+        self.assertEqual(sources2[:2], ["vizinhas_esparsas 0-1", "vizinhas_esparsas 0-2"])
+        pooled = float(np.quantile(errors2[positions2 <= 1], 0.9))
+        self.assertAlmostEqual(thr2[0], pooled, places=12)
+        self.assertAlmostEqual(thr2[1], pooled, places=12)
+        # sem linhas pontuadas: inf (o treino recusa)
+        thr3, _, sources3 = tcn._calibrate_position_thresholds(np.array([np.nan]), np.array([0]), seq, alpha)
+        self.assertTrue(np.isinf(thr3).all())
+        self.assertEqual(set(sources3), {"sem_linhas"})
+
+    def test_position_thresholds_give_uniform_alert_rate(self):
+        """Evidencia edge_pos.py: erro com escala menor nas bordas (0,42-0,62x do meio); um limite unico (da ultima
+        posicao) marca 8-13% das linhas do meio. Com threshold por posicao (calibrado numa metade, aplicado na outra)
+        a taxa fica ~anomaly_significance_level em todas as posicoes."""
+        seq, alpha, n = 24, 0.005, 8000
+        rng = np.random.default_rng(1)
+        scale = np.r_[np.linspace(0.42, 1.0, 6), np.ones(12), np.linspace(1.0, 0.46, 6)]
+        positions = np.tile(np.arange(seq), n)
+        calib = (rng.standard_normal(positions.shape) ** 2) * scale[positions]
+        holdout = (rng.standard_normal(positions.shape) ** 2) * scale[positions]
+        single = np.quantile(calib[positions == seq - 1], 1 - alpha)
+        single_rates = np.array([(holdout[positions == p] > single).mean() for p in range(seq)])
+        self.assertGreater(single_rates.max(), 0.05)
+        thr, _, sources = tcn._calibrate_position_thresholds(calib, positions, seq, alpha)
+        self.assertEqual(set(sources), {"posicao"})
+        mask = tcn._position_anomaly_mask(holdout, positions, thr)
+        rates = np.array([mask[positions == p].mean() for p in range(seq)])
+        self.assertTrue(((rates > 0.002) & (rates < 0.01)).all(), rates)
+        # grau normalizado: na ultima posicao e o proprio erro; grau > threshold <=> atipico
+        degree = tcn._position_normalized_degree(holdout.astype(np.float32), positions, thr)
+        last = positions == seq - 1
+        np.testing.assert_array_equal(degree[last], holdout.astype(np.float32)[last])
+        np.testing.assert_array_equal(degree.astype(np.float64) > thr[-1] * (1 + 1e-6), mask & (degree.astype(np.float64) > thr[-1] * (1 + 1e-6)))
+        self.assertLess(np.mean((degree.astype(np.float64) > thr[-1]) != mask), 1e-3)
+        unscored = tcn._position_normalized_degree(np.array([np.nan, 1.0], dtype=np.float32), np.array([-1, -1]), thr)
+        self.assertTrue(np.isnan(unscored).all())
+
+    # ---- item 8: scheduler antes do early stopping -----------------------------------------------------------------
+    def test_patience_leaves_epochs_with_reduced_lr(self):
+        """Evidencia sched_es.py: com patience 3 = scheduler_patience + 1 nenhuma epoca treinava com LR reduzido; com
+        patience >= scheduler_patience + 2 (5) a sequencia real de val_loss treina 7 epocas com LR reduzido."""
+        cfg = tcn.TCN_AUTOENCODER_CONFIG
+        self.assertGreaterEqual(cfg.patience, cfg.scheduler_patience + 2)
+        real = [0.205750, 0.181254, 0.147851, 0.167938, 0.194316, 0.131391, 0.182670, 0.179463, 0.153432, 0.160242,
+                0.123529, 0.144371, 0.145386, 0.134610, 0.142651, 0.141205, 0.148423]
+        lrs, stop = _simulate_lr_schedule(real, cfg.learning_rate, cfg.scheduler_factor, cfg.scheduler_patience, cfg.patience)
+        self.assertIsNotNone(stop)
+        self.assertGreaterEqual(sum(lr < cfg.learning_rate for lr in lrs), 1)
+        lrs_old, stop_old = _simulate_lr_schedule(real, cfg.learning_rate, cfg.scheduler_factor, cfg.scheduler_patience, 3)
+        self.assertEqual(stop_old, 9)
+        self.assertEqual(sum(lr < cfg.learning_rate for lr in lrs_old), 0)
+        flat, _ = _simulate_lr_schedule([1.0] + [2.0] * 30, cfg.learning_rate, cfg.scheduler_factor, cfg.scheduler_patience, cfg.patience)
+        self.assertGreaterEqual(sum(lr < cfg.learning_rate for lr in flat), 2)
+
+    # ---- item 13: contexto --------------------------------------------------------------------------------------
+    def test_attach_context_keeps_tail_of_period_groups_and_scores_last_position(self):
+        seq = 4
+        context = _group_panel({"A": 10, "B": 2, "C": 7}, start="2024-01-01", seed=0)
+        period = _group_panel({"A": 3, "B": 1, "D": 5}, start="2025-01-01", seed=1)
+        period["id"] = "p" + period["id"]
+        combined, n_ctx = tcn._attach_context(context, period, seq)
+        ctx = combined.iloc[:n_ctx]
+        # C nao tem linhas no periodo; A fica com as 3 ultimas (seq - 1); B com as 2 que tem
+        self.assertEqual(n_ctx, 5)
+        self.assertEqual(sorted(ctx["no_conta_5d"].tolist()), ["A", "A", "A", "B", "B"])
+        last_a = context[context["no_conta_5d"] == "A"].sort_values("data_lancto")["id"].tolist()[-3:]
+        self.assertEqual(sorted(ctx.loc[ctx["no_conta_5d"] == "A", "id"].tolist()), sorted(last_a))
+        pd.testing.assert_frame_equal(combined.iloc[n_ctx:].reset_index(drop=True), period.reset_index(drop=True))
+        spec = tcn._build_sliding_windows(combined, seq)
+        positions = tcn._row_positions(spec)[n_ctx:]
+        accounts = period["no_conta_5d"].to_numpy()
+        self.assertTrue((positions[accounts == "A"] == seq - 1).all())  # historico suficiente: ultima posicao
+        self.assertTrue((positions[accounts == "B"] == -1).all())  # 2 contexto + 1 periodo < seq: nao pontuada
+        self.assertEqual(sorted(positions[accounts == "D"].tolist()), [0, 1, 2, 3, 3])  # sem contexto: regra atual
+        stats = tcn._short_group_stats(combined, seq, n_ctx)
+        self.assertEqual(stats, {"groups_total": 3, "groups_excluded": 1, "rows_total": 9, "rows_excluded": 1})
+        self.assertEqual(tcn._short_group_stats(period, seq), {"groups_total": 3, "groups_excluded": 2, "rows_total": 9, "rows_excluded": 4})
+        # sem contexto: identidade
+        same, zero = tcn._attach_context(None, period, seq)
+        self.assertEqual(zero, 0)
+        pd.testing.assert_frame_equal(same, period.reset_index(drop=True))
+
+    # ---- item 14: vocabulario so de janelas de treino --------------------------------------------------------------
+    def test_vocab_only_tokens_in_training_windows_and_all_embeddings_trained(self):
+        """Evidencia untrained_emb.py: contas so de grupos curtos ficavam no vocabulario com embedding aleatorio nunca
+        atualizado; agora caem em OOV e todo token do vocabulario (exceto OOV, treinado pela troca OOV) e atualizado."""
+        seq = 6
+        rng = np.random.default_rng(0)
+        df = _group_panel({**{f"1000{i}": 30 for i in range(4)}, **{f"2000{i}": 3 for i in range(3)}}, seed=2)
+        old_av, _ = tcn._build_vocabs_from_train(df)
+        av, uv = tcn._build_vocabs_from_train(df, seq)
+        self.assertIn("20000", old_av)
+        self.assertEqual(sorted(av), ["10000", "10001", "10002", "10003", "OOV"])
+        self.assertEqual(sorted(av.values()), list(range(len(av))))
+        self.assertEqual(sorted(uv.values()), list(range(len(uv))))
+        self.assertNotIn("AUTO", uv)
+
+        def _embedding_deltas(vocab: dict[str, int]) -> dict[str, float]:
+            n = len(df)
+            acc_idx = tcn._map_category_to_index(df["no_conta_5d"], vocab, fill_auto=False)
+            unit_idx = tcn._map_category_to_index(df["area_depto"], uv, fill_auto=True)
+            spec = tcn._build_sliding_windows(df, seq)
+            with tempfile.TemporaryDirectory() as tmpdir:
+                ds = _write_dataset(Path(tmpdir), rng.standard_normal((n, 2)).astype(np.float32), acc_idx, unit_idx, spec)
+                cfg = replace(tcn.TCN_AUTOENCODER_CONFIG, epochs=2, batch_size=16, train_windows_per_epoch=0, val_subset_windows=0,
+                              batch_progress=False, log_epoch_metrics=False, sequence_length=seq)
+                tcn.torch.manual_seed(0)
+                model = tcn.TcnAutoencoder(2, len(vocab), len(uv), seq, 2, 1, 3, 0.0)
+                before = model.account_embedding.weight.detach().clone()
+                with (
+                    patch("models._tcnautoencoder.CHECKPOINT_PATH", Path(tmpdir) / "ckpt.pt"),
+                    patch("models._tcnautoencoder.tqdm", _tqdm_passthrough),
+                    patch("models._tcnautoencoder.log_execution_event"),
+                ):
+                    tcn._train_model(model, ds, ds, cfg, tcn.torch.device("cpu"), MagicMock(), 11, resume_from_checkpoint=False)
+                after = model.account_embedding.weight.detach()
+                _release(ds)
+            return {tok: float((after[i] - before[i]).norm()) for tok, i in vocab.items()}
+
+        old_deltas = _embedding_deltas(old_av)
+        self.assertEqual([old_deltas[f"2000{i}"] for i in range(3)], [0.0, 0.0, 0.0])  # antes: nunca treinados
+        new_deltas = _embedding_deltas(av)
+        self.assertTrue(all(new_deltas[tok] > 0.0 for tok in av if tok != "OOV"), new_deltas)
+        self.assertEqual(tcn._map_category_to_index(pd.Series(["20001"]), av, fill_auto=False).tolist(), [0])
+
+    def test_vocab_indices_contiguous_when_oov_token_sorts_before(self):
+        """Evidencia vocab_gap.py: conta ausente (token OOV) + conta alfanumerica > 'OOV' dava indice == len(vocab)."""
+        df = pd.DataFrame({"no_conta_5d": ["11101", None, "P2101"], "area_depto": ["A", "B", "C"]})
+        av, _ = tcn._build_vocabs_from_train(df)
+        self.assertEqual(sorted(av.values()), list(range(len(av))))
+        idx = tcn._map_category_to_index(df["no_conta_5d"], av, fill_auto=False)
+        tcn.torch.nn.Embedding(len(av), 3)(tcn.torch.from_numpy(idx))  # sem IndexError
+
+    # ---- item 22: checkpoint e escrita atomica ----------------------------------------------------------------------
+    def test_train_model_does_not_train_after_exhausted_patience_on_resume(self):
+        cfg = replace(TestTcnAutoencoder._tiny_cfg(epochs=10, patience=1, scheduler_patience=5), learning_rate=0.0)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            ds = _single_group_dataset(tmp, n_rows=10, seq=3)
+            with (
+                patch("models._tcnautoencoder.CHECKPOINT_PATH", tmp / "ckpt.pt"),
+                patch("models._tcnautoencoder.tqdm", _tqdm_passthrough),
+                patch("models._tcnautoencoder.log_execution_event"),
+            ):
+                first = tcn._train_model(TestTcnAutoencoder._tiny_model(), ds, ds, cfg, tcn.torch.device("cpu"), MagicMock(), 11, resume_from_checkpoint=True)
+                self.assertEqual(first["epochs_ran"], 2)
+                self.assertTrue((tmp / "ckpt.pt").exists())
+                again = tcn._train_model(TestTcnAutoencoder._tiny_model(), ds, ds, cfg, tcn.torch.device("cpu"), MagicMock(), 11, resume_from_checkpoint=True)
+            _release(ds)
+        self.assertEqual(again["history"], first["history"])
+
+    def test_atomic_write_json_keeps_previous_file_on_failure(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            path = Path(tmpdir) / "meta.json"
+            tcn._atomic_write_json(path, {"a": 1})
+            with self.assertRaises(TypeError):
+                tcn._atomic_write_json(path, {"a": object()})
+            self.assertEqual(json.loads(path.read_text(encoding="utf-8")), {"a": 1})
+            self.assertEqual([p.name for p in Path(tmpdir).iterdir()], ["meta.json"])
+            tcn._atomic_torch_save({"x": 1}, Path(tmpdir) / "model.pt")
+            self.assertEqual(tcn.torch.load(Path(tmpdir) / "model.pt", weights_only=False), {"x": 1})
+
+    # ---- item 31: SHAP vetorizado ------------------------------------------------------------------------------
+    def test_expected_gradients_matches_shap_gradient_explainer(self):
+        """``_compute_shap_values_temporal`` (vetorizado) == o calculo anterior com shap.GradientExplainer (um explainer
+        por posicao, blocos de batch_size alvos): diferenca relativa <= 1e-6 (tolerancia documentada; identico bit a bit
+        nas medicoes), mesmos passos de pico e mesmo estado final do RNG global do numpy."""
+        real_shap, restore = _import_real_shap()
+        try:
+            if real_shap is None:
+                self.skipTest("shap nao instalado")
+            tcn.torch.manual_seed(0)
+            model = tcn.TcnAutoencoder(2, 4, 3, 6, 3, 2, 3, 0.1).eval()
+            rng = np.random.default_rng(0)
+            background = rng.standard_normal((15, 6, model.input_dim)).astype(np.float32)
+            target = (rng.standard_normal((7, 6, model.input_dim)) * 2).astype(np.float32)
+            positions = np.array([5, 0, 5, 3, 5, 5, 0])
+            batch_size = 2
+            np.random.seed(21)
+            ref_values = np.empty((7, model.input_dim), dtype=np.float32)
+            ref_peak = np.empty(7, dtype=np.int32)
+            for position in np.unique(positions):
+                idx = np.flatnonzero(positions == position)
+                explainer = real_shap.GradientExplainer(tcn.ReconstructionErrorTemporalModel(model, int(position)), tcn.torch.from_numpy(background))
+                arr = np.concatenate(
+                    [np.asarray(explainer.shap_values(tcn.torch.from_numpy(target[idx][s : s + batch_size])), dtype=np.float32)[..., 0] for s in range(0, len(idx), batch_size)]
+                )
+                ref_values[idx] = np.mean(np.abs(arr), axis=1)
+                ref_peak[idx] = np.argmax(np.mean(np.abs(arr), axis=2), axis=1)
+            state_ref = np.random.get_state()[1].copy()
+            np.random.seed(21)
+            values, peak_ts, _ = tcn._compute_shap_values_temporal(model, background, target, batch_size, tcn.torch.device("cpu"), positions=positions)
+            state_vec = np.random.get_state()[1].copy()
+        finally:
+            restore()
+        rel = float(np.abs(values.astype(np.float64) - ref_values).max() / np.abs(ref_values).max())
+        self.assertLessEqual(rel, 1e-6)
+        np.testing.assert_array_equal(peak_ts, ref_peak)
+        np.testing.assert_array_equal(state_vec, state_ref)
+
+
+class TestTcnScoreContextAndCheckpoint(unittest.TestCase):
+    """Contrato C2 no score (6 meses de uma vez == 6 scores mensais com o contexto correto) e checkpoint apagado so
+    depois de persistir o artefato (item 22), num runtime sintetico treinado uma vez."""
+
+    SEQ = 6  # sequence_length de _tcn_runtime_patches
+
+    @classmethod
+    def setUpClass(cls):
+        import shutil
+        from contextlib import ExitStack
+
+        tests_dir = str(Path(__file__).resolve().parent)
+        if tests_dir not in sys.path:
+            sys.path.insert(0, tests_dir)
+        from _score_only_fixture import SCORE_COLS, build_runtime_root
+
+        cls._rmtree = staticmethod(shutil.rmtree)
+        cls._tmp = Path(tempfile.mkdtemp(prefix="tcn_ctx_"))
+        cls.root = build_runtime_root(cls._tmp / "rt", n_train=2400, n_test=600, n_score=200)
+        cls.score_cols = list(SCORE_COLS)
+        art = cls.root / "model_artifacts"
+        with ExitStack() as stack:
+            for p in _tcn_runtime_patches(cls.root):
+                stack.enter_context(p)
+            stack.enter_context(patch.dict("os.environ", {"CONTABIL_NONINTERACTIVE": "1", "CONTABIL_TCN_RESUME": "1"}))
+            stack.enter_context(patch("models._tcnautoencoder._persist_model", side_effect=OSError("disco cheio")))
+            try:
+                tcn.main(train_only=True)
+                cls.persist_error = None
+            except OSError as exc:
+                cls.persist_error = exc
+        cls.checkpoint_after_failure = (art / "tcnautoencoder_checkpoint.pt").exists()
+        cls.model_after_failure = (art / "tcnautoencoder.pt").exists()
+        cls.checkpoint_history = (
+            tcn.torch.load(art / "tcnautoencoder_checkpoint.pt", map_location="cpu", weights_only=False)["history"] if cls.checkpoint_after_failure else None
+        )
+        with ExitStack() as stack:
+            for p in _tcn_runtime_patches(cls.root):
+                stack.enter_context(p)
+            stack.enter_context(patch.dict("os.environ", {"CONTABIL_NONINTERACTIVE": "1", "CONTABIL_TCN_RESUME": "1"}))
+            cls.train_mock = stack.enter_context(patch("models._tcnautoencoder._train_model", wraps=tcn._train_model))
+            tcn.main(train_only=True)
+        base = pd.read_parquet(cls.root / "input" / "processed" / "painel_train.parquet")[cls.score_cols]
+        # So grupos com historico suficiente (>= SEQ - 1 linhas antes do 1o mes), para toda linha dos 6 meses ter contexto.
+        key = base["emp"].astype(str) + "|" + base["no_conta_5d"].astype(str) + "|" + base["area_depto"].astype(str)
+        before = base["data_lancto"] < pd.Timestamp("2025-07-01")
+        history = before.groupby(key).sum()
+        cls.base = base.loc[key.map(history).to_numpy() >= cls.SEQ - 1].reset_index(drop=True)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls._rmtree(cls._tmp, ignore_errors=True)
+
+    def _score(self, score_df: pd.DataFrame, context_df: pd.DataFrame | None) -> pd.DataFrame:
+        from contextlib import ExitStack
+
+        proc = self.root / "input" / "processed"
+        score_df.to_parquet(proc / "painel_score.parquet", index=False)
+        ctx_path = proc / "painel_score_context.parquet"
+        ctx_path.unlink(missing_ok=True)
+        if context_df is not None:
+            context_df.to_parquet(ctx_path, index=False)
+        with ExitStack() as stack:
+            for p in _tcn_runtime_patches(self.root):
+                stack.enter_context(p)
+            tcn.main(score_only=True)
+        return pd.read_parquet(self.root / "output" / "tcnautoencoder.parquet")
+
+    def test_checkpoint_kept_until_persist_and_resumed(self):
+        self.assertIsInstance(self.persist_error, OSError)
+        self.assertTrue(self.checkpoint_after_failure, "checkpoint apagado antes de persistir o artefato")
+        self.assertFalse(self.model_after_failure)
+        art = self.root / "model_artifacts"
+        self.assertFalse((art / "tcnautoencoder_checkpoint.pt").exists(), "checkpoint deve ser removido apos persistir")
+        self.assertEqual([p.name for p in art.iterdir() if p.name.endswith(".tmp")], [])
+        meta = json.loads((art / "tcnautoencoder_meta.json").read_text(encoding="utf-8"))
+        self.assertEqual(self.train_mock.call_count, 1)
+        self.assertEqual([h["val_loss"] for h in meta["train"]["history"]], [h["val_loss"] for h in self.checkpoint_history])
+        self.assertEqual(meta["score_only_schema_version"], tcn.SCORE_ONLY_SCHEMA_VERSION)
+        self.assertEqual(len(meta["position_thresholds"]), self.SEQ)
+        self.assertEqual(meta["threshold"], meta["position_thresholds"][-1])
+        self.assertGreater(meta["test_context_rows"], 0)
+        payload = tcn.torch.load(art / "tcnautoencoder.pt", map_location="cpu", weights_only=False)
+        np.testing.assert_array_equal(np.asarray(payload["position_thresholds"]), np.asarray(meta["position_thresholds"]))
+
+    def test_six_months_at_once_equals_six_monthly_scores_with_context(self):
+        months = pd.date_range("2025-07-01", periods=7, freq="MS")
+        dates = self.base["data_lancto"]
+        period = self.base.loc[(dates >= months[0]) & (dates < months[-1])]
+        full = self._score(period, self.base.loc[dates < months[0]])
+        monthly = []
+        for start, stop in zip(months[:-1], months[1:]):
+            month_rows = self.base.loc[(dates >= start) & (dates < stop)]
+            monthly.append(self._score(month_rows, self.base.loc[dates < start]))
+        monthly_df = pd.concat(monthly, ignore_index=True)
+        self.assertGreater(len(full), 0)
+        self.assertTrue(set(full["id"]).issubset(set(period["id"])), "linha de contexto gravada no output")
+        cols = ["id", "atipico", "atipico_degree"]
+        left = full[cols].sort_values("id").reset_index(drop=True)
+        right = monthly_df[cols].sort_values("id").reset_index(drop=True)
+        pd.testing.assert_frame_equal(left, right, check_exact=False, rtol=1e-5, atol=1e-7)
+
+    def test_score_without_context_file_warns_and_scores_group_heads(self):
+        import contextlib
+        import io
+
+        months = pd.date_range("2025-07-01", periods=2, freq="MS")
+        dates = self.base["data_lancto"]
+        period = self.base.loc[(dates >= months[0]) & (dates < months[1])]
+        stdout = io.StringIO()
+        with contextlib.redirect_stdout(stdout):
+            out = self._score(period, None)
+        self.assertIn("painel_score_context.parquet ausente", stdout.getvalue())
+        self.assertTrue(set(out["id"]).issubset(set(period["id"])))
 
 
 class TestTcnAutoencoderRecalibrateNoop(unittest.TestCase):

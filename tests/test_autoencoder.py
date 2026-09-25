@@ -371,7 +371,8 @@ class TestAutoencoder(unittest.TestCase):
                     warnings = [c.kwargs["result"] for c in log_mock.call_args_list if "ignorado" in str(c.kwargs.get("result", ""))]
                     self.assertEqual(len(warnings), 1)
                     self.assertTrue(warnings[0].startswith("aviso:"))
-                    self.assertFalse(ckpt.exists())
+                    # O checkpoint so e removido por train_pipeline depois de _persist_model (item 22).
+                    self.assertTrue(ckpt.exists())
 
     def test_checkpoint_fingerprint_changes_with_data_and_config(self):
         """Fingerprint deterministico; muda com os dados e a config de treino, nao com campos de execucao."""
@@ -1508,6 +1509,188 @@ class TestAutoencoderRecalibrateNoop(unittest.TestCase):
         )
         self.assertEqual(proc.returncode, 2, proc.stderr)
         self.assertIn("--recalibrate", proc.stderr)
+
+
+def _import_real_shap():
+    """Importa o shap real (este arquivo troca ``shap`` por um MagicMock) e devolve ``(modulo, restaurar)``; ``restaurar()``
+    devolve ao sys.modules as entradas originais. ``(None, restaurar)`` se o shap nao estiver instalado."""
+    saved = {name: mod for name, mod in sys.modules.items() if name == "shap" or name.startswith("shap.")}
+    for name in saved:
+        del sys.modules[name]
+
+    def _restore() -> None:
+        for name in [n for n in sys.modules if n == "shap" or n.startswith("shap.")]:
+            del sys.modules[name]
+        sys.modules.update(saved)
+
+    try:
+        import shap as real_shap
+    except ImportError:
+        return None, _restore
+    return real_shap, _restore
+
+
+def _simulate_lr_schedule(val_losses: list[float], lr: float, factor: float, scheduler_patience: int, early_stopping_patience: int) -> tuple[list[float], int | None]:
+    """Mesma logica de scheduler + early stopping dos loops de treino: devolve o LR com que cada epoca treinou e a epoca de parada."""
+    param = torch.nn.Parameter(torch.zeros(1))
+    optimizer = torch.optim.AdamW([param], lr=lr)
+    scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(optimizer, mode="min", factor=factor, patience=scheduler_patience)
+    best, bad, lrs = float("inf"), 0, []
+    for epoch, val in enumerate(val_losses, 1):
+        lrs.append(float(optimizer.param_groups[0]["lr"]))
+        scheduler.step(val)
+        if val < best:
+            best, bad = val, 0
+        else:
+            bad += 1
+        if bad >= early_stopping_patience:
+            return lrs, epoch
+    return lrs, None
+
+
+class TestAutoencoderRound6(unittest.TestCase):
+    """Auditoria rodada 6: vocabulario contiguo (14), checkpoint apagado so apos persistir + escrita atomica (22),
+    SHAP vetorizado equivalente ao shap.GradientExplainer (31) e paciencia do early stopping (38)."""
+
+    def test_vocab_indices_contiguous_when_oov_token_sorts_before(self):
+        """Evidencia vocab_gap.py: conta ausente (token OOV) + conta alfanumerica > 'OOV' abria buraco e indice == len(vocab)."""
+        for accounts in (["11101", None, "21101"], ["11101", None, "P2101"], ["11101", "P2101"]):
+            with self.subTest(accounts=accounts):
+                df = pd.DataFrame({"no_conta_5d": accounts, "area_depto": ["A", "B", "C"][: len(accounts)]})
+                av, uv = autoencoder._build_vocabs_from_train(df)
+                self.assertEqual(sorted(av.values()), list(range(len(av))))
+                self.assertEqual(sorted(uv.values()), list(range(len(uv))))
+                self.assertEqual(av["OOV"], 0)
+                idx = autoencoder._map_category_to_index(df["no_conta_5d"], av, fill_auto=False)
+                self.assertLess(int(idx.max()), len(av))
+                torch.nn.Embedding(len(av), 3)(torch.from_numpy(idx))  # sem IndexError
+
+    def test_expected_gradients_matches_shap_gradient_explainer(self):
+        """SHAP vetorizado == shap.GradientExplainer (mesmos blocos de alvos e sementes): diferenca relativa <= 1e-6
+        (tolerancia documentada; identico bit a bit nas medicoes) e mesmo estado final do RNG global do numpy."""
+        real_shap, restore = _import_real_shap()
+        try:
+            if real_shap is None:
+                self.skipTest("shap nao instalado")
+            torch.manual_seed(3)
+            model = autoencoder.Autoencoder(7, 5, 4, [16, 8], 6, 0.2).eval()
+            rng = np.random.default_rng(0)
+            background = rng.standard_normal((40, model.input_dim)).astype(np.float32)
+            target = (rng.standard_normal((23, model.input_dim)) * 2).astype(np.float32)
+            batch_size = 7  # 4 blocos (7, 7, 7, 2): 4 sementes sorteadas do RNG global, como no shap
+            np.random.seed(11)
+            explainer = real_shap.GradientExplainer(autoencoder.ReconstructionErrorDenseModel(model), torch.from_numpy(background))
+            ref = np.concatenate(
+                [np.asarray(explainer.shap_values(torch.from_numpy(target[s : s + batch_size])))[..., 0] for s in range(0, len(target), batch_size)]
+            ).astype(np.float32)
+            state_ref = np.random.get_state()[1].copy()
+            np.random.seed(11)
+            vec = autoencoder._compute_shap_values_dense(model, background, target, batch_size, torch.device("cpu"))
+            state_vec = np.random.get_state()[1].copy()
+        finally:
+            restore()
+        self.assertEqual(vec.shape, ref.shape)
+        self.assertEqual(vec.dtype, np.float32)
+        rel = float(np.abs(vec.astype(np.float64) - ref).max() / np.abs(ref).max())
+        self.assertLessEqual(rel, 1e-6)
+        np.testing.assert_array_equal(state_vec, state_ref)
+
+    def test_expected_gradients_is_batch_invariant(self):
+        """Lotes de gradiente de tamanhos diferentes (1 alvo ou todos) dao o mesmo resultado (so desempenho)."""
+        torch.manual_seed(0)
+        model = autoencoder.Autoencoder(7, 5, 4, [16, 8], 6, 0.0).eval()
+        wrapped = autoencoder.ReconstructionErrorDenseModel(model)
+        rng = np.random.default_rng(1)
+        background = torch.from_numpy(rng.standard_normal((30, model.input_dim)).astype(np.float32))
+        target = rng.standard_normal((9, model.input_dim)).astype(np.float32)
+        np.random.seed(5)
+        small = autoencoder._expected_gradients(wrapped, background, target, torch.device("cpu"), nsamples=50, grad_batch_samples=50)
+        np.random.seed(5)
+        large = autoencoder._expected_gradients(wrapped, background, target, torch.device("cpu"), nsamples=50, grad_batch_samples=10_000)
+        self.assertLessEqual(float(np.abs(small - large).max() / np.abs(small).max()), 1e-6)
+
+    def test_atomic_write_json_keeps_previous_file_on_failure(self):
+        """Escrita atomica: falha no meio do json.dump nao trunca o arquivo anterior nem deixa o temporario."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            path = Path(tmpdir) / "meta.json"
+            autoencoder._atomic_write_json(path, {"a": 1})
+            with self.assertRaises(TypeError):
+                autoencoder._atomic_write_json(path, {"a": object()})
+            self.assertEqual(json.loads(path.read_text(encoding="utf-8")), {"a": 1})
+            self.assertEqual([p.name for p in Path(tmpdir).iterdir()], ["meta.json"])
+            model_path = Path(tmpdir) / "model.pt"
+            autoencoder._atomic_torch_save({"x": 1}, model_path)
+            self.assertEqual(torch.load(model_path, weights_only=False), {"x": 1})
+
+    def test_train_autoencoder_does_not_train_after_exhausted_patience_on_resume(self):
+        """Checkpoint de treino ja parado por early stopping (falha depois do treino): retomar nao treina novas epocas."""
+        cfg = replace(
+            autoencoder.AUTOENCODER_CONFIG, epochs=10, batch_size=64, train_num_workers=0, batch_progress=False,
+            log_epoch_metrics=False, early_stopping_patience=1, learning_rate=0.0, noise_fraction_train=0.0, noise_std=0.0,
+        )
+        x, acc, unit = TestAutoencoder._synthetic_accounts(128, 0)
+        xv, accv, unitv = TestAutoencoder._synthetic_accounts(64, 1)
+        with tempfile.TemporaryDirectory() as tmpdir, patch("models._autoencoder.CHECKPOINT_PATH", Path(tmpdir) / "ckpt.pt"), patch("models._autoencoder.log_execution_event"):
+            torch.manual_seed(0)
+            first = autoencoder._train_autoencoder(autoencoder.Autoencoder(7, 6, 3, [8], 3, 0.0), x, acc, unit, xv, accv, unitv, cfg, torch.device("cpu"), logger=object())
+            self.assertEqual(first["epochs_ran"], 2)  # lr 0: sem melhora na epoca 2 -> para com patience 1
+            self.assertTrue((Path(tmpdir) / "ckpt.pt").exists())
+            torch.manual_seed(1)
+            again = autoencoder._train_autoencoder(autoencoder.Autoencoder(7, 6, 3, [8], 3, 0.0), x, acc, unit, xv, accv, unitv, cfg, torch.device("cpu"), logger=object())
+        self.assertEqual(again["epochs_ran"], first["epochs_ran"])
+        self.assertEqual(again["history"], first["history"])
+
+    def test_early_stopping_patience_leaves_epochs_with_reduced_lr(self):
+        """Item 38: early_stopping_patience >= scheduler_patience + 2 -> ao menos 2 epocas treinam com LR reduzido antes de parar."""
+        cfg = autoencoder.AUTOENCODER_CONFIG
+        self.assertGreaterEqual(cfg.early_stopping_patience, cfg.scheduler_patience + 2)
+        lrs, stop = _simulate_lr_schedule([1.0] + [2.0] * 30, cfg.learning_rate, cfg.scheduler_factor, cfg.scheduler_patience, cfg.early_stopping_patience)
+        self.assertEqual(stop, 1 + cfg.early_stopping_patience)
+        self.assertGreaterEqual(sum(lr < cfg.learning_rate for lr in lrs), 2)
+        # Com a paciencia antiga igual a do scheduler + 1 nenhuma epoca treinaria com LR reduzido.
+        lrs_old, _ = _simulate_lr_schedule([1.0] + [2.0] * 30, cfg.learning_rate, cfg.scheduler_factor, cfg.scheduler_patience, cfg.scheduler_patience + 1)
+        self.assertEqual(sum(lr < cfg.learning_rate for lr in lrs_old), 0)
+
+
+class TestAutoencoderCheckpointLifecycle(unittest.TestCase):
+    """Item 22: o checkpoint so e apagado depois de _persist_model concluir; falha na persistencia permite retomar."""
+
+    def test_checkpoint_survives_persist_failure_and_is_removed_after_success(self):
+        import shutil
+
+        tests_dir = str(Path(__file__).resolve().parent)
+        if tests_dir not in sys.path:
+            sys.path.insert(0, tests_dir)
+        from _score_only_fixture import build_runtime_root
+        from contextlib import ExitStack
+
+        tmp = Path(tempfile.mkdtemp(prefix="autoencoder_ckpt_"))
+        try:
+            root = build_runtime_root(tmp / "rt", n_train=900, n_test=300, n_score=200)
+            art = root / "model_artifacts"
+            with ExitStack() as stack:
+                for p in _ae_runtime_patches(root):
+                    stack.enter_context(p)
+                stack.enter_context(patch("models._autoencoder._persist_model", side_effect=OSError("disco cheio")))
+                with self.assertRaises(OSError):
+                    autoencoder.main(train_only=True)
+            self.assertTrue((art / "autoencoder_checkpoint.pt").exists(), "checkpoint apagado antes de persistir o artefato")
+            self.assertFalse((art / "autoencoder.pt").exists())
+            checkpoint = torch.load(art / "autoencoder_checkpoint.pt", map_location="cpu", weights_only=False)
+            with ExitStack() as stack:
+                for p in _ae_runtime_patches(root):
+                    stack.enter_context(p)
+                train_mock = stack.enter_context(patch("models._autoencoder._train_autoencoder", wraps=autoencoder._train_autoencoder))
+                autoencoder.main(train_only=True)
+            self.assertEqual(train_mock.call_count, 1)
+            self.assertFalse((art / "autoencoder_checkpoint.pt").exists())
+            meta = json.loads((art / "autoencoder_meta.json").read_text(encoding="utf-8"))
+            # Retomado do checkpoint: nenhuma epoca nova, historico identico ao gravado antes da falha.
+            self.assertEqual([h["val_loss"] for h in meta["train"]["history"]], [h["val_loss"] for h in checkpoint["history"]])
+            self.assertEqual(meta["score_only_schema_version"], autoencoder.SCORE_ONLY_SCHEMA_VERSION)
+            self.assertEqual([p.name for p in art.iterdir() if p.name.endswith(".tmp")], [])
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
 
 
 if __name__ == "__main__":
