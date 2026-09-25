@@ -233,6 +233,7 @@ Set-ExecutionPolicy -ExecutionPolicy RemoteSigned -Scope CurrentUser
     > Roda os scripts em processos separados, cada um gerando seus artefatos e outputs como hoje.
       Default para a maquina alvo (4 nucleos / 8 threads / 16 GB): 2 processos x 2 threads
       (CONTABIL_N_JOBS, OMP/OPENBLAS/MKL_NUM_THREADS e LOKY_MAX_CPU_COUNT sao definidos por processo).
+      lof e knn (vizinhos exatos) rodam depois dos demais, um por vez, com workers x threads (4) threads.
       Logs individuais em log/run/<timestamp>/<script>.log e resumo em summary.json.
     > Etapas do full, na ordem (passos 2 a 14 acima):
         ingestion -> features -> analyze_embedding -> set_embedding -> train_embedding_ik ->
