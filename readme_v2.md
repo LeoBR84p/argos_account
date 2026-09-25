@@ -30,7 +30,7 @@ END_SCORE   = "2026-06-30"   # fim do período a pontuar
 |---|---|
 | `TEST_HOLDOUT_MONTHS = 3` | Os últimos 3 meses do treino viram o `painel_test`. O modelo final é treinado com treino + teste; o teste também serve para os diagnósticos fora da amostra e para calibrar o KDE. |
 | `FEATURE_HISTORY_LOOKBACK_DAYS = 365` | A ingestão também extrai o histórico anterior ao treino. Ele serve só para calcular `dias_ultimo`, `e_primeiro` e `log1p_var_median_3m`, sem entrar em nenhum painel. Se faltar histórico, só o começo do treino fica um pouco menos preciso. |
-| `<MODELO>_CONTAMINATION` | Fração esperada de atípicos por modelo. Ajuste pelo passo 9, não à mão. |
+| `<MODELO>_CONTAMINATION` | Fração esperada de atípicos por modelo. Ajuste pelos passos 7 e 8, não à mão. |
 
 Depois de editar o `config.py` à mão, regenere o JSON (o `probability.py` recusa um JSON dessincronizado):
 
@@ -42,7 +42,7 @@ python src/convert_config2json.py
 
 ## Opção A: pipeline orquestrado (`run_pipeline.py`)
 
-Por padrão roda 2 processos × 2 threads, adequado para 4 núcleos e 16 GB. LOF e kNN são a exceção: rodam depois dos demais, um por vez, com as 4 threads, porque o custo deles cresce com o número de threads. Cada execução grava os logs por script e um `summary.json` em `log/run/<data_hora>/`.
+Por padrão roda 2 processos × 2 threads, adequado para 4 núcleos e 16 GB. No score, LOF e kNN rodam depois dos demais, um por vez, com as 4 threads, porque o custo deles cresce com o número de threads; no treino entram no pool normal, para não esperarem o TCN. Depois de uma falha, os modelos ainda não iniciados são cancelados e os em execução são interrompidos (a menos que use `--continue-on-error`). Cada execução grava os logs por script e um `summary.json` em `log/run/<data_hora>/`.
 
 ### A1. Até a primeira decisão (embeddings)
 
@@ -211,7 +211,7 @@ python src/outcome_reader.py
 Calcula Wi, k e ScoreR por documento `(emp, no_doc)`. Com `--only-prints`, só mostra o resumo.
 
 φ (fração de documentos sinalizados que são erro real) vem das revisões em `input/revisoes/revisoes_piloto.csv`:
-- `python src/phi_estimator.py --init` cria o registro vazio.
+- `python src/phi_estimator.py --init` cria o registro vazio, com as colunas `emp;no_doc;erro;data_revisao;analista;observacao` (documento = empresa + número).
 - `python src/phi_estimator.py` mostra o φ atual e o intervalo.
 - Sem revisões, φ = 0,25. `--phi <valor>` em `probability.py` e `outcome_reader.py` sobrepõe a estimativa.
 
@@ -226,7 +226,7 @@ Calcula Wi, k e ScoreR por documento `(emp, no_doc)`. Com `--only-prints`, só m
 | Novo período de treino | Tudo, desde o passo 1. |
 | Mudar parâmetros de modelo (exceto contamination) | Passo 6 para o modelo, depois os passos 7 a 11. |
 
-Rodar 6 meses de uma vez ou mês a mês dá o mesmo resultado por linha: os limites são fixados no treino, e o KDE pontua por (conta, área, mês). A exceção é o Benford, que por grupo precisa de 300 a 1000 lançamentos no período; com mais meses, menos grupos ficam "insuficiente".
+Rodar 6 meses de uma vez ou mês a mês dá o mesmo resultado por linha: os limites são fixados no treino, o KDE pontua por (conta, área, mês) e o TCN usa como contexto as 23 linhas anteriores ao período de cada grupo (`input/processed/painel_score_context.parquet`, gerado pelo `features.py`). A exceção é o Benford, que por grupo precisa de 300 a 1000 lançamentos no período; com mais meses, menos grupos ficam "insuficiente".
 
 O score usa os dicionários de embeddings do treino, e o `full --score-only` pula as etapas de embeddings. Contas e áreas que não existiam no treino caem no vetor OOV (desconhecido); o AE e o TCN têm esse vetor treinado para isso.
 
@@ -245,4 +245,4 @@ Tempos observados em Ryzen 3 5400U, 16 GB, com treino de cerca de 20M linhas:
 | kNN, EIF | 1 a 1,5 h cada. |
 | Demais modelos | Minutos. |
 
-No `run_pipeline`, LOF e kNN já rodam sozinhos com 4 threads, depois dos demais modelos. O total de threads é `--workers` × `--threads-per-worker`.
+No `run_pipeline`, no score, LOF e kNN rodam sozinhos com 4 threads, depois dos demais modelos; no treino entram no pool. O total de threads é `--workers` × `--threads-per-worker`.

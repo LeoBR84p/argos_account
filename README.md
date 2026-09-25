@@ -174,8 +174,9 @@ Set-ExecutionPolicy -ExecutionPolicy RemoteSigned -Scope CurrentUser
       phi multiplica o ScoreR de todos os documentos por igual: nao muda quais documentos sao
       selecionados nem a ordem entre eles, apenas o percentual exibido.
     > Registrar cada revisao em input/revisoes/revisoes_piloto.csv (separador ';'):
-        no_doc;erro;data_revisao;analista;observacao
-      erro = 1/0, sim/nao ou erro/legitimo; vazio = pendente; no_doc repetido vale a revisao mais recente.
+        emp;no_doc;erro;data_revisao;analista;observacao
+      erro = 1/0, sim/nao ou erro/legitimo; vazio = pendente; documento = (emp, no_doc) (no_doc sozinho colide
+      entre empresas; registro antigo sem emp funciona com aviso); documento repetido vale a revisao mais recente.
 
         - python src/phi_estimator.py --init      (cria o registro vazio)
         - python src/phi_estimator.py             (mostra phi atual e intervalo de 90%)
@@ -233,7 +234,8 @@ Set-ExecutionPolicy -ExecutionPolicy RemoteSigned -Scope CurrentUser
     > Roda os scripts em processos separados, cada um gerando seus artefatos e outputs como hoje.
       Default para a maquina alvo (4 nucleos / 8 threads / 16 GB): 2 processos x 2 threads
       (CONTABIL_N_JOBS, OMP/OPENBLAS/MKL_NUM_THREADS e LOKY_MAX_CPU_COUNT sao definidos por processo).
-      lof e knn (vizinhos exatos) rodam depois dos demais, um por vez, com workers x threads (4) threads.
+      No score, lof e knn (vizinhos exatos) rodam depois dos demais, um por vez, com workers x threads (4) threads;
+      no treino entram no pool (nao esperam o TCN).
       Logs individuais em log/run/<timestamp>/<script>.log e resumo em summary.json.
     > Etapas do full, na ordem (passos 2 a 14 acima):
         ingestion -> features -> analyze_embedding -> set_embedding -> train_embedding_ik ->
@@ -244,7 +246,8 @@ Set-ExecutionPolicy -ExecutionPolicy RemoteSigned -Scope CurrentUser
 
         - python src/run_pipeline.py plan                                  (mostra o plano)
         - python src/run_pipeline.py full                                  (ingestion -> ... -> outcome_reader)
-        - python src/run_pipeline.py full --decisions-embedding <json> --decisions-contamination <json>
+        - python src/run_pipeline.py full --decisions-embedding <json>        (para no analyze_contamination; a decisao
+          de contamination vem depois, com --from set_contamination --decisions-contamination <json>)
         - python src/run_pipeline.py full --from models --to analyze_contamination
         - python src/run_pipeline.py full --from set_contamination --decisions-contamination <json>
                                                                            (set -> recalibrate -> score -> ...)
