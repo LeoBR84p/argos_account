@@ -41,7 +41,7 @@ Para o modelo KDEAdaptive, o aplicador tambem pode atualizar parametros opcionai
 | --- | --- |
 | alteracao em src/config.py | novos valores de contamination por modelo |
 | backup config.py.bak_{timestamp} | rollback manual |
-| audit/audit_{timestamp}.json | trilha completa: antes/depois, hashes e contexto |
+| audit/audit_{timestamp}.json | trilha completa: antes/depois, hashes e contexto (`config_before_sha256`/`config_after_sha256` com fins de linha normalizados, CRLF -> LF, pela mesma `convert_config2json.config_text_sha256` do `_meta.config_sha256` do config.json) |
 
 Observacao: quando houver alteracao opcional de KDEAdaptive, o audit registra os campos em changes_applied[].extra_updates.
 

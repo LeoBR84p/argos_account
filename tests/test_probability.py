@@ -217,6 +217,17 @@ class TestCheckConfigJsonSync(unittest.TestCase):
         self.assertIn("config.json ausente", json.loads(events[0])["resultado"])
         self.assertIn("AVISO: config.json ausente", buf.getvalue())
 
+    def test_crlf_config_matches_json_generated_from_lf(self):
+        """crlf_check.py: config.py com CRLF e o config.json gerado do LF devem ser aceitos (antes RuntimeError)."""
+        from convert_config2json import config_sha256
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            cfg, js = self._write(tmp, None)
+            js.write_text(json.dumps({"_meta": {"config_sha256": config_sha256(cfg)}, "models": {}}), encoding="utf-8")
+            cfg.write_bytes(cfg.read_bytes().replace(b"\n", b"\r\n"))
+            self.assertIsNone(probability._check_config_json_sync(SimpleNamespace(info=lambda *a, **k: None), cfg, js))
+
     def test_repo_config_json_is_in_sync(self):
         # src/config.json e regenerado por set_contamination/convert_config2json; deve refletir config.py.
         self.assertIsNone(probability._check_config_json_sync(SimpleNamespace(info=lambda *a, **k: None)))
@@ -360,6 +371,71 @@ class TestProbabilityMain(unittest.TestCase):
             self.assertEqual(float(df.loc[df["modelo"] == "m1", "wi_score_pct"].iloc[0]), 0.0)
             # m2 sem alertas: peso indefinido (vazio no CSV).
             self.assertTrue(math.isnan(float(df.loc[df["modelo"] == "m2", "wi_score_pct"].iloc[0])))
+            # m2 sem alertas: 1-Cmed/taxa indefinido (antes 100%, o limite errado de 1 - C/taxa com taxa -> 0).
+            self.assertTrue(math.isnan(float(df.loc[df["modelo"] == "m2", "excesso_c_medio_pct"].iloc[0])))
+
+    def test_c_real_uses_only_configured_contaminations_of_models_with_output(self):
+        """synth_prob.py: C_real misturava a taxa observada do iqr (10%) e contava o gmm sem output."""
+        total_rows, no_doc_total_counts, score_df = self._base_inputs()
+        models = [SimpleNamespace(model_name=m, source_file=f"_{m}.py") for m in ("cfg", "obs", "ausente")]
+
+        def find_output(name: str):
+            if name == "ausente":
+                raise FileNotFoundError(name)
+            return Path(f"{name}.csv")
+
+        def load_rows(path: Path):
+            if path.name == "cfg.csv":  # 1 de 3 linhas -> taxa 1/3
+                return 1, pd.Series({"D2": 1}, dtype="int64"), pd.Series(["3"], dtype="string")
+            return 3, pd.Series({"D1": 2, "D2": 1}, dtype="int64"), pd.Series(["1", "2", "3"], dtype="string")
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            out_dir = Path(tmpdir)
+            buf = io.StringIO()
+            with (
+                redirect_stdout(buf),
+                patch("probability.OUTPUT_DIR", out_dir),
+                patch("probability.ENSEMBLE_MODELS", models),
+                patch("probability._sorted_models_by_source_file", return_value=models),
+                patch("probability._load_score_baseline", return_value=(total_rows, no_doc_total_counts, score_df)),
+                patch("probability._load_config_contamination", return_value={"cfg": 0.1, "obs": None, "ausente": 0.5}),
+                patch("probability._check_config_json_sync"),
+                patch("probability._find_latest_model_output", side_effect=find_output),
+                patch("probability._load_output_rows_and_no_doc_counts", side_effect=load_rows),
+                patch("probability._print_table"),
+                patch(
+                    "probability.argparse.ArgumentParser.parse_args",
+                    return_value=SimpleNamespace(only_prints=False, phi=0.25, min_voters=2),
+                ),
+            ):
+                probability.main()
+            df = pd.read_csv(out_dir / "probabilidades.csv", sep=";").set_index("modelo")
+        # C_real = 0.1 (so "cfg"); antes = (0.1 + 1.0 observado + 0.5 sem output) / 3.
+        self.assertIn("modelos com output): 10.0000%", buf.getvalue())
+        self.assertAlmostEqual(float(df.loc["cfg", "excesso_c_medio_pct"]), round((1 - 0.1 / (1 / 3)) * 100, 4))
+        self.assertAlmostEqual(float(df.loc["obs", "excesso_c_medio_pct"]), 90.0)
+        self.assertTrue(math.isnan(float(df.loc["ausente", "excesso_c_medio_pct"])))
+
+
+class TestCReal(unittest.TestCase):
+    def test_excludes_observed_rates_and_missing_outputs(self):
+        raw = [
+            {"contamination": 0.01, "from_config": True, "has_output": True},
+            {"contamination": 0.03, "from_config": True, "has_output": True},
+            {"contamination": 0.10, "from_config": False, "has_output": True},   # taxa observada (iqr)
+            {"contamination": 0.05, "from_config": True, "has_output": False},   # sem output
+        ]
+        self.assertAlmostEqual(probability._compute_c_real(raw), 0.02)
+
+    def test_none_without_configured_models_with_output(self):
+        self.assertIsNone(probability._compute_c_real([{"contamination": 0.1, "from_config": False, "has_output": True}]))
+        self.assertIsNone(probability._compute_c_real([]))
+
+    def test_excess_undefined_without_alerts_or_c_real(self):
+        self.assertIsNone(probability._excess_over_c_mean(0.02, 0.0))
+        self.assertIsNone(probability._excess_over_c_mean(None, 0.05))
+        self.assertAlmostEqual(probability._excess_over_c_mean(0.02, 0.04), 0.5)
+        self.assertEqual(probability._excess_over_c_mean(0.02, 0.01), 0.0)
 
 
 class TestProbabilityEnsembleEligibility(unittest.TestCase):

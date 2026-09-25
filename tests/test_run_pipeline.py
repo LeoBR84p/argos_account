@@ -540,5 +540,170 @@ class TestTrainOnly(_Base):
         self.assertTrue(all(r["args"] == ["--train-only"] for r in payload["results"]))
 
 
+class TestRodada6(_Base):
+    """Itens 23 (cancelamento), 24 (decisao de contamination na partida), 25 (agendamento) e 40 (plan)."""
+
+    def _script(self, name: str, body: str) -> str:
+        path = self.tmp / f"{name}.py"
+        path.write_text(body, encoding="utf-8")
+        return os.path.relpath(path, ROOT)
+
+    def _cancel_scenario(self) -> dict[str, tuple[str, float]]:
+        return {
+            "longo": (self._script("longo", "import time; time.sleep(30)"), 10.0),
+            "falha": (self._script("falha", "import sys; sys.exit(3)"), 5.0),
+            "depois": (self._script("depois", "print('rodou')"), 1.0),
+        }
+
+    def test_failure_cancels_unstarted_and_terminates_running_children(self) -> None:
+        """sim_cancel.py: a thread livre ainda iniciava o proximo modelo e o orquestrador esperava o irmao longo."""
+        import time
+
+        with patch.object(rp, "MODEL_SCRIPTS", self._cancel_scenario()), patch.object(rp, "check_model_inputs", return_value=[]):
+            t0 = time.perf_counter()
+            results = rp.run_models(["longo", "falha", "depois"], self.cfg, mode="score")
+            elapsed = time.perf_counter() - t0
+        by_name = {r.name: r for r in results}
+        self.assertLess(elapsed, 15.0)  # antes: esperava os 30 s do "longo"
+        self.assertEqual(by_name["falha"].returncode, 3)
+        self.assertFalse(by_name["falha"].cancelled)
+        self.assertTrue(by_name["depois"].cancelled)
+        self.assertFalse((self.cfg.run_dir / "depois.log").exists())  # nunca iniciou
+        self.assertTrue(by_name["longo"].cancelled)
+        self.assertIn("interrompido", by_name["longo"].message)
+        self.assertIn("interrompido pelo orquestrador", by_name["longo"].log_path.read_text(encoding="utf-8"))
+        self.assertIsNone(self.cfg.cancel_event)
+
+    def test_continue_on_error_neither_cancels_nor_terminates(self) -> None:
+        scripts = self._cancel_scenario()
+        scripts["longo"] = (self._script("longo2", "import time; time.sleep(1.5)"), 10.0)
+        self.cfg.continue_on_error = True
+        with patch.object(rp, "MODEL_SCRIPTS", scripts), patch.object(rp, "check_model_inputs", return_value=[]):
+            results = rp.run_models(["longo", "falha", "depois"], self.cfg, mode="score")
+        by_name = {r.name: r for r in results}
+        self.assertTrue(by_name["longo"].ok and by_name["depois"].ok)
+        self.assertFalse(by_name["falha"].ok)
+        self.assertFalse(any(r.cancelled for r in results))
+
+    def test_task_checks_cancel_event_before_starting(self) -> None:
+        """Com o evento acionado, a tarefa que a thread livre pega devolve _cancelled_result sem chamar run_script."""
+        calls: list[str] = []
+        now = rp.datetime.now()
+
+        def _fake(name, script, args, threads, cfg):
+            calls.append(name)
+            return rp.RunResult(name, script, list(args), 1 if name == "a" else 0, now, now, self.tmp / f"{name}.log")
+
+        self.cfg.workers = 1
+        with patch.object(rp, "MODEL_SCRIPTS", {"a": ("x", 3.0), "b": ("y", 2.0), "c": ("z", 1.0)}), patch.object(rp, "run_script", side_effect=_fake), patch.object(rp, "check_model_inputs", return_value=[]):
+            results = rp.run_models(["a", "b", "c"], self.cfg, mode="train")
+        self.assertEqual(calls, ["a"])
+        self.assertEqual(sorted(r.name for r in results if r.cancelled), ["b", "c"])
+
+    def test_model_phases_by_mode(self) -> None:
+        """sim_schedule.py: no treino LOF/kNN entram no pool (terminam antes do TCN); com score seguem exclusivos."""
+        ordered = rp.order_by_cost(list(rp.MODEL_SCRIPTS))
+        train = rp.model_phases(ordered, "train", self.cfg)
+        self.assertEqual(train, [(ordered, 2, 2)])
+        for mode in ("default", "score"):
+            phases = rp.model_phases(ordered, mode, self.cfg)
+            self.assertEqual(len(phases), 2)
+            self.assertNotIn("lof", phases[0][0])
+            self.assertEqual((phases[0][1], phases[0][2]), (2, 2))
+            self.assertEqual(phases[1], (["lof", "knn"], 1, 4))
+        recal = rp.model_phases(rp.order_by_cost(rp.CONTAMINATION_MODELS), "recalibrate", self.cfg)
+        self.assertEqual([(w, t) for _, w, t in recal], [(4, 1)])
+        self.assertEqual(rp.model_phases(["lof"], "score", self.cfg), [(["lof"], 1, 4)])
+
+    def test_train_mode_runs_lof_in_pool_with_pool_threads(self) -> None:
+        names = ["a", "lof", "knn"]
+        models = {n: (self.rel, float(10 - i)) for i, n in enumerate(names)}
+        with patch.object(rp, "MODEL_SCRIPTS", models), patch.object(rp, "check_model_inputs", return_value=[]):
+            results = rp.run_models(names, self.cfg, mode="train")
+        for r in results:
+            self.assertIn("n_jobs=2", r.log_path.read_text(encoding="utf-8"))
+
+    def test_simulated_train_makespan_is_tcn_bound(self) -> None:
+        """Agenda simulada (custos de MODEL_SCRIPTS): LOF/kNN terminam no outro worker antes do TCN."""
+        import threading
+        import time
+
+        events: dict[str, tuple[float, float]] = {}
+        lock = threading.Lock()
+        scale = 0.0005
+        t0 = time.perf_counter()
+
+        def _fake(name, script, args, threads, cfg):
+            s = time.perf_counter() - t0
+            time.sleep(rp.MODEL_SCRIPTS[name][1] * scale)
+            with lock:
+                events[name] = (s / scale, (time.perf_counter() - t0) / scale)
+            now = rp.datetime.now()
+            return rp.RunResult(name, script, list(args), 0, now, now, self.tmp / f"{name}.log")
+
+        with patch.object(rp, "run_script", side_effect=_fake), patch.object(rp, "check_model_inputs", return_value=[]):
+            rp.run_models(list(rp.MODEL_SCRIPTS), self.cfg, mode="train")
+        tcn_end = events["tcnautoencoder"][1]
+        self.assertLess(max(events["lof"][1], events["knn"][1]), tcn_end)
+        self.assertLess(max(e for _, e in events.values()), tcn_end + 50)  # antes: TCN + lof + knn (~ +71)
+
+    def test_full_rejects_decisions_contamination_with_analysis_in_same_run(self) -> None:
+        """decision_full.py: Y.json so pode citar analise antiga; antes falhava so em set_contamination, apos o treino."""
+        with (
+            patch.object(rp, "run_script") as run_mock,
+            patch.object(rp, "LOG_DIR", self.tmp / "log"),
+            patch.object(rp, "log_execution_event"),
+            patch.object(rp, "get_general_logger"),
+        ):
+            rc = rp.main(["full", "--decisions-contamination", "Y.json"])
+            rc_plan = rp.main(["plan", "--from", "models", "--decisions-contamination", "Y.json"])
+        self.assertEqual((rc, rc_plan), (2, 2))
+        run_mock.assert_not_called()
+        payload = json.loads(sorted((self.tmp / "log").rglob("summary.json"))[0].read_text(encoding="utf-8"))
+        self.assertIn("--from set_contamination", payload["error"])
+        self.assertEqual(payload["results"], [])
+
+    def test_decision_timing_allows_resume_and_score_only(self) -> None:
+        y = Path("Y.json")
+        check = rp.check_contamination_decision_timing
+        check(rp.select_stages("set_contamination", None), self.cfg, y)
+        check(rp.select_stages(None, "analyze_contamination"), self.cfg, y)
+        check(rp.STAGE_ORDER, self.cfg, None)
+        self.cfg.score_only = True
+        check(rp.STAGE_ORDER, self.cfg, y)
+        self.cfg.score_only = False
+        with self.assertRaisesRegex(ValueError, "mesma execucao"):
+            check(rp.select_stages("models", "recalibrate"), self.cfg, y)
+
+    def test_docstring_has_no_same_run_contamination_decision_example(self) -> None:
+        for line in (rp.__doc__ or "").splitlines():
+            line = line.strip()
+            if line.startswith("python src/run_pipeline.py full") and "--decisions-contamination" in line:
+                self.assertIn("--from set_contamination", line)
+
+    def test_plan_shows_phases_per_mode_and_benford_score(self) -> None:
+        import io
+        from contextlib import redirect_stdout
+
+        buf = io.StringIO()
+        with redirect_stdout(buf), patch.object(rp, "get_general_logger"):
+            self.assertEqual(rp.main(["plan", "--from", "models", "--workers", "2", "--threads-per-worker", "2"]), 0)
+        out = buf.getvalue()
+        lines = out.splitlines()
+        models_line = lines[lines.index("  - models") + 1]
+        self.assertIn("train-only", models_line)
+        self.assertIn("'lof'", models_line)  # treino: lof/knn no pool
+        score_block = "\n".join(lines[lines.index("  - score") + 1 : lines.index("  - probability")])
+        self.assertIn("exclusivos, um por vez com 4 threads [score-only]: ['lof', 'knn']", score_block)
+        self.assertIn("benford_score", score_block)
+        self.assertIn("pool 4 worker(s) x 1 thread(s) [recalibrate]", out)
+
+        buf = io.StringIO()
+        with redirect_stdout(buf), patch.object(rp, "get_general_logger"):
+            rp.main(["plan", "--train-only"])
+        self.assertNotIn("benford_score", buf.getvalue())
+        self.assertIn("score (pulada com --train-only)", buf.getvalue())
+
+
 if __name__ == "__main__":
     unittest.main()

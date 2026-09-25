@@ -49,7 +49,7 @@ k efetivo: `_resolve_min_models(--k, n_elegiveis)`. Se houver menos modelos eleg
 - $R = (1 - \prod P_{err,i}) \times \phi$ (produto sobre os modelos que marcaram o documento inteiro)
 - $P_{err,i} = 1 - w_i$
 - $w_i = |FA_i \cap \{cobertura \ge 2\}| / |FA_i|$ (fracao dos documentos totalmente atipicos do modelo confirmados por >= 1 outro modelo; 0 sem nenhum)
-- `phi`: padrão = estimado de `input/revisoes/revisoes_piloto.csv` por `phi_estimator.resolve_phi` (0.25 sem revisoes); `--phi` sobrescreve.
+- `phi`: padrão = estimado de `input/revisoes/revisoes_piloto.csv` por `phi_estimator.resolve_phi` (0.25 sem revisoes; chave do documento revisado = `(emp, no_doc)`, como aqui; registro sem a coluna `emp` e aceito com aviso e chave so `no_doc`); `--phi` sobrescreve.
 
 8. Formato do CSV (`emp;no_doc;data_lancto;score_r_pct`): `data_lancto` em dd/mm/aaaa e `score_r_pct` como NUMERO com ponto decimal, em pontos percentuais (ex.: `18.75`, `0.25`). `analyze_ia._load_input_csv` le exatamente esse formato (antes o parse BRL lia `0.25` como 25%).
 

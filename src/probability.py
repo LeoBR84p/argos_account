@@ -3,6 +3,15 @@
 "Excesso sobre C_medio" = max(0, 1 - C_medio / taxa_de_atipicos_do_modelo): razao entre a contamination
 media configurada e a taxa de alertas do modelo. Antes rotulada "P(FP|Alerta)", NAO e probabilidade de
 falso positivo (nao usa rotulos); so indica quanto o modelo alerta acima da contamination media.
+Modelo sem nenhum alerta (taxa 0, inclusive output ausente): indefinido (n/a / vazio no CSV); antes
+aparecia como 100%, o valor maximo, que e o limite oposto (taxa -> 0 faz C/taxa -> infinito).
+
+C_real (= C_medio) = media das contaminations CONFIGURADAS (config.py) dos modelos elegiveis COM output.
+Nao entram: modelos sem contamination no config (iqr, autoencoder, tcnautoencoder), cuja coluna
+"contamination" mostra a taxa observada (marcada com *), e modelos sem output (nao rodaram). Antes a
+media misturava as contaminations configuradas com essas taxas observadas (a regra IQR sozinha alerta
+~10%) e contava modelos sem output, deslocando C_real e o excesso de todos os modelos. Nenhum modelo
+com contamination configurada e output -> C_real indefinido (n/a).
 
 Hipoteses do modelo de k (NAO redefinidas nesta revisao; decisao pendente do usuario):
 
@@ -163,6 +172,7 @@ def main() -> None:
             {
                 "model":            spec.model_name,
                 "output_file":      output_path.name if output_path is not None else "(ausente)",
+                "has_output":       output_path is not None,
                 "atypical_rows":    atypical_rows,
                 "atyp_pct":         atyp_pct,
                 "unique_no_doc":    unique_no_doc,
@@ -178,7 +188,7 @@ def main() -> None:
         if total_unique_no_doc > 0
         else 0.0
     )
-    c_real = sum(d["contamination"] for d in raw) / len(raw) if raw else 0.0
+    c_real = _compute_c_real(raw)
 
     # ── 2ª passagem: unicidade / excesso sobre C_medio / Wi / Peso ──────────────
     # Wi com intersecao: |FA_i e consenso(>=2)| / |FA_i| (mesma funcao do outcome_reader).
@@ -195,7 +205,7 @@ def main() -> None:
 
         d["unicidade"] = exclusive / total_alerts if total_alerts > 0 else 0.0
         # Razao de contaminations (nao e P(FP|Alerta)): fracao dos alertas acima da contamination media.
-        d["excesso_c_medio"] = max(0.0, 1.0 - c_real / d["atyp_pct"]) if d["atyp_pct"] > 1e-12 else 1.0
+        d["excesso_c_medio"] = _excess_over_c_mean(c_real, d["atyp_pct"])
         # Peso indefinido (None) quando o modelo nao tem nenhum doc totalmente atipico.
         if total_alerts > 0:
             d["wi_score"] = float(model_wi.get(d["model"], 0.0))
@@ -246,7 +256,7 @@ def main() -> None:
                 "% no_docs":     f"{d['unique_no_doc_pct'] * 100:.2f}%",
                 "contamination": contam_str,
                 "unicidade":     f"{d['unicidade'] * 100:.2f}%",
-                "1-Cmed/taxa":   f"{d['excesso_c_medio'] * 100:.2f}%",
+                "1-Cmed/taxa":   _fmt_pct(d["excesso_c_medio"]),
                 "Wi_Score":      _fmt_pct(d["wi_score"]),
                 "Peso em K":     _fmt_pct(d["peso_k"]),
             }
@@ -258,7 +268,7 @@ def main() -> None:
     print(
         f"Total de registros no painel_score : {total_score_rows:,}  |  "
         f"Total de no_doc unicos: {total_unique_no_doc:,}  |  "
-        f"C_real (media contaminacoes): {c_real * 100:.4f}%  |  "
+        f"C_real (media contaminacoes configuradas, modelos com output): {_fmt_pct(c_real, 4)}  |  "
         f"pct_k2: {pct_k2 * 100:.4f}%"
     )
     print(f"Modelos listados: {len(raw):,}/{len(models):,}")
@@ -268,7 +278,8 @@ def main() -> None:
     if missing_outputs:
         _log_note(logger, f"Saidas ausentes (usados zeros): {', '.join(sorted(missing_outputs))}")
     print("* Contamination nao configurado: valor assumido = % de atipicos do modelo")
-    print("* 1-Cmed/taxa = max(0, 1 - C_real / % atipicos do modelo): razao de contaminations, NAO e P(FP|Alerta)")
+    print("* 1-Cmed/taxa = max(0, 1 - C_real / % atipicos do modelo): razao de contaminations, NAO e P(FP|Alerta); n/a sem alertas")
+    print("* C_real = media das contaminations do config dos modelos com output (sem taxas observadas *, sem modelos ausentes)")
     print("* Wi_Score = fracao dos docs totalmente atipicos do modelo confirmados por >= 1 outro modelo; Peso em K = 1 - Wi")
     print("* n/a: modelo sem nenhum doc totalmente atipico (peso indefinido; fora de P_err_medio e de k)")
     print()
@@ -328,8 +339,25 @@ def _fmt_k(value: int | None) -> str:
     return "inatingivel" if value is None else f"{int(value)} modelo(s)"
 
 
-def _fmt_pct(value: float | None) -> str:
-    return "n/a" if value is None else f"{float(value) * 100:.2f}%"
+def _fmt_pct(value: float | None, decimals: int = 2) -> str:
+    return "n/a" if value is None else f"{float(value) * 100:.{decimals}f}%"
+
+
+def _compute_c_real(raw: list[dict[str, Any]]) -> float | None:
+    """C_real = media das contaminations configuradas dos modelos com output.
+
+    Exclui modelos sem contamination no config (from_config=False: a coluna guarda a taxa observada, nao
+    uma contamination) e modelos sem output (has_output=False). None quando nao sobra nenhum modelo.
+    """
+    values = [float(d["contamination"]) for d in raw if d.get("from_config") and d.get("has_output", True)]
+    return sum(values) / len(values) if values else None
+
+
+def _excess_over_c_mean(c_real: float | None, atyp_pct: float) -> float | None:
+    """max(0, 1 - C_real / taxa); None (indefinido) sem alertas (taxa ~ 0) ou sem C_real."""
+    if c_real is None or atyp_pct <= 1e-12:
+        return None
+    return max(0.0, 1.0 - c_real / atyp_pct)
 
 
 def _round_pct(value: float | None) -> float | None:
@@ -371,7 +399,7 @@ def _check_config_json_sync(logger: Any, config_py_path: Path = CONFIG_PY_PATH, 
 
 def _build_notes(
     *,
-    c_real: float,
+    c_real: float | None,
     pct_k2: float,
     k_99: int | None,
     k_9999: int | None,
@@ -386,7 +414,7 @@ def _build_notes(
     ensembler_k: int | None = None,
 ) -> list[str]:
     notes = [
-        f"C_real (media contaminacoes) = {c_real * 100:.4f}% | pct_k2 = {pct_k2 * 100:.4f}%",
+        f"C_real (media das contaminations configuradas dos modelos com output) = {_fmt_pct(c_real, 4)} | pct_k2 = {pct_k2 * 100:.4f}%",
         f"k para confianca 99%    = {_fmt_k(k_99)}",
         f"k para confianca 99.99% = {_fmt_k(k_9999)}",
     ]
@@ -406,7 +434,11 @@ def _build_notes(
     notes.append("Wi_Score = fracao dos docs totalmente atipicos do modelo confirmados por >= 1 outro modelo; Peso em K = 1 - Wi; vazio = indefinido")
     notes.append(
         "excesso_c_medio_pct = max(0, 1 - C_real / pct_atipicos do modelo): razao de contaminations "
-        "(antes rotulada P(FP|Alerta); nao e probabilidade de falso positivo)"
+        "(antes rotulada P(FP|Alerta); nao e probabilidade de falso positivo); vazio = modelo sem alertas (indefinido)"
+    )
+    notes.append(
+        "C_real exclui modelos sem contamination no config (iqr, autoencoder, tcnautoencoder: taxa observada) "
+        "e modelos sem output"
     )
     notes.append("k inatingivel = nem todos os modelos com Wi definido levam prod(1 - Wi) abaixo da meta")
     notes.append(K_MODEL_WARNING)
@@ -428,7 +460,7 @@ def _save_csv(raw: list[dict[str, Any]], notes: list[str]) -> tuple[Path, Path]:
                 "contamination":            float(d["contamination"]) if d["from_config"] else float("nan"),
                 "contamination_from_config": bool(d["from_config"]),
                 "unicidade":                round(d["unicidade"] * 100, 4),
-                "excesso_c_medio_pct":      round(d["excesso_c_medio"] * 100, 4),
+                "excesso_c_medio_pct":      _round_pct(d["excesso_c_medio"]),
                 "wi_score_pct":             _round_pct(d["wi_score"]),
                 "peso_em_k_pct":            _round_pct(d["peso_k"]),
             }

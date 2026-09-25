@@ -117,10 +117,22 @@ def _partition_constants(module: ModuleType) -> tuple[dict[str, Any], dict[str, 
     return globals_block, models_block
 
 
+def config_text_sha256(data: bytes | str) -> str:
+    """SHA-256 do conteudo de config.py com fins de linha normalizados (CRLF -> LF).
+
+    O hash amarra config.json ao config.py (probability.py aborta se divergir). Sobre os bytes crus, o
+    mesmo config.py com CRLF (checkout no Windows com core.autocrlf, ou editor que grava CRLF) tinha
+    outro hash e probability.py abortava com "config.json desatualizado" sem nada ter mudado. Mesma
+    funcao usada por probability.py (via config_sha256) e set_contamination.py (hashes da auditoria).
+    """
+    raw = data.encode("utf-8") if isinstance(data, str) else bytes(data)
+    return hashlib.sha256(raw.replace(b"\r\n", b"\n")).hexdigest()
+
+
 def config_sha256(config_path: Path) -> str | None:
-    """SHA-256 dos bytes de config.py; None quando o arquivo nao existe (ex.: modulo mockado em testes)."""
+    """SHA-256 de config.py (fins de linha normalizados, ver config_text_sha256); None se o arquivo nao existe."""
     try:
-        return hashlib.sha256(Path(config_path).read_bytes()).hexdigest()
+        return config_text_sha256(Path(config_path).read_bytes())
     except (FileNotFoundError, OSError):
         return None
 

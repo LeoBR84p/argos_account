@@ -225,6 +225,26 @@ class TestMain(unittest.TestCase):
     def test_config_sha256_missing_file_is_none(self):
         self.assertIsNone(convert_config2json.config_sha256(Path("/nonexistent/config.py")))
 
+    def test_config_sha256_ignores_crlf(self):
+        """crlf_check.py: o mesmo config.py com CRLF (checkout no Windows) mudava o hash e probability abortava."""
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            lf = Path(tmpdir) / "lf.py"
+            crlf = Path(tmpdir) / "crlf.py"
+            text = "ISOFOR_CONTAMINATION = 0.01\nSEED = 7\n"
+            lf.write_bytes(text.encode("utf-8"))
+            crlf.write_bytes(text.replace("\n", "\r\n").encode("utf-8"))
+            self.assertEqual(convert_config2json.config_sha256(lf), convert_config2json.config_sha256(crlf))
+            self.assertEqual(convert_config2json.config_sha256(lf), convert_config2json.config_text_sha256(text))
+            self.assertEqual(convert_config2json.config_text_sha256(text.replace("\n", "\r\n")), convert_config2json.config_text_sha256(text))
+            self.assertNotEqual(convert_config2json.config_text_sha256(text + "X = 1\n"), convert_config2json.config_text_sha256(text))
+
+    def test_gitattributes_pins_lf_for_config(self):
+        attrs = (ROOT / ".gitattributes").read_text(encoding="utf-8").split("\n")
+        self.assertIn("src/config.py text eol=lf", attrs)
+        self.assertIn("src/config.json text eol=lf", attrs)
+
     def test_write_config_json_missing_config_raises(self):
         with self.assertRaises(FileNotFoundError):
             convert_config2json.write_config_json(Path("/nonexistent/config.py"))

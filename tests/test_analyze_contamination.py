@@ -395,7 +395,7 @@ class TestElbow(unittest.TestCase):
 		out = ac.compute_elbow_candidates(scores)
 		central = out["candidates"]["central"]
 		self.assertFalse(central["fallback_used"])
-		self.assertAlmostEqual(central["contamination_suggested"], 120 / scores.size, delta=0.0005)
+		self.assertAlmostEqual(central["contamination_suggested"], 120 / scores.size, delta=0.0001)
 		self.assertGreater(central["peak_prominence"], central["threshold_prominence"])
 		self.assertEqual(len(out["curve"]["percentiles"]), len(out["curve"]["scores_at_pct"]))
 
@@ -417,13 +417,27 @@ class TestElbow(unittest.TestCase):
 		for seed in (0, 1):
 			central = ac.compute_elbow_candidates(_planted(0.01, n=200_000, seed=seed))["candidates"]["central"]
 			self.assertFalse(central["fallback_used"])
-			self.assertAlmostEqual(central["contamination_suggested"], 0.01, delta=0.0006)
+			# Borda inferior do intervalo do salto: exatamente 1% (antes 0.99%, um passo dentro do grupo).
+			self.assertAlmostEqual(central["contamination_suggested"], 0.01, delta=0.00011)
 
 	def test_elbow_planted_zero_point_three_percent(self):
 		for seed in (0, 1):
 			central = ac.compute_elbow_candidates(_planted(0.003, n=200_000, seed=seed))["candidates"]["central"]
 			self.assertFalse(central["fallback_used"])
-			self.assertAlmostEqual(central["contamination_suggested"], 0.003, delta=0.0004)
+			self.assertAlmostEqual(central["contamination_suggested"], 0.003, delta=0.00011)
+
+	def test_elbow_threshold_flags_whole_planted_group(self):
+		"""elbow_bias.py / elbow_fix2.py: o cotovelo ficava 1 passo (0.01 p.p.) abaixo e o limite
+		grau > quantil(1 - c) caia dentro do grupo (0.2% de 200 mil sinalizava 380 de 400)."""
+		for frac in (0.002, 0.003, 0.01):
+			for seed in (0, 1):
+				arr = _planted(frac, n=200_000, seed=seed)
+				central = ac.compute_elbow_candidates(arr)["candidates"]["central"]
+				self.assertFalse(central["fallback_used"], msg=(frac, seed))
+				c = central["contamination_suggested"]
+				flagged = int((arr > np.quantile(arr, 1.0 - c)).sum())
+				self.assertEqual(flagged, int(round(200_000 * frac)), msg=(frac, seed, c))
+				self.assertAlmostEqual(central["elbow_percentile"], 100.0 - frac * 100.0, places=6)
 
 	def test_elbow_heavily_tied_scores_fall_back(self):
 		rng = np.random.default_rng(0)

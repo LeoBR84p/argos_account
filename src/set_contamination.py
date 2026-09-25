@@ -397,8 +397,9 @@ def _build_audit_record(
         "hashes": {
             "analysis_sha256": None if analysis_file is None else _sha256_bytes(analysis_file.read_bytes()),
             "decisions_sha256": _sha256_bytes(decisions_file.read_bytes()),
-            "config_before_sha256": _sha256_bytes(config_before_text.encode("utf-8")),
-            "config_after_sha256": _sha256_bytes(config_after_text.encode("utf-8")),
+            # Mesmo hash de config.json (_meta.config_sha256): fins de linha normalizados (CRLF -> LF).
+            "config_before_sha256": convert_config2json.config_text_sha256(config_before_text),
+            "config_after_sha256": convert_config2json.config_text_sha256(config_after_text),
             "config_json_sha256": None if config_json_path is None else _sha256_bytes(config_json_path.read_bytes()),
         },
     }
