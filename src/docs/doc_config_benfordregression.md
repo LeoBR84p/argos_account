@@ -26,3 +26,4 @@ Parametros do detector Benford adaptativo por regressao, que estima distribuiÃ§Ã
 1. Mudancas em Ridge/RF exigem reexecucao completa de src/models/_benfordregression.py.
 2. Mudanca de contamination deve seguir o fluxo src/analyze_contamination.py -> src/set_contamination.py -> retreino.
 3. Validar sempre delta_rel de thresholds (1d e 2d) no meta e no log antes de promover para producao.
+4. Os thresholds 1d/2d estao na escala da razao MAD / E0[MAD | n] (E0 = MAD_NULL_CONST / sqrt(total_validos), constante do modulo derivada dos vetores Benford; nao e parametro do config): ~1 sob a nula para qualquer tamanho de grupo. Artefatos anteriores (MAD bruto, score_only_schema_version 2) exigem retreino, inclusive para o `--recalibrate`.

@@ -20,19 +20,21 @@ Parametros do detector KDE adaptativo por grupo (no_conta_5d, area_depto), inclu
 | KDEADAPTIVE_H_CLIP_MIN | 0.1 | piso de bandwidth local | evita banda muito pequena | estabilidade numerica | Decisão de dominio |
 | KDEADAPTIVE_H_CLIP_MAX | 10.0 | teto de bandwidth local | evita oversmoothing extremo | estabilidade numerica | Decisão de dominio |
 | KDEADAPTIVE_H_GLOBAL_MIN | 1e-3 | piso da banda global | evita degeneracao | estabilidade numerica | Decisão de dominio |
-| KDEADAPTIVE_SCALE_EPSILON | 1e-12 | epsilon de escala | previne divisao por zero | robustez em variância baixa | Decisão de dominio |
+| KDEADAPTIVE_SCALE_EPSILON | 1e-12 | epsilon de escala | previne divisao por zero (escala abaixo -> 1) | robustez em variância baixa | Decisão de dominio |
+| KDEADAPTIVE_SCALE_FLOOR_FRAC | 0.05 | piso da escala por feature no grupo | escala = max(desvio do grupo, 0.05 x desvio global da feature); maior -> colunas quase constantes pesam menos | coluna constante/quase constante no grupo nao deve explodir o grau nem depender da unidade de medida | Decisão de dominio (auditoria rodada 5) |
 | KDEADAPTIVE_SCORE_CHUNK_SIZE | 2048 | chunk interno por grupo | controla memoria no score | equilibrio custo/memoria | Decisão de dominio |
 | KDEADAPTIVE_RANDOM_STATE | 89 | reproducibilidade de amostras | muda amostragem sob cap | rastreabilidade | scikit-learn randomness |
 | KDEADAPTIVE_THRESHOLD_STABILITY_ALERT | 0.10 | alerta de estabilidade | maior -> menos alertas | governança operacional | Decisão de dominio |
-| KDEADAPTIVE_SIZE_BUCKETS_ENABLED | True | habilita thresholds por faixa de n_train | True -> atipico_degree normalizado por faixa | grupos muito pequenos/medios/grandes tem escalas de score distintas | Decisão de dominio |
-| KDEADAPTIVE_SIZE_BUCKET_Q1 | 0.3333333333 | quantil de corte small/medium para n_train | menor -> mais grupos em medium/large | cortes devem manter massa estatística por faixa | Decisão de dominio |
-| KDEADAPTIVE_SIZE_BUCKET_Q2 | 0.6666666667 | quantil de corte medium/large para n_train | maior -> mais grupos em small/medium | deve ser estritamente maior que Q1 | Decisão de dominio |
-| KDEADAPTIVE_SIZE_BUCKET_MIN_GROUPS | 20 | mínimo de grupos para threshold proprio por faixa | maior -> mais fallback para threshold global | evita threshold instavel em faixa rarefeita | Decisão de dominio |
+| KDEADAPTIVE_SIZE_BUCKETS_ENABLED | True | habilita thresholds por faixa de n_rows_valid da unidade (grupo, mes) | True -> quantil 1-contamination por faixa de linhas da unidade | a dispersao da media de -log densidade cai com o numero de linhas | Decisão de dominio |
+| KDEADAPTIVE_SIZE_BUCKET_Q1 | 0.3333333333 | (sem uso no modulo desde 25/09/2026) | nenhum | as faixas por n_obs do grupo foram substituidas pelas faixas por n_rows_valid da unidade | - |
+| KDEADAPTIVE_SIZE_BUCKET_Q2 | 0.6666666667 | (sem uso no modulo desde 25/09/2026) | nenhum | idem | - |
+| KDEADAPTIVE_SIZE_BUCKET_MIN_GROUPS | 20 | mínimo de unidades com modelo (ou em fallback) no painel_test para calibrar fora da amostra | maior -> mais calibracao por leave-one-out | evita threshold instavel com poucas unidades | Decisão de dominio |
 
 ### Como modificar com segurança
 
 1. Alteracoes em contamination, caps e parametros de bandwidth exigem retreino completo em src/models/_kdeadaptive.py.
 2. Alteracoes em chunk/eps alteram comportamento numerico e devem ser validadas por backtest.
-3. Se thresholds por faixa estiverem habilitados, o score final vira score_raw / threshold_da_faixa(n_train) e atipico = 1 quando atipico_degree > 1.
-4. Quando uma faixa nao atinge KDEADAPTIVE_SIZE_BUCKET_MIN_GROUPS, o threshold da faixa herda o threshold global para manter estabilidade.
-5. Fluxo contamination: 0,25% -> src/analyze_contamination.py -> src/set_contamination.py -> reexecucao.
+3. Se thresholds por faixa estiverem habilitados, o score final vira score_raw / threshold_da_faixa(n_rows_valid da unidade) e atipico = 1 quando atipico_degree > 1 (tabela propria para as unidades em fallback).
+4. As faixas candidatas (UNIT_ROWS_BAND_EDGES = 1, 2, 3, 5, 10, 20, 50, 100, 300 linhas) e o minimo de unidades por faixa (UNIT_ROWS_BAND_MIN_UNITS = 200) sao constantes do modulo: faixas com menos unidades de referencia sao fundidas com a seguinte; uma faixa so -> threshold unico, com aviso.
+5. Mudar KDEADAPTIVE_SCALE_FLOOR_FRAC exige retreino (muda a padronizacao dos KDEs).
+6. Fluxo contamination: 0,25% -> src/analyze_contamination.py -> src/set_contamination.py -> reexecucao.

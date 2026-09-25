@@ -1186,17 +1186,22 @@ class TestBenfordRegressionRecalibrate(unittest.TestCase):
         self.assertEqual(recal["schema_version"], 1)
         self.assertEqual(payload["recalibration_schema_version"], 1)
         self.assertEqual(meta["recalibration_schema_version"], 1)
-        self.assertEqual(recal["reference"]["mad_1d"].dtype, np.float64)
-        self.assertEqual(len(recal["reference"]["mad_1d"]), meta["train_groups"])
+        self.assertEqual(set(recal["reference"]), {"mad_ratio_1d", "mad_ratio_2d"})
+        self.assertEqual(recal["reference"]["mad_ratio_1d"].dtype, np.float64)
+        self.assertEqual(len(recal["reference"]["mad_ratio_1d"]), meta["train_groups"])
+        self.assertEqual(len(recal["total_validos"]), meta["train_groups"])
         self.assertIsNotNone(recal["holdout"])
         contamination = payload["contamination"]
-        th = br._thresholds_from_mads(recal["reference"]["mad_1d"], recal["reference"]["mad_2d"], contamination)
+        th = br._thresholds_from_ratios(
+            recal["reference"]["mad_ratio_1d"], recal["reference"]["mad_ratio_2d"], contamination, total_validos=recal["total_validos"]
+        )
         for key in ("threshold_1d", "threshold_2d", "threshold_final"):
             self.assertEqual(th[key], payload[key], key)
             self.assertEqual(th[key], meta[key], key)
         self.assertEqual(th["oof_anomaly_rate"], meta["threshold_calibration"]["oof_anomaly_rate"])
+        self.assertEqual(th["oof_anomaly_rate_by_n"], meta["threshold_calibration"]["oof_anomaly_rate_by_n"])
         with patch.object(br, "BENFORDREGRESSION_CONTAMINATION", contamination):
-            holdout = br._holdout_from_mads(recal["holdout"], contamination)
+            holdout = br._holdout_from_ratios(recal["holdout"], contamination)
         self.assertEqual(holdout, meta["holdout_diagnostics"])
 
     def test_recalibrate_equals_training_from_scratch_and_score_only_output(self):
@@ -1262,6 +1267,31 @@ class TestBenfordRegressionRecalibrate(unittest.TestCase):
                 self._run(root, patch.object(br, "BENFORDREGRESSION_CONTAMINATION", self.NEW_CONTAMINATION), recalibrate=True)
         self.assertIn("python src/models/_benfordregression.py", str(ctx.exception))
 
+    def test_recalibrate_rejects_artifact_with_raw_mad_reference(self):
+        """Artefato da versao 2 (thresholds sobre o MAD bruto) nao e recalibrado: RuntimeError pedindo retreino."""
+        root = self._copy_root("raw_mad")
+        model_path = root / "model_artifacts" / "benfordregression.joblib"
+        payload = joblib.load(model_path)
+        payload["score_only_schema_version"] = 2
+        joblib.dump(payload, model_path)
+        with patch("sys.stderr"):
+            with self.assertRaises(RuntimeError) as ctx:
+                self._run(root, patch.object(br, "BENFORDREGRESSION_CONTAMINATION", self.NEW_CONTAMINATION), recalibrate=True)
+        self.assertIn("python src/models/_benfordregression.py", str(ctx.exception))
+        self.assertIn("E0", str(ctx.exception))
+
+    def test_analyze_contamination_rebuilds_the_training_threshold_from_reference(self):
+        """Contrato com analyze_contamination: o degree reconstruido de reference (1d/2d) da o threshold_final."""
+        payload, _ = self._artifacts(self.base_root)
+        ref = payload["recalibration"]["reference"]
+        key_1d = next(k for k in ref if "1d" in k)
+        key_2d = next(k for k in ref if "2d" in k)
+        c = float(payload["contamination"])
+        t1 = br._quantile_threshold(ref[key_1d], c)
+        t2 = br._quantile_threshold(ref[key_2d], c)
+        degree = br._combined_degree(ref[key_1d], ref[key_2d], t1, t2)
+        self.assertEqual(br._quantile_threshold(degree, c), payload["threshold_final"])
+
     def test_same_contamination_is_noop(self):
         root = self._copy_root("noop")
         art = root / "model_artifacts"
@@ -1273,6 +1303,147 @@ class TestBenfordRegressionRecalibrate(unittest.TestCase):
                 br.main(recalibrate=True)
         self.assertIn("nada a recalibrar", " ".join(str(c.args[0]) for c in print_mock.call_args_list if c.args))
         self.assertEqual({name: (art / name).read_bytes() for name in before}, before)
+
+
+
+def _groups_dataset(freqs_1d: np.ndarray, freqs_2d: np.ndarray, total_validos: np.ndarray) -> dict:
+    """Dataset de score minimo (so frequencias observadas e total_validos importam com fallback global)."""
+    n = len(total_validos)
+    return {
+        "X_df": pd.DataFrame({"a": np.zeros(n)}),
+        "y_1d": np.asarray(freqs_1d, dtype=np.float64),
+        "y_2d": np.asarray(freqs_2d, dtype=np.float64),
+        "keys_df": pd.DataFrame(
+            {"no_conta_5d": [f"1{i:04d}" for i in range(n)], "area_depto": "ADM", "ano_mes": "2025-01", "no_conta_1d": "1", "total_validos": np.asarray(total_validos, dtype=np.int64)}
+        ),
+    }
+
+
+_GLOBAL_FALLBACK = {"account_dept": {}, "account_1d": {}, "global": {"1d": br.BENFORD_UNIVERSAL_1D.tolist(), "2d": br.BENFORD_UNIVERSAL_2D.tolist()}}
+
+
+class TestBenfordRegressionRound6(unittest.TestCase):
+    def test_expected_null_mad_matches_multinomial_simulation(self):
+        """E0[MAD | n, p_Benford] = media_d sqrt(2 p (1-p) / (pi n)) confere com a simulacao (1d e 2d, n >= 30)."""
+        rng = np.random.default_rng(0)
+        for test_name, p in (("1d", br.BENFORD_UNIVERSAL_1D), ("2d", br.BENFORD_UNIVERSAL_2D)):
+            for n in (30, 100, 1000, 5000):
+                sim = float(np.mean(np.abs(rng.multinomial(n, p, size=40000) / n - p).mean(axis=1)))
+                expected = float(br._expected_null_mad(np.array([n]), test_name)[0])
+                self.assertAlmostEqual(expected / sim, 1.0, delta=0.01, msg=f"{test_name} n={n}")
+
+    def test_mad_ratio_rate_is_uniform_across_group_size_and_large_manipulated_group_is_flagged(self):
+        """Auditoria (item 2): com o MAD bruto so grupos pequenos passam do quantil; com MAD / E0 a taxa ~ igual por n."""
+        rng = np.random.default_rng(1)
+        contamination = 0.05
+        sizes = np.repeat([40, 200, 2000], 1500)
+
+        def _sample(ns: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+            f1 = np.vstack([rng.multinomial(n, br.BENFORD_UNIVERSAL_1D) / n for n in ns])
+            f2 = np.vstack([rng.multinomial(n, br.BENFORD_UNIVERSAL_2D) / n for n in ns])
+            return f1, f2
+
+        f1, f2 = _sample(sizes)
+        mad_1d = np.mean(np.abs(f1 - br.BENFORD_UNIVERSAL_1D), axis=1)
+        mad_2d = np.mean(np.abs(f2 - br.BENFORD_UNIVERSAL_2D), axis=1)
+        # regra antiga (MAD bruto): o quantil unico so marca os grupos de 40 linhas
+        raw = br._combined_degree(mad_1d, mad_2d, br._quantile_threshold(mad_1d, contamination), br._quantile_threshold(mad_2d, contamination))
+        raw_flag = raw > br._quantile_threshold(raw, contamination)
+        self.assertEqual(float(raw_flag[sizes == 2000].mean()), 0.0)
+        th = br._thresholds_from_ratios(br._mad_ratio(mad_1d, sizes, "1d"), br._mad_ratio(mad_2d, sizes, "2d"), contamination, total_validos=sizes)
+        self.assertEqual(set(th["oof_anomaly_rate_by_n"]), {"<=50", "101-200", "1001-5000"})
+        # painel novo do mesmo processo pontuado pela regra do score
+        g1, g2 = _sample(sizes)
+        with patch.object(br, "BENFORDREGRESSION_CONTAMINATION", contamination):
+            groups = br._score_groups(
+                score_groups_dataset=_groups_dataset(g1, g2, sizes), model_1d=None, model_1d_name="fallback_mean", model_2d=None,
+                model_2d_name="fallback_mean", threshold_1d=th["threshold_1d"], threshold_2d=th["threshold_2d"],
+                threshold_final=th["threshold_final"], fallback_dict=_GLOBAL_FALLBACK, min_lancamentos=30,
+            )
+        for n in (40, 200, 2000):
+            rate = float(groups.loc[groups["total_validos"] == n, "atipico"].mean())
+            self.assertTrue(0.02 <= rate <= 0.09, msg=f"n={n}: {rate}")
+        # grupo grande manipulado (20% dos valores forcados a comecar por 4): MAD bruto pequeno, razao alta
+        n_big = 4600
+        values = 10 ** rng.uniform(1, 6, n_big)
+        force = rng.random(n_big) < 0.20
+        values[force] = rng.uniform(40000, 49999, int(force.sum()))
+        d1, d2 = br._extract_leading_digits(values)
+        big_1d = np.bincount(d1 - 1, minlength=9).reshape(1, -1) / n_big
+        big_2d = np.bincount(d2, minlength=10).reshape(1, -1) / n_big
+        big = br._score_groups(
+            score_groups_dataset=_groups_dataset(big_1d, big_2d, np.array([n_big])), model_1d=None, model_1d_name="fallback_mean",
+            model_2d=None, model_2d_name="fallback_mean", threshold_1d=th["threshold_1d"], threshold_2d=th["threshold_2d"],
+            threshold_final=th["threshold_final"], fallback_dict=_GLOBAL_FALLBACK, min_lancamentos=30,
+        )
+        self.assertEqual(int(big["atipico"].iloc[0]), 1)
+        self.assertLess(float(big["mad_1d"].iloc[0]), float(br._quantile_threshold(mad_1d, contamination)))
+
+    def test_digits_are_extracted_once_and_reused_by_every_dataset(self):
+        """Item 36: digitos extraidos em _prepare_reference_keys; datasets com e sem as colunas sao identicos."""
+        months = [f"2024-{m:02d}-01" for m in range(1, 7)]
+        raw = _benford_like_panel(3, months, n_accounts=8)
+        raw.loc[raw.index[:5], "data_lancto"] = pd.NaT
+        raw.loc[raw.index[5:8], "mont_mi"] = [0.0, np.nan, -0.0045]
+        prepared = br._prepare_reference_keys(raw)
+        d1, d2 = br._extract_leading_digits(prepared["mont_mi"].to_numpy(dtype=np.float64))
+        np.testing.assert_array_equal(prepared[br.DIGIT_COLUMNS[0]].to_numpy(), d1)
+        np.testing.assert_array_equal(prepared[br.DIGIT_COLUMNS[1]].to_numpy(), d2)
+        area_encoder, digit_map = br._build_label_encoders(prepared)
+        periods_map = br._build_periods_history_map(prepared)
+        common = dict(area_encoder=area_encoder, no_conta_1d_map=digit_map, periods_map=periods_map, min_lancamentos=0, aggregate_monthly=True)
+        with patch.object(br, "_extract_leading_digits", side_effect=AssertionError("digitos reextraidos")):
+            with_cols = br._build_regression_dataset(prepared, **common)
+        without_cols = br._build_regression_dataset(prepared.drop(columns=list(br.DIGIT_COLUMNS)), **common)
+        self.assertTrue(with_cols["X_df"].equals(without_cols["X_df"]))
+        self.assertTrue(with_cols["keys_df"].equals(without_cols["keys_df"]))
+        np.testing.assert_array_equal(with_cols["y_1d"], without_cols["y_1d"])
+        np.testing.assert_array_equal(with_cols["y_2d"], without_cols["y_2d"])
+        # rotulo do mes e historico de periodos: mesmos valores da formulacao por Period("M")
+        dates = prepared["data_lancto"]
+        legacy = dates.dt.to_period("M").astype(str).where(dates.notna(), None)
+        self.assertTrue(br._ano_mes(dates).equals(legacy))
+        work = prepared.loc[dates.notna()]
+        legacy_periods = work["data_lancto"].dt.to_period("M").astype(str).groupby([work["no_conta_5d"], work["area_depto"]], sort=False).nunique()
+        self.assertEqual(periods_map, {(str(k[0]), str(k[1])): int(v) for k, v in legacy_periods.items()})
+        self.assertEqual(with_cols["keys_df"]["ano_mes"].tolist()[:1], [str(legacy.dropna().iloc[0])])
+
+    def test_filter_before_enrichment_gives_the_same_output(self):
+        """Item 28: filtrar atipico == 1 antes do enriquecimento produz a mesma saida (DataFrame.equals)."""
+        rng = np.random.default_rng(4)
+        n = 400
+        rows = br._prepare_reference_keys(
+            pd.DataFrame(
+                {
+                    "id": [str(i) for i in range(n)], "emp": "E1", "no_doc": [f"D{i}" for i in range(n)], "tipo_doc": "AA",
+                    "no_conta_5d": rng.choice(["11001", "21002", "99999"], n), "area_depto": rng.choice(["ADM", "FIN", ""], n),
+                    "data_lancto": pd.Timestamp("2025-01-01"), "mont_mi": np.where(rng.random(n) < 0.05, np.nan, rng.normal(0, 100, n)),
+                    "mont_mi_z": rng.normal(size=n), "tipo_doc_hot": 0,
+                }
+            )
+        )
+        rows["atipico"] = (rng.random(n) < 0.1).astype(np.int8)
+        rows["atipico_degree"] = rng.random(n)
+        rows["is_new_account"] = False
+        pair = pd.DataFrame({"no_conta_5d": ["11001", "11001", "21002"], "area_depto": ["ADM", "ADM", "FIN"], "sign": ["positive", "negative", "positive"], "avg": [1.0, 2.0, 3.0], "median": [0.5, 1.5, 2.5]})
+        one_d = pd.DataFrame({"no_conta_1d": ["1", "2"], "sign": ["positive", "positive"], "avg": [10.0, 20.0], "median": [5.0, 15.0]})
+        before = br._enrich_with_reference_stats(rows, pair, one_d, 7.0, 8.0)
+        before = before.loc[before["atipico"] == 1, br.OUTPUT_COLUMNS].copy()
+        after = br._enrich_with_reference_stats(rows.loc[rows["atipico"] == 1], pair, one_d, 7.0, 8.0)[br.OUTPUT_COLUMNS].copy()
+        self.assertGreater(len(after), 0)
+        self.assertTrue(before.reset_index(drop=True).equals(after.reset_index(drop=True)))
+
+    def test_persist_model_is_atomic(self):
+        """Falha ao gravar o meta nao deixa payload novo com meta antigo nem arquivos temporarios."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            model_path, meta_path = _persist_minimal_model(tmp)
+            before = (model_path.read_bytes(), meta_path.read_bytes())
+            with patch.object(br.json, "dump", side_effect=OSError("disco cheio")):
+                with self.assertRaises(OSError):
+                    _persist_minimal_model(tmp)
+            self.assertEqual((model_path.read_bytes(), meta_path.read_bytes()), before)
+            self.assertEqual(sorted(p.name for p in tmp.iterdir()), sorted([model_path.name, meta_path.name]))
 
 
 if __name__ == "__main__":
