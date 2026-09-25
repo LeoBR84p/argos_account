@@ -14,7 +14,7 @@ Sugerir valor de IK_EMBEDDING_DIM com base em dois critérios: variância explic
 
 ## 3. Metodologia
 
-1. Constrói perfis por entidade (contas e áreas) com médias, desvios e frequência, sobre painel_train + painel_test (mesmas funções de train_embedding_ik.py).
+1. Constrói perfis por entidade (contas e áreas) com médias, desvios e frequência, sobre painel_train + painel_test (mesmas funções de train_embedding_ik.py): lê do parquet só as colunas usadas (schema validado) e usa a ordem canônica das entidades (sort, colunas ordenadas dentro da entidade), logo o feature map analisado não depende da ordem das linhas do painel e é o mesmo que o treino comprime.
 2. Constrói feature map binário do Isolation Kernel com o mesmo psi efetivo do treino (`min(n, max(IK_PSI_MIN, round(IK_PSI·n)))` para fração). Mapa constante (todas as partições degeneradas) → `ValueError`.
 3. Avalia candidatos de k por:
    - critério 1: cumvar (SVD)
@@ -101,4 +101,4 @@ Isso protege o pior caso entre as duas granularidades de negócio (conta e área
 
 | Arquivo de teste | Número de testes | O que cobre |
 | --- | --- | --- |
-| tests/test_analyze_embedding.py | 33 | perfis, feature map IK, k efetivo, critérios de elbow, overlap com empates, mapa degenerado → erro e template de decisão |
+| tests/test_analyze_embedding.py | 34 | perfis, feature map IK, k efetivo, critérios de elbow, overlap com empates, mapa degenerado → erro, template de decisão e feature map independente da ordem das linhas |

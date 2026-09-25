@@ -41,6 +41,14 @@ class TestPaths(unittest.TestCase):
         self.assertIsInstance(paths.GMM_MODEL_PATH, Path)
         self.assertIsInstance(paths.GMM_OUTPUT_PARQUET_PATH, Path)
 
+    def test_round6_contract_paths(self):
+        """C1/C2: dicts IK so do painel_train e contexto do TCN no score, ao lado dos artefatos atuais."""
+        self.assertEqual(paths.PANEL_SCORE_CONTEXT_PATH, paths.PROCESSED_DIR / "painel_score_context.parquet")
+        self.assertEqual(paths.DICT_ACCOUNT_IK_TRAIN_PATH, paths.MODEL_ARTIFACTS_DIR / "dict_account_ik_train.json")
+        self.assertEqual(paths.DICT_UNIT_IK_TRAIN_PATH, paths.MODEL_ARTIFACTS_DIR / "dict_unit_ik_train.json")
+        self.assertNotEqual(paths.DICT_ACCOUNT_IK_TRAIN_PATH, paths.DICT_ACCOUNT_IK_PATH)
+        self.assertNotEqual(paths.DICT_UNIT_IK_TRAIN_PATH, paths.DICT_UNIT_IK_PATH)
+
     def test_dead_aliases_removed(self):
         """HOME, AWS_KEY_PATH e os aliases DICT_ACCOUNT_PATH/DICT_UNIT_PATH nao tinham consumidores."""
         for name in ("HOME", "AWS_KEY_PATH", "DICT_ACCOUNT_PATH", "DICT_UNIT_PATH"):

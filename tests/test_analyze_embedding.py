@@ -53,6 +53,26 @@ class TestEmbeddingSize(unittest.TestCase):
 		self.assertEqual(set(ids), {"10000", "20000"})
 		self.assertEqual(excluded, ["30000"])
 
+	def test_feature_map_independent_of_row_order(self):
+		"""Itens 6/33: a analise usa os perfis do treino (ordem canonica): linhas embaralhadas -> mesmo feature map."""
+		rng = np.random.default_rng(0)
+		n = 240
+		df = pd.DataFrame({
+			"no_conta_5d": np.repeat([f"{i:05d}" for i in (7, 3, 9, 1, 5, 2, 8, 4)], 30),
+			"area_depto": "ADM",
+			**{c: rng.normal(size=n) for c in emb.SCALAR_FEATURES},
+		})
+		maps = []
+		for seed in (None, 1, 2):
+			d = df if seed is None else df.sample(frac=1.0, random_state=seed).reset_index(drop=True)
+			profiles, ids, _ = emb._compute_entity_profiles(d, "no_conta_5d", emb.SCALAR_FEATURES, 5)
+			fm, _ = emb._build_ik_feature_map(profiles, 64, 4, 67)
+			maps.append((ids, fm))
+		self.assertEqual(maps[0][0], sorted(maps[0][0]))
+		for ids, fm in maps[1:]:
+			self.assertEqual(ids, maps[0][0])
+			self.assertTrue(np.array_equal(fm, maps[0][1]))
+
 	def test_build_ik_feature_map_degenerate_columns_are_point_five(self):
 		profiles = np.ones((8, 15), dtype=np.float32)
 		fm, partitions = emb._build_ik_feature_map(

@@ -2,7 +2,10 @@
 
 Cria um runtime root isolado (usado via CONTABIL_RUNTIME_ROOT) contendo:
 - input/processed/painel_train.parquet, painel_test.parquet, painel_score.parquet
-- model_artifacts/dict_iqr.json, ruler.json, dict_account_ik.json, dict_unit_ik.json
+- input/processed/painel_score_context.parquet (contrato C2: ultimas TCN_CONTEXT_ROWS linhas por grupo TCN
+  antes do score, SCORE_COLS, na ordem do TCN)
+- model_artifacts/dict_iqr.json, ruler.json, dict_account_ik.json, dict_unit_ik.json e os dicts IK so do
+  painel_train (dict_account_ik_train.json, dict_unit_ik_train.json; contrato C1)
 
 Os esquemas seguem features.py (TRAIN_COLS/SCORE_COLS), features._save_iqr_dictionary
 e train_embedding_ik._save_dict. Nenhum dado real e necessario.
@@ -23,6 +26,9 @@ SRC = ROOT / "src"
 PYTHON = sys.executable
 
 EMBEDDING_DIM = 10
+# features.TCN_CONTEXT_ROWS (sequence_length - 1 do TCN).
+TCN_CONTEXT_ROWS = 23
+TCN_GROUP_KEYS = ["emp", "no_conta_5d", "area_depto"]
 IQR_MULTIPLIER = 3.0
 ACCOUNTS = ["11001", "21002", "31003", "41004", "51005", "61006"]
 AREAS = ["ADM", "FIN"]
@@ -134,6 +140,17 @@ def _write_ik_dict(path: Path, tokens: list[str], rng: np.random.Generator) -> N
     path.write_text(json.dumps(payload, ensure_ascii=True, indent=2), encoding="utf-8")
 
 
+def _score_context(history: pd.DataFrame, score: pd.DataFrame) -> pd.DataFrame:
+    """Contexto do TCN como features.build_score_context: grupos do score, ultimas linhas antes do score, ordem do TCN."""
+    keys = lambda f: f[TCN_GROUP_KEYS].astype(str).apply(tuple, axis=1)
+    hist = history.copy()
+    hist["_k"] = keys(hist)
+    hist["_id"] = hist["id"].astype(str)
+    hist = hist[hist["_k"].isin(set(keys(score)))]
+    hist = hist.sort_values(["_k", "data_lancto", "_id"], kind="mergesort")
+    return hist.groupby("_k", sort=False).tail(TCN_CONTEXT_ROWS)[SCORE_COLS].reset_index(drop=True)
+
+
 def build_runtime_root(root: Path, *, n_train: int = 12_000, n_test: int = 3_000, n_score: int = 2_000, seed: int = 67) -> Path:
     """Cria a arvore de runtime sintetica em `root` e devolve `root`."""
     rng = np.random.default_rng(seed)
@@ -159,11 +176,16 @@ def build_runtime_root(root: Path, *, n_train: int = 12_000, n_test: int = 3_000
     train[TRAIN_COLS].to_parquet(processed / "painel_train.parquet", index=False)
     test[TRAIN_COLS].to_parquet(processed / "painel_test.parquet", index=False)
     score[SCORE_COLS].to_parquet(processed / "painel_score.parquet", index=False)
+    _score_context(pd.concat([train, test], ignore_index=True), score).to_parquet(
+        processed / "painel_score_context.parquet", index=False
+    )
 
     (artifacts / "ruler.json").write_text(json.dumps({"feature": "mont_mi_w", "mean": mean, "std": std}, indent=2), encoding="utf-8")
     _write_dict_iqr(artifacts / "dict_iqr.json", train)
     _write_ik_dict(artifacts / "dict_account_ik.json", ACCOUNTS, rng)
     _write_ik_dict(artifacts / "dict_unit_ik.json", AREAS + ["AUTO"], rng)
+    _write_ik_dict(artifacts / "dict_account_ik_train.json", ACCOUNTS, rng)
+    _write_ik_dict(artifacts / "dict_unit_ik_train.json", AREAS + ["AUTO"], rng)
     return root
 
 

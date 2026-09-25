@@ -36,6 +36,7 @@ Documentar as constantes de caminhos de src/paths.py e seu papel no fluxo de dad
 | PANEL_TRAIN_PATH | input/processed/painel_train.parquet | src/features.py | src/train_embedding_ik.py, src/models/_*.py, src/analyze_embedding.py |
 | PANEL_TEST_PATH | input/processed/painel_test.parquet | src/features.py | src/models/_*.py (modelos que usam teste) |
 | PANEL_SCORE_PATH | input/processed/painel_score.parquet | src/features.py | src/models/_*.py, src/outcome_reader.py, src/probability.py, src/analyze_contamination.py |
+| PANEL_SCORE_CONTEXT_PATH | input/processed/painel_score_context.parquet | src/features.py (modos normal e --score-only) | src/models/_tcnautoencoder.py no score (contexto das primeiras janelas de cada grupo; linhas nunca pontuadas) |
 
 ### Modelos e metadados
 
@@ -89,6 +90,7 @@ Documentar as constantes de caminhos de src/paths.py e seu papel no fluxo de dad
 | DICT_ACCOUNT_AUTOENCODER_PATH / DICT_UNIT_AUTOENCODER_PATH | model_artifacts/dict_account_autoencoder.json, dict_unit_autoencoder.json | src/models/_autoencoder.py | src/models/_autoencoder.py (apenas; os modelos com embeddings e o analyze_contamination usam os dicionários IK) |
 | DICT_ACCOUNT_TCN_AUTOENCODER_PATH / DICT_UNIT_TCN_AUTOENCODER_PATH | model_artifacts/dict_account_tcnautoencoder.json, dict_unit_tcnautoencoder.json | src/models/_tcnautoencoder.py | src/models/_tcnautoencoder.py |
 | DICT_ACCOUNT_IK_PATH / DICT_UNIT_IK_PATH | model_artifacts/dict_account_ik.json, dict_unit_ik.json | src/train_embedding_ik.py | _isoforest.py, _eif.py, _knn.py, _lof.py e src/analyze_contamination.py (+ _single) |
+| DICT_ACCOUNT_IK_TRAIN_PATH / DICT_UNIT_IK_TRAIN_PATH | model_artifacts/dict_account_ik_train.json, dict_unit_ik_train.json | src/train_embedding_ik.py (ajustados so no painel_train) | _isoforest.py, _eif.py, _knn.py, _lof.py, apenas no auxiliar do diagnostico fora da amostra |
 | IK_META_PATH | model_artifacts/ik_meta.json | src/train_embedding_ik.py | Auditoria e análise de qualidade de embedding |
 
 ### Logs

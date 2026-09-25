@@ -257,6 +257,36 @@ class TestIngestion(unittest.TestCase):
                     ingestion.read_sqlite("x.sqlite", "01/01/2024", "31/12/2024", chunk_size=2)
             self.assertFalse((d / "x.parquet").exists())
 
+    def test_read_sqlite_date_unknown_to_sqlite_fails_instead_of_silent_drop(self):
+        """Item 15 (t07): data que date() do SQLite nao entende (dd/mm/aaaa, epoch, nula) nao some pelo BETWEEN: falha com exemplos."""
+        for bad_value, pattern in (("05/03/2024", r"id=3: '05/03/2024'"), (1709596800, r"id=3: '?1709596800"), (None, r"id=3: (None|<NA>|nan)")):
+            with self.subTest(bad_value=bad_value), tempfile.TemporaryDirectory() as tmp:
+                d = Path(tmp)
+                rows = [self._row(1, "2024-03-05"), self._row(2, "2024-03-05 10:00:00"), self._row(3, "2024-03-06")]
+                rows[2] = rows[2][:2] + (bad_value,) + rows[2][3:]
+                self._make_sqlite(d, rows)
+                with patch("ingestion.INPUT_DIR", d), patch("ingestion.log_execution_event"), patch("sys.stderr"):
+                    with self.assertRaisesRegex(ValueError, r"1 linha\(s\).*" + pattern):
+                        ingestion.read_sqlite("x.sqlite", "01/01/2023", "30/06/2026")
+                self.assertFalse((d / "x.parquet").exists())
+
+    def test_read_sqlite_valid_dates_out_of_period_still_filtered(self):
+        """O OR date(...) IS NULL nao traz datas validas fora do periodo."""
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            self._make_sqlite(d, [self._row(1, "2022-12-31"), self._row(2, "2024-03-05"), self._row(3, "2027-01-01 08:00:00")])
+            with patch("ingestion.INPUT_DIR", d):
+                out_path, n = ingestion.read_sqlite("x.sqlite", "01/01/2023", "30/06/2026")
+            df = pd.read_parquet(out_path)
+        self.assertEqual((n, df["id"].tolist()), (1, [2]))
+
+    def test_prepare_chunk_null_date_raises(self):
+        """data_lancto nula tambem e invalida (antes passava como NaT e so falhava em features.py)."""
+        chunk = pd.DataFrame({"id": [1, 2], "data_lancto": ["2024-01-01", None]})
+        with patch("ingestion.log_execution_event"), patch("sys.stderr"):
+            with self.assertRaisesRegex(ValueError, r"1 linha\(s\).*id=2"):
+                ingestion._prepare_chunk(chunk)
+
     def test_read_sqlite_empty_period_overwrites_previous_parquet(self):
         """Periodo sem registros grava parquet vazio no mesmo schema (o parquet anterior nao sobrevive)."""
         with tempfile.TemporaryDirectory() as tmp:

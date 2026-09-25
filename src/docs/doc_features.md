@@ -31,14 +31,15 @@ Dependencias anteriores: input/lanc_contabeis_sap.parquet disponivel, extraido p
 | input/processed/painel_train.parquet | Painel de treino (START_TRAIN <= data_lancto <= END_TRAIN - TEST_HOLDOUT_MONTHS meses) com as colunas TRAIN_COLS: mont_mi e mont_mi_z (usados pelos modelos) e mont_mi_w/mont_mi_wz (so referencia) |
 | input/processed/painel_test.parquet | Particao temporal de teste: ultimos TEST_HOLDOUT_MONTHS meses do periodo de treino (data_lancto > cutoff), mesmas colunas do painel_train. Entra no ajuste final dos modelos junto com o treino; os diagnosticos fora da amostra usam modelos auxiliares ajustados so no painel_train |
 | input/processed/painel_score.parquet | Painel de score (SCORE_COLS): mont_mi e mont_mi_z com a mesma regua do treino e as mesmas features de inferencia |
+| input/processed/painel_score_context.parquet | Contexto do TCN no score (contrato C2; `paths.PANEL_SCORE_CONTEXT_PATH`): para cada grupo (emp, no_conta_5d, area_depto) presente no painel_score, as ultimas TCN_CONTEXT_ROWS = 23 linhas com data_lancto < START_SCORE e mont_mi nao nulo disponiveis na base ingerida, com as MESMAS colunas (SCORE_COLS) e calculos do painel_score, ordenadas como o TCN ordena (chaves como str, data_lancto, id como str). Gravado nos modos normal e --score-only; linhas de contexto nunca sao pontuadas |
 | model_artifacts/dict_iqr.json | `feature = "mont_mi"`: limites IQR do montante BRUTO por (no_conta_5d, area_depto, sign) + fallback por (no_conta_1d, sign); cada linha traz n, q1, q3, iqr, lower_bound, upper_bound, avg, median |
 | model_artifacts/ruler.json | Regua de padronizacao: mean/std de mont_mi_w so no painel_train (`feature`, `mean`, `std`, `applied_to`, `fit_panel`) e, informativo, os cortes de winsorizacao por no_conta_1d (`winsorization`) |
 
 ## 6. Funcionamento
 
 1. Carrega base parquet de entrada lendo apenas as colunas usadas (LOAD_COLUMNS) e valida data_lancto: aceita "YYYY-MM-DD" e "YYYY-MM-DD HH:MM:SS" (horario descartado); qualquer data invalida (NaT) interrompe a execucao aqui, antes dos lookups, com `ValueError` listando ate 5 exemplos (id e valor original). Normaliza area_depto uma unica vez (strip; nulo/vazio -> AUTO, mantendo o dtype category em memoria; nos paineis gravados area_depto continua string). Conta as linhas anteriores a START_TRAIN (historico) e avisa se nao houver nenhuma (base extraida sem o historico: lookups censurados a esquerda).
-2. Constroi lookup de dias_ultimo/e_primeiro por (area_depto, no_conta_5d) na ordem (data_lancto, no_doc, id) - o desempate final por id torna o resultado independente da ordem de leitura do parquet.
-3. Constroi lookup log1p_var_median_3m: variacao relativa de mont_mi a mediana dos 92 dias ANTERIORES do mesmo grupo (so o passado; ver secao 8).
+2. Ordena a base UMA vez por (area_depto, no_conta_5d, data_lancto, no_doc, id) (`_sorted_lookup_frame`, compartilhada pelos dois lookups) e constroi o lookup de dias_ultimo/e_primeiro por (area_depto, no_conta_5d) nessa ordem - o desempate final por id torna o resultado independente da ordem de leitura do parquet.
+3. Constroi lookup log1p_var_median_3m: variacao relativa de |mont_mi| a mediana de |mont_mi| dos 92 dias ANTERIORES do mesmo grupo e do MESMO SINAL (so o passado; ver secao 8). Janela vetorizada: start/end por `searchsorted` numa chave (subgrupo, dia) e o mesmo kernel `rolling.median` (BaseIndexer), bit a bit igual ao `groupby(...).rolling("92D", closed="neither").median()` por (grupo, sinal); na base de 5M linhas os dois lookups caem de 34,3 s para 13,6 s.
 4. Build train/test:
    - filtra START_TRAIN..END_TRAIN (historico fora) e anexa os lookups por alinhamento de indice (equivalente ao merge por id, que e unico)
    - descarta linhas com mont_mi nulo e loga a contagem (mesma politica do score; ver 6.3)
@@ -49,12 +50,13 @@ Dependencias anteriores: input/lanc_contabeis_sap.parquet disponivel, extraido p
 5. Build score:
    - filtra START_SCORE..END_SCORE, anexa os lookups e descarta mont_mi nulo (contagem logada)
    - padroniza mont_mi bruto com o ruler.json do treino para gerar mont_mi_z (mesma coluna dos paineis de treino/teste)
+   - grava tambem painel_score_context.parquet (`build_score_context`, contrato C2): por grupo TCN (emp, no_conta_5d, area_depto) do painel_score, as ultimas TCN_CONTEXT_ROWS linhas anteriores a START_SCORE (mont_mi nao nulo), com os mesmos lookups, regua, datas ciclicas e tipo_doc_hot, na ordem do TCN. Preselecao por codigos inteiros (so linhas com menos de 23 linhas estritamente posteriores no grupo) e desempate por id como str so nesse subconjunto (~3 s em 5M linhas). O TCN le esse arquivo no score para completar as primeiras janelas de cada grupo; sem historico o arquivo sai vazio (mesmas colunas)
 6. Aplica features finais (sin_data, cos_data, tipo_doc_hot) e grava paineis parquet.
 7. Loga cada etapa, aviso e erro de validacao como evento JSON no pipeline_log.jsonl (nunca texto puro); avisos tambem vao para o stdout e erros para o stderr.
 
 ## 6.1 Modo score-only
 
-`python src/features.py --score-only` (ou `main(score_only=True)`) executa apenas as etapas 1, 2, 3 e 5: gera `painel_score.parquet` com o `ruler.json` existente em `model_artifacts/`, sem recalcular `ruler.json` nem `dict_iqr.json` e sem reescrever `painel_train`/`painel_test`. Se `ruler.json` nao existir, falha com `FileNotFoundError` antes de ler a base. Paineis e artefatos gerados antes de 23/09/2026 (sem mont_mi/mont_mi_z no painel de treino, dict_iqr sobre mont_mi_w) exigem o pipeline completo e o retreino dos modelos. Os lookups continuam calculados na base completa porque `dias_ultimo` e `log1p_var_median_3m` dependem do historico anterior ao periodo de score. E o modo a usar para pontuar um periodo novo com modelos ja treinados (`src/models/_<m>.py --score-only`).
+`python src/features.py --score-only` (ou `main(score_only=True)`) executa apenas as etapas 1, 2, 3 e 5: gera `painel_score.parquet` e `painel_score_context.parquet` com o `ruler.json` existente em `model_artifacts/`, sem recalcular `ruler.json` nem `dict_iqr.json` e sem reescrever `painel_train`/`painel_test`. Se `ruler.json` nao existir, falha com `FileNotFoundError` antes de ler a base. Paineis e artefatos gerados antes de 23/09/2026 (sem mont_mi/mont_mi_z no painel de treino, dict_iqr sobre mont_mi_w) exigem o pipeline completo e o retreino dos modelos. Os lookups continuam calculados na base completa porque `dias_ultimo` e `log1p_var_median_3m` dependem do historico anterior ao periodo de score. E o modo a usar para pontuar um periodo novo com modelos ja treinados (`src/models/_<m>.py --score-only`).
 
 ## 6.2 Split temporal train/test
 
@@ -87,7 +89,7 @@ Regras: painel_train ou painel_test vazio gera `ValueError` explicativo (revisar
 - DOC_AUTO.
 - TEST_HOLDOUT_MONTHS (default 3): tamanho, em meses, do painel_test ao final do periodo de treino.
 - FEATURE_HISTORY_LOOKBACK_DAYS (default 365): historico anterior a START_TRAIN extraido pela ingestao para os lookups (features.py apenas avisa se a base nao o tiver).
-- Constantes do modulo: VAR_MEDIAN_WINDOW_DAYS = 92, WINSOR_LOWER_QUANTILE = 0.01, WINSOR_UPPER_QUANTILE = 0.99.
+- Constantes do modulo: VAR_MEDIAN_WINDOW_DAYS = 92, WINSOR_LOWER_QUANTILE = 0.01, WINSOR_UPPER_QUANTILE = 0.99, TCN_CONTEXT_ROWS = 23 (sequence_length - 1 do TCN; local, a centralizar no config), TCN_GROUP_KEYS = (emp, no_conta_5d, area_depto).
 
 ## 7.1 Padrão de serializacao e compressão
 
@@ -255,27 +257,30 @@ e_primeiro = I(prev_date is NaN)
 
 ### log1p_var_median_3m
 
-**O que representa:** variação relativa assinada do valor atual em relacao a mediana do HISTORICO de 92 dias do grupo (area_depto, no_conta_5d).
+**O que representa:** variação relativa assinada do modulo do valor atual em relacao a mediana do HISTORICO de 92 dias do grupo (area_depto, no_conta_5d), comparando debito com debito e credito com credito.
 
 **Formula:**
 
 ```text
-M = mediana(mont_mi das linhas do grupo com data em (data_lancto - 92 dias, data_lancto))
-r = (mont_mi - M) / |M|
+sinal = debito (mont_mi >= 0) ou credito (mont_mi < 0)   (mesma regra do dict_iqr)
+M = mediana(|mont_mi| das linhas do grupo e do MESMO sinal com data em (data_lancto - 92 dias, data_lancto))
+r = (|mont_mi| - M) / M
 log1p_var_median_3m = sign(r) * log1p(|r|)
 ```
 
-A janela exclui a propria linha e as demais da mesma data (groupby.rolling("92D", closed="neither")): so o passado entra, e o resultado nao depende da ordem de leitura.
+A janela exclui a propria linha e as demais da mesma data (equivale a groupby((grupo, sinal)).rolling("92D", closed="neither")): so o passado entra, e o resultado nao depende da ordem de leitura. Implementacao vetorizada (uma ordenacao compartilhada com dias_ultimo; limites da janela por searchsorted; mesmo kernel rolling.median), bit a bit igual a essa referencia.
 
 **Exemplo simbolico:**
 
 ```text
-se mont_mi = V e mediana historica = M,
-r = (V - M)/|M|
-V = M -> 0; V = 2M -> log1p(1) = 0.693; V = 0 -> -log1p(1); V = -M -> -log1p(2)
+se |mont_mi| = V e mediana historica do mesmo sinal = M,
+r = (V - M)/M
+V = M -> 0; V = 2M -> log1p(1) = 0.693; V = 0 -> -log1p(1)
 ```
 
-**Casos extremos:** sem historico na janela (primeira linha do grupo, ou nenhuma linha nos 92 dias anteriores) ou M = 0 -> NaN. Os modelos preenchem NaN com 0.0, que nesta formula significa "sem variacao" (valor igual a mediana), um valor neutro. A versao anterior incluia a propria linha na mediana (1a linha do grupo sempre com ratio 1) e usava V/M, em que 0 correspondia a montante zero.
+**Casos extremos:** sem historico do mesmo sinal na janela (primeira linha do grupo/sinal, ou nenhuma linha nos 92 dias anteriores) ou M = 0 -> NaN. Os modelos preenchem NaN com 0.0, que nesta formula significa "sem variacao" (valor igual a mediana), um valor neutro. mont_mi NaN nao entra na mediana e fica NaN.
+
+**Por que por sinal (rodada 6, item 11):** a versao anterior usava M = mediana de mont_mi COM sinal e r = (x - M)/|M|. Em contas com debitos e creditos, M ficava perto de zero e a feature explodia (historico [-1000, 1000,02], x = 1000 -> 11,5; [-1000, 1002] -> 6,9) ou virava NaN (M = 0 -> 0 nos modelos); com maioria de debitos, um credito do mesmo tamanho dava 1,10. Agora esses casos dao ~0 (evidencia: scratchpad/audit5/features/t05_log1p_disc.py). Forca bruta (t02, 4000 linhas com 28% de creditos e zeros): 0 divergencias, 0 diferencas bit a bit. Paineis e modelos gerados antes desta mudanca exigem o pipeline completo e o retreino.
 **Consumida por:** detectores com foco em variação relativa (ex.: isoforest).
 
 ### 8.1 Exemplos numericos reais (snapshot operacional)
@@ -356,4 +361,4 @@ Conclusão pratica:
 
 | Arquivo de teste | Cobertura principal |
 | --- | --- |
-| tests/test_features.py (48 testes) | Normalização (strip de area_depto, tipo_doc nulo), codificacao ciclica (31/12/2024 != 01/01/2025, ano bissexto), winsorizacao so no painel_train (valores do teste x50 nao mudam o painel_train nem a regua; conta nula como grupo proprio), contrato de montante (mont_mi/mont_mi_z com a mesma regua nos tres paineis), lookups (so o passado, mesma data fora da mediana, independencia da ordem de leitura, referencia por forca bruta), historico antes de START_TRAIN fora dos paineis, mont_mi nulo descartado e logado no treino e no score, validacao de datas (formatos aceitos, erro com exemplos antes dos lookups), eventos so em JSON, dict_iqr sobre mont_mi bruto, serializacao de artefatos, modo score-only e split temporal (cutoff alinhado a fim de mes, fronteira, painel vazio -> ValueError) |
+| tests/test_features.py (55 testes) | Normalização (strip de area_depto, tipo_doc nulo), codificacao ciclica (31/12/2024 != 01/01/2025, ano bissexto), winsorizacao so no painel_train (valores do teste x50 nao mudam o painel_train nem a regua; conta nula como grupo proprio), contrato de montante (mont_mi/mont_mi_z com a mesma regua nos tres paineis), lookups (so o passado, mesma data fora da mediana, mediana por sinal/|mont_mi| sem explosao em contas mistas, independencia da ordem de leitura, referencia por forca bruta, janela vetorizada bit a bit igual ao groupby.rolling, ordenacao unica compartilhada), contexto do TCN no score (ultimas 23 linhas por grupo, ordem do TCN com desempate por id como str, mesmos calculos do painel_score, vazio sem historico, gravado nos modos normal e score-only), historico antes de START_TRAIN fora dos paineis, mont_mi nulo descartado e logado no treino e no score, validacao de datas (formatos aceitos, erro com exemplos antes dos lookups), eventos so em JSON, dict_iqr sobre mont_mi bruto, serializacao de artefatos, modo score-only e split temporal (cutoff alinhado a fim de mes, fronteira, painel vazio -> ValueError) |

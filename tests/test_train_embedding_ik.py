@@ -46,6 +46,8 @@ class _MainRunner:
                 "IK_ACCOUNT_DICT_PATH": tmp / "dict_account_ik.json",
                 "IK_UNIT_DICT_PATH": tmp / "dict_unit_ik.json",
                 "IK_META_PATH": tmp / "ik_meta.json",
+                "IK_ACCOUNT_TRAIN_DICT_PATH": tmp / "dict_account_ik_train.json",
+                "IK_UNIT_TRAIN_DICT_PATH": tmp / "dict_unit_ik_train.json",
             }
             patches = [patch.object(trn, k, v) for k, v in {**paths, **overrides}.items()]
             for p in patches:
@@ -56,6 +58,7 @@ class _MainRunner:
                 for p in reversed(patches):
                     p.stop()
             load = lambda p: json.loads(p.read_text(encoding="utf-8-sig"))
+            self.last_train_dicts = (load(paths["IK_ACCOUNT_TRAIN_DICT_PATH"]), load(paths["IK_UNIT_TRAIN_DICT_PATH"]))
             return load(paths["IK_ACCOUNT_DICT_PATH"]), load(paths["IK_UNIT_DICT_PATH"]), load(paths["IK_META_PATH"])
 
 
@@ -145,8 +148,9 @@ class TestTrainIsolationKernelEmbeddings(_MainRunner, unittest.TestCase):
             _build_ik_feature_map=_spy,
         )
 
-        # 8 contas -> round(0.5 * 8) = 4; 2 areas -> round(0.5 * 2) = 1 -> piso IK_PSI_MIN = 2
-        self.assertEqual(seen_psi, [4, 2])
+        # 8 contas -> round(0.5 * 8) = 4; 2 areas -> round(0.5 * 2) = 1 -> piso IK_PSI_MIN = 2.
+        # Ordem: contas (semente, semente + 1 do diagnostico), areas (idem), dicts so do painel_train (contas, areas).
+        self.assertEqual(seen_psi, [4, 4, 2, 2, 4, 2])
         self.assertEqual(meta["config"]["psi_effective_accounts"], 4)
         self.assertEqual(meta["config"]["psi_effective_units"], 2)
         self.assertEqual(meta["config"]["psi_config"], 0.5)
@@ -539,6 +543,119 @@ class TestPrepareReferenceKeys(unittest.TestCase):
 		df["mont_mi_wz"] = np.ones(10)
 		with self.assertRaises(KeyError):
 			trn._prepare_reference_keys(df)
+
+
+class TestRound6OrderSeedAndTrainOnlyDicts(_MainRunner, unittest.TestCase):
+    """Itens 6, 9, 18 (C1) e 33 da rodada 6."""
+
+    OVERRIDES = dict(IK_EMBEDDING_DIM=4, IK_N_ESTIMATORS=200, IK_PSI=0.2, IK_PSI_MIN=4, IK_MIN_LANCAMENTOS=5)
+
+    @staticmethod
+    def _panel(accounts: list[str], rows: int, seed: int) -> pd.DataFrame:
+        rng = np.random.default_rng(seed)
+        n = len(accounts) * rows
+        return pd.DataFrame(
+            {
+                "no_conta_5d": np.repeat(accounts, rows),
+                "area_depto": rng.choice([f"AR{i:02d}" for i in range(12)], n),
+                **_feature_frame(n, rng),
+            }
+        )
+
+    def test_shuffled_rows_give_bitwise_identical_embeddings(self) -> None:
+        """Item 6: antes a ordem de primeira aparicao definia o sorteio (overlap kNN@10 0,37 apos embaralhar)."""
+        train = self._panel([f"{i:05d}" for i in range(40)], 9, 1)
+        test = self._panel([f"{i:05d}" for i in range(30, 45)], 6, 2)
+        runs = []
+        for seed in (None, 5, 9):
+            tr = train if seed is None else train.sample(frac=1.0, random_state=seed).reset_index(drop=True)
+            te = test if seed is None else test.sample(frac=1.0, random_state=seed + 1).reset_index(drop=True)
+            acc, unit, _ = self.run_main(tr, te, **self.OVERRIDES)
+            runs.append((acc["category_to_vector"], unit["category_to_vector"], *(d["category_to_vector"] for d in self.last_train_dicts)))
+        for other in runs[1:]:
+            self.assertEqual(other, runs[0])
+        # entidades gravadas em ordem canonica
+        self.assertEqual([k for k in runs[0][0] if k not in (trn.OOV_TOKEN, trn.AUTO_TOKEN)], [f"{i:05d}" for i in range(45)])
+
+    def test_profiles_independent_of_row_order(self) -> None:
+        """Perfis bit a bit iguais e ids ordenados para qualquer ordem das linhas (soma em ponto flutuante inclusa)."""
+        df = trn._prepare_reference_keys(self._panel(["B", "A", "C"], 50, 3))
+        base = trn._compute_entity_profiles(df, "no_conta_5d", trn.SCALAR_FEATURES, 5)
+        self.assertEqual(base[1], ["A", "B", "C"])
+        for seed in range(4):
+            shuffled = df.sample(frac=1.0, random_state=seed).reset_index(drop=True)
+            prof, ids, _ = trn._compute_entity_profiles(shuffled, "no_conta_5d", trn.SCALAR_FEATURES, 5)
+            self.assertEqual(ids, base[1])
+            self.assertTrue(np.array_equal(prof.view(np.int32), base[0].view(np.int32)))
+
+    def test_seed_stability_logged_in_meta_and_dict(self) -> None:
+        """Item 9: overlap kNN@10 entre semente e semente + 1 no ik_meta de cada dict completo e no ik_meta.json."""
+        train = self._panel([f"{i:05d}" for i in range(40)], 9, 1)
+        with patch.object(trn, "log_execution_event") as log_mock:
+            acc, unit, meta = self.run_main(train, None, **self.OVERRIDES)
+        for payload, block in ((acc, meta["accounts"]), (unit, meta["units"])):
+            stab = block["seed_stability"]
+            self.assertEqual((stab["seed_a"], stab["seed_b"]), (trn.IK_RANDOM_STATE, trn.IK_RANDOM_STATE + 1))
+            self.assertGreaterEqual(stab["knn_overlap_at_10"], 0.0)
+            self.assertLessEqual(stab["knn_overlap_at_10"], 1.0)
+            self.assertEqual(payload["ik_meta"]["seed_stability_knn_overlap_at_10"], stab["knn_overlap_at_10"])
+            self.assertEqual(payload["ik_meta"]["seed_stability_seeds"], [trn.IK_RANDOM_STATE, trn.IK_RANDOM_STATE + 1])
+        steps = [c.kwargs["process_step"] for c in log_mock.call_args_list]
+        self.assertEqual(sum("estabilidade entre sementes" in s for s in steps), 2)
+        # dicts so do treino nao repetem o diagnostico
+        self.assertIsNone(self.last_train_dicts[0]["ik_meta"]["seed_stability_knn_overlap_at_10"])
+
+    def test_embedding_knn_overlap_identical_and_undefined(self) -> None:
+        rng = np.random.default_rng(0)
+        emb = rng.normal(size=(30, 3))
+        self.assertAlmostEqual(trn._embedding_knn_overlap(emb, emb.copy(), 10, 2000, 0), 1.0)
+        self.assertIsNone(trn._embedding_knn_overlap(emb, np.zeros_like(emb), 10, 2000, 0))
+        self.assertIsNone(trn._embedding_knn_overlap(emb[:2], emb[:2], 10, 2000, 0))
+
+    def test_train_only_dicts_use_only_painel_train(self) -> None:
+        """C1: dicts *_train == dicts completos de um treino sem painel_test; conta so do teste cai no OOV."""
+        train = self._panel([f"{i:05d}" for i in range(40)], 9, 1)
+        test = self._panel(["SO_TESTE"] + [f"{i:05d}" for i in range(5)], 7, 2)
+        acc_full, unit_full, meta = self.run_main(train, test, **self.OVERRIDES)
+        acc_tr, unit_tr = self.last_train_dicts
+        acc_ref, unit_ref, _ = self.run_main(train, None, **self.OVERRIDES)
+        self.assertEqual(acc_tr["category_to_vector"], acc_ref["category_to_vector"])
+        self.assertEqual(unit_tr["category_to_vector"], unit_ref["category_to_vector"])
+        self.assertIn("SO_TESTE", acc_full["category_to_vector"])
+        self.assertNotIn("SO_TESTE", acc_tr["category_to_vector"])
+        self.assertNotEqual(acc_tr["category_to_vector"]["00000"], acc_full["category_to_vector"]["00000"])
+        for payload in (acc_tr, unit_tr):
+            self.assertEqual(payload["ik_meta"]["profile_panels"], "painel_train")
+            self.assertEqual(payload["embedding_dim"], 4)
+            self.assertEqual(payload["ik_meta"]["n_estimators"], 200)
+            self.assertEqual(payload["ik_meta"]["random_state"], trn.IK_RANDOM_STATE)
+        self.assertEqual(acc_full["ik_meta"]["profile_panels"], "painel_train + painel_test")
+        self.assertEqual(meta["train_only_dicts"]["accounts"]["n_included"], 40)
+        self.assertEqual(meta["train_only_dicts"]["profile_panels"], "painel_train")
+
+    def test_train_only_paths_come_from_paths_module(self) -> None:
+        import paths
+
+        self.assertEqual(trn.IK_ACCOUNT_TRAIN_DICT_PATH, paths.DICT_ACCOUNT_IK_TRAIN_PATH)
+        self.assertEqual(trn.IK_UNIT_TRAIN_DICT_PATH, paths.DICT_UNIT_IK_TRAIN_PATH)
+
+    def test_read_panel_reads_only_used_columns(self) -> None:
+        """Item 33: le so KEY_COLUMNS + SCALAR_FEATURES; schema validado antes (coluna ausente -> KeyError sem ler dados)."""
+        df = self._panel(["A", "B"], 6, 0)
+        df["mont_mi"] = 1.0
+        df["texto_grande"] = "x" * 50
+        with tempfile.TemporaryDirectory() as tmpdir:
+            path = Path(tmpdir) / "p.parquet"
+            df.to_parquet(path)
+            with patch.object(trn.pd, "read_parquet", wraps=pd.read_parquet) as rp:
+                out = trn._read_panel_checked(path, "painel_train")
+            self.assertEqual(rp.call_args.kwargs["columns"], trn.KEY_COLUMNS + trn.SCALAR_FEATURES)
+            self.assertEqual(list(out.columns), trn.KEY_COLUMNS + trn.SCALAR_FEATURES)
+            df.drop(columns=["dias_ultimo"]).to_parquet(path)
+            with patch.object(trn.pd, "read_parquet") as rp2:
+                with self.assertRaisesRegex(KeyError, "dias_ultimo"):
+                    trn._read_panel_checked(path, "painel_train")
+            rp2.assert_not_called()
 
 
 if __name__ == "__main__":
