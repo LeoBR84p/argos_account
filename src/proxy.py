@@ -20,6 +20,7 @@ import argparse
 import getpass
 import os
 import shlex
+import shutil
 import subprocess
 import sys
 from urllib.parse import quote
@@ -68,6 +69,7 @@ def main() -> int:
 		if not cmd:
 			print("Erro: comando --run vazio.", file=sys.stderr)
 			return 2
+		cmd = _resolve_executable(cmd)
 		print(f"Executando com proxy {_mask_proxy_url(proxy_url)}: {cmd}")
 		completed = subprocess.run(cmd, shell=False, env=_child_env(proxy_url, args.no_proxy))
 		return int(completed.returncode)
@@ -101,6 +103,23 @@ def _split_command(command: str) -> list[str]:
 	if not posix:
 		tokens = [t[1:-1] if len(t) >= 2 and t[0] == t[-1] and t[0] in {'"', "'"} else t for t in tokens]
 	return tokens
+
+
+_PYTHON_NAMES = {"python", "python.exe", "python3", "python3.exe", "py", "py.exe"}
+
+
+def _resolve_executable(cmd: list[str]) -> list[str]:
+	"""Resolve o executavel como o shell faria.
+
+	Sem shell, o CreateProcess do Windows procura primeiro na pasta do Python base (o launcher do venv), e nao
+	no PATH do venv ativo: `python` abria o interpretador do sistema (sem as dependencias, ex.: boto3).
+	`python`/`py` -> o mesmo interpretador deste processo (sys.executable); demais -> shutil.which no PATH.
+	"""
+	head = cmd[0]
+	if os.path.basename(head).lower() in _PYTHON_NAMES and os.path.dirname(head) == "":
+		return [sys.executable, *cmd[1:]]
+	resolved = shutil.which(head)
+	return [resolved, *cmd[1:]] if resolved else cmd
 
 
 def _proxy_env_values(proxy_url: str, no_proxy: str) -> dict[str, str]:
