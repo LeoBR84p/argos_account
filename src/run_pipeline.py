@@ -13,6 +13,7 @@ Fluxo do `full` (STAGE_ORDER):
     -> benford (--train-only) -> models (--train-only, sem score) -> analyze_contamination
     -> set_contamination -> recalibrate (modelos com contamination, --recalibrate, sem retreino)
     -> score (modelos --score-only + benford --score-only) -> probability -> outcome_reader
+    -> export_xlsx (xlsx do relatorio do analyze_ia; pulado se o analyze_ia ainda nao rodou sobre o CSV atual)
 Contamination nao entra no ajuste de nenhum modelo: so define o limite (quantil da distribuicao de
 referencia persistida no treino). Por isso analyze_contamination le essa distribuicao dos artefatos e
 mudar contamination exige so `--recalibrate` + `--score-only`, nunca retreino.
@@ -137,6 +138,7 @@ STAGE_ORDER = [
     "score",
     "probability",
     "outcome_reader",
+    "export_xlsx",
 ]
 HUMAN_DECISION_STAGES = {"set_embedding", "set_contamination"}
 # Treino, analises, decisoes e calibracao do limite: com --score-only (so inferencia) o modo full as pula (com
@@ -153,7 +155,7 @@ SCORE_ONLY_SKIPPED_STAGES = (
 )
 # Etapas que pontuam ou consomem os outputs do score (output/<m>.parquet + painel_score): com --train-only sao
 # puladas (com aviso).
-TRAIN_ONLY_SKIPPED_STAGES = ("score", "probability", "outcome_reader")
+TRAIN_ONLY_SKIPPED_STAGES = ("score", "probability", "outcome_reader", "export_xlsx")
 
 # Modo de execucao dos scripts de modelo -> argumento repassado (e ao benford).
 MODEL_MODE_ARGS: dict[str, list[str]] = {
@@ -579,6 +581,9 @@ def build_stages(cfg: RunConfig, *, models_spec: str | None, decisions_embedding
         "score": Stage("score", _score, requires=[PANEL_SCORE_PATH, DICT_IQR_PATH, RULER_PATH, RAW_LEDGER_PATH]),
         "probability": Stage("probability", _single("probability", "src/probability.py")),
         "outcome_reader": Stage("outcome_reader", _single("outcome_reader", "src/outcome_reader.py")),
+        # xlsx do relatorio do analyze_ia (roda fora do pipeline, pelo proxy): pulado se nao houver relatorio
+        # posterior ao ultimo CSV do outcome_reader.
+        "export_xlsx": Stage("export_xlsx", _single("export_xlsx", "src/export_xlsx.py", ["--skip-if-stale"])),
     }
 
 

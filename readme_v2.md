@@ -215,6 +215,18 @@ Calcula Wi, k e ScoreR por documento `(emp, no_doc)`. Com `--only-prints`, só m
 - `python src/phi_estimator.py` mostra o φ atual e o intervalo.
 - Sem revisões, φ = 0,25. `--phi <valor>` em `probability.py` e `outcome_reader.py` sobrepõe a estimativa.
 
+### 12. Análise com IA e planilha para a equipe
+
+```
+python src/outcome_reader.py --k <k>
+python src/proxy.py --run "python src/analyze_ia.py"
+python src/export_xlsx.py
+```
+- `outcome_reader --k` define quantos modelos precisam concordar para o documento ir à IA (veja a curva "cobertura cumulativa" que ele imprime).
+- O `analyze_ia` usa o AWS Bedrock (token em `.env.local`: `AWS_BEARER_TOKEN_BEDROCK=...`) pelo proxy da rede e grava `output/analyze/analyze_ia_report_<periodo>.*`, com o motivo da LLM por documento.
+- O `export_xlsx` gera `output/relatorio_<periodo>.xlsx`, uma linha por lançamento, com: id, emp, no_doc, data_lancto, data_entrada, unidade, tipo_doc, mont_mi, motivo_atipicidade_LLM, user, nome_user, area, lotacao, no_conta, nome_conta, descricao, conta_contrapartida e modelos_detectaram. Os campos do razão vêm da view do SQLite pelos ids; o nome da conta vem do plano de contas (mesmo emp e ano do lançamento; senão, o ano mais recente da conta).
+- No `run_pipeline full`, a etapa `export_xlsx` roda no final e é pulada enquanto o `analyze_ia` não tiver rodado sobre o CSV atual.
+
 ---
 
 ## O que refazer em cada situação

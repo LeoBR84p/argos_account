@@ -293,7 +293,7 @@ class TestRodada4(_Base):
         stages = {n: rp.Stage(n, rec(n)) for n in rp.STAGE_ORDER}
         self.cfg.score_only = True
         results = rp.run_full(rp.STAGE_ORDER, stages, self.cfg)
-        self.assertEqual(calls, ["ingestion", "features", "general_ledger", "score", "probability", "outcome_reader"])
+        self.assertEqual(calls, ["ingestion", "features", "general_ledger", "score", "probability", "outcome_reader", "export_xlsx"])
         skipped = [r.name for r in results if r.skipped]
         self.assertEqual(skipped, list(rp.SCORE_ONLY_SKIPPED_STAGES))
         self.assertTrue(all(r.ok for r in results))
@@ -445,7 +445,7 @@ class TestTrainOnly(_Base):
     def test_stage_order_follows_train_analyze_recalibrate_score_flow(self) -> None:
         order = rp.STAGE_ORDER
         self.assertNotIn("models_rescore", order)
-        expected = ["benford", "models", "analyze_contamination", "set_contamination", "recalibrate", "score", "probability", "outcome_reader"]
+        expected = ["benford", "models", "analyze_contamination", "set_contamination", "recalibrate", "score", "probability", "outcome_reader", "export_xlsx"]
         self.assertEqual(order[order.index("benford"):], expected)
         self.assertLess(order.index("general_ledger"), order.index("benford"))
         self.assertLess(order.index("train_embedding_ik"), order.index("models"))

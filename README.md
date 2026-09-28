@@ -205,6 +205,11 @@ Set-ExecutionPolicy -ExecutionPolicy RemoteSigned -Scope CurrentUser
 
         - python src/proxy.py --run "python src/analyze_ia.py"
 
+    > Depois do analyze_ia, o xlsx para a equipe (uma linha por lancamento; campos do razao lidos do SQLite pelos
+      ids do relatorio; nome_conta do general_ledger por emp, ano e no_conta completo):
+
+        - python src/export_xlsx.py            (gera output/relatorio_<periodo>.xlsx)
+
 16) Modos dos scripts de modelo (--train-only / --recalibrate / --score-only)
 
     > Sem flag, o script roda o treino e em seguida o mesmo score do --score-only
