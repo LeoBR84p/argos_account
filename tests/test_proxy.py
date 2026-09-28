@@ -342,7 +342,7 @@ class TestProxySecurity(unittest.TestCase):
             rc = proxy.main()
         self.assertEqual(rc, 7)
         call = run_mock.call_args
-        self.assertEqual(call.args[0], ["python", "my script.py", "--x", "1"])
+        self.assertEqual(call.args[0], [sys.executable, "my script.py", "--x", "1"])
         self.assertFalse(call.kwargs["shell"])
         child_env = call.kwargs["env"]
         self.assertEqual(child_env["HTTPS_PROXY"], "http://u:s3cret@host:8080")
@@ -381,7 +381,38 @@ class TestProxySecurity(unittest.TestCase):
             patch("proxy.subprocess.run", return_value=MagicMock(returncode=0)) as run_mock,
         ):
             self.assertEqual(proxy.main(), 0)
-        self.assertEqual(run_mock.call_args.args[0], ["python", "src/analyze_ia.py"])
+        self.assertEqual(run_mock.call_args.args[0], [sys.executable, "src/analyze_ia.py"])
+
+
+
+class TestResolveExecutable(unittest.TestCase):
+    """Sem shell, o Windows achava o python do sistema (sem boto3) em vez do python do venv."""
+
+    def test_python_resolves_to_current_interpreter(self):
+        for name in ("python", "python.exe", "PYTHON", "py", "python3"):
+            self.assertEqual(proxy._resolve_executable([name, "src/analyze_ia.py", "--limit", "5"]),
+                             [sys.executable, "src/analyze_ia.py", "--limit", "5"])
+
+    def test_explicit_python_path_is_kept(self):
+        cmd = [os.path.join("C:", "outro", "python.exe"), "x.py"]
+        with patch("proxy.shutil.which", return_value=None):
+            self.assertEqual(proxy._resolve_executable(cmd), cmd)
+
+    def test_other_commands_resolved_on_path(self):
+        with patch("proxy.shutil.which", return_value="/usr/bin/aws") as which:
+            self.assertEqual(proxy._resolve_executable(["aws", "s3", "ls"]), ["/usr/bin/aws", "s3", "ls"])
+        which.assert_called_once_with("aws")
+
+    def test_main_runs_with_current_interpreter(self):
+        with patch("proxy.parse_args") as mock_parse, patch("proxy.subprocess.run") as run_mock:
+            args = MagicMock(user="u", password="p", host=proxy.DEFAULT_HOST, port=proxy.DEFAULT_PORT,
+                             no_proxy=proxy.DEFAULT_NO_PROXY, persist=False, run="python src/analyze_ia.py")
+            mock_parse.return_value = args
+            run_mock.return_value = MagicMock(returncode=0)
+            with redirect_stderr(io.StringIO()):
+                self.assertEqual(proxy.main(), 0)
+        self.assertEqual(run_mock.call_args.args[0][0], sys.executable)
+        self.assertFalse(run_mock.call_args.kwargs.get("shell"))
 
 
 if __name__ == "__main__":
