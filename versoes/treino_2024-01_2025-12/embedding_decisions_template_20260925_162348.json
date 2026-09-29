@@ -1,0 +1,11 @@
+{
+  "_metadata": {
+    "analysis_file": "C:\\projetos\\argos_account\\output\\analyze\\embedding_size_analysis_20260925_162348.json",
+    "analyst": "LEOBR",
+    "decision_date": "25/09/2026",
+    "justification": "Elbow contas=7, areas=7. Regra global=max -> 7. Metricas em contas no consenso: cumvar=0.59, overlap@10=0.68",
+    "approved": true
+  },
+  "ik_embedding_dim": 7,
+  "justification": "Elbow contas=7, areas=7. Regra global=max -> 7. Metricas em contas no consenso: cumvar=0.59, overlap@10=0.68."
+}

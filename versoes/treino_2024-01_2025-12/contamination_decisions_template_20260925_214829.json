@@ -1,0 +1,100 @@
+{
+  "_metadata": {
+    "analysis_file": "output/analyze/contamination_elbow_analysis_20260925_214829.json",
+    "analyst": "LEOBR",
+    "decision_date": "2026-09-25",
+    "justification": "central",
+    "approved": true
+  },
+  "decisions": {
+    "isoforest": {
+      "contamination_current": 0.0054,
+      "contamination_new": 0.0125,
+      "candidate_used": "central",
+      "fallback_used": false,
+      "justification": "<PREENCHER>"
+    },
+    "eif": {
+      "contamination_current": 0.015,
+      "contamination_new": 0.0406,
+      "candidate_used": "central",
+      "fallback_used": false,
+      "justification": "<PREENCHER>"
+    },
+    "lof": {
+      "contamination_current": 0.0352,
+      "contamination_new": null,
+      "candidate_used": "none",
+      "fallback_used": true,
+      "justification": "<PREENCHER>",
+      "note": "Sem pico robusto no elbow (fallback_used=true); contamination_new deixado vazio. Valor de fallback (maior delta): 0.0002."
+    },
+    "knn": {
+      "contamination_current": 0.0261,
+      "contamination_new": 0.0239,
+      "candidate_used": "central",
+      "fallback_used": false,
+      "justification": "<PREENCHER>"
+    },
+    "ecod": {
+      "contamination_current": 0.0111,
+      "contamination_new": 0.0441,
+      "candidate_used": "central",
+      "fallback_used": false,
+      "justification": "<PREENCHER>"
+    },
+    "hbos": {
+      "contamination_current": 0.0032,
+      "contamination_new": null,
+      "candidate_used": "none",
+      "fallback_used": true,
+      "justification": "<PREENCHER>",
+      "note": "Sem pico robusto no elbow (fallback_used=true); contamination_new deixado vazio. Valor de fallback (maior delta): 0.0003."
+    },
+    "copod": {
+      "contamination_current": 0.0071,
+      "contamination_new": 0.0325,
+      "candidate_used": "central",
+      "fallback_used": false,
+      "justification": "<PREENCHER>"
+    },
+    "fastabod": {
+      "contamination_current": 0.0085,
+      "contamination_new": null,
+      "candidate_used": "none",
+      "fallback_used": true,
+      "justification": "<PREENCHER>",
+      "note": "Sem pico robusto no elbow (fallback_used=true); contamination_new deixado vazio. Valor de fallback (maior delta): 0.05."
+    },
+    "mcd": {
+      "contamination_current": 0.0045,
+      "contamination_new": 0.0283,
+      "candidate_used": "central",
+      "fallback_used": false,
+      "justification": "<PREENCHER>"
+    },
+    "gmm": {
+      "contamination_current": 0.0242,
+      "contamination_new": 0.028,
+      "candidate_used": "central",
+      "fallback_used": false,
+      "justification": "<PREENCHER>"
+    },
+    "kdeadaptive": {
+      "contamination_current": 0.044,
+      "contamination_new": null,
+      "candidate_used": "none",
+      "fallback_used": true,
+      "justification": "<PREENCHER>",
+      "note": "Sem pico robusto no elbow (fallback_used=true); contamination_new deixado vazio. Valor de fallback (maior delta): 0.0002."
+    },
+    "benfordregression": {
+      "contamination_current": 0.0078,
+      "contamination_new": null,
+      "candidate_used": "none",
+      "fallback_used": true,
+      "justification": "<PREENCHER>",
+      "note": "Sem pico robusto no elbow (fallback_used=true); contamination_new deixado vazio. Valor de fallback (maior delta): 0.0002."
+    }
+  }
+}

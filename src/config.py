@@ -24,9 +24,9 @@ TORCH_NUM_THREADS = N_JOBS
 
 # início e fim do período de interesse
 START_TRAIN = "2024-01-01"
-END_TRAIN = "2025-12-31"
-START_SCORE = "2026-01-01"
-END_SCORE = "2026-06-30"
+END_TRAIN = "2026-06-30"
+START_SCORE = "2026-07-01"
+END_SCORE = "2026-09-30"
 
 # tipo_doc automatico
 
