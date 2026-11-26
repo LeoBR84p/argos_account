@@ -43,16 +43,16 @@ SOURCE_NAME = "lanctos_with_area_and_nature"
 REPORT_GLOB = "analyze_ia_report_*.parquet"
 INPUT_CSV_GLOB = "analyze_ia_*.csv"
 # Colunas lidas da view (so as que a ingestao descarta ou que o relatorio nao traz com o tipo original).
-VIEW_COLUMNS = ["id", "data_lancto", "data_entrada", "tipo_doc", "usuario", "nome", "area", "nome_lotacao",
+VIEW_COLUMNS = ["id", "data_lancto", "data_entrada", "tipo_doc", "usuario", "area", "nome_lotacao",
                 "descricao", "no_conta", "conta_contr", "mont_mi"]
 OUTPUT_COLUMNS = [
     "id", "emp", "no_doc", "data_lancto", "data_entrada", "unidade", "tipo_doc", "mont_mi",
-    "motivo_atipicidade_LLM", "user", "nome_user", "area", "lotacao", "no_conta", "nome_conta", "descricao",
+    "motivo_atipicidade_LLM", "user", "area", "lotacao", "no_conta", "nome_conta", "descricao",
     "conta_contrapartida", "modelos_detectaram",
 ]
 DATE_COLUMNS = {"data_lancto", "data_entrada"}
 EXCEL_MAX_ROWS = 1_048_575  # linhas de dados por aba (1.048.576 menos o cabecalho)
-COLUMN_WIDTHS = {"motivo_atipicidade_LLM": 80, "descricao": 40, "nome_conta": 40, "lotacao": 30, "nome_user": 30,
+COLUMN_WIDTHS = {"motivo_atipicidade_LLM": 80, "descricao": 40, "nome_conta": 40, "lotacao": 30,
                  "modelos_detectaram": 40}
 _NUMBER_RE = re.compile(r"[-+]?\d+(\.0+)?")
 
@@ -161,7 +161,6 @@ def build_export_frame(report: pd.DataFrame, view: pd.DataFrame, names: pd.DataF
         "mont_mi": mont,
         "motivo_atipicidade_LLM": merged["motivo_atipicidade"].astype("string"),
         "user": merged["usuario"].astype("string"),
-        "nome_user": merged["nome"].astype("string"),
         "area": merged["area"].astype("string"),
         "lotacao": merged["nome_lotacao"].astype("string"),
         "no_conta": no_conta,

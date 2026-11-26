@@ -2,9 +2,9 @@
   "_meta": {
     "generator": "convert_config2json.py",
     "source": "config.py",
-    "generated_at": "2026-09-29T15:30:11",
+    "generated_at": "2026-10-07T16:23:22",
     "description": "Parametros globais e por modelo extraidos de config.py",
-    "config_sha256": "34d853dedef07080e7ab34a86257cc7de889f305fba0a4762721ade63bc3426a"
+    "config_sha256": "5baa1ddc19472ce0cc5d610f8fbdf37b206dde25a78c95d662382167311f8b31"
   },
   "globals": {
     "autoencoder_oov_train_rate": 0.01,
@@ -351,7 +351,7 @@
       "threshold_stability_alert": 0.1
     },
     "copod": {
-      "contamination": 0.0325,
+      "contamination": 0.0319,
       "random_state": 67,
       "score_batch_size": 250000,
       "threshold_stability_alert": 0.1,
@@ -359,7 +359,7 @@
       "zero_variance_epsilon": 1e-12
     },
     "ecod": {
-      "contamination": 0.0441,
+      "contamination": 0.0431,
       "feature_columns": [
         "mont_mi_z",
         "tipo_doc_hot",
@@ -374,7 +374,7 @@
       "zero_variance_epsilon": 1e-12
     },
     "eif": {
-      "contamination": 0.0406,
+      "contamination": 0.0439,
       "max_depth": 8,
       "max_samples": 256,
       "n_estimators": 200,
@@ -401,7 +401,7 @@
       "training_rows_cap": 20000
     },
     "gmm": {
-      "contamination": 0.028,
+      "contamination": 0.0406,
       "covariance_type": "full",
       "max_iter": 100,
       "n_components_candidates": [
@@ -440,7 +440,7 @@
     },
     "isofor": {
       "bootstrap": false,
-      "contamination": 0.0125,
+      "contamination": 0.0469,
       "feature_columns": [
         "mont_mi_z",
         "tipo_doc_hot",
@@ -494,7 +494,7 @@
     "knn": {
       "algorithm": "brute",
       "block_search": true,
-      "contamination": 0.0239,
+      "contamination": 0.0348,
       "holdout_test_sample": 250000,
       "leaf_size": 30,
       "method": "largest",
@@ -523,7 +523,7 @@
       "training_rows_cap": 1000000
     },
     "mcd": {
-      "contamination": 0.0283,
+      "contamination": 0.0264,
       "random_state": 67,
       "score_batch_size": 250000,
       "store_precision": true,

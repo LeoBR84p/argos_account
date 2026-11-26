@@ -275,7 +275,10 @@ def main() -> None:
     print(f"HTML: {output_html}")
     print(f"CSV: {output_csv}")
     print(f"Parquet: {output_parquet}")
-    print(f"Registros analisados: {len(rows)}")
+    
+    # Count unique documents (emp+no_doc)
+    unique_docs = len(pd.DataFrame(rows)[["emp", "no_doc"]].drop_duplicates()) if rows else 0
+    print(f"Registros analisados: {len(rows)} ({unique_docs} documento(s) único(s))")
 
 
 def parse_args() -> argparse.Namespace:

@@ -122,8 +122,8 @@ class TestExportXlsx(unittest.TestCase):
         r1 = by_id["1"]
         self.assertEqual(r1["data_lancto"], datetime(2026, 1, 10))
         self.assertEqual(r1["data_entrada"], datetime(2026, 1, 12, 10, 0))
-        self.assertEqual((r1["tipo_doc"], r1["user"], r1["nome_user"], r1["area"], r1["lotacao"]),
-                         ("SA", "u1", "Ana", "AREA1", "AA/BB/CC"))
+        self.assertEqual((r1["tipo_doc"], r1["user"], r1["area"], r1["lotacao"]),
+                         ("SA", "u1", "AREA1", "AA/BB/CC"))
         self.assertEqual(r1["mont_mi"], 1234.5)
         self.assertEqual(r1["no_conta"], "2100150001")
         self.assertEqual(r1["nome_conta"], "Fornecedores")  # mesmo emp e ano
